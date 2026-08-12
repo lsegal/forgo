@@ -1036,6 +1036,11 @@ func (p *printer) expr1(pos token.Pos, expr ast.Expr, prec1, depth int) {
 			p.print(unindent)
 		}
 
+	case *ast.TryExpr:
+		p.expr1(x.X, token.HighestPrec, depth)
+		p.setPos(x.Question)
+		p.print(token.QUESTION)
+
 	case *ast.CompositeLit:
 		// untyped composite literals have no type
 		if x.Type != nil {
