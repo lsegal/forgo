@@ -57,6 +57,17 @@ const DefaultCFlags = "-O2 -g"
 
 // actionList returns the list of actions in the dag rooted at root
 // as visited in a depth-first post-order traversal.
+// trimGoExt strips a Go source extension — ".go", or forgo's ".fgo" for
+// files using forgo-specific syntax (see go/build's goExts) — from name, so
+// cgo-generated filenames derived from it (.cgo1.go, .cgo2.c, .cover.go)
+// come out the same regardless of which one the source file used.
+func trimGoExt(name string) string {
+	if trimmed := strings.TrimSuffix(name, ".fgo"); trimmed != name {
+		return trimmed
+	}
+	return strings.TrimSuffix(name, ".go")
+}
+
 func actionList(root *Action) []*Action {
 	seen := map[*Action]bool{}
 	all := []*Action{}
@@ -565,7 +576,7 @@ func (b *Builder) runCover(ctx context.Context, a *Action) error {
 			sourceFile = filepath.Join(p.Dir, file)
 			coverFile = a.Objdir + file
 		}
-		coverFile = strings.TrimSuffix(coverFile, ".go") + ".cover.go"
+		coverFile = trimGoExt(coverFile) + ".cover.go"
 		infiles = append(infiles, sourceFile)
 		outfiles = append(outfiles, coverFile)
 		if i < len(gofiles) {
@@ -3783,7 +3794,7 @@ func (b *Builder) runCgo(_ context.Context, a *Action, cover bool) error {
 	// TODO: CGO_FLAGS?
 	gofiles := []string{objdir + "_cgo_gotypes.go"}
 	for _, fn := range cgofiles {
-		f := strings.TrimSuffix(filepath.Base(fn), ".go")
+		f := trimGoExt(filepath.Base(fn))
 		gofiles = append(gofiles, objdir+f+".cgo1.go")
 	}
 
