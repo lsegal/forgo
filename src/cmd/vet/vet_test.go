@@ -68,13 +68,14 @@ func TestVet(t *testing.T) {
 	warm.Env = os.Environ()
 	warm.Run() // ignore error
 
-	names := make([]string, 0, len(vet.Suite)+1)
+	names := make([]string, 0, len(vet.Suite)+2)
 	for _, a := range vet.Suite {
 		names = append(names, a.Name)
 	}
-	// forgo: testdata/forgo is not an analyzer. It checks that the
-	// analyzers handle forgo syntax (postfix if, throw and ?).
-	names = append(names, "forgo")
+	// forgo: testdata/forgo and testdata/comptime are not analyzers.
+	// They check that the analyzers handle forgo syntax (postfix if,
+	// throw and ?) and //fgo:comptime and //fgo:macro declarations.
+	names = append(names, "forgo", "comptime")
 
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
