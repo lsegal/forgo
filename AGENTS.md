@@ -407,6 +407,11 @@ Several Go runtimes in one process (c-shared plugins loaded by one host):
 - `src/runtime/cgo/gcc_forgo_multiruntime.c` — tells another forgo runtime's
   signal handler from a C one with `dladdr`/`dlopen`/`dlsym` (weak outside
   macOS) and exports `_forgo_cgo_sighandler` for that check.
+- Stop-the-world and syscall Ps: since Go 1.28, upstream
+  `stopTheWorldWithSema` re-takes the Ps of goroutines that entered a system
+  call on every round of its wait, which fixes the unload hang ForGo used to
+  patch with `forgo_stw.go`; `forgo_stw_cgo_test.go` keeps the regression
+  test.
 - `src/runtime/forgo_multiruntime_windows.go` — a per-process registry of
   runtimes (named file mapping keyed by PID) through which the console
   control handler delivers events to every runtime; hooked into `ctrlHandler`
