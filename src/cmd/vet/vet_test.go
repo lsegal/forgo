@@ -68,8 +68,15 @@ func TestVet(t *testing.T) {
 	warm.Env = os.Environ()
 	warm.Run() // ignore error
 
+	names := make([]string, 0, len(vet.Suite)+1)
 	for _, a := range vet.Suite {
-		name := a.Name
+		names = append(names, a.Name)
+	}
+	// forgo: testdata/forgo is not an analyzer. It checks that the
+	// analyzers handle forgo syntax (postfix if, throw and ?).
+	names = append(names, "forgo")
+
+	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 

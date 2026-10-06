@@ -68,6 +68,12 @@ func trimGoExt(name string) string {
 	return strings.TrimSuffix(name, ".go")
 }
 
+// hasGoExt reports whether name has a Go source extension: ".go", or
+// forgo's ".fgo".
+func hasGoExt(name string) bool {
+	return strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".fgo")
+}
+
 func actionList(root *Action) []*Action {
 	seen := map[*Action]bool{}
 	all := []*Action{}
@@ -1537,7 +1543,7 @@ func (b *Builder) loadCachedCompiledGoFiles(a *Action) error {
 	for name := range strings.SplitSeq(string(list), "\n") {
 		if name == "" { // end of list
 			continue
-		} else if !strings.HasSuffix(name, ".go") {
+		} else if !hasGoExt(name) {
 			continue
 		}
 		if strings.HasPrefix(name, "./") {
