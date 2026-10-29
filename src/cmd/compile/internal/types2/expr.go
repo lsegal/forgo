@@ -127,8 +127,8 @@ var op2str2 = [...]string{
 	syntax.Shl: "shift",
 }
 
-func (check *Checker) unary(x *operand, e *syntax.Operation) {
-	check.expr(nil, x, e.X)
+func (check *Checker) unary(T *target, x *operand, e *syntax.Operation) {
+	check.expr(forgoAddrLitTarget(e, T), x, e.X) // forgo: target for &{...}
 	if !x.isValid() {
 		return
 	}
@@ -1243,7 +1243,7 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr) exprKin
 				break
 			}
 
-			check.unary(x, e)
+			check.unary(T, x, e) // forgo: target for &{...}
 			if !x.isValid() {
 				goto Error
 			}

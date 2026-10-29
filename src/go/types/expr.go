@@ -126,8 +126,8 @@ var op2str2 = [...]string{
 }
 
 // The unary expression e may be nil. It's passed in for better error messages only.
-func (check *Checker) unary(x *operand, e *ast.UnaryExpr) {
-	check.expr(nil, x, e.X)
+func (check *Checker) unary(T *target, x *operand, e *ast.UnaryExpr) {
+	check.expr(forgoAddrLitTarget(e, T), x, e.X) // forgo: target for &{...}
 	if !x.isValid() {
 		return
 	}
@@ -1179,7 +1179,7 @@ func (check *Checker) exprInternal(T *target, x *operand, e ast.Expr) exprKind {
 		}
 
 	case *ast.UnaryExpr:
-		check.unary(x, e)
+		check.unary(T, x, e) // forgo: target for &{...}
 		if !x.isValid() {
 			goto Error
 		}
