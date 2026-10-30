@@ -817,6 +817,9 @@ type m struct {
 	// writebufg must not move to another M while it is set.
 	writebuf  []byte
 	writebufg guintptr
+	fgoRC       *fgoRCCache // forgo: nogc allocator cache, see forgo_rc.go
+	fgoScanning bool        // forgo: scanning handed-off nogc objects (fgoEscReach)
+	fgoScanQ    uintptr     // forgo: *fgoEscRec, the ones still to scan
 }
 
 const mRedZoneSize = (16 << 3) * asanenabledBit // redZoneSize(2048)

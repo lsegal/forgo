@@ -579,6 +579,7 @@ func GC() {
 	for work.cycles.Load() == n+1 && !isSweepDone() {
 		Gosched()
 	}
+	fgoEscWait(n + 1) // forgo: and the nogc objects the cycle let go
 
 	// Now we're really done with sweeping, so we can publish the
 	// stable heap profile. Only do this if we haven't already hit
@@ -1425,6 +1426,7 @@ func gcMarkTermination(stw worldStop) {
 		// here since gcSweep can do the sweeping synchronously.
 		mProf_AdvanceCycle(&mProfHeapStats)
 		stwSwept = gcSweep(work.mode)
+		fgoEscWake(work.cycles.Load()) // forgo
 	})
 
 	mp.traceback = 0

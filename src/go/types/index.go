@@ -20,13 +20,9 @@ func (check *Checker) indexExpr(x *operand, e *indexedExpr) (isFuncInst bool) {
 	check.exprOrType(x, e.x, true)
 	// x may be generic
 
-	// forgo: x[i] on an array-shaped composite constant (a slice/array
-	// value folded by the comptime interpreter, see go/constant's
-	// Composite kind) is itself a constant when i is -- capture that here,
-	// before the switch below overwrites x.mode/x.val with the ordinary
-	// (runtime-value) indexing result, and fold below once the index's
-	// constant value (if any) is known. See call.go's selector for the
-	// analogous struct-field-selection fold.
+	// forgo: x[i] on a slice-shaped composite constant (folded by the
+	// comptime interpreter, see forgo.go) is itself a constant when i is;
+	// keep the value to fold below. (As in types2's indexExpr.)
 	var baseComposite constant.Value
 	if x.mode() == constant_ && x.val != nil && x.val.Kind() == constant.Composite && constant.CompositeIsArray(x.val) {
 		baseComposite = x.val

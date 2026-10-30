@@ -142,6 +142,7 @@ var bootstrapDirs = []string{
 	"internal/cfg",
 	"internal/diff",
 	"internal/exportdata",
+	"internal/fgoeval",
 	"internal/goarch",
 	"internal/godebugs",
 	"internal/goexperiment",

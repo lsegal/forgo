@@ -153,6 +153,13 @@ func (check *Checker) _CapLen(z *operand, call *syntax.CallExpr, isLen bool, nam
 
 	case *Slice, *Chan:
 		z.mode_ = value
+		// forgo: the length of a slice-shaped composite constant
+		// (folded by the comptime interpreter, see forgo.go) is a
+		// constant.
+		if x.mode() == constant_ && x.val != nil && x.val.Kind() == constant.Composite && constant.CompositeIsArray(x.val) {
+			z.mode_ = constant_
+			z.val = constant.MakeInt64(int64(len(constant.CompositeElems(x.val))))
+		}
 
 	case *Map:
 		if isLen {

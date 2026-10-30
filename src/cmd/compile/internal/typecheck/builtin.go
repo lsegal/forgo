@@ -258,6 +258,9 @@ var runtimeDecls = [...]struct {
 	{"riscv64HasZbb", varTag, 6},
 	{"asanregisterglobals", funcTag, 137},
 	{"KeepAlive", funcTag, 11},
+	{"fgoPtrsMake", funcTag, 165},
+	{"fgoPtrsAppend1", funcTag, 166},
+	{"fgoPtrsAppendN", funcTag, 167},
 }
 
 func runtimeTypes() []*types.Type {
