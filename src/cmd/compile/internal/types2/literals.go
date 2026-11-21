@@ -153,6 +153,11 @@ func (check *Checker) compositeLit(T *target, x *operand, e *syntax.CompositeLit
 		return
 	}
 
+	if check.forgoEnumCompositeLit(e, base) { // forgo: enums are built by variant constructors
+		x.invalidate()
+		return
+	}
+
 	switch utyp := CommonUnderlying(base).(type) {
 	case *Struct:
 		if len(e.ElemList) == 0 {
