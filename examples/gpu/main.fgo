@@ -6,9 +6,9 @@
 //
 //	forgo run ./examples/gpu
 //
-// It runs the kernel on the platform's GPU when there is one (Metal on
-// darwin/arm64) and always on the CPU device, which calls the kernel as
-// plain Go, and checks the two agree.
+// It runs the kernel on each GPU device there is (Metal on darwin/arm64,
+// Vulkan on Linux and Windows) and always on the CPU device, which calls
+// the kernel as plain Go, and checks they agree.
 package main
 
 import (
@@ -119,15 +119,22 @@ func main() {
 		}
 	}
 	fmt.Println("saxpy on the CPU device: ok")
-	if dev, err := gpu.Metal(); err == nil {
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"Metal", gpu.Metal}, {"Vulkan", gpu.Vulkan}} {
+		dev, err := d.open()
+		if err != nil {
+			continue
+		}
 		got := run(dev)
 		for i := range n {
 			if got[i] != cpu[i] {
-				fmt.Fprintf(os.Stderr, "metal: out[%d] = %v, want %v\n", i, got[i], cpu[i])
+				fmt.Fprintf(os.Stderr, "%s: out[%d] = %v, want %v\n", d.name, i, got[i], cpu[i])
 				os.Exit(1)
 			}
 		}
-		fmt.Println("saxpy on Metal: ok")
+		fmt.Printf("saxpy on %s (%s): ok\n", d.name, dev)
 	}
 
 	ps := gpu.NewBuffer[Particle](3)

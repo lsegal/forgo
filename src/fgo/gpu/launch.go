@@ -76,10 +76,14 @@ func runCPU(p *program, groups Size, args []arg, call func()) error {
 	return nil
 }
 
-// Default returns the platform's GPU device (Metal on darwin/arm64) when
-// one is available, and the CPU device otherwise.
+// Default returns the platform's GPU device when one is available: Metal
+// on darwin/arm64, and Vulkan where there is no Metal. Otherwise it
+// returns the CPU device.
 func Default() *Device {
 	if d, err := Metal(); err == nil {
+		return d
+	}
+	if d, err := Vulkan(); err == nil {
 		return d
 	}
 	return CPU()

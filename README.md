@@ -1143,10 +1143,14 @@ func main() {
   must be converted (`gpu.Buffer[float32](s)`) rather than passed
   silently. A kernel can't be called directly or used as a func value.
 - **Devices.** `gpu.Metal()` runs kernels on Metal (darwin/arm64, without
-  cgo). `gpu.CPU()` runs them anywhere by calling the kernel as plain Go,
-  one invocation at a time, which is handy for tests. `gpu.Default()`
-  picks Metal when it's there. Buffers are copied to the device and back
-  around each launch.
+  cgo). `gpu.Vulkan()` runs them on Vulkan 1.1 on Linux and Windows,
+  loading the Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`) when it's
+  first called. On Windows it needs no cgo. On Linux it needs cgo, because
+  the Vulkan driver is C code that needs the C library set up the way only
+  a cgo program does. `gpu.CPU()` runs kernels anywhere by calling the
+  kernel as plain Go, one invocation at a time, which is handy for tests.
+  `gpu.Default()` picks Metal when it's there, then Vulkan, then the CPU.
+  Buffers are copied to the device and back around each launch.
 - **The GPU subset.** GPU code can use `bool`, `int32`, `uint32` and
   `float32` (`int` and `uint` are 32 bits on the GPU), `gpu.Vec2/3/4`,
   `gpu.Mat4`, arrays and structs of those, `if`, `for` (including
