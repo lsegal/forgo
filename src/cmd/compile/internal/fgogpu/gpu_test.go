@@ -302,6 +302,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"fgo/gpu"
 )
@@ -549,6 +550,21 @@ func main() {
 			check(mitems[i] == items[i], "metal: items[%d] = %+v, cpu %+v", i, mitems[i], items[i])
 		}
 		check(mcounts[0] == counts[0] && mcounts[1] == counts[1], "metal: counts = %v, cpu %v", mcounts, counts)
+		// Concurrent launches: each one pushes and pops an autorelease
+		// pool, which must happen on the same thread.
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				x, y, out := gpu.NewBuffer[float32](256), gpu.NewBuffer[float32](256), gpu.NewBuffer[float32](256)
+				for range 50 {
+					err := gpu.Launch4(dev, gpu.Threads(256), saxpy, out, float32(g), x, y)
+					check(err == nil, "metal: concurrent saxpy: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
 		pl, err := gpu.NewPipeline(vert, frag)
 		check(err == nil, "NewPipeline: %v", err)
 		check(pl.Compile(dev) == nil, "metal: compiling the pipeline: %v", pl.Compile(dev))
