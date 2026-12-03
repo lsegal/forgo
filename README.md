@@ -1113,7 +1113,7 @@ shader (`//fgo:fragment`). The compiler type checks it as Go, checks it
 against the subset of Go a GPU can run, and lowers it, with every function
 of its package it calls, to one GPU IR. It then generates **SPIR-V**
 (Vulkan), **MSL** (Metal), **GLSL** (OpenGL), **WGSL** (WebGPU) and, for
-kernels, **OpenCL C** from that IR and embeds them in the binary. Nobody writes or checks in shader
+kernels, **OpenCL C** and **PTX** (CUDA) from that IR and embeds them in the binary. Nobody writes or checks in shader
 source.
 
 ```go
@@ -1217,6 +1217,14 @@ func main() {
   returns OpenCL C 1.2 for `clCreateProgramWithSource`: the kernel takes
   each buffer as a `__global` pointer, then the parameter block as a
   `__global const` pointer, in that same order, with the same layout.
+- **CUDA.** `gpu.Source(fn, gpu.PTX)` returns a kernel's PTX (ISA 7.0,
+  `sm_52` and later), ready for `cuModuleLoadData`. The entry point takes a
+  `.u64` device pointer for each buffer, in parameter order, then the
+  parameter block by value, with the same layout as in the other backends.
+  Its `.reqntid` is the workgroup size, so launch it with that block size
+  and a grid counted in workgroups. `gpu.Shared` variables become `.shared`
+  arrays. Shaders have no PTX. There's no CUDA
+  device yet, so loading and launching the PTX is up to you.
 
 See [examples/gpu](examples/gpu/main.fgo), and the
 [`fgo/gpu` package documentation](src/fgo/gpu/gpu.go) for the full rules.
