@@ -17,8 +17,8 @@
 // //fgo:kernel marks a compute kernel, //fgo:vertex a vertex shader and
 // //fgo:fragment a fragment shader. The function is type checked as Go,
 // then checked against the subset of Go that runs on a GPU, and the
-// compiler lowers it to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL) and
-// WGSL (WebGPU), which it embeds in the binary. Source returns them. No
+// compiler lowers it to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL),
+// WGSL (WebGPU) and, for kernels, OpenCL C, which it embeds in the binary. Source returns them. No
 // shader source is written by hand.
 //
 // Host code launches a kernel through the generic LaunchN functions,
@@ -102,13 +102,14 @@ import (
 type Backend int
 
 const (
-	SPIRV Backend = iota // SPIR-V for Vulkan, as a binary module
-	MSL                  // Metal Shading Language
-	GLSL                 // GLSL 4.50 for OpenGL
-	WGSL                 // WGSL for WebGPU
+	SPIRV  Backend = iota // SPIR-V for Vulkan, as a binary module
+	MSL                   // Metal Shading Language
+	GLSL                  // GLSL 4.50 for OpenGL
+	WGSL                  // WGSL for WebGPU
+	OpenCL                // OpenCL C, for kernels only
 )
 
-var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl"}
+var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl", OpenCL: "opencl"}
 
 func (b Backend) String() string {
 	switch b {
@@ -120,6 +121,8 @@ func (b Backend) String() string {
 		return "GLSL"
 	case WGSL:
 		return "WGSL"
+	case OpenCL:
+		return "OpenCL"
 	}
 	return "Backend(" + strconv.Itoa(int(b)) + ")"
 }
@@ -196,6 +199,11 @@ func lookup(fn any) (*program, error) {
 
 // Source returns the code the compiler generated for the GPU function fn
 // in backend b. For SPIRV it is the binary module.
+//
+// OpenCL runs only kernels. Its source is OpenCL C 1.2 whose kernel takes
+// the kernel's bindings in order as arguments: a __global pointer to each
+// buffer, then a __global const pointer to the parameter block. Source
+// returns an error for a shader's OpenCL code.
 func Source(fn any, b Backend) (string, error) {
 	p, err := lookup(fn)
 	if err != nil {
@@ -204,7 +212,11 @@ func Source(fn any, b Backend) (string, error) {
 	if b < 0 || int(b) >= len(backendKeys) {
 		return "", errors.New("gpu: unknown backend " + b.String())
 	}
-	return p.fields[backendKeys[b]], nil
+	src, ok := p.fields[backendKeys[b]]
+	if !ok && b == OpenCL {
+		return "", errors.New("gpu: " + p.name + " is a " + p.stage + " shader; OpenCL runs only kernels")
+	}
+	return src, nil
 }
 
 // EntryPoint returns the name of the entry point of the GPU function fn in
