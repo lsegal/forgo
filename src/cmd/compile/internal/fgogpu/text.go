@@ -7,6 +7,7 @@ package fgogpu
 import (
 	"fmt"
 	"go/constant"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -46,16 +47,91 @@ type text struct {
 	indent int
 	atomic map[*Var]bool // WGSL: buffers used atomically
 	tmp    int
+
+	// MSL and OpenCL C: the entry point resources each helper uses, directly or
+	// through its callees, which it takes as extra parameters because
+	// MSL resources are entry point arguments rather than globals.
+	helperRes map[*Func]*helperRes
+}
+
+// helperRes is what a helper needs from its entry point's arguments.
+type helperRes struct {
+	bufs   []*Var // buffer parameters, by binding
+	params bool   // the params block (for buffer lengths)
 }
 
 func newText(l lang, f *Func) *text {
-	t := &text{lang: l, f: f, atomic: map[*Var]bool{}}
-	walkFunc(f, func(e Expr) {
-		if in, ok := e.(*Intrinsic); ok && in.Name == "AtomicAdd" {
-			t.atomic[in.Args[0].(*Ref).V] = true
+	t := &text{lang: l, f: f, atomic: map[*Var]bool{}, helperRes: map[*Func]*helperRes{}}
+	for _, g := range append(append([]*Func(nil), f.Helpers...), f) {
+		walkFunc(g, func(e Expr) {
+			if in, ok := e.(*Intrinsic); ok && in.Name == "AtomicAdd" {
+				t.atomic[in.Args[0].(*Ref).V] = true
+			}
+		})
+	}
+	// Helpers come callees first, so each callee's set is complete
+	// before its callers use it.
+	for _, h := range f.Helpers {
+		hr := &helperRes{}
+		seen := map[*Var]bool{}
+		add := func(v *Var) {
+			if !seen[v] {
+				seen[v] = true
+				hr.bufs = append(hr.bufs, v)
+			}
 		}
-	})
+		walkFunc(h, func(e Expr) {
+			switch e := e.(type) {
+			case *Ref:
+				if e.V.Res != nil && e.V.Res.Kind == RBuffer {
+					add(e.V)
+				}
+			case *Len:
+				add(e.Buf)
+				hr.params = true
+			case *Call:
+				if cr := t.helperRes[e.Fn]; cr != nil {
+					for _, v := range cr.bufs {
+						add(v)
+					}
+					hr.params = hr.params || cr.params
+				}
+			}
+		})
+		sort.Slice(hr.bufs, func(i, j int) bool { return hr.bufs[i].Res.Binding < hr.bufs[j].Res.Binding })
+		t.helperRes[h] = hr
+	}
 	return t
+}
+
+// resArgs returns the MSL or OpenCL C parameters (decl) or arguments
+// (!decl) that pass the entry point resources helper g uses. Those
+// languages bind resources as entry point arguments, not globals.
+func (t *text) resArgs(g *Func, decl bool) []string {
+	hr := t.helperRes[g]
+	if (t.lang != langMSL && t.lang != langCL) || hr == nil {
+		return nil
+	}
+	buf, params := "device %s* %s", "constant %s& fgo_params"
+	if t.lang == langCL {
+		buf, params = "__global %s* %s", "__global const %s* fgo_params"
+	}
+	var out []string
+	for _, v := range hr.bufs {
+		if decl {
+			out = append(out, fmt.Sprintf(buf, t.typ(v.Res.Type), resName(v)))
+		} else {
+			out = append(out, resName(v))
+		}
+	}
+	if hr.params {
+		if decl {
+			out = append(out, fmt.Sprintf(params, t.f.Params_.Type.Name))
+		} else {
+			out = append(out, "fgo_params")
+		}
+	}
+	return out
 }
 
 func (t *text) line(format string, args ...any) {
@@ -364,6 +440,7 @@ func (t *text) function(g *Func) {
 				params = append(params, fmt.Sprintf("%s %s", t.typ(p.Type), p.Name))
 			}
 		}
+		params = append(params, t.resArgs(g, true)...)
 		switch t.lang {
 		case langWGSL:
 			res := ""
@@ -387,10 +464,16 @@ func (t *text) function(g *Func) {
 	default:
 		t.entryHeader(g)
 		t.indent++
-		if t.lang == langMSL {
-			// MSL declares threadgroup memory in the kernel's own scope.
+		switch t.lang {
+		case langMSL, langCL:
+			// MSL and OpenCL C declare workgroup memory in the kernel's
+			// own scope.
+			space := "threadgroup"
+			if t.lang == langCL {
+				space = "__local"
+			}
 			for _, v := range g.Shared {
-				t.line("threadgroup %s %s;", t.typ(v.Type), v.Name)
+				t.line("%s %s %s;", space, t.typ(v.Type), v.Name)
 			}
 		}
 		t.prologue(g)
@@ -607,7 +690,13 @@ func (t *text) stmt(s Stmt) {
 		}
 		t.line("%s;", t.expr(s.X))
 	case *If:
-		t.line("if (%s) {", t.expr(s.Cond))
+		cond := "(" + t.expr(s.Cond) + ")"
+		if _, ok := s.Cond.(*Binary); ok && t.lang == langCL {
+			// A binary expression is already parenthesized, and clang
+			// rejects if ((a == b)) under -Werror.
+			cond = t.expr(s.Cond)
+		}
+		t.line("if %s {", cond)
 		t.indent++
 		t.stmts(s.Then)
 		t.indent--
@@ -917,7 +1006,7 @@ func (t *text) expr(e Expr) string {
 		}
 		return t.conv(tInt, fmt.Sprintf("fgo_params.len%d", e.Buf.Res.Index))
 	case *Call:
-		return fmt.Sprintf("%s(%s)", e.Fn.Name, strings.Join(t.exprs(e.Args), ", "))
+		return fmt.Sprintf("%s(%s)", e.Fn.Name, strings.Join(append(t.exprs(e.Args), t.resArgs(e.Fn, false)...), ", "))
 	case *Intrinsic:
 		return t.intrinsic(e)
 	case *Composite:

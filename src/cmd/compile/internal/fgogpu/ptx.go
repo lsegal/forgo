@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"go/constant"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -29,12 +30,18 @@ import (
 // in storage buffers, so they can be indexed at run time, and gpu.Shared
 // variables live in .shared memory with the same layout. Helper
 // functions are .func with their arguments and result passed as .param
-// byte arrays in the same layout.
+// byte arrays in the same layout, followed by the global address and
+// length of each entry point buffer the helper uses.
 func PTX(f *Func) string {
 	if f.Stage != Kernel {
 		return ""
 	}
-	p := &ptx{f: f}
+	p := &ptx{f: f, helperBufs: map[*Func][]*Var{}}
+	// Helpers come callees first, so each callee's buffers are known
+	// before its callers'.
+	for _, h := range f.Helpers {
+		p.helperBufs[h] = helperBuffers(h, p.helperBufs)
+	}
 	p.line(".version 7.0")
 	p.line(".target sm_52")
 	p.line(".address_size 64")
@@ -98,13 +105,19 @@ type ptx struct {
 	label int // unique across the module
 
 	// The function being emitted.
-	cur    *Func
-	b      strings.Builder
-	nreg   [4]int
-	vars   map[*Var]*ptxVar
-	bufs   map[*Var]string // buffer parameter: register holding its global address
-	locals []string
-	loops  [][2]string // innermost last: continue label, break label
+	cur  *Func
+	b    strings.Builder
+	nreg [4]int
+	vars map[*Var]*ptxVar
+	bufs map[*Var]string // buffer parameter: register holding its global address
+	lens map[*Var]string // helpers: buffer parameter: register holding its length
+
+	// helperBufs holds the entry point buffers each helper uses, directly
+	// or through its callees, in binding order. A helper takes each one's
+	// global address and length as extra parameters.
+	helperBufs map[*Func][]*Var
+	locals     []string
+	loops      [][2]string // innermost last: continue label, break label
 }
 
 func (p *ptx) line(format string, args ...any) {
@@ -405,6 +418,7 @@ func (p *ptx) function(g *Func) {
 	p.nreg = [4]int{}
 	p.vars = map[*Var]*ptxVar{}
 	p.bufs = map[*Var]string{}
+	p.lens = map[*Var]string{}
 	p.locals = nil
 
 	var header string
@@ -444,9 +458,21 @@ func (p *ptx) function(g *Func) {
 		if g.Result != nil {
 			res = "(" + paramDecl("fgo_ret", g.Result) + ") "
 		}
+		for _, v := range p.helperBufs[g] {
+			b := v.Res.Binding
+			params = append(params, fmt.Sprintf(".param .u64 fgo_buf%d", b), fmt.Sprintf(".param .b32 fgo_len%d", b))
+		}
 		header = fmt.Sprintf(".func %s%s(%s)", res, g.Name, strings.Join(params, ", "))
 		for i, v := range g.Params {
 			p.declare(v, p.load(ptxLoc{space: "param", base: fmt.Sprintf("fgo_arg%d", i)}, v.Type))
+		}
+		for _, v := range p.helperBufs[g] {
+			a := p.reg(ptxB64)
+			p.ins("ld.param.u64 %s, [fgo_buf%d]", a, v.Res.Binding)
+			p.bufs[v] = a
+			n := p.reg(ptxB32)
+			p.ins("ld.param.u32 %s, [fgo_len%d]", n, v.Res.Binding)
+			p.lens[v] = n
 		}
 	}
 	p.stmts(g.Body)
@@ -659,8 +685,7 @@ func (p *ptx) expr(e Expr) []string {
 		n := len(scalars(e.T))
 		return p.expr(e.X)[int(i)*n : int(i+1)*n]
 	case *Len:
-		off := fieldOffsets(p.f.Params_.Type)[e.Buf.Res.Index]
-		return p.load(ptxLoc{space: "param", base: "fgo_params", off: off}, tUint)
+		return []string{p.length(e.Buf)}
 	case *Call:
 		return p.call(e)
 	case *Intrinsic:
@@ -800,24 +825,81 @@ func (p *ptx) conv(to, from *Type, x string) string {
 }
 
 func (p *ptx) call(e *Call) []string {
+	// Evaluate the arguments first: they may contain calls, whose blocks
+	// must not nest inside this one. The call's own .param names differ
+	// from a helper's parameters, so helpers can call helpers.
+	var vals [][]string
+	for _, a := range e.Args {
+		vals = append(vals, p.expr(a))
+	}
+	bufs := p.helperBufs[e.Fn]
+	var lens []string
+	for _, v := range bufs {
+		lens = append(lens, p.length(v))
+	}
 	p.b.WriteString("\t{\n")
 	var names []string
-	for i, a := range e.Args {
-		name := fmt.Sprintf("fgo_arg%d", i)
-		vals := p.expr(a)
+	for i := range e.Args {
+		name := fmt.Sprintf("fgo_carg%d", i)
 		p.ins("%s", paramDecl(name, e.Fn.Params[i].Type))
-		p.store(ptxLoc{space: "param", base: name}, e.Fn.Params[i].Type, vals)
+		p.store(ptxLoc{space: "param", base: name}, e.Fn.Params[i].Type, vals[i])
 		names = append(names, name)
+	}
+	for i, v := range bufs {
+		b := v.Res.Binding
+		p.ins(".param .u64 fgo_cbuf%d", b)
+		p.ins("st.param.u64 [fgo_cbuf%d], %s", b, p.bufs[v])
+		p.ins(".param .b32 fgo_clen%d", b)
+		p.ins("st.param.u32 [fgo_clen%d], %s", b, lens[i])
+		names = append(names, fmt.Sprintf("fgo_cbuf%d", b), fmt.Sprintf("fgo_clen%d", b))
 	}
 	var out []string
 	if e.Fn.Result != nil {
-		p.ins("%s", paramDecl("fgo_ret", e.Fn.Result))
-		p.ins("call (fgo_ret), %s, (%s)", e.Fn.Name, strings.Join(names, ", "))
-		out = p.load(ptxLoc{space: "param", base: "fgo_ret"}, e.Fn.Result)
+		p.ins("%s", paramDecl("fgo_cret", e.Fn.Result))
+		p.ins("call (fgo_cret), %s, (%s)", e.Fn.Name, strings.Join(names, ", "))
+		out = p.load(ptxLoc{space: "param", base: "fgo_cret"}, e.Fn.Result)
 	} else {
 		p.ins("call %s, (%s)", e.Fn.Name, strings.Join(names, ", "))
 	}
 	p.b.WriteString("\t}\n")
+	return out
+}
+
+// length returns a register holding the length of the buffer parameter v.
+func (p *ptx) length(v *Var) string {
+	if n, ok := p.lens[v]; ok {
+		return n
+	}
+	off := fieldOffsets(p.f.Params_.Type)[v.Res.Index]
+	return p.load(ptxLoc{space: "param", base: "fgo_params", off: off}, tUint)[0]
+}
+
+// helperBuffers returns the entry point buffers the helper h uses,
+// directly or through the callees in done, in binding order.
+func helperBuffers(h *Func, done map[*Func][]*Var) []*Var {
+	seen := map[*Var]bool{}
+	var out []*Var
+	add := func(v *Var) {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	walkFunc(h, func(e Expr) {
+		switch e := e.(type) {
+		case *Ref:
+			if e.V.Res != nil && e.V.Res.Kind == RBuffer {
+				add(e.V)
+			}
+		case *Len:
+			add(e.Buf)
+		case *Call:
+			for _, v := range done[e.Fn] {
+				add(v)
+			}
+		}
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Res.Binding < out[j].Res.Binding })
 	return out
 }
 

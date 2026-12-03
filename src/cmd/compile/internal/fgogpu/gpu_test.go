@@ -518,10 +518,12 @@ func noop(x int32) {
 	}
 }
 
+func dbl(x int32) int32 { return 2 * x }
+
 // regs covers the rest of the code generation paths: run-time indexes
 // into local arrays, matrices and composite values, swaps between
 // variables held in registers, comparisons of booleans, a helper
-// returning a struct and one returning nothing.
+// returning a struct, one returning nothing, and nested calls.
 //
 //fgo:kernel workgroup(16)
 func regs(out gpu.Buffer[float32], flags gpu.Buffer[uint32]) {
@@ -543,7 +545,7 @@ func regs(out gpu.Buffer[float32], flags gpu.Buffer[uint32]) {
 	p := swapped(pair{A: v, B: gpu.Vec2[float32]{3, 4}})
 	odd := i%2 == 1
 	big := i > 7
-	noop(int32(i))
+	noop(dbl(dbl(int32(i))))
 	f := a[k] + [3]float32{5, 6, 7}[k%3] + m.Cols[k].Y + p.A.X + p.B.X
 	if odd == big || !(f != f) && (odd || big) {
 		flags[i] = 1
@@ -551,6 +553,51 @@ func regs(out gpu.Buffer[float32], flags gpu.Buffer[uint32]) {
 		flags[i] = 0
 	}
 	out[i] = f
+}
+
+// load, store, axpy and tally take gpu.Buffer parameters. axpy passes
+// its buffers on to other helpers, and bufhelp calls load with different
+// buffers, so each backend gets one specialization per binding.
+func load(b gpu.Buffer[float32], i uint32) float32 {
+	if i >= uint32(len(b)) {
+		return 0
+	}
+	return b[i]
+}
+
+func store(b gpu.Buffer[float32], i uint32, v float32) { b[i] = v }
+
+func axpy(dst gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32], i uint32) {
+	store(dst, i, a*load(x, i)+load(y, i))
+}
+
+func tally(c gpu.Buffer[uint32], v float32) {
+	if v > 10 {
+		gpu.AtomicAdd(c, 0, 1)
+	}
+}
+
+//fgo:kernel workgroup(64)
+func bufhelp(out gpu.Buffer[float32], x, y gpu.Buffer[float32], counts gpu.Buffer[uint32], a float32) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out)) {
+		return
+	}
+	axpy(out, a, x, y, i)
+	out[i] += load(y, i+1) - load(x, i+1)
+	tally(counts, out[i])
+}
+
+func runBufhelp(dev *gpu.Device) (gpu.Buffer[float32], gpu.Buffer[uint32]) {
+	const n = 100
+	x, y, out := gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n)
+	for i := range n {
+		x[i], y[i] = float32(i), float32(3*i)
+	}
+	counts := gpu.NewBuffer[uint32](1)
+	err := gpu.Launch5(dev, gpu.Threads(n), bufhelp, out, x, y, counts, 2)
+	check(err == nil, "%s: bufhelp: %v", dev, err)
+	return out, counts
 }
 
 type Stat struct {
@@ -703,6 +750,19 @@ func main() {
 		check(out[i] == float32(5*i), "cpu: out[%d] = %v", i, out[i])
 	}
 	check(counts[0] == 13, "cpu: counts[0] = %d", counts[0])
+	bout, bcounts := runBufhelp(gpu.CPU())
+	over := uint32(0)
+	for i := range bout {
+		want := float32(5 * i)
+		if i+1 < len(bout) {
+			want += float32(2 * (i + 1))
+		}
+		check(bout[i] == want, "cpu: bufhelp out[%d] = %v, want %v", i, bout[i], want)
+		if want > 10 {
+			over++
+		}
+	}
+	check(bcounts[0] == over, "cpu: bufhelp counts[0] = %d, want %d", bcounts[0], over)
 	if dev, err := gpu.Metal(); err == nil {
 		mout, mitems, mcounts := runAll(dev)
 		for i := range out {
@@ -727,6 +787,11 @@ func main() {
 			}()
 		}
 		wg.Wait()
+		mbout, mbcounts := runBufhelp(dev)
+		for i := range bout {
+			check(mbout[i] == bout[i], "metal: bufhelp out[%d] = %v, cpu %v", i, mbout[i], bout[i])
+		}
+		check(mbcounts[0] == bcounts[0], "metal: bufhelp counts = %v, cpu %v", mbcounts, bcounts)
 		pl, err := gpu.NewPipeline(vert, frag)
 		check(err == nil, "NewPipeline: %v", err)
 		check(pl.Compile(dev) == nil, "metal: compiling the pipeline: %v", pl.Compile(dev))
@@ -793,6 +858,7 @@ func main() {
 		}
 	}
 	dump("regs", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(regs, b) })
+	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
 	entry, _ := gpu.EntryPoint(mix)
@@ -830,7 +896,7 @@ func TestGPURun(t *testing.T) {
 		}
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {
