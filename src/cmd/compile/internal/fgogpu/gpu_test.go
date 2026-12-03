@@ -393,15 +393,16 @@ func expectErrors(t *testing.T, src string) {
 }
 
 // runProgram is a program with GPU functions that runs its kernels on the
-// CPU device and on each GPU device there is (Metal, Vulkan, CUDA), checks the
-// results, and writes every GPU function's generated code to the current
-// directory as NAME.spv, NAME.metal, NAME.EXT.glsl, NAME.wgsl and, for
-// kernels, NAME.cl.
+// CPU device and on each GPU device there is (Metal, Vulkan, WebGPU,
+// CUDA), checks the results, and, except on js/wasm, writes every GPU
+// function's generated code to the current directory as NAME.spv,
+// NAME.metal, NAME.EXT.glsl, NAME.wgsl and, for kernels, NAME.cl.
 const runProgram = `package main
 
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -486,6 +487,9 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	lid := gpu.LocalInvocationID
 	wid := gpu.WorkgroupID
 	i := gpu.GlobalInvocationID.Y*4 + gpu.GlobalInvocationID.X + wid.X*0
+	// Barrier must be reached by every invocation (WGSL rejects it
+	// after the early return below).
+	gpu.Barrier()
 	if i >= uint32(len(out)) {
 		return
 	}
@@ -493,7 +497,6 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	d := v.Dot(gpu.Vec4[int32]{1, 2, 3, 4})
 	w := v.Scale(2).Sub(gpu.Vec4[int32]{1, 1, 1, 1}).Div(gpu.Vec4[int32]{1, 1, 1, 1}).Mul(v)
 	u := uint32(gpu.Abs(d)) >> 1 << 2
-	gpu.Barrier()
 	n := gpu.Normalize(gpu.Cross(gpu.Vec3[float32]{1, 0, 0}, gpu.Vec3[float32]{0, 1, 0}))
 	f := gpu.Sqrt(float32(u)) + gpu.Ceil(0.5) + gpu.Sin(0) + gpu.Cos(0) + gpu.Exp(0) + gpu.Log(1) + gpu.Pow(2, 3) + gpu.Mix(0, 1, 0.5)
 	if !(f > 0) || lid.Z != 0 {
@@ -760,7 +763,7 @@ func gpuDevices() (names []string, devs []*gpu.Device) {
 	for _, d := range []struct {
 		name string
 		open func() (*gpu.Device, error)
-	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"cuda", gpu.CUDA}} {
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}, {"cuda", gpu.CUDA}} {
 		dev, err := d.open()
 		if err != nil {
 			fmt.Printf("%s: %v\n", d.name, err)
@@ -891,6 +894,11 @@ func main() {
 		fmt.Printf("%s: shared ok\n", name)
 	}
 
+	if runtime.GOOS == "js" {
+		// A browser has no file system to write the code to.
+		fmt.Println("ok")
+		return
+	}
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
 	dump("reduce", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(reduce, b) })
 	dump("scratch", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(scratch, b) })
@@ -1011,12 +1019,15 @@ func validate(t *testing.T, dir, tool string, args ...string) {
 // tinted by a fragment shader uniform; on the right, a 4×4 texture
 // sampled with a repeating, nearest-texel sampler. It compares every
 // pixel against a reference image computed on the host from the same
-// scene.
+// scene. It then draws the same scene from several goroutines at once,
+// which moves the drawing goroutines between OS threads.
 const renderProgram = `package main
 
 import (
 	"fmt"
 	"os"
+	"runtime"
+	"sync"
 
 	"fgo/gpu"
 )
@@ -1116,36 +1127,78 @@ func main() {
 	tex, err := gpu.NewTexture2D(4, 4, pix)
 	check(err == nil, "NewTexture2D: %v", err)
 
-	target := gpu.NewTarget(size, size)
-	target.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
 	left := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{-1, -1}}
 	right := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{0, -1}}
-	err = shaded.Draw(dev, target, len(square),
-		gpu.VertexArgs(shadedVert, square, colors, left),
-		gpu.FragmentArgs(shadedFrag, Tint{gpu.Vec4[float32]{1, 0.5, 1, 1}}))
-	check(err == nil, "metal: drawing the shaded quad: %v", err)
-	err = textured.Draw(dev, target, len(square),
-		gpu.VertexArgs(texVert, square, uvs, right),
-		gpu.FragmentArgs(texFrag, tex, gpu.Sampler{Filter: gpu.Nearest, Address: gpu.Repeat}))
-	check(err == nil, "metal: drawing the textured quad: %v", err)
-
-	bad := 0
-	for y := range size {
-		for x := range size {
-			want := reference(x, y)
-			got := target.Pix[4*(y*size+x):][:4]
-			for c := range 4 {
-				if d := int(got[c]) - int(want[c]); d < -2 || d > 2 {
-					if bad < 10 {
-						fmt.Fprintf(os.Stderr, "pixel (%d, %d) = %v, want %v\n", x, y, got, want)
+	// scene draws both quads into a new target.
+	scene := func() (*gpu.Target, error) {
+		target := gpu.NewTarget(size, size)
+		target.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
+		err := shaded.Draw(dev, target, len(square),
+			gpu.VertexArgs(shadedVert, square, colors, left),
+			gpu.FragmentArgs(shadedFrag, Tint{gpu.Vec4[float32]{1, 0.5, 1, 1}}))
+		if err != nil {
+			return nil, fmt.Errorf("drawing the shaded quad: %v", err)
+		}
+		err = textured.Draw(dev, target, len(square),
+			gpu.VertexArgs(texVert, square, uvs, right),
+			gpu.FragmentArgs(texFrag, tex, gpu.Sampler{Filter: gpu.Nearest, Address: gpu.Repeat}))
+		if err != nil {
+			return nil, fmt.Errorf("drawing the textured quad: %v", err)
+		}
+		return target, nil
+	}
+	// differing returns how many pixels of target differ from the
+	// reference, printing the first few if verbose.
+	differing := func(target *gpu.Target, verbose bool) int {
+		bad := 0
+		for y := range size {
+			for x := range size {
+				want := reference(x, y)
+				got := target.Pix[4*(y*size+x):][:4]
+				for c := range 4 {
+					if d := int(got[c]) - int(want[c]); d < -2 || d > 2 {
+						if verbose && bad < 10 {
+							fmt.Fprintf(os.Stderr, "pixel (%d, %d) = %v, want %v\n", x, y, got, want)
+						}
+						bad++
+						break
 					}
-					bad++
-					break
 				}
 			}
 		}
+		return bad
 	}
+	target, err := scene()
+	check(err == nil, "metal: %v", err)
+	bad := differing(target, true)
 	check(bad == 0, "metal: %d of %d pixels differ from the reference", bad, size*size)
+
+	// Each draw holds an Objective-C autorelease pool, which belongs to
+	// an OS thread. Draw from several goroutines at once, yielding
+	// between draws, so drawing goroutines move between threads.
+	var wg sync.WaitGroup
+	failures := make(chan string, 8)
+	for range 8 {
+		wg.Go(func() {
+			for range 25 {
+				target, err := scene()
+				if err != nil {
+					failures <- err.Error()
+					return
+				}
+				if bad := differing(target, false); bad != 0 {
+					failures <- fmt.Sprintf("%d of %d pixels differ from the reference", bad, size*size)
+					return
+				}
+				runtime.Gosched()
+			}
+		})
+	}
+	wg.Wait()
+	close(failures)
+	for f := range failures {
+		check(false, "metal: concurrent draw: %s", f)
+	}
 
 	err = shaded.Draw(gpu.CPU(), target, 3, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
 	check(err != nil && err.Error() == "gpu: cpu cannot run shaders", "CPU draw: %v", err)

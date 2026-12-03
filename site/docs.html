@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>forgo docs — the language reference</title>
-<meta name="description" content="Every addition forgo makes to Go, with the rules and the current limits.">
+<meta name="description" content="Every addition forgo makes to Go — GPU shaders and compute, comptime, macros, hot reload and more — with the rules and the current limits.">
 <script src="./support.js"></script>
 </head>
 <body>
@@ -46,6 +46,7 @@ a:hover { color: var(--color-accent-600); }
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px 42px;padding:14px 0">
       <a href="#install" style="font-size:15px;line-height:28px;text-decoration:none">Install &amp; upgrade</a>
       <a href="#files" style="font-size:15px;line-height:28px;text-decoration:none">.fgo files</a>
+      <a href="#gpu" style="font-size:15px;line-height:28px;text-decoration:none">GPU shaders &amp; compute</a>
       <a href="#try" style="font-size:15px;line-height:28px;text-decoration:none">? — error propagation</a>
       <a href="#throw" style="font-size:15px;line-height:28px;text-decoration:none">throw</a>
       <a href="#with" style="font-size:15px;line-height:28px;text-decoration:none">with</a>
@@ -85,6 +86,234 @@ irm https://github.com/lsegal/forgo/releases/latest/download/install.ps1 | iex</
   <section id="files" style="padding:0 0 70px">
     <h2 style="font-family:var(--font-heading);font-weight:600;font-size:32px;line-height:42px;letter-spacing:-0.015em;margin:0"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:0.86em">.fgo</code> files</h2>
     <p style="font-size:16px;line-height:28px;max-width:64ch;margin:20px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">Files using forgo-specific syntax use the <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">.fgo</code> extension instead of <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">.go</code>. The toolchain treats the two identically everywhere — <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">forgo build</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">forgo run</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">forgo test</code>, module resolution — so a package can freely mix both. Files that are plain Go keep the <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">.go</code> extension.</p>
+  </section>
+
+  <section id="gpu" style="padding:0 0 84px">
+    <h2 style="font-family:var(--font-heading);font-weight:600;font-size:32px;line-height:42px;letter-spacing:-0.015em;margin:0"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:0.86em">//fgo:kernel</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:0.86em">//fgo:vertex</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:0.86em">//fgo:fragment</code> — GPU shaders and compute</h2>
+    <p style="font-size:16px;line-height:28px;max-width:64ch;margin:20px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">GPU kernels and shaders are ordinary forgo functions. A directive marks a function as a GPU entry point; the function is type checked as Go, then checked against the subset of Go a GPU can run, and the compiler lowers it to every GPU language it supports and embeds the result in the binary. No shader source is written by hand. The host-side API lives in the <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">fgo/gpu</code> package.</p>
+    <ul style="font-size:16px;line-height:28px;max-width:70ch;margin:16px 0 0;padding-left:22px;color:color-mix(in srgb,var(--color-text) 84%,transparent)">
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">//fgo:kernel</code> marks a <strong>compute kernel</strong>: a function run once per invocation over a grid, reading and writing buffers. An optional <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">workgroup(x[, y[, z]])</code> sets its workgroup size (default 64).</li>
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">//fgo:vertex</code> marks a <strong>vertex shader</strong> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">//fgo:fragment</code> a <strong>fragment shader</strong>. Paired with <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.NewPipeline</code>, they form a render pipeline that draws triangles.</li>
+      <li>Directives belong in <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">.fgo</code> files, which import <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">"fgo/gpu"</code>.</li>
+    </ul>
+
+    <h3 id="gpu-kernel" style="font-family:var(--font-heading);font-weight:600;font-size:22px;line-height:30px;margin:42px 0 0">A compute kernel, start to finish</h3>
+    <p style="font-size:16px;line-height:28px;max-width:66ch;margin:16px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">From <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">examples/gpu/main.fgo</code>: <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">saxpy</code> computes <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">out = a*x + y</code>, one element per invocation, and is launched on the CPU device and on each GPU device there is, whose results must agree.</p>
+    <pre style="margin:24px 0 0;padding:22px 24px;background:var(--color-surface);border-radius:2px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px;line-height:22px;white-space:pre">package main
+
+import (
+	"fmt"
+	"os"
+
+	"fgo/gpu"
+)
+
+<span style="color:var(--color-neutral-600)">// saxpy computes out = a*x + y, one element per invocation.</span>
+<span style="color:var(--color-neutral-600)">//</span>
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:kernel workgroup(64)</span>
+func saxpy(out gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	if i &lt; uint32(len(out)) {
+		out[i] = a*x[i] + y[i]
+	}
+}
+
+func main() {
+	const n = 1000
+	x, y := gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n)
+	for i := range n {
+		x[i], y[i] = float32(i), float32(2*i)
+	}
+	run := func(dev *gpu.Device) gpu.Buffer[float32] {
+		out := gpu.NewBuffer[float32](n)
+		if err := gpu.Launch4(dev, gpu.Threads(n), saxpy, out, 3, x, y); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return out
+	}
+	cpu := run(gpu.CPU())
+	fmt.Println("saxpy on the CPU device: ok")
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"Metal", gpu.Metal}, {"Vulkan", gpu.Vulkan}} {
+		dev, err := d.open()
+		if err != nil {
+			continue <span style="color:var(--color-neutral-600)">// no such device on this machine</span>
+		}
+		got := run(dev)
+		for i := range n {
+			if got[i] != cpu[i] {
+				fmt.Fprintf(os.Stderr, "%s: out[%d] = %v, want %v\n", d.name, i, got[i], cpu[i])
+				os.Exit(1)
+			}
+		}
+		fmt.Printf("saxpy on %s (%s): ok\n", d.name, dev)
+	}
+}</pre>
+    <ul style="font-size:16px;line-height:28px;max-width:70ch;margin:16px 0 0;padding-left:22px;color:color-mix(in srgb,var(--color-text) 84%,transparent)">
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Buffer[T]</code> is a slice type whose elements live in Go memory on the host; <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.NewBuffer[T](n)</code> makes a zeroed one. Launching copies each buffer to the device and the results back. Structs whose fields are GPU types (see <a href="#gpu-subset">the GPU subset</a>) can be buffer elements and are copied byte for byte.</li>
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Launch0</code> … <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Launch8</code> launch a kernel with 0 to 8 arguments. Their type parameters come from the kernel’s own signature, so a missing, extra or mistyped argument is a compile error rather than a runtime binding failure. A kernel can only be launched this way (or passed to <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Source</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.EntryPoint</code> or <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.WorkgroupSize</code>); calling it directly is a compile error.</li>
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Threads(n)</code> asks for <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">n</code> invocations along x; <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Size{X, Y, Z}</code> asks for a 2-D or 3-D grid. The launch rounds up to whole workgroups, so a kernel guards its index against <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">len(out)</code>, as <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">saxpy</code> does.</li>
+      <li style="margin-bottom:14px">Inside a kernel, the built-in inputs <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.GlobalInvocationID</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.LocalInvocationID</code> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.WorkgroupID</code> say which invocation is running.</li>
+      <li>A kernel’s <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Buffer</code> parameters are bound in order; its value parameters (scalars, vectors, matrices and structs) are passed together in one read-only block with the buffers’ lengths. A kernel returns nothing.</li>
+    </ul>
+
+    <h3 id="gpu-helpers" style="font-family:var(--font-heading);font-weight:600;font-size:22px;line-height:30px;margin:42px 0 0">Structs, helpers and buffers in helpers</h3>
+    <p style="font-size:16px;line-height:28px;max-width:66ch;margin:16px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">GPU code can call plain functions of its own package, and those functions are checked against the same subset. Helpers can take <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Buffer</code> parameters, but each Buffer argument must be one of the entry point’s Buffer parameters (or a Buffer parameter of the calling helper), passed through unchanged. Also from <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">examples/gpu</code>:</p>
+    <pre style="margin:24px 0 0;padding:22px 24px;background:var(--color-surface);border-radius:2px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px;line-height:22px;white-space:pre"><span style="color:var(--color-neutral-600)">// Particle is laid out the same way in Go and on the GPU, so a buffer of</span>
+<span style="color:var(--color-neutral-600)">// them is copied byte for byte.</span>
+type Particle struct {
+	Pos  gpu.Vec2[float32]
+	Vel  gpu.Vec2[float32]
+	Life float32
+	Hits uint32
+	_    [2]float32
+}
+
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:kernel workgroup(32)</span>
+func step(ps gpu.Buffer[Particle], dt float32, substeps int) {
+	i := gpu.GlobalInvocationID.X
+	if i &gt;= uint32(len(ps)) {
+		return
+	}
+	p := ps[i]
+	for range substeps {
+		p.Pos = p.Pos.Add(p.Vel.Scale(dt / float32(substeps)))
+		if v := bounce(p.Pos.X, p.Vel.X); v != p.Vel.X {
+			p.Vel.X = v
+			p.Hits++
+		}
+		if v := bounce(p.Pos.Y, p.Vel.Y); v != p.Vel.Y {
+			p.Vel.Y = v
+			p.Hits++
+		}
+	}
+	p.Life = gpu.Max(p.Life-dt, 0)
+	ps[i] = p
+}
+
+<span style="color:var(--color-neutral-600)">// bounce is a plain function; GPU code can call it.</span>
+func bounce(x, v float32) float32 {
+	if x &lt; 0 &amp;&amp; v &lt; 0 || x &gt; 1 &amp;&amp; v &gt; 0 {
+		return -v
+	}
+	return v
+}
+
+<span style="color:var(--color-neutral-600)">// On the host:</span>
+err := gpu.Launch3(gpu.Default(), gpu.Threads(len(ps)), step, ps, 0.25, 4)</pre>
+
+    <h3 id="gpu-shared" style="font-family:var(--font-heading);font-weight:600;font-size:22px;line-height:30px;margin:42px 0 0">Workgroup shared memory — <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:0.9em">gpu.Shared</code></h3>
+    <p style="font-size:16px;line-height:28px;max-width:66ch;margin:16px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">A kernel can declare variables of type <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Shared[T]</code>: every invocation of a workgroup sees the same <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">.V</code>, which makes it the place to exchange data between invocations around <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Barrier()</code> — reductions, tiling, and so on. <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Barrier</code> waits until every invocation of the workgroup reaches it and makes their earlier writes, to buffers and to Shared variables, visible to each other.</p>
+    <pre style="margin:24px 0 0;padding:22px 24px;background:var(--color-surface);border-radius:2px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px;line-height:22px;white-space:pre"><span style="color:var(--color-neutral-600)">// partialSums writes the sum of each block of 256 elements of in to</span>
+<span style="color:var(--color-neutral-600)">// out[block], with len(in) a multiple of 256.</span>
+<span style="color:var(--color-neutral-600)">//</span>
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:kernel workgroup(256)</span>
+func partialSums(out, in gpu.Buffer[float32]) {
+	var tile gpu.Shared[[256]float32]
+	lid := gpu.LocalInvocationID.X
+	tile.V[lid] = in[gpu.GlobalInvocationID.X]
+	gpu.Barrier()
+	for stride := uint32(128); stride &gt; 0; stride /= 2 {
+		if lid &lt; stride {
+			tile.V[lid] += tile.V[lid+stride]
+		}
+		gpu.Barrier()
+	}
+	if lid == 0 {
+		out[gpu.WorkgroupID.X] = tile.V[0]
+	}
+}</pre>
+    <ul style="font-size:16px;line-height:28px;max-width:70ch;margin:16px 0 0;padding-left:22px;color:color-mix(in srgb,var(--color-text) 84%,transparent)">
+      <li style="margin-bottom:14px">A Shared variable can only be declared with <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">var</code>, with no initializer, in the top-level block of a <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">//fgo:kernel</code> function, and can only be used through its <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">V</code> field. It cannot be a parameter, a struct field, or appear in a shader or helper.</li>
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">V</code> starts out undefined on most devices: write it before reading it.</li>
+      <li style="margin-bottom:14px">A kernel’s Shared variables are limited to 16384 bytes in total, the smallest limit every backend guarantees; going over is a compile error.</li>
+      <li>The CPU device refuses kernels that call <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Barrier</code> or use Shared memory; run them on Metal or Vulkan.</li>
+    </ul>
+
+    <h3 id="gpu-pipeline" style="font-family:var(--font-heading);font-weight:600;font-size:22px;line-height:30px;margin:42px 0 0">A render pipeline — vertex and fragment shaders</h3>
+    <p style="font-size:16px;line-height:28px;max-width:66ch;margin:16px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">A vertex shader’s scalar and vector parameters are its vertex attributes (locations 0, 1, … in order); its struct parameters are uniform blocks; <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Buffer</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Texture2D</code> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Sampler</code> parameters are resources. It returns the clip-space position, a <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Vec4[float32]</code>, and optionally a struct of float32 and float32-vector fields: the varyings handed to the fragment shader. A fragment shader whose first parameter is a struct receives the varyings in it; it returns the color, a <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Vec4[float32]</code>. From <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">examples/gpu</code>:</p>
+    <pre style="margin:24px 0 0;padding:22px 24px;background:var(--color-surface);border-radius:2px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px;line-height:22px;white-space:pre"><span style="color:var(--color-neutral-600)">// Uniforms is a uniform block of the vertex shader.</span>
+type Uniforms struct {
+	MVP  gpu.Mat4
+	Tint gpu.Vec4[float32]
+}
+
+<span style="color:var(--color-neutral-600)">// Varying is what the vertex shader hands the fragment shader.</span>
+type Varying struct {
+	Color gpu.Vec4[float32]
+	UV    gpu.Vec2[float32]
+}
+
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:vertex</span>
+func vert(pos gpu.Vec3[float32], color gpu.Vec4[float32], uv gpu.Vec2[float32], u Uniforms) (gpu.Vec4[float32], Varying) {
+	p := u.MVP.MulVec(gpu.Vec4[float32]{X: pos.X, Y: pos.Y, Z: pos.Z, W: 1})
+	return p, Varying{Color: color.Mul(u.Tint), UV: uv}
+}
+
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:fragment</span>
+func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, v.UV).Mul(v.Color)
+}
+
+func draw(dev *gpu.Device) error {
+	p, err := gpu.NewPipeline(vert, frag)
+	if err != nil {
+		return err
+	}
+	<span style="color:var(--color-neutral-600)">// One triangle covering an 8×8 target.</span>
+	positions := gpu.Buffer[gpu.Vec3[float32]]{{X: -1, Y: -1}, {X: 3, Y: -1}, {X: -1, Y: 3}}
+	white := gpu.Vec4[float32]{X: 1, Y: 1, Z: 1, W: 1}
+	colors := gpu.Buffer[gpu.Vec4[float32]]{white, white, white}
+	uvs := gpu.Buffer[gpu.Vec2[float32]]{{X: 0, Y: 1}, {X: 2, Y: 1}, {X: 0, Y: -1}}
+	var u Uniforms
+	u.MVP.Cols = [4]gpu.Vec4[float32]{{X: 1}, {Y: 1}, {Z: 1}, {W: 1}}
+	u.Tint = white
+	<span style="color:var(--color-neutral-600)">// A 2×1 texture: left half red, right half blue.</span>
+	tex, err := gpu.NewTexture2D(2, 1, []byte{255, 0, 0, 255, 0, 0, 255, 255})
+	if err != nil {
+		return err
+	}
+	target := gpu.NewTarget(8, 8)
+	return p.Draw(dev, target, len(positions),
+		gpu.VertexArgs(vert, positions, colors, uvs, u),
+		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Nearest}))
+}</pre>
+    <ul style="font-size:16px;line-height:28px;max-width:70ch;margin:16px 0 0;padding-left:22px;color:color-mix(in srgb,var(--color-text) 84%,transparent)">
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.NewPipeline(vert, frag)</code> pairs the shaders, and the compiler checks the pair: the fragment shader’s varyings must be exactly the vertex shader’s, so a mismatch is a compile error rather than a pipeline-creation failure at run time. <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Pipeline.Compile(dev)</code> reports anything a device’s own shader compiler rejects.</li>
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Pipeline.Draw</code> draws triangles into a <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Target</code>, an offscreen RGBA image in Go memory (<code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">target.Pix</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">target.W</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">target.H</code>).</li>
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.VertexArgs</code> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.FragmentArgs</code> bind a shader’s parameters in order, and the compiler checks every argument: a vertex attribute of type <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">T</code> takes a <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Buffer[T]</code> with one <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">T</code> per vertex; a uniform struct, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Buffer</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Texture2D</code> (made by <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.NewTexture2D</code>) or <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Sampler</code> parameter takes a value of exactly its type. Varyings take no argument.</li>
+      <li>Drawing runs on the Metal device only, today.</li>
+    </ul>
+
+    <h3 id="gpu-backends" style="font-family:var(--font-heading);font-weight:600;font-size:22px;line-height:30px;margin:42px 0 0">Devices and backends</h3>
+    <p style="font-size:16px;line-height:28px;max-width:66ch;margin:16px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">Two separate things: the <strong>backends</strong> the compiler generates code in, and the <strong>devices</strong> that can run it from a forgo program.</p>
+    <ul style="font-size:16px;line-height:28px;max-width:70ch;margin:16px 0 0;padding-left:22px;color:color-mix(in srgb,var(--color-text) 84%,transparent)">
+      <li style="margin-bottom:14px"><strong>Generated code.</strong> Every GPU function is compiled to SPIR-V (Vulkan), MSL (Metal), GLSL 4.50 (OpenGL) and WGSL (WebGPU); kernels are also compiled to OpenCL C 1.2. <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Source(fn, gpu.WGSL)</code> returns the code for one backend (<code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.SPIRV</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.MSL</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.GLSL</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.WGSL</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.OpenCL</code>), and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Pipeline.VertexSource</code> / <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">FragmentSource</code> do the same for a pipeline, so the code can be handed to another runtime.</li>
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Metal()</code> runs kernels and draws render pipelines on Metal, on darwin/arm64.</li>
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Vulkan()</code> runs kernels on a Vulkan 1.1 device on Linux and Windows, loading the Vulkan loader the first time it is called. On Linux it needs cgo. It does not draw yet.</li>
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.CPU()</code> runs kernels on the host by calling them as plain Go, one invocation at a time. It needs no GPU, which makes it useful in tests, but it cannot run kernels that use <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Barrier</code> or Shared memory, and it cannot run shaders.</li>
+      <li><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Default()</code> picks Metal, then Vulkan, then the CPU device. <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Metal</code> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Vulkan</code> return an error where the device is not available.</li>
+    </ul>
+    <p style="font-size:16px;line-height:28px;max-width:66ch;margin:16px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">OpenCL, OpenGL and WebGPU are code-generation targets only: forgo has no device that runs OpenCL C, GLSL or WGSL itself yet.</p>
+
+    <h3 id="gpu-subset" style="font-family:var(--font-heading);font-weight:600;font-size:22px;line-height:30px;margin:42px 0 0">The GPU subset — what a kernel or shader may use</h3>
+    <p style="font-size:16px;line-height:28px;max-width:66ch;margin:16px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">Entry points, and the functions of their package they call, may use:</p>
+    <ul style="font-size:16px;line-height:28px;max-width:70ch;margin:16px 0 0;padding-left:22px;color:color-mix(in srgb,var(--color-text) 84%,transparent)">
+      <li style="margin-bottom:14px"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">bool</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">int32</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">uint32</code> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">float32</code> (<code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">int</code> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">uint</code> are 32 bits wide in GPU code); <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Vec2</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Vec3</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Vec4</code> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">gpu.Mat4</code>; arrays, and structs of those.</li>
+      <li style="margin-bottom:14px">Local variables, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">if</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">for</code> (including <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">range</code> over an int), <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">break</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">continue</code> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">return</code>; arithmetic, comparison and logical operators, conversions between numeric types, field selection and indexing. Package constants are folded in.</li>
+      <li style="margin-bottom:14px">Vec and Mat methods (<code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Add</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Scale</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Dot</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">MulVec</code>, …) and the functions of <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">fgo/gpu</code>: <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Sqrt</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Abs</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Min</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Max</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Clamp</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Floor</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Sin</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Pow</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Mix</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Length</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Normalize</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Cross</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">AtomicAdd</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Barrier</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Sample</code>, ….</li>
+      <li>The built-in inputs <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">GlobalInvocationID</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">LocalInvocationID</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">WorkgroupID</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">VertexIndex</code> and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">FragCoord</code>.</li>
+    </ul>
+    <p style="font-size:16px;line-height:28px;max-width:66ch;margin:16px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">Anything that needs the Go runtime is a <strong>compile error at the line that uses it</strong>:</p>
+    <ul style="font-size:16px;line-height:28px;max-width:70ch;margin:16px 0 0;padding-left:22px;color:color-mix(in srgb,var(--color-text) 84%,transparent)">
+      <li style="margin-bottom:14px">allocation (<code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">make</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">new</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">append</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">&amp;x</code>, slices other than <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">Buffer</code>), goroutines, channels, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">select</code>, <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">defer</code>, maps, strings, interfaces, func values and closures, pointers, recursion, panics, package variables, 64-bit and narrow numeric types, and calls to other packages;</li>
+      <li style="margin-bottom:14px">textures or samplers anywhere but an entry point’s own parameters, and Buffer arguments to helpers that are not passed straight through from a Buffer parameter;</li>
+      <li>a <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">workgroup(...)</code> size outside the limits every backend supports: each dimension at least 1, x and y at most 1024, z at most 64, and at most 1024 invocations in total.</li>
+    </ul>
+    <p style="font-size:15.5px;line-height:28px;margin:24px 0 0;color:color-mix(in srgb,var(--color-text) 70%,transparent)">Runnable: <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14px">forgo run ./examples/gpu</code> runs <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">saxpy</code> on the CPU and every GPU device present, steps the particles, builds the pipeline, draws it on Metal, and prints <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">saxpy</code> in WGSL. The package reference is <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">go doc fgo/gpu</code>.</p>
   </section>
 
   <section id="try" style="padding:0 0 70px">

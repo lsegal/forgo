@@ -132,7 +132,7 @@ jobs:
       # The GPU tests check the SPIR-V, GLSL and PTX the compiler generates
       # with these validators when they are installed, and run kernels on
       # Vulkan through Mesa's lavapipe, a software Vulkan driver (see
-      # cmd/compile/internal/fgogpu/gpu_test.go).
+      # cmd/compile/internal/fgogpu/gpu_test.go), and on WebGPU in Chrome.
       - name: Install GPU code validators and lavapipe (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -149,6 +149,13 @@ jobs:
             echo "$RUNNER_TEMP/cuda/nvidia/cuda_nvcc/bin" >> "$GITHUB_PATH"
           else
             echo "ptxas unavailable; its checks will be skipped"
+          fi
+          # TestGPURunWebGPU runs the kernels on WebGPU in the runner's
+          # headless Chrome (SwiftShader without a GPU).
+          if command -v google-chrome >/dev/null; then
+            echo "FORGO_GPU_REQUIRE_WEBGPU=1" >> "$GITHUB_ENV"
+          else
+            echo "Chrome unavailable; the WebGPU checks will be skipped"
           fi
 
       - name: Run examples (Linux/macOS)

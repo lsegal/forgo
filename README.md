@@ -1147,13 +1147,19 @@ func main() {
   loading the Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`) when it's
   first called. On Windows it needs no cgo. On Linux it needs cgo, because
   the Vulkan driver is C code that needs the C library set up the way only
-  a cgo program does. `gpu.CUDA()` runs kernels' PTX on an NVIDIA GPU
+  a cgo program does. `gpu.WebGPU()` runs them in the browser on js/wasm,
+  through `navigator.gpu`. WebGPU is asynchronous, so a launch waits for
+  the browser while the JavaScript event loop keeps running. Don't launch
+  from inside a `js.FuncOf` callback, which holds up the event loop until
+  it returns: that deadlocks. Launch from `main` or from a goroutine the
+  callback starts. `gpu.CUDA()` runs kernels' PTX on an NVIDIA GPU
   through the CUDA driver API on Linux and Windows, loading the driver
   (`libcuda.so.1`, `nvcuda.dll`) when it's first called, with cgo on
-  Linux for the same reason; it needs a CUDA 11 driver and a device of
+  Linux, as for Vulkan; it needs a CUDA 11 driver and a device of
   compute capability 5.2 or later. `gpu.CPU()` runs kernels anywhere by calling the
   kernel as plain Go, one invocation at a time, which is handy for tests.
-  `gpu.Default()` picks Metal when it's there, then Vulkan, then the CPU.
+  `gpu.Default()` picks Metal when it's there, then Vulkan, then WebGPU,
+  then the CPU.
   Buffers are copied to the device and back around each launch.
 - **The GPU subset.** GPU code can use `bool`, `int32`, `uint32` and
   `float32` (`int` and `uint` are 32 bits on the GPU), `gpu.Vec2/3/4`,
