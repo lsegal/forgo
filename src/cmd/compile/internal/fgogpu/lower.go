@@ -2252,6 +2252,7 @@ func describe(f *Func, c *compiler) string {
 	put("wgsl", WGSL(f))
 	if f.Stage == Kernel {
 		put("opencl", OpenCL(f))
+		put("ptx", PTX(f))
 	}
 	return b.String()
 }

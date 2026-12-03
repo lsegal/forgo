@@ -404,6 +404,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 
 	"fgo/gpu"
 )
@@ -503,6 +504,58 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	}
 	ints[i] = w
 	out[i] = gpu.Vec4[float32]{n.X, n.Y, n.Z + float32(d%5), f + float32(^u&7)}
+}
+
+type pair struct {
+	A, B gpu.Vec2[float32]
+}
+
+func swapped(p pair) pair {
+	p.A, p.B = p.B, p.A
+	return p
+}
+
+func noop(x int32) {
+	if x < 0 {
+		return
+	}
+}
+
+func dbl(x int32) int32 { return 2 * x }
+
+// regs covers the rest of the code generation paths: run-time indexes
+// into local arrays, matrices and composite values, swaps between
+// variables held in registers, comparisons of booleans, a helper
+// returning a struct, one returning nothing, and nested calls.
+//
+//fgo:kernel workgroup(16)
+func regs(out gpu.Buffer[float32], flags gpu.Buffer[uint32]) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out)) {
+		return
+	}
+	var a [4]float32
+	for j := range 4 {
+		a[j] = float32(j) * 2
+	}
+	k := i % 4
+	a[k] = a[k] + 1
+	var m gpu.Mat4
+	m.Cols[k] = gpu.Vec4[float32]{1, 2, 3, 4}
+	m = m.Mul(m)
+	v := gpu.Vec2[float32]{float32(i), 1}
+	v.X, v.Y = v.Y, v.X
+	p := swapped(pair{A: v, B: gpu.Vec2[float32]{3, 4}})
+	odd := i%2 == 1
+	big := i > 7
+	noop(dbl(dbl(int32(i))))
+	f := a[k] + [3]float32{5, 6, 7}[k%3] + m.Cols[k].Y + p.A.X + p.B.X
+	if odd == big || !(f != f) && (odd || big) {
+		flags[i] = 1
+	} else {
+		flags[i] = 0
+	}
+	out[i] = f
 }
 
 // fill writes each element's index plus one, over a 3D grid.
@@ -661,6 +714,13 @@ func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
 		check(os.WriteFile(file, []byte(src), 0o666) == nil, "write %s", file)
 	}
+	src, err := source(gpu.PTX)
+	if ext != "comp" {
+		check(err != nil && src == "", "%s: PTX for a shader: %q, %v", name, src, err)
+		return
+	}
+	check(err == nil && strings.Contains(src, ".entry fgo_"+name+"("), "%s: no PTX source: %v", name, err)
+	check(os.WriteFile(name+".ptx", []byte(src), 0o666) == nil, "write %s.ptx", name)
 }
 
 func runAll(dev *gpu.Device) (gpu.Buffer[float32], gpu.Buffer[Item], gpu.Buffer[uint32]) {
@@ -739,9 +799,32 @@ func main() {
 	err = gpu.Launch2(gpu.CPU(), gpu.Size{4, 4, 1}, misc, mout, mints)
 	check(err != nil && err.Error() == "gpu: the CPU device cannot run misc, which calls Barrier", "CPU misc: %v", err)
 
+	rout, rflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
+	check(gpu.Launch2(gpu.CPU(), gpu.Threads(16), regs, rout, rflags) == nil, "cpu: regs")
+
 	names, devs := gpuDevices()
 	for d, dev := range devs {
 		name := names[d]
+		gout2, gflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
+		check(gpu.Launch2(dev, gpu.Threads(16), regs, gout2, gflags) == nil, "%s: regs", name)
+		for i := range rout {
+			check(gout2[i] == rout[i] && gflags[i] == rflags[i], "%s: regs[%d] = %v, %v; cpu %v, %v", name, i, gout2[i], gflags[i], rout[i], rflags[i])
+		}
+		// Concurrent launches. On Metal each one pushes and pops an
+		// autorelease pool, which must happen on the same thread.
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				x, y, out := gpu.NewBuffer[float32](256), gpu.NewBuffer[float32](256), gpu.NewBuffer[float32](256)
+				for range 50 {
+					err := gpu.Launch4(dev, gpu.Threads(256), saxpy, out, float32(g), x, y)
+					check(err == nil, "%s: concurrent saxpy: %v", name, err)
+				}
+			}()
+		}
+		wg.Wait()
 		gout, gitems, gcounts := runAll(dev)
 		for i := range out {
 			check(gout[i] == out[i], "%s: out[%d] = %v, cpu %v", name, i, gout[i], out[i])
@@ -821,6 +904,7 @@ func main() {
 	dump("scratch", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(scratch, b) })
 	dump("mix", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(mix, b) })
 	dump("misc", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(misc, b) })
+	dump("regs", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(regs, b) })
 	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
@@ -834,8 +918,8 @@ func main() {
 
 // TestGPURun builds and runs runProgram, then checks the code it writes
 // out with whichever of the backends' own validators are installed:
-// spirv-val, glslangValidator, the Metal compiler, naga and clang for
-// OpenCL C.
+// spirv-val, glslangValidator, the Metal compiler, naga, clang for
+// OpenCL C and ptxas for PTX.
 func TestGPURun(t *testing.T) {
 	testenv.MustHaveGoRun(t)
 	t.Parallel()
@@ -862,7 +946,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("Vulkan did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {
@@ -876,6 +960,7 @@ func TestGPURun(t *testing.T) {
 		validate(t, dir, "naga", n.name+".wgsl")
 		if n.stage == "comp" {
 			validateOpenCL(t, dir, n.name+".cl")
+			validate(t, dir, "ptxas", "-arch=sm_75", "-o", os.DevNull, n.name+".ptx")
 		}
 		if runtime.GOOS == "darwin" {
 			if _, err := exec.LookPath("xcrun"); err == nil {
