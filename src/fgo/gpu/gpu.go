@@ -99,9 +99,16 @@
 //
 // Metal runs kernels on Metal (darwin/arm64). Vulkan runs them on a
 // Vulkan 1.1 device on Linux and Windows, loading the Vulkan loader the
-// first time it is called; on Linux it needs cgo. CPU runs them as plain
-// Go. Default picks Metal, then Vulkan, then the CPU device. Only
-// Metal draws so far.
+// first time it is called; on Linux it needs cgo. WebGPU runs them
+// through the browser's navigator.gpu on js/wasm. CPU runs them as plain
+// Go. Default picks Metal, then Vulkan, then WebGPU, then the CPU
+// device. Only Metal draws so far.
+//
+// WebGPU is asynchronous, so a launch on the WebGPU device waits for the
+// browser, letting the JavaScript event loop run meanwhile. Launching
+// from inside a js.FuncOf callback, which holds up the event loop until
+// it returns, therefore deadlocks; launch from main or from a goroutine
+// the callback starts.
 package gpu
 
 import (

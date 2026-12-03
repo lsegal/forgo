@@ -393,15 +393,16 @@ func expectErrors(t *testing.T, src string) {
 }
 
 // runProgram is a program with GPU functions that runs its kernels on the
-// CPU device and on each GPU device there is (Metal, Vulkan), checks the
-// results, and writes every GPU function's generated code to the current
-// directory as NAME.spv, NAME.metal, NAME.EXT.glsl, NAME.wgsl and, for
-// kernels, NAME.cl.
+// CPU device and on each GPU device there is (Metal, Vulkan, WebGPU),
+// checks the results, and, except on js/wasm, writes every GPU function's
+// generated code to the current directory as NAME.spv, NAME.metal,
+// NAME.EXT.glsl, NAME.wgsl and, for kernels, NAME.cl.
 const runProgram = `package main
 
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -486,6 +487,9 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	lid := gpu.LocalInvocationID
 	wid := gpu.WorkgroupID
 	i := gpu.GlobalInvocationID.Y*4 + gpu.GlobalInvocationID.X + wid.X*0
+	// Barrier must be reached by every invocation (WGSL rejects it
+	// after the early return below).
+	gpu.Barrier()
 	if i >= uint32(len(out)) {
 		return
 	}
@@ -493,7 +497,6 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	d := v.Dot(gpu.Vec4[int32]{1, 2, 3, 4})
 	w := v.Scale(2).Sub(gpu.Vec4[int32]{1, 1, 1, 1}).Div(gpu.Vec4[int32]{1, 1, 1, 1}).Mul(v)
 	u := uint32(gpu.Abs(d)) >> 1 << 2
-	gpu.Barrier()
 	n := gpu.Normalize(gpu.Cross(gpu.Vec3[float32]{1, 0, 0}, gpu.Vec3[float32]{0, 1, 0}))
 	f := gpu.Sqrt(float32(u)) + gpu.Ceil(0.5) + gpu.Sin(0) + gpu.Cos(0) + gpu.Exp(0) + gpu.Log(1) + gpu.Pow(2, 3) + gpu.Mix(0, 1, 0.5)
 	if !(f > 0) || lid.Z != 0 {
@@ -760,7 +763,7 @@ func gpuDevices() (names []string, devs []*gpu.Device) {
 	for _, d := range []struct {
 		name string
 		open func() (*gpu.Device, error)
-	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}} {
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}} {
 		dev, err := d.open()
 		if err != nil {
 			fmt.Printf("%s: %v\n", d.name, err)
@@ -891,6 +894,11 @@ func main() {
 		fmt.Printf("%s: shared ok\n", name)
 	}
 
+	if runtime.GOOS == "js" {
+		// A browser has no file system to write the code to.
+		fmt.Println("ok")
+		return
+	}
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
 	dump("reduce", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(reduce, b) })
 	dump("scratch", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(scratch, b) })

@@ -77,13 +77,17 @@ func runCPU(p *program, groups Size, args []arg, call func()) error {
 }
 
 // Default returns the platform's GPU device when one is available: Metal
-// on darwin/arm64, and Vulkan where there is no Metal. Otherwise it
-// returns the CPU device.
+// on darwin/arm64, Vulkan on Linux and Windows, and WebGPU on js/wasm.
+// Otherwise it returns the CPU device. On js/wasm it waits for the
+// browser the first time, so the constraints of WebGPU apply.
 func Default() *Device {
 	if d, err := Metal(); err == nil {
 		return d
 	}
 	if d, err := Vulkan(); err == nil {
+		return d
+	}
+	if d, err := WebGPU(); err == nil {
 		return d
 	}
 	return CPU()
