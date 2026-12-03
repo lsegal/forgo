@@ -266,7 +266,7 @@ func expectErrors(t *testing.T, src string) {
 		}
 	}
 	got := map[int][]string{}
-	re := regexp.MustCompile(`(?m)^\./main\.fgo:(\d+):\d+: (.*)$`)
+	re := regexp.MustCompile(`(?m)^\.[/\\]main\.fgo:(\d+):\d+: (.*?)\r?$`)
 	for _, m := range re.FindAllStringSubmatch(string(out), -1) {
 		line, _ := strconv.Atoi(m[1])
 		got[line] = append(got[line], m[2])
