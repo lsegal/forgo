@@ -97,15 +97,7 @@ var watchReloadWant = []string{
 // TestWatchReloadUsesTypes reloads a function whose new code uses type
 // descriptors (lsegal/forgo#50).
 func TestWatchReloadUsesTypes(t *testing.T) {
-	switch {
-	case runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin",
-		runtime.GOARCH != "amd64" && !(runtime.GOARCH == "arm64" && runtime.GOOS == "darwin"):
-		t.Skipf("hot reload is not supported on %s/%s", runtime.GOOS, runtime.GOARCH)
-	}
-	testenv.MustHaveGoBuild(t)
-	if testing.Short() {
-		t.Skip("builds and runs programs")
-	}
+	skipUnlessHotReload(t)
 
 	for _, tc := range []struct {
 		name string
@@ -167,12 +159,161 @@ func TestWatchReloadUsesTypes(t *testing.T) {
 			if gen1 == "" {
 				gen1, want = watchReloadGen1, watchReloadWant
 			}
-			testWatchReload(t, tc.gen0, gen1, want)
+			testWatchReload(t,
+				strings.Replace(watchReloadSource, "GEN", tc.gen0, 1),
+				strings.Replace(watchReloadSource, "GEN", gen1, 1), want)
 		})
 	}
 }
 
-func testWatchReload(t *testing.T, gen0, gen1 string, want []string) {
+// watchTypeChangeSource is the program TestWatchReloadTypeChange runs. Each
+// upper-case placeholder is filled in by the case, first with the original
+// build's code and then, while it is running, with the edit.
+const watchTypeChangeSource = `package main
+
+import (
+	"fmt"
+	"os"
+	"reflect"
+	"time"
+)
+
+type item struct {
+	A int
+	FIELDS
+}
+
+func (it item) describe() string {
+	DESCRIBE
+}
+
+func label(LABELPARAMS) string {
+	LABELBODY
+}
+
+// ticks counts the iterations of main's loop: a reload keeps it.
+var ticks int
+
+// kept holds a value the original build boxed.
+var kept any = item{A: 1}
+
+var inited string
+
+INIT
+
+func render(i int) bool {
+	RENDER
+}
+
+func main() {
+	if kept == nil {
+		os.Exit(4)
+	}
+	_ = reflect.TypeOf
+	for i := 0; i < 600; i++ {
+		ticks++
+		if render(i) {
+			os.Exit(0)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	fmt.Println("no reload happened")
+	os.Exit(3)
+}
+`
+
+// watchTypeChangeGen0 is the code every TestWatchReloadTypeChange case
+// starts with.
+var watchTypeChangeGen0 = map[string]string{
+	"FIELDS":      "",
+	"DESCRIBE":    `return fmt.Sprint("A=", it.A)`,
+	"LABELPARAMS": "n int",
+	"LABELBODY":   `return fmt.Sprint("label ", n)`,
+	"INIT":        `func init() { inited += "a" }`,
+	"RENDER": `fmt.Println("gen0", i, item{A: i}.describe(), label(i))
+	return false`,
+}
+
+// TestWatchReloadTypeChange reloads edits that change a type, a function's
+// signature, or a package's initialization in place, without a restart
+// (lsegal/forgo#64).
+func TestWatchReloadTypeChange(t *testing.T) {
+	skipUnlessHotReload(t)
+
+	for _, tc := range []struct {
+		name string
+		gen1 map[string]string // replaces watchTypeChangeGen0's entries
+		want []string
+	}{
+		{
+			// A struct gains a field. The new code builds, formats and
+			// reflects on the rebuilt type, and its method, whose receiver
+			// grew, is rebuilt with it.
+			name: "structfield",
+			gen1: map[string]string{
+				"FIELDS":   "B string",
+				"DESCRIBE": `return fmt.Sprint("A=", it.A, " B=", it.B)`,
+				"RENDER": `v := item{A: 2, B: "new"}
+	fmt.Println("gen1", v.describe(), reflect.TypeOf(v).NumField(), fmt.Sprintf("%+v", v), ticks > 1)
+	return true`,
+			},
+			want: []string{"gen1 A=2 B=new 2 {A:2 B:new} true"},
+		},
+		{
+			// A function's signature changes.
+			name: "signature",
+			gen1: map[string]string{
+				"LABELPARAMS": "n int, suffix string",
+				"LABELBODY":   `return fmt.Sprint("label ", n, suffix)`,
+				"RENDER": `fmt.Println("gen1", label(5, "!"), ticks > 1)
+	return true`,
+			},
+			want: []string{"gen1 label 5! true"},
+		},
+		{
+			// The package gains an init function: it runs once, the one
+			// the program already ran does not run again, and the
+			// package's existing state is kept.
+			name: "init",
+			gen1: map[string]string{
+				"INIT": `func init() { inited += "a" }
+func init() { inited += "b" }`,
+				"RENDER": `fmt.Println("gen1 init", inited, ticks > 1)
+	return true`,
+			},
+			want: []string{"gen1 init ab true"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fill := func(gen map[string]string) string {
+				src := watchTypeChangeSource
+				for k, v := range watchTypeChangeGen0 {
+					if g, ok := gen[k]; ok {
+						v = g
+					}
+					src = strings.Replace(src, k, v, 1)
+				}
+				return src
+			}
+			testWatchReload(t, fill(nil), fill(tc.gen1), tc.want)
+		})
+	}
+}
+
+func skipUnlessHotReload(t *testing.T) {
+	t.Helper()
+	switch {
+	case runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin",
+		runtime.GOARCH != "amd64" && !(runtime.GOARCH == "arm64" && runtime.GOOS == "darwin"):
+		t.Skipf("hot reload is not supported on %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	testenv.MustHaveGoBuild(t)
+	if testing.Short() {
+		t.Skip("builds and runs programs")
+	}
+}
+
+func testWatchReload(t *testing.T, src0, src1 string, want []string) {
 	dir := t.TempDir()
 	write := func(name, content string) {
 		t.Helper()
@@ -181,7 +322,7 @@ func testWatchReload(t *testing.T, gen0, gen1 string, want []string) {
 		}
 	}
 	write("go.mod", "module reload\n\ngo 1.25\n")
-	write("main.go", strings.Replace(watchReloadSource, "GEN", gen0, 1))
+	write("main.go", src0)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -210,7 +351,7 @@ func testWatchReload(t *testing.T, gen0, gen1 string, want []string) {
 		line := sc.Text()
 		out = append(out, line)
 		if strings.Contains(line, "gen0 ") && time.Since(saved) > 5*time.Second {
-			write("main.go", strings.Replace(watchReloadSource, "GEN", gen1, 1))
+			write("main.go", src1)
 			saved = time.Now()
 		}
 	}
@@ -226,5 +367,8 @@ func testWatchReload(t *testing.T, gen0, gen1 string, want []string) {
 	}
 	if !strings.Contains(stderr.String(), "forgo: reloaded") {
 		t.Errorf("stderr does not report a reload:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "restart") || strings.Contains(stderr.String(), "reload failed") {
+		t.Errorf("stderr reports a reload that was not applied in place:\n%s", stderr.String())
 	}
 }
