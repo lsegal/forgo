@@ -1112,8 +1112,8 @@ kernel (`//fgo:kernel`), a vertex shader (`//fgo:vertex`) or a fragment
 shader (`//fgo:fragment`). The compiler type checks it as Go, checks it
 against the subset of Go a GPU can run, and lowers it, with every function
 of its package it calls, to one GPU IR. It then generates **SPIR-V**
-(Vulkan), **MSL** (Metal), **GLSL** (OpenGL) and **WGSL** (WebGPU) from
-that IR and embeds them in the binary. Nobody writes or checks in shader
+(Vulkan), **MSL** (Metal), **GLSL** (OpenGL), **WGSL** (WebGPU) and, for
+kernels, **OpenCL C** from that IR and embeds them in the binary. Nobody writes or checks in shader
 source.
 
 ```go
@@ -1173,6 +1173,16 @@ func main() {
 - **Workgroup sizes.** `workgroup(x[, y[, z]])` (default 64) is checked
   against limits every backend supports. Each dimension must be at least
   1, x and y at most 1024, z at most 64, and the total at most 1024.
+- **Workgroup shared memory.** A kernel declares a shared variable with
+  `var tile gpu.Shared[[256]float32]` in its top-level block and uses it
+  through `tile.V`. Every invocation of a workgroup sees the same value,
+  so together with `gpu.Barrier` it's what reductions and tiling are
+  built on. It becomes Workgroup storage in SPIR-V, `threadgroup` memory
+  in MSL, a `shared` variable in GLSL and `var<workgroup>` in WGSL. Using
+  `gpu.Shared` anywhere else (host code, helpers, shaders, nested blocks,
+  with an initializer) is a compile error, and so is declaring more than
+  16 KiB of it in one kernel. Shared memory starts out undefined, so write
+  it before reading it. The CPU device refuses kernels that use it.
 - **Shaders.** A vertex shader's scalar and vector parameters are its
   attributes. Its struct parameters are uniform blocks, and its `Buffer`,
   `Texture2D` and `Sampler` parameters are resources. It returns the clip
@@ -1182,14 +1192,28 @@ func main() {
   pairing: if the fragment shader's varyings aren't exactly the vertex
   shader's, that's a compile error, not a pipeline creation failure.
   `Pipeline.Compile(dev)` compiles both shaders with the device's own
-  compiler. Rendering itself isn't implemented yet.
+  compiler.
+- **Drawing.** `p.Draw(dev, target, n, gpu.VertexArgs(vert, ...),
+  gpu.FragmentArgs(frag, ...))` draws `n` vertices as triangles into a
+  `gpu.Target`, an offscreen RGBA8 image in Go memory (`gpu.NewTarget(w,
+  h)`, laid out like `image.RGBA`). `VertexArgs` and `FragmentArgs` bind
+  a shader's parameters in order, and the compiler checks each one: a
+  vertex attribute of type `T` takes a `gpu.Buffer[T]` with one `T` per
+  vertex, and uniform structs, buffers, textures (`gpu.NewTexture2D`)
+  and samplers (`gpu.Sampler{Filter: gpu.Linear, Address: gpu.Repeat}`)
+  take a value of exactly their parameter's type. Successive draws into
+  one target accumulate. Drawing runs on the Metal device; the CPU
+  device can't run shaders.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,
   OpenGL or WebGPU code. Resources are bound in parameter order. A kernel's
   value parameters and its buffers' lengths come last, in one read-only
   storage block. Fragment shaders use descriptor set (or bind group) 1;
-  in GLSL their bindings start at 8.
+  in GLSL their bindings start at 8. `gpu.Source(kernel, gpu.OpenCL)`
+  returns OpenCL C 1.2 for `clCreateProgramWithSource`: the kernel takes
+  each buffer as a `__global` pointer, then the parameter block as a
+  `__global const` pointer, in that same order, with the same layout.
 
 See [examples/gpu](examples/gpu/main.fgo), and the
 [`fgo/gpu` package documentation](src/fgo/gpu/gpu.go) for the full rules.

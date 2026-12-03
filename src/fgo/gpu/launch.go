@@ -18,11 +18,12 @@ type Size struct{ X, Y, Z uint32 }
 // Threads returns a one-dimensional Size of n invocations.
 func Threads(n int) Size { return Size{uint32(n), 1, 1} }
 
-// A Device runs kernels.
+// A Device runs kernels, and on a GPU draws with pipelines.
 type Device struct {
 	name    string
 	run     func(p *program, groups Size, args []arg, call func()) error
 	compile func(p *program) error // nil: the device cannot run shaders
+	draw    func(dc *drawCall) error
 }
 
 // String returns the device's name.
@@ -34,19 +35,12 @@ type arg struct {
 	size uintptr
 }
 
-// sliceHeader is the layout of a Buffer argument.
-type sliceHeader struct {
-	data unsafe.Pointer
-	len  int
-	cap  int
-}
-
 func argOf[T any](v *T) arg { return arg{unsafe.Pointer(v), unsafe.Sizeof(*v)} }
 
 // CPU returns a device that runs kernels on the host, one invocation at a
 // time, by calling the kernel functions as ordinary Go. It needs no GPU,
 // which makes it useful for testing; it cannot run kernels that call
-// Barrier.
+// Barrier or use Shared memory.
 func CPU() *Device { return cpuDevice }
 
 var cpuDevice = &Device{name: "cpu", run: runCPU}
@@ -56,6 +50,9 @@ var cpuMu sync.Mutex // the built-in inputs are package variables
 func runCPU(p *program, groups Size, args []arg, call func()) error {
 	if p.barrier {
 		return errors.New("gpu: the CPU device cannot run " + p.name + ", which calls Barrier")
+	}
+	if p.shared {
+		return errors.New("gpu: the CPU device cannot run " + p.name + ", which uses workgroup shared memory")
 	}
 	cpuMu.Lock()
 	defer cpuMu.Unlock()
@@ -156,7 +153,14 @@ func Launch8[A, B, C, E, F, G, H, I any](d *Device, threads Size, k func(A, B, C
 	return launch(d, threads, k, []arg{argOf(&a), argOf(&b), argOf(&c), argOf(&e), argOf(&f), argOf(&g), argOf(&h), argOf(&i)}, func() { k(a, b, c, e, f, g, h, i) })
 }
 
-// A Pipeline is a vertex shader paired with a fragment shader.
+// A Pipeline is a vertex shader paired with a fragment shader. Draw draws
+// with it:
+//
+//	p, err := gpu.NewPipeline(vert, frag)
+//	target := gpu.NewTarget(256, 256)
+//	err = p.Draw(dev, target, len(positions),
+//		gpu.VertexArgs(vert, positions, colors, transform),
+//		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Linear}))
 type Pipeline struct {
 	vertex, fragment *program
 }

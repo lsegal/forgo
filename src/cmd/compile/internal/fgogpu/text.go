@@ -13,7 +13,7 @@ import (
 	"cmd/compile/internal/syntax"
 )
 
-// The text backends (MSL, GLSL, WGSL) share this emitter; lang selects
+// The text backends (MSL, GLSL, WGSL, OpenCL C) share this emitter; lang selects
 // each language's spelling.
 
 type lang int
@@ -22,6 +22,7 @@ const (
 	langMSL lang = iota
 	langGLSL
 	langWGSL
+	langCL // OpenCL C; see OpenCL
 )
 
 // MSL returns f as Metal Shading Language source.
@@ -95,7 +96,7 @@ func (t *text) typ(ty *Type) string {
 		return t.scalarName(ty.Kind)
 	case KVec:
 		switch t.lang {
-		case langMSL:
+		case langMSL, langCL:
 			return t.scalarName(ty.Elem.Kind) + strconv.Itoa(ty.N)
 		case langGLSL:
 			return map[Kind]string{KFloat: "", KInt: "i", KUint: "u", KBool: "b"}[ty.Elem.Kind] + "vec" + strconv.Itoa(ty.N)
@@ -105,11 +106,16 @@ func (t *text) typ(ty *Type) string {
 		switch t.lang {
 		case langMSL:
 			return "float4x4"
+		case langCL:
+			return "fgo_mat4"
 		case langGLSL:
 			return "mat4"
 		}
 		return "mat4x4<f32>"
 	case KArray:
+		if t.lang == langCL {
+			return t.clArrayName(ty)
+		}
 		if t.lang == langGLSL {
 			return fmt.Sprintf("%s[%d]", t.typ(ty.Elem), ty.N)
 		}
@@ -240,6 +246,9 @@ func (t *text) globals() {
 		if f.Stage == Fragment {
 			t.line("layout(location = 0) out vec4 fgo_color;")
 		}
+		for _, v := range f.Shared {
+			t.line("shared %s %s;", t.typ(v.Type), v.Name)
+		}
 	case langWGSL:
 		g := t.group()
 		for _, r := range f.Resources {
@@ -260,6 +269,9 @@ func (t *text) globals() {
 		}
 		if p := f.Params_; p != nil {
 			t.line("@group(%d) @binding(%d) var<storage, read> fgo_params: %s;", g, p.Binding, p.Type.Name)
+		}
+		for _, v := range f.Shared {
+			t.line("var<workgroup> %s: %s;", v.Name, t.typ(v.Type))
 		}
 		if f.Stage == Vertex || f.Stage == Fragment {
 			name := "fgo_vout"
@@ -322,9 +334,16 @@ func (t *text) emit() string {
 			t.line("layout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;", f.Workgroup[0], f.Workgroup[1], f.Workgroup[2])
 		}
 		t.line("")
+	case langCL:
+		t.line("// OpenCL C 1.2")
+		t.line("")
 	}
-	t.structs()
-	t.globals()
+	if t.lang == langCL {
+		t.clDecls()
+	} else {
+		t.structs()
+		t.globals()
+	}
 	for _, h := range f.Helpers {
 		t.function(h)
 	}
@@ -368,6 +387,12 @@ func (t *text) function(g *Func) {
 	default:
 		t.entryHeader(g)
 		t.indent++
+		if t.lang == langMSL {
+			// MSL declares threadgroup memory in the kernel's own scope.
+			for _, v := range g.Shared {
+				t.line("threadgroup %s %s;", t.typ(v.Type), v.Name)
+			}
+		}
 		t.prologue(g)
 	}
 	t.stmts(g.Body)
@@ -376,27 +401,50 @@ func (t *text) function(g *Func) {
 	t.line("")
 }
 
+// mslSlots returns the Metal argument table index of each of f's
+// resources: its buffer index for a buffer or uniform block, its texture
+// index for a texture, and its sampler index for a sampler.
+func mslSlots(f *Func) map[*Resource]int {
+	slots := map[*Resource]int{}
+	nbuf, ntex, nsamp := 0, 0, 0
+	for _, r := range f.Resources {
+		switch r.Kind {
+		case RBuffer:
+			slots[r] = r.Binding
+			nbuf = max(nbuf, r.Binding+1)
+		case RUniform:
+			slots[r] = nbuf
+			nbuf++
+		case RTexture:
+			slots[r] = ntex
+			ntex++
+		case RSampler:
+			slots[r] = nsamp
+			nsamp++
+		}
+	}
+	return slots
+}
+
 func (t *text) entryHeader(f *Func) {
 	switch t.lang {
+	case langCL:
+		t.clEntry(f)
 	case langGLSL:
 		t.line("void main() {")
 	case langMSL:
 		var params []string
-		nbuf, ntex, nsamp := 0, 0, 0
+		slots := mslSlots(f)
 		for _, r := range f.Resources {
 			switch r.Kind {
 			case RBuffer:
-				params = append(params, fmt.Sprintf("device %s* %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), r.Binding))
-				nbuf = max(nbuf, r.Binding+1)
+				params = append(params, fmt.Sprintf("device %s* %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), slots[r]))
 			case RUniform:
-				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), nbuf))
-				nbuf++
+				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), slots[r]))
 			case RTexture:
-				params = append(params, fmt.Sprintf("texture2d<float> %s [[texture(%d)]]", resName(r.Var), ntex))
-				ntex++
+				params = append(params, fmt.Sprintf("texture2d<float> %s [[texture(%d)]]", resName(r.Var), slots[r]))
 			case RSampler:
-				params = append(params, fmt.Sprintf("sampler %s [[sampler(%d)]]", resName(r.Var), nsamp))
-				nsamp++
+				params = append(params, fmt.Sprintf("sampler %s [[sampler(%d)]]", resName(r.Var), slots[r]))
 			}
 		}
 		if p := f.Params_; p != nil {
@@ -468,7 +516,14 @@ func (t *text) prologue(f *Func) {
 		var src string
 		switch in.Kind {
 		case InParam:
-			src = "fgo_params." + f.Params_.Type.Fields[in.Field].Name
+			fl := f.Params_.Type.Fields[in.Field]
+			src = "fgo_params." + fl.Name
+			if t.lang == langCL {
+				src = "fgo_params->" + fl.Name
+				if isVec3(fl.Type) {
+					src = fmt.Sprintf("fgo_unpack_%s(%s)", t.typ(fl.Type), src)
+				}
+			}
 		case InUniform:
 			src = resName(in.Var)
 			if t.lang == langGLSL {
@@ -534,10 +589,15 @@ func (t *text) stmt(s Stmt) {
 				t.line("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);")
 			case langGLSL:
 				t.line("memoryBarrierBuffer();")
+				if len(t.f.Shared) > 0 {
+					t.line("memoryBarrierShared();")
+				}
 				t.line("barrier();")
 			case langWGSL:
 				t.line("storageBarrier();")
 				t.line("workgroupBarrier();")
+			case langCL:
+				t.line("barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);")
 			}
 			return
 		}
@@ -547,7 +607,7 @@ func (t *text) stmt(s Stmt) {
 		}
 		t.line("%s;", t.expr(s.X))
 	case *If:
-		t.line("if (%s) {", t.expr(s.Cond))
+		t.line("if (%s) {", unparen(t.expr(s.Cond)))
 		t.indent++
 		t.stmts(s.Then)
 		t.indent--
@@ -608,6 +668,13 @@ func (t *text) stmt(s Stmt) {
 }
 
 func (t *text) assign(s *Assign) string {
+	if t.lang == langCL {
+		rhs := t.expr(s.RHS)
+		if clPacked(s.LHS) {
+			rhs = t.clStore(s.LHS.Type(), rhs)
+		}
+		return fmt.Sprintf("%s = %s", t.clPlace(s.LHS), rhs)
+	}
 	if ix, ok := s.LHS.(*Index); ok && t.lang == langWGSL {
 		if r, ok := ix.X.(*Ref); ok && t.atomic[r.V] {
 			return fmt.Sprintf("atomicStore(&%s[%s], %s)", resName(r.V), t.expr(ix.I), t.expr(s.RHS))
@@ -677,6 +744,8 @@ func (t *text) ret(s *Return) {
 
 func (t *text) zero(ty *Type) string {
 	switch t.lang {
+	case langCL:
+		return t.clZero(ty)
 	case langMSL:
 		return t.typ(ty) + "{}"
 	case langWGSL:
@@ -812,8 +881,14 @@ func (t *text) expr(e Expr) string {
 		}
 		return fmt.Sprintf("(%s %s %s)", x, opText[e.Op], y)
 	case *Conv:
+		if t.lang == langCL {
+			return t.clConv(e.T, e.X.Type(), t.expr(e.X))
+		}
 		return t.conv(e.T, t.expr(e.X))
 	case *FieldOf:
+		if t.lang == langCL {
+			return t.clRead(e)
+		}
 		x := t.expr(e.X)
 		if xt := e.X.Type(); xt.Kind == KVec {
 			return x + "." + components[e.I]
@@ -821,6 +896,9 @@ func (t *text) expr(e Expr) string {
 			return x + "." + xt.Fields[e.I].Name
 		}
 	case *Index:
+		if t.lang == langCL {
+			return t.clPlace(e)
+		}
 		if r, ok := e.X.(*Ref); ok && r.V.Res != nil {
 			name := resName(r.V)
 			idx := t.expr(e.I)
@@ -834,12 +912,18 @@ func (t *text) expr(e Expr) string {
 		}
 		return fmt.Sprintf("%s[%s]", t.expr(e.X), t.expr(e.I))
 	case *Len:
+		if t.lang == langCL {
+			return fmt.Sprintf("((int)fgo_params->len%d)", e.Buf.Res.Index)
+		}
 		return t.conv(tInt, fmt.Sprintf("fgo_params.len%d", e.Buf.Res.Index))
 	case *Call:
 		return fmt.Sprintf("%s(%s)", e.Fn.Name, strings.Join(t.exprs(e.Args), ", "))
 	case *Intrinsic:
 		return t.intrinsic(e)
 	case *Composite:
+		if t.lang == langCL {
+			return t.clComposite(e)
+		}
 		elems := strings.Join(t.exprs(e.Elems), ", ")
 		switch e.T.Kind {
 		case KStruct:
@@ -861,6 +945,24 @@ func (t *text) expr(e Expr) string {
 
 func (t *text) intrinsic(e *Intrinsic) string {
 	a := t.exprs(e.Args)
+	if t.lang == langCL {
+		switch e.Name {
+		case "Abs":
+			switch e.T.Scalar().Kind {
+			case KFloat:
+				return fmt.Sprintf("fabs(%s)", a[0])
+			case KUint:
+				return a[0]
+			}
+			return fmt.Sprintf("as_%s(abs(%s))", t.typ(e.T), a[0])
+		case "Mat4.MulVec":
+			return fmt.Sprintf("fgo_mat4_mulvec(%s, %s)", a[0], a[1])
+		case "Mat4.Mul":
+			return fmt.Sprintf("fgo_mat4_mul(%s, %s)", a[0], a[1])
+		case "AtomicAdd":
+			return fmt.Sprintf("atomic_add(&%s[%s], %s)", resName(e.Args[0].(*Ref).V), a[1], a[2])
+		}
+	}
 	switch e.Name {
 	case "Sqrt", "Abs", "Floor", "Ceil", "Sin", "Cos", "Exp", "Log", "Pow", "Min", "Max", "Clamp", "Mix",
 		"Length", "Normalize", "Cross":
@@ -907,4 +1009,26 @@ func (t *text) intrinsic(e *Intrinsic) string {
 		return fmt.Sprintf("textureSample(%s, %s, %s)", tex, samp, a[2])
 	}
 	return "?"
+}
+
+// unparen strips one pair of parentheses enclosing all of x, so that an
+// if statement's condition is not doubly parenthesized, which clang's
+// -Wparentheses-equality rejects for comparisons in OpenCL C.
+func unparen(x string) string {
+	if len(x) < 2 || x[0] != '(' || x[len(x)-1] != ')' {
+		return x
+	}
+	depth := 0
+	for i := 0; i < len(x)-1; i++ {
+		switch x[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth == 0 {
+			return x // the first parenthesis closes before the end
+		}
+	}
+	return x[1 : len(x)-1]
 }

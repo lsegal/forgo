@@ -29,6 +29,31 @@ type Buffer[T any] []T
 // NewBuffer returns a new, zeroed buffer of n elements.
 func NewBuffer[T any](n int) Buffer[T] { return make(Buffer[T], n) }
 
+// Shared is a value of type T in workgroup-shared memory: every
+// invocation of a workgroup sees the same V, which makes it the place to
+// exchange data between invocations around a Barrier (reductions,
+// tiling). It can only be the type of a variable declared with var, and
+// no initializer, in the top-level block of a //fgo:kernel function, and
+// that variable can only be used through V:
+//
+//	//fgo:kernel workgroup(256)
+//	func sum(out, in gpu.Buffer[float32]) {
+//		var tile gpu.Shared[[256]float32]
+//		lid := gpu.LocalInvocationID.X
+//		tile.V[lid] = in[gpu.GlobalInvocationID.X]
+//		gpu.Barrier()
+//		...
+//	}
+//
+// T can be any type a GPU variable can hold. The compiler lowers the
+// variable to the Workgroup storage class in SPIR-V, threadgroup memory
+// in MSL, a shared variable in GLSL and var<workgroup> in WGSL, and
+// limits a kernel's shared variables to 16384 bytes in total, the
+// smallest limit the backends guarantee. Unlike a Go variable, V starts
+// out undefined on most devices: write it before reading it. The CPU
+// device refuses kernels that use shared memory.
+type Shared[T any] struct{ V T }
+
 // Vec2 is a two-component vector.
 type Vec2[T Scalar] struct{ X, Y T }
 
@@ -41,13 +66,26 @@ type Vec4[T Scalar] struct{ X, Y, Z, W T }
 // Mat4 is a 4x4 float32 matrix, stored by columns.
 type Mat4 struct{ Cols [4]Vec4[float32] }
 
-// Texture2D is a two-dimensional texture of float32 RGBA texels, sampled
-// with Sample. It can only be a parameter of a GPU function.
-type Texture2D struct{ _ [0]func() }
+// Texture2D is a two-dimensional texture of RGBA texels, sampled with
+// Sample, which reads them as float32 components. It can only be a
+// parameter of a GPU function. Host code makes one with NewTexture2D;
+// the zero Texture2D holds no texture.
+type Texture2D struct {
+	_   [0]func()
+	tex *texture
+}
 
 // Sampler holds the filtering and addressing state used by Sample. It can
-// only be a parameter of a GPU function.
-type Sampler struct{ _ [0]func() }
+// only be a parameter of a GPU function. The zero Sampler reads the
+// nearest texel and clamps coordinates to the texture's edges.
+type Sampler struct {
+	_ [0]func()
+	// Filter is how texels are filtered, both when the texture is
+	// magnified and when it is minified.
+	Filter Filter
+	// Address is what is read outside [0, 1], along both axes.
+	Address AddressMode
+}
 
 // Built-in inputs of GPU functions. They hold the current invocation's
 // values while a GPU function runs, and are read-only in GPU code.
@@ -219,8 +257,9 @@ func AtomicAdd[T ~int32 | ~uint32](b Buffer[T], i uint32, v T) T {
 }
 
 // Barrier waits until every invocation of the workgroup reaches it, and
-// makes their earlier memory writes visible to each other. The CPU
-// device runs invocations one at a time and refuses kernels that call it.
+// makes their earlier memory writes, to buffers and to Shared variables,
+// visible to each other. The CPU device runs invocations one at a time
+// and refuses kernels that call it.
 func Barrier() {}
 
 // Sample returns the texel of t at the normalized coordinates uv,

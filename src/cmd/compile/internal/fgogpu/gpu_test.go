@@ -231,14 +231,114 @@ func fragBarrier(v VaryingA) gpu.Vec4[float32] {
 	return v.Color
 }
 
+type Uni struct{ Scale float32 }
+
+//fgo:fragment
+func fragU(v VaryingA, u Uni, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, gpu.Vec2[float32]{u.Scale, 0}).Mul(v.Color)
+}
+
+//fgo:vertex
+func vertInt(n gpu.Vec2[int]) gpu.Vec4[float32] { // ERROR "vertex attribute n takes 16 bytes in Go but 8 on the GPU"
+	return gpu.Vec4[float32]{}
+}
+
 func main() {
 	_, _ = gpu.NewPipeline(vertA, fragA) // ok
 	_, _ = gpu.NewPipeline(vertA, fragB) // ERROR "vertex shader vertA writes varyings VaryingA, but fragment shader fragB reads VaryingB"
 	_, _ = gpu.NewPipeline(vertNone, fragA) // ERROR "fragment shader fragA reads varyings VaryingA, but vertex shader vertNone writes none"
 	_, _ = gpu.NewPipeline(fragA, vertA) // ERROR "the first argument of gpu.NewPipeline must be a //fgo:vertex function of this package"
+
+	pos := gpu.NewBuffer[gpu.Vec3[float32]](3)
+	host := make([]gpu.Vec3[float32], 3)
+	var tex gpu.Texture2D
+	_ = gpu.VertexArgs(vertA, pos) // ok
+	_ = gpu.FragmentArgs(fragA) // ok
+	_ = gpu.FragmentArgs(fragU, Uni{2}, tex, gpu.Sampler{Filter: gpu.Linear}) // ok
+	_ = gpu.VertexArgs(vertA, host) // ERROR "vertex attribute pos (gpu.Vec3[float32]) of vertex shader vertA is bound to a gpu.Buffer[gpu.Vec3[float32]], not a value of type []gpu.Vec3[float32]"
+	_ = gpu.VertexArgs(vertA, gpu.NewBuffer[gpu.Vec4[float32]](3)) // ERROR "not a value of type gpu.Buffer[gpu.Vec4[float32]]"
+	_ = gpu.VertexArgs(vertA) // ERROR "gpu.VertexArgs(vertA, ...) needs 1 arguments after the shader, one for each of its parameters (pos), but has 0"
+	_ = gpu.FragmentArgs(fragA, pos) // ERROR "needs 0 arguments after the shader"
+	_ = gpu.FragmentArgs(fragU, tex, tex, gpu.Sampler{}) // ERROR "cannot bind a value of type gpu.Texture2D to parameter u (Uni) of GPU fragment shader fragU"
+	_ = gpu.VertexArgs(fragA) // ERROR "the first argument of gpu.VertexArgs must be a //fgo:vertex function of this package"
+	args := []any{pos}
+	_ = gpu.VertexArgs(vertA, args...) // ERROR "gpu.VertexArgs needs the arguments of vertex shader vertA listed one by one"
+	f := fragA // ERROR "GPU fragment shader fragA can only be passed to gpu.NewPipeline, gpu.VertexArgs, gpu.FragmentArgs"
+	_ = f
 }
 `)
 	})
+}
+
+// TestGPUSharedErrors checks that gpu.Shared is a compile error outside
+// the top-level block of a kernel, and that its variables can only be
+// used through V.
+func TestGPUSharedErrors(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+	expectErrors(t, `package main
+
+import "fgo/gpu"
+
+type Holder struct {
+	S gpu.Shared[float32] // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+}
+
+func helper() float32 {
+	var h gpu.Shared[float32] // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+	return h.V
+}
+
+func sum(xs [4]float32) float32 { return xs[0] + xs[1] + xs[2] + xs[3] }
+
+func take(s gpu.Shared[[4]float32]) {} // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+
+//fgo:kernel workgroup(4)
+func shared(out gpu.Buffer[float32], bad gpu.Buffer[gpu.Shared[float32]]) { // ERROR "parameter bad of GPU kernel shared: gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+}
+
+//fgo:kernel workgroup(4)
+func uses(out gpu.Buffer[float32]) {
+	var tile gpu.Shared[[4]float32]
+	lid := gpu.LocalInvocationID.X
+	tile.V[lid] = out[lid]
+	gpu.Barrier()
+	out[lid] = sum(tile.V) // ok: a copy of the shared value
+	copied := tile // ERROR "gpu.Shared variable tile can only be used through its V field"
+	_ = copied
+	if lid == 0 {
+		var inner gpu.Shared[float32] // ERROR "gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+		inner.V = 1
+	}
+	var init gpu.Shared[float32] = gpu.Shared[float32]{} // ERROR "gpu.Shared variable init cannot have an initializer; its invocations write it"
+	_ = init
+	var slice gpu.Shared[[]float32] // ERROR "gpu.Shared variable slice: slices are not supported in GPU code"
+	_ = slice
+	_ = helper()
+}
+
+//fgo:kernel workgroup(4)
+func huge(out gpu.Buffer[float32]) {
+	var a gpu.Shared[[4000]float32]
+	var b gpu.Shared[[100]float32] // ERROR "gpu.Shared variable b makes kernel huge use 16400 bytes of workgroup memory; the limit is 16384"
+	a.V[0] = b.V[0]
+	out[0] = a.V[0]
+}
+
+//fgo:vertex
+func vert(pos gpu.Vec3[float32]) gpu.Vec4[float32] {
+	var v gpu.Shared[float32] // ERROR "gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+	_ = v.V
+	return gpu.Vec4[float32]{pos.X, pos.Y, pos.Z, 1}
+}
+
+func main() {
+	var s gpu.Shared[int32] // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+	_ = s
+	_ = Holder{}
+	take(gpu.Shared[[4]float32]{}) // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+}
+`)
 }
 
 // expectErrors builds src, the main package, and checks that it fails
@@ -295,12 +395,14 @@ func expectErrors(t *testing.T, src string) {
 // runProgram is a program with GPU functions that runs its kernels on the
 // CPU device and on each GPU device there is (Metal, Vulkan), checks the
 // results, and writes every GPU function's generated code to the current
-// directory as NAME.spv, NAME.metal, NAME.EXT.glsl and NAME.wgsl.
+// directory as NAME.spv, NAME.metal, NAME.EXT.glsl, NAME.wgsl and, for
+// kernels, NAME.cl.
 const runProgram = `package main
 
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"fgo/gpu"
 )
@@ -411,6 +513,60 @@ func fill(grid gpu.Buffer[uint32]) {
 	}
 }
 
+type Stat struct {
+	Sum, Max float32
+}
+
+// reduce sums and takes the maximum of each workgroup's 64 elements of in
+// with tree reductions in workgroup-shared memory, and writes them to
+// out[2*w] and out[2*w+1] for workgroup w.
+//
+//fgo:kernel workgroup(64)
+func reduce(out, in gpu.Buffer[float32]) {
+	var sums gpu.Shared[[64]float32]
+	var maxes gpu.Shared[[64]float32]
+	var stat gpu.Shared[Stat]
+	lid := gpu.LocalInvocationID.X
+	i := gpu.GlobalInvocationID.X
+	v := float32(0)
+	if i < uint32(len(in)) {
+		v = in[i]
+	}
+	sums.V[lid] = v
+	maxes.V[lid] = v
+	gpu.Barrier()
+	for s := uint32(32); s > 0; s >>= 1 {
+		if lid < s {
+			sums.V[lid] += sums.V[lid+s]
+			maxes.V[lid] = gpu.Max(maxes.V[lid], maxes.V[lid+s])
+		}
+		gpu.Barrier()
+	}
+	if lid == 0 {
+		stat.V = Stat{Sum: sums.V[0]}
+		stat.V.Max = maxes.V[0]
+	}
+	gpu.Barrier()
+	if lid == 1 {
+		// Another invocation reads what invocation 0 wrote.
+		st := stat.V
+		all := maxes.V
+		w := gpu.WorkgroupID.X
+		out[2*w] = st.Sum
+		out[2*w+1] = gpu.Min(st.Max, all[0])
+	}
+}
+
+// scratch uses a shared scalar without Barrier, so only the shared
+// memory makes the CPU device refuse it.
+//
+//fgo:kernel workgroup(1)
+func scratch(out gpu.Buffer[uint32]) {
+	var n gpu.Shared[uint32]
+	n.V = 7
+	out[gpu.GlobalInvocationID.X] = n.V
+}
+
 type Uniforms struct {
 	MVP  gpu.Mat4
 	Tint gpu.Vec4[float32]
@@ -445,7 +601,14 @@ func check(cond bool, format string, args ...any) {
 }
 
 func dump(name, ext string, source func(gpu.Backend) (string, error)) {
-	for b, file := range map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"} {
+	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
+	if ext == "comp" {
+		files[gpu.OpenCL] = name + ".cl"
+	} else {
+		_, err := source(gpu.OpenCL)
+		check(err != nil && strings.Contains(err.Error(), "OpenCL runs only kernels"), "%s: OpenCL source of a shader: %v", name, err)
+	}
+	for b, file := range files {
 		src, err := source(b)
 		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
 		check(os.WriteFile(file, []byte(src), 0o666) == nil, "write %s", file)
@@ -555,7 +718,36 @@ func main() {
 		fmt.Printf("%s: ok\n", name)
 	}
 
+	const nin = 1000
+	in, sums := gpu.NewBuffer[float32](nin), gpu.NewBuffer[float32](2*((nin+63)/64))
+	for i := range in {
+		in[i] = float32(i%37) - 5
+	}
+	err = gpu.Launch2(gpu.CPU(), gpu.Threads(nin), reduce, sums, in)
+	check(err != nil && err.Error() == "gpu: the CPU device cannot run reduce, which calls Barrier", "CPU reduce: %v", err)
+	err = gpu.Launch1(gpu.CPU(), gpu.Threads(1), scratch, gpu.NewBuffer[uint32](1))
+	check(err != nil && err.Error() == "gpu: the CPU device cannot run scratch, which uses workgroup shared memory", "CPU scratch: %v", err)
+	for d, dev := range devs {
+		name := names[d]
+		err = gpu.Launch2(dev, gpu.Threads(nin), reduce, sums, in)
+		check(err == nil, "%s: reduce: %v", name, err)
+		for w := range len(sums) / 2 {
+			sum, mx := float32(0), float32(-5)
+			for i := w * 64; i < min(nin, (w+1)*64); i++ {
+				sum += in[i]
+				mx = max(mx, in[i])
+			}
+			check(sums[2*w] == sum && sums[2*w+1] == mx, "%s: reduce group %d = %v, %v; want %v, %v", name, w, sums[2*w], sums[2*w+1], sum, mx)
+		}
+		sc := gpu.NewBuffer[uint32](3)
+		err = gpu.Launch1(dev, gpu.Threads(3), scratch, sc)
+		check(err == nil && sc[0] == 7 && sc[1] == 7 && sc[2] == 7, "%s: scratch = %v, %v", name, sc, err)
+		fmt.Printf("%s: shared ok\n", name)
+	}
+
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
+	dump("reduce", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(reduce, b) })
+	dump("scratch", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(scratch, b) })
 	dump("mix", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(mix, b) })
 	dump("misc", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(misc, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
@@ -570,7 +762,8 @@ func main() {
 
 // TestGPURun builds and runs runProgram, then checks the code it writes
 // out with whichever of the backends' own validators are installed:
-// spirv-val, glslangValidator, the Metal compiler and naga.
+// spirv-val, glslangValidator, the Metal compiler, naga and clang for
+// OpenCL C.
 func TestGPURun(t *testing.T) {
 	testenv.MustHaveGoRun(t)
 	t.Parallel()
@@ -588,14 +781,16 @@ func TestGPURun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && !bytes.Contains(out, []byte("metal: ok")) && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
-		t.Errorf("Metal did not run")
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
+		if !bytes.Contains(out, []byte("metal: ok")) || !bytes.Contains(out, []byte("metal: shared ok")) {
+			t.Errorf("Metal did not run")
+		}
 	}
-	if !bytes.Contains(out, []byte("vulkan: ok")) && os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" {
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: ok")) || !bytes.Contains(out, []byte("vulkan: shared ok"))) {
 		t.Errorf("Vulkan did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {
@@ -607,12 +802,33 @@ func TestGPURun(t *testing.T) {
 		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
 		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
 		validate(t, dir, "naga", n.name+".wgsl")
+		if n.stage == "comp" {
+			validateOpenCL(t, dir, n.name+".cl")
+		}
 		if runtime.GOOS == "darwin" {
 			if _, err := exec.LookPath("xcrun"); err == nil {
 				validate(t, dir, "xcrun", "-sdk", "macosx", "metal", "-c", n.name+".metal", "-o", os.DevNull)
 			}
 		}
 	}
+}
+
+// validateOpenCL checks the OpenCL C file with clang for OpenCL C 1.2 and
+// 3.0 and, when the SPIR-V translator is installed, compiles it to an
+// OpenCL SPIR-V module and checks that with spirv-val.
+func validateOpenCL(t *testing.T, dir, file string) {
+	t.Helper()
+	for _, std := range []string{"CL1.2", "CL3.0"} {
+		validate(t, dir, "clang", "-x", "cl", "-cl-std="+std, "-Xclang", "-finclude-default-header", "-fsyntax-only", "-Werror", file)
+	}
+	if _, err := exec.LookPath("llvm-spirv"); err != nil {
+		return
+	}
+	if _, err := exec.LookPath("spirv-val"); err != nil {
+		return
+	}
+	validate(t, dir, "clang", "-x", "cl", "-cl-std=CL2.0", "-Xclang", "-finclude-default-header", "--target=spirv64", "-c", "-o", file+".spv", file)
+	validate(t, dir, "spirv-val", "--target-env", "opencl2.2", file+".spv")
 }
 
 // validate runs a validator when it is installed.
@@ -634,5 +850,187 @@ func validate(t *testing.T, dir, tool string, args ...string) {
 			src = nil
 		}
 		t.Errorf("%s %v: %v\n%s\n%s", tool, args, err, out, src)
+	}
+}
+
+// renderProgram draws two quads into a 32×32 target on the Metal device,
+// each from the same unit-square vertex buffer moved by a vertex shader
+// uniform: on the left, vertex colors interpolated across the quad and
+// tinted by a fragment shader uniform; on the right, a 4×4 texture
+// sampled with a repeating, nearest-texel sampler. It compares every
+// pixel against a reference image computed on the host from the same
+// scene.
+const renderProgram = `package main
+
+import (
+	"fmt"
+	"os"
+
+	"fgo/gpu"
+)
+
+type Transform struct {
+	Scale  gpu.Vec2[float32]
+	Offset gpu.Vec2[float32]
+}
+
+type Tint struct{ Color gpu.Vec4[float32] }
+
+type Shaded struct{ Color gpu.Vec3[float32] }
+
+type Textured struct{ UV gpu.Vec2[float32] }
+
+func place(pos gpu.Vec2[float32], xf Transform) gpu.Vec4[float32] {
+	p := pos.Mul(xf.Scale).Add(xf.Offset)
+	return gpu.Vec4[float32]{p.X, p.Y, 0, 1}
+}
+
+//fgo:vertex
+func shadedVert(pos gpu.Vec2[float32], color gpu.Vec3[float32], xf Transform) (gpu.Vec4[float32], Shaded) {
+	return place(pos, xf), Shaded{color}
+}
+
+//fgo:fragment
+func shadedFrag(v Shaded, t Tint) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{v.Color.X, v.Color.Y, v.Color.Z, 1}.Mul(t.Color)
+}
+
+//fgo:vertex
+func texVert(pos gpu.Vec2[float32], uv gpu.Vec2[float32], xf Transform) (gpu.Vec4[float32], Textured) {
+	return place(pos, xf), Textured{uv}
+}
+
+//fgo:fragment
+func texFrag(v Textured, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, v.UV)
+}
+
+const size = 32
+
+func check(cond bool, format string, args ...any) {
+	if !cond {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		os.Exit(1)
+	}
+}
+
+func texel(tx, ty int) [4]byte {
+	return [4]byte{byte(60 * tx), byte(60 * ty), byte(255 * ((tx + ty) % 2)), 255}
+}
+
+func unorm(v float64) byte { return byte(v*255 + 0.5) }
+
+// reference returns the expected color of pixel (x, y).
+func reference(x, y int) [4]byte {
+	if x < size/2 {
+		// The left quad spans 16 pixels from red to green, tinted by
+		// (1, 0.5, 1, 1).
+		u := (float64(x) + 0.5) / (size / 2)
+		return [4]byte{unorm(1 - u), unorm(0.5 * u), 0, 255}
+	}
+	// The right quad's u runs from 0 to 2 across it and its v from 0 at
+	// the top to 1, over a 4×4 texture that repeats.
+	u := 2 * (float64(x-size/2) + 0.5) / (size / 2)
+	v := (float64(y) + 0.5) / size
+	return texel(int(u*4)%4, int(v*4))
+}
+
+func main() {
+	dev, err := gpu.Metal()
+	if err != nil {
+		fmt.Println("metal:", err)
+		return
+	}
+	shaded, err := gpu.NewPipeline(shadedVert, shadedFrag)
+	check(err == nil, "NewPipeline: %v", err)
+	textured, err := gpu.NewPipeline(texVert, texFrag)
+	check(err == nil, "NewPipeline: %v", err)
+
+	// Two triangles covering the unit square, with y up.
+	square := gpu.Buffer[gpu.Vec2[float32]]{{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}}
+	colors := gpu.NewBuffer[gpu.Vec3[float32]](len(square))
+	uvs := gpu.NewBuffer[gpu.Vec2[float32]](len(square))
+	for i, p := range square {
+		colors[i] = gpu.Vec3[float32]{1 - p.X, p.X, 0}
+		uvs[i] = gpu.Vec2[float32]{2 * p.X, 1 - p.Y}
+	}
+	var pix []byte
+	for ty := range 4 {
+		for tx := range 4 {
+			c := texel(tx, ty)
+			pix = append(pix, c[:]...)
+		}
+	}
+	tex, err := gpu.NewTexture2D(4, 4, pix)
+	check(err == nil, "NewTexture2D: %v", err)
+
+	target := gpu.NewTarget(size, size)
+	target.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
+	left := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{-1, -1}}
+	right := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{0, -1}}
+	err = shaded.Draw(dev, target, len(square),
+		gpu.VertexArgs(shadedVert, square, colors, left),
+		gpu.FragmentArgs(shadedFrag, Tint{gpu.Vec4[float32]{1, 0.5, 1, 1}}))
+	check(err == nil, "metal: drawing the shaded quad: %v", err)
+	err = textured.Draw(dev, target, len(square),
+		gpu.VertexArgs(texVert, square, uvs, right),
+		gpu.FragmentArgs(texFrag, tex, gpu.Sampler{Filter: gpu.Nearest, Address: gpu.Repeat}))
+	check(err == nil, "metal: drawing the textured quad: %v", err)
+
+	bad := 0
+	for y := range size {
+		for x := range size {
+			want := reference(x, y)
+			got := target.Pix[4*(y*size+x):][:4]
+			for c := range 4 {
+				if d := int(got[c]) - int(want[c]); d < -2 || d > 2 {
+					if bad < 10 {
+						fmt.Fprintf(os.Stderr, "pixel (%d, %d) = %v, want %v\n", x, y, got, want)
+					}
+					bad++
+					break
+				}
+			}
+		}
+	}
+	check(bad == 0, "metal: %d of %d pixels differ from the reference", bad, size*size)
+
+	err = shaded.Draw(gpu.CPU(), target, 3, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
+	check(err != nil && err.Error() == "gpu: cpu cannot run shaders", "CPU draw: %v", err)
+	err = shaded.Draw(dev, target, 3, gpu.VertexArgs(texVert, square, uvs, left), gpu.FragmentArgs(shadedFrag, Tint{}))
+	check(err != nil && err.Error() == "gpu: arguments for texVert passed to a pipeline whose vertex shader is shadedVert", "mismatched draw: %v", err)
+	err = shaded.Draw(dev, target, 9, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
+	check(err != nil && err.Error() == "gpu: vertex attribute buffer 0 of shadedVert holds 6 elements, fewer than the 9 vertices drawn", "short draw: %v", err)
+	err = textured.Draw(dev, target, 6, gpu.VertexArgs(texVert, square, uvs, right), gpu.FragmentArgs(texFrag, gpu.Texture2D{}, gpu.Sampler{}))
+	check(err != nil && err.Error() == "gpu: parameter 1 of texFrag needs a texture made by NewTexture2D", "draw without a texture: %v", err)
+	fmt.Println("render: ok")
+}
+`
+
+// TestGPURender builds and runs renderProgram, which draws with two
+// vertex/fragment pipelines on the Metal device and compares the image
+// against a reference.
+func TestGPURender(t *testing.T) {
+	testenv.MustHaveGoRun(t)
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gpurender\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(renderProgram), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "run", ".")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(out, []byte("render: ok")) {
+		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
+			t.Errorf("Metal did not render")
+		}
+		t.Skipf("no Metal device: %s", out)
 	}
 }
