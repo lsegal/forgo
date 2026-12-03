@@ -129,6 +129,28 @@ jobs:
             GOOS="${target%/*}" GOARCH="${target#*/}" forgo build std
           done
 
+      # The GPU tests check the SPIR-V, GLSL and PTX the compiler generates
+      # with these validators when they are installed, and run kernels on
+      # Vulkan through Mesa's lavapipe, a software Vulkan driver (see
+      # cmd/compile/internal/fgogpu/gpu_test.go).
+      - name: Install GPU code validators and lavapipe (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends spirv-tools glslang-tools || echo "GPU validators unavailable; their checks will be skipped"
+          if sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers; then
+            echo "FORGO_GPU_REQUIRE_VULKAN=1" >> "$GITHUB_ENV"
+          else
+            echo "lavapipe unavailable; the Vulkan checks will be skipped"
+          fi
+          # ptxas, which checks the PTX generated for CUDA, from NVIDIA's CUDA compiler wheel.
+          if python3 -m pip install --quiet --break-system-packages --target "$RUNNER_TEMP/cuda" nvidia-cuda-nvcc-cu12; then
+            chmod +x "$RUNNER_TEMP/cuda/nvidia/cuda_nvcc/bin/ptxas"
+            echo "$RUNNER_TEMP/cuda/nvidia/cuda_nvcc/bin" >> "$GITHUB_PATH"
+          else
+            echo "ptxas unavailable; its checks will be skipped"
+          fi
+
       - name: Run examples (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
@@ -180,22 +202,6 @@ jobs:
             Pop-Location
           }
           if ($failed) { exit 1 }
-
-      # The GPU tests check the SPIR-V, GLSL and PTX the compiler generates
-      # with these validators when they are installed (see
-      # cmd/compile/internal/fgogpu/gpu_test.go).
-      - name: Install GPU code validators (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get install -y --no-install-recommends spirv-tools glslang-tools || echo "GPU validators unavailable; their checks will be skipped"
-          # ptxas, which checks the PTX generated for CUDA, from NVIDIA's CUDA compiler wheel.
-          if python3 -m pip install --quiet --break-system-packages --target "$RUNNER_TEMP/cuda" nvidia-cuda-nvcc-cu12; then
-            chmod +x "$RUNNER_TEMP/cuda/nvidia/cuda_nvcc/bin/ptxas"
-            echo "$RUNNER_TEMP/cuda/nvidia/cuda_nvcc/bin" >> "$GITHUB_PATH"
-          else
-            echo "ptxas unavailable; its checks will be skipped"
-          fi
 
       - name: Compiler unit tests (Linux/macOS)
         if: runner.os != 'Windows'

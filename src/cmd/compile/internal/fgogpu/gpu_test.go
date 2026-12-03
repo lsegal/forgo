@@ -393,7 +393,7 @@ func expectErrors(t *testing.T, src string) {
 }
 
 // runProgram is a program with GPU functions that runs its kernels on the
-// CPU device and, when there is one, the Metal device, checks the
+// CPU device and on each GPU device there is (Metal, Vulkan), checks the
 // results, and writes every GPU function's generated code to the current
 // directory as NAME.spv, NAME.metal, NAME.EXT.glsl, NAME.wgsl and, for
 // kernels, NAME.cl.
@@ -553,6 +553,17 @@ func regs(out gpu.Buffer[float32], flags gpu.Buffer[uint32]) {
 		flags[i] = 0
 	}
 	out[i] = f
+}
+
+// fill writes each element's index plus one, over a 3D grid.
+//
+//fgo:kernel workgroup(16, 4, 2)
+func fill(grid gpu.Buffer[uint32]) {
+	id := gpu.GlobalInvocationID
+	if id.X < 40 && id.Y < 6 && id.Z < 3 {
+		i := (id.Z*6+id.Y)*40 + id.X
+		grid[i] = i + 1
+	}
 }
 
 // load, store, axpy and tally take gpu.Buffer parameters. axpy passes
@@ -744,6 +755,22 @@ func runAll(dev *gpu.Device) (gpu.Buffer[float32], gpu.Buffer[Item], gpu.Buffer[
 	return out, items, counts
 }
 
+// gpuDevices returns the GPU devices this machine has, by name.
+func gpuDevices() (names []string, devs []*gpu.Device) {
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}} {
+		dev, err := d.open()
+		if err != nil {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		names, devs = append(names, d.name), append(devs, dev)
+	}
+	return
+}
+
 func main() {
 	out, items, counts := runAll(gpu.CPU())
 	for i := range out {
@@ -763,17 +790,25 @@ func main() {
 		}
 	}
 	check(bcounts[0] == over, "cpu: bufhelp counts[0] = %d, want %d", bcounts[0], over)
-	if dev, err := gpu.Metal(); err == nil {
-		mout, mitems, mcounts := runAll(dev)
-		for i := range out {
-			check(mout[i] == out[i], "metal: out[%d] = %v, cpu %v", i, mout[i], out[i])
+	_, err := gpu.NewPipeline(vert, frag)
+	check(err == nil, "NewPipeline: %v", err)
+	mout, mints := gpu.NewBuffer[gpu.Vec4[float32]](16), gpu.NewBuffer[gpu.Vec4[int32]](16)
+	err = gpu.Launch2(gpu.CPU(), gpu.Size{4, 4, 1}, misc, mout, mints)
+	check(err != nil && err.Error() == "gpu: the CPU device cannot run misc, which calls Barrier", "CPU misc: %v", err)
+
+	rout, rflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
+	check(gpu.Launch2(gpu.CPU(), gpu.Threads(16), regs, rout, rflags) == nil, "cpu: regs")
+
+	names, devs := gpuDevices()
+	for d, dev := range devs {
+		name := names[d]
+		gout2, gflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
+		check(gpu.Launch2(dev, gpu.Threads(16), regs, gout2, gflags) == nil, "%s: regs", name)
+		for i := range rout {
+			check(gout2[i] == rout[i] && gflags[i] == rflags[i], "%s: regs[%d] = %v, %v; cpu %v, %v", name, i, gout2[i], gflags[i], rout[i], rflags[i])
 		}
-		for i := range items {
-			check(mitems[i] == items[i], "metal: items[%d] = %+v, cpu %+v", i, mitems[i], items[i])
-		}
-		check(mcounts[0] == counts[0] && mcounts[1] == counts[1], "metal: counts = %v, cpu %v", mcounts, counts)
-		// Concurrent launches: each one pushes and pops an autorelease
-		// pool, which must happen on the same thread.
+		// Concurrent launches. On Metal each one pushes and pops an
+		// autorelease pool, which must happen on the same thread.
 		var wg sync.WaitGroup
 		for g := range 8 {
 			wg.Add(1)
@@ -782,39 +817,51 @@ func main() {
 				x, y, out := gpu.NewBuffer[float32](256), gpu.NewBuffer[float32](256), gpu.NewBuffer[float32](256)
 				for range 50 {
 					err := gpu.Launch4(dev, gpu.Threads(256), saxpy, out, float32(g), x, y)
-					check(err == nil, "metal: concurrent saxpy: %v", err)
+					check(err == nil, "%s: concurrent saxpy: %v", name, err)
 				}
 			}()
 		}
 		wg.Wait()
-		mbout, mbcounts := runBufhelp(dev)
-		for i := range bout {
-			check(mbout[i] == bout[i], "metal: bufhelp out[%d] = %v, cpu %v", i, mbout[i], bout[i])
+		gout, gitems, gcounts := runAll(dev)
+		for i := range out {
+			check(gout[i] == out[i], "%s: out[%d] = %v, cpu %v", name, i, gout[i], out[i])
 		}
-		check(mbcounts[0] == bcounts[0], "metal: bufhelp counts = %v, cpu %v", mbcounts, bcounts)
+		for i := range items {
+			check(gitems[i] == items[i], "%s: items[%d] = %+v, cpu %+v", name, i, gitems[i], items[i])
+		}
+		check(gcounts[0] == counts[0] && gcounts[1] == counts[1], "%s: counts = %v, cpu %v", name, gcounts, counts)
+		gbout, gbcounts := runBufhelp(dev)
+		for i := range bout {
+			check(gbout[i] == bout[i], "%s: bufhelp out[%d] = %v, cpu %v", name, i, gbout[i], bout[i])
+		}
+		check(gbcounts[0] == bcounts[0], "%s: bufhelp counts = %v, cpu %v", name, gbcounts, bcounts)
 		pl, err := gpu.NewPipeline(vert, frag)
 		check(err == nil, "NewPipeline: %v", err)
-		check(pl.Compile(dev) == nil, "metal: compiling the pipeline: %v", pl.Compile(dev))
-		fmt.Println("metal: ok")
-	} else {
-		fmt.Println("metal:", err)
-	}
-	_, err := gpu.NewPipeline(vert, frag)
-	check(err == nil, "NewPipeline: %v", err)
-	mout, mints := gpu.NewBuffer[gpu.Vec4[float32]](16), gpu.NewBuffer[gpu.Vec4[int32]](16)
-	err = gpu.Launch2(gpu.CPU(), gpu.Size{4, 4, 1}, misc, mout, mints)
-	check(err != nil && err.Error() == "gpu: the CPU device cannot run misc, which calls Barrier", "CPU misc: %v", err)
-	if dev, err := gpu.Metal(); err == nil {
+		check(pl.Compile(dev) == nil, "%s: compiling the pipeline: %v", name, pl.Compile(dev))
+
 		for i := range mints {
 			mints[i] = gpu.Vec4[int32]{int32(i), -1, 2, 3}
 		}
 		err = gpu.Launch2(dev, gpu.Size{4, 4, 1}, misc, mout, mints)
-		check(err == nil, "metal: misc: %v", err)
+		check(err == nil, "%s: misc: %v", name, err)
 		// n = (0, 0, 1), d = i - 2 + 6 + 12 = i + 16.
 		for i := range mout {
 			d := int32(i) + 16
-			check(mout[i].X == 0 && mout[i].Z == 1+float32(d%5) && mints[i] == gpu.Vec4[int32]{int32(i) * (2*int32(i) - 1), 3, 6, 15}, "metal: misc[%d] = %v, %v", i, mout[i], mints[i])
+			check(mout[i].X == 0 && mout[i].Z == 1+float32(d%5) && mints[i] == gpu.Vec4[int32]{int32(i) * (2*int32(i) - 1), 3, 6, 15}, "%s: misc[%d] = %v, %v", name, i, mout[i], mints[i])
 		}
+
+		// Empty buffers, and a launch larger than one workgroup in every
+		// dimension.
+		empty := gpu.NewBuffer[float32](0)
+		err = gpu.Launch4(dev, gpu.Threads(64), saxpy, empty, 2, empty, empty)
+		check(err == nil, "%s: empty launch: %v", name, err)
+		grid := gpu.NewBuffer[uint32](40 * 6 * 3)
+		err = gpu.Launch1(dev, gpu.Size{40, 6, 3}, fill, grid)
+		check(err == nil, "%s: fill: %v", name, err)
+		for i, v := range grid {
+			check(v == uint32(i)+1, "%s: grid[%d] = %d", name, i, v)
+		}
+		fmt.Printf("%s: ok\n", name)
 	}
 
 	const nin = 1000
@@ -826,21 +873,22 @@ func main() {
 	check(err != nil && err.Error() == "gpu: the CPU device cannot run reduce, which calls Barrier", "CPU reduce: %v", err)
 	err = gpu.Launch1(gpu.CPU(), gpu.Threads(1), scratch, gpu.NewBuffer[uint32](1))
 	check(err != nil && err.Error() == "gpu: the CPU device cannot run scratch, which uses workgroup shared memory", "CPU scratch: %v", err)
-	if dev, err := gpu.Metal(); err == nil {
+	for d, dev := range devs {
+		name := names[d]
 		err = gpu.Launch2(dev, gpu.Threads(nin), reduce, sums, in)
-		check(err == nil, "metal: reduce: %v", err)
+		check(err == nil, "%s: reduce: %v", name, err)
 		for w := range len(sums) / 2 {
 			sum, mx := float32(0), float32(-5)
 			for i := w * 64; i < min(nin, (w+1)*64); i++ {
 				sum += in[i]
 				mx = max(mx, in[i])
 			}
-			check(sums[2*w] == sum && sums[2*w+1] == mx, "metal: reduce group %d = %v, %v; want %v, %v", w, sums[2*w], sums[2*w+1], sum, mx)
+			check(sums[2*w] == sum && sums[2*w+1] == mx, "%s: reduce group %d = %v, %v; want %v, %v", name, w, sums[2*w], sums[2*w+1], sum, mx)
 		}
 		sc := gpu.NewBuffer[uint32](3)
 		err = gpu.Launch1(dev, gpu.Threads(3), scratch, sc)
-		check(err == nil && sc[0] == 7 && sc[1] == 7 && sc[2] == 7, "metal: scratch = %v, %v", sc, err)
-		fmt.Println("metal: shared ok")
+		check(err == nil && sc[0] == 7 && sc[1] == 7 && sc[2] == 7, "%s: scratch = %v, %v", name, sc, err)
+		fmt.Printf("%s: shared ok\n", name)
 	}
 
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
@@ -848,15 +896,6 @@ func main() {
 	dump("scratch", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(scratch, b) })
 	dump("mix", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(mix, b) })
 	dump("misc", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(misc, b) })
-	rout, rflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
-	check(gpu.Launch2(gpu.CPU(), gpu.Threads(16), regs, rout, rflags) == nil, "cpu: regs")
-	if dev, err := gpu.Metal(); err == nil {
-		mout, mflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
-		check(gpu.Launch2(dev, gpu.Threads(16), regs, mout, mflags) == nil, "metal: regs")
-		for i := range rout {
-			check(mout[i] == rout[i] && mflags[i] == rflags[i], "metal: regs[%d] = %v, %v; cpu %v, %v", i, mout[i], mflags[i], rout[i], rflags[i])
-		}
-	}
 	dump("regs", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(regs, b) })
 	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
@@ -894,6 +933,9 @@ func TestGPURun(t *testing.T) {
 		if !bytes.Contains(out, []byte("metal: ok")) || !bytes.Contains(out, []byte("metal: shared ok")) {
 			t.Errorf("Metal did not run")
 		}
+	}
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: ok")) || !bytes.Contains(out, []byte("vulkan: shared ok"))) {
+		t.Errorf("Vulkan did not run")
 	}
 
 	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
