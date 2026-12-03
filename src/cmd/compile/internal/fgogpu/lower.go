@@ -1067,11 +1067,15 @@ func (l *fn) stmt(s syntax.Stmt) []Stmt {
 				if obj == nil {
 					continue
 				}
+				if _, name := gpuNamed(obj.Type()); name == "Shared" && len(values) > 0 {
+					c.errorf(n.Pos(), "gpu.Shared variable %s cannot have an initializer; its invocations write it", obj.Name())
+					continue
+				}
 				var init Expr
 				if inits != nil {
 					init = inits[i]
 				}
-				out = append(out, l.declare(n.Pos(), obj, init)...)
+				out = append(out, l.declare(n.Pos(), obj, init, true)...)
 			}
 		}
 		return out
@@ -1157,8 +1161,9 @@ func (l *fn) stmt(s syntax.Stmt) []Stmt {
 	return nil
 }
 
-// declare declares the local variable obj.
-func (l *fn) declare(pos syntax.Pos, obj *types2.Var, init Expr) []Stmt {
+// declare declares the local variable obj, in a var declaration when
+// isVar is set and with := otherwise.
+func (l *fn) declare(pos syntax.Pos, obj *types2.Var, init Expr, isVar bool) []Stmt {
 	if obj.Name() == "_" {
 		if call := sideEffect(init); call != nil {
 			return []Stmt{&ExprStmt{X: call}}
@@ -1166,7 +1171,7 @@ func (l *fn) declare(pos syntax.Pos, obj *types2.Var, init Expr) []Stmt {
 		return nil
 	}
 	if n, name := gpuNamed(obj.Type()); name == "Shared" {
-		return l.declareShared(pos, obj, n, init)
+		return l.declareShared(pos, obj, n, isVar)
 	}
 	t := l.c.posType(pos, obj.Type())
 	if t == nil {
@@ -1181,18 +1186,14 @@ func (l *fn) declare(pos syntax.Pos, obj *types2.Var, init Expr) []Stmt {
 	return []Stmt{&Decl{V: v, Init: init}}
 }
 
-// declareShared declares obj, a variable of type n, a gpu.Shared. It
-// lowers to a variable of the type n holds, which the backends declare in
-// workgroup memory, and the variable can only be used through its V
-// field (see selector).
-func (l *fn) declareShared(pos syntax.Pos, obj *types2.Var, n *types2.Named, init Expr) []Stmt {
+// declareShared declares obj, a variable of type n, a gpu.Shared, which
+// stmt has checked has no initializer. It lowers to a variable of the
+// type n holds, which the backends declare in workgroup memory, and the
+// variable can only be used through its V field (see selector).
+func (l *fn) declareShared(pos syntax.Pos, obj *types2.Var, n *types2.Named, isVar bool) []Stmt {
 	c := l.c
-	if l.f != l.entry || l.entry.Stage != Kernel || l.depth != 1 {
+	if !isVar || l.f != l.entry || l.entry.Stage != Kernel || l.depth != 1 {
 		c.errorf(pos, "%s", sharedOnly)
-		return nil
-	}
-	if init != nil {
-		c.errorf(pos, "gpu.Shared variable %s cannot have an initializer; its invocations write it", obj.Name())
 		return nil
 	}
 	elem := n.TypeArgs().At(0)
@@ -1285,7 +1286,7 @@ func (l *fn) assign(s *syntax.AssignStmt) []Stmt {
 			}
 			if s.Op == syntax.Def {
 				if obj, _ := c.info.Defs[n].(*types2.Var); obj != nil {
-					out = append(out, l.declare(n.Pos(), obj, rhs[i])...)
+					out = append(out, l.declare(n.Pos(), obj, rhs[i], false)...)
 					continue
 				}
 			}
