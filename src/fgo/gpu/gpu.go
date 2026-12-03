@@ -123,12 +123,19 @@ type program struct {
 	paramsAt  int // its binding index
 }
 
-// argLayout says how a kernel argument reaches the device.
+// argLayout says how a kernel or shader argument reaches the device.
 type argLayout struct {
 	buffer   bool
 	binding  int
 	elemSize int
 	segs     [][3]int // value arguments: {host offset, block offset, size}
+
+	// Shaders only.
+	kind     byte // 'a' attribute, 'c' uniform block, 'b' buffer, 't' texture, 'm' sampler, 'v' varyings
+	location int  // 'a': the attribute's location
+	scalar   byte // 'a': 'f', 'i' or 'u'
+	comps    int  // 'a': the number of components
+	size     int  // 'c': the size of the block
 }
 
 var (
@@ -248,7 +255,11 @@ func parseProgram(desc string) (p *program, err error) {
 			p.paramsAt, _ = strconv.Atoi(f[1])
 		}
 	}
-	if s := p.fields["args"]; s != "" {
+	if s := p.fields["args"]; s != "" && p.stage != "kernel" {
+		for _, a := range strings.Split(s, ";") {
+			p.args = append(p.args, parseShaderArg(a))
+		}
+	} else if s != "" {
 		for _, a := range strings.Split(s, ";") {
 			var l argLayout
 			switch {
@@ -278,4 +289,47 @@ func parseProgram(desc string) (p *program, err error) {
 		}
 	}
 	return p, nil
+}
+
+// parseShaderArg decodes one shader argument of the compiler's
+// description (see fgogpu's shaderArgs).
+func parseShaderArg(a string) argLayout {
+	var l argLayout
+	if a == "" {
+		return l
+	}
+	l.kind = a[0]
+	f := strings.Split(a[1:], ",")
+	num := func(i int) int {
+		if i >= len(f) {
+			return 0
+		}
+		n, _ := strconv.Atoi(f[i])
+		return n
+	}
+	switch l.kind {
+	case 'a':
+		l.location = num(0)
+		if len(f) > 1 && f[1] != "" {
+			l.scalar = f[1][0]
+		}
+		l.comps = num(2)
+	case 'c':
+		l.binding, l.size = num(0), num(1)
+		for _, seg := range f[min(2, len(f)):] {
+			var s [3]int
+			for i, v := range strings.Split(seg, "/") {
+				if i < 3 {
+					s[i], _ = strconv.Atoi(v)
+				}
+			}
+			l.segs = append(l.segs, s)
+		}
+	case 'b':
+		l.buffer = true
+		l.binding, l.elemSize = num(0), num(1)
+	case 't', 'm':
+		l.binding = num(0)
+	}
+	return l
 }

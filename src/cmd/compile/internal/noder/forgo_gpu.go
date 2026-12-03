@@ -21,7 +21,9 @@ import (
 // checks how host code uses them: a kernel can only be named as the
 // kernel argument of a gpu.LaunchN call in its own package, with
 // arguments of exactly its parameter types, and shaders only as the
-// arguments of gpu.NewPipeline, whose two shaders' varyings must match.
+// arguments of gpu.NewPipeline, whose two shaders' varyings must match,
+// and as the first argument of gpu.VertexArgs or gpu.FragmentArgs, whose
+// other arguments must match the shader's parameters.
 // Both can also be passed to gpu.Source, gpu.EntryPoint and
 // gpu.WorkgroupSize.
 //
@@ -115,6 +117,23 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 						allowed[n] = true
 					}
 				}
+			case name == "VertexArgs" || name == "FragmentArgs":
+				stage, what := fgogpu.Vertex, "vertex"
+				if name == "FragmentArgs" {
+					stage, what = fgogpu.Fragment, "fragment"
+				}
+				if len(call.ArgList) == 0 {
+					return true
+				}
+				e := entryArg(call.ArgList[0], "the first argument of gpu."+name, stage)
+				if e == nil || e.Func == nil {
+					return true
+				}
+				if call.HasDots {
+					errorAt(call.Pos(), "gpu.%s needs the arguments of %s shader %s listed one by one", name, what, e.Obj.Name())
+					return true
+				}
+				forgoGPUShaderArgs(info, e, call, name, errorAt)
 			case name == "NewPipeline":
 				if len(call.ArgList) != 2 {
 					return true
@@ -148,7 +167,7 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 			if e.Stage == fgogpu.Kernel {
 				errorAt(name.Pos(), "GPU kernel %s can only be launched with gpu.LaunchN (or passed to gpu.Source, gpu.EntryPoint or gpu.WorkgroupSize)", name.Value)
 			} else {
-				errorAt(name.Pos(), "GPU %s shader %s can only be passed to gpu.NewPipeline (or gpu.Source or gpu.EntryPoint)", e.Stage, name.Value)
+				errorAt(name.Pos(), "GPU %s shader %s can only be passed to gpu.NewPipeline, gpu.VertexArgs, gpu.FragmentArgs, gpu.Source or gpu.EntryPoint", e.Stage, name.Value)
 			}
 			return true
 		})
@@ -179,6 +198,46 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 		added = true
 	}
 	return added
+}
+
+// forgoGPUShaderArgs checks the arguments a gpu.VertexArgs or
+// gpu.FragmentArgs call binds to the parameters of the shader e: one per
+// parameter (but none for a fragment shader's varyings), each of exactly
+// the parameter's type, except that a vertex attribute of type T is
+// bound to a gpu.Buffer[T] holding one T per vertex.
+func forgoGPUShaderArgs(info *types2.Info, e *fgogpu.Entry, call *syntax.CallExpr, name string, errorAt func(syntax.Pos, string, ...any)) {
+	params := e.Obj.Type().(*types2.Signature).Params()
+	first := 0
+	if e.VaryingParam {
+		first = 1
+	}
+	args := call.ArgList[1:]
+	qual := func(p *types2.Package) string { return p.Name() }
+	if want := params.Len() - first; len(args) != want {
+		var names []string
+		for i := first; i < params.Len(); i++ {
+			names = append(names, params.At(i).Name())
+		}
+		errorAt(call.Pos(), "gpu.%s(%s, ...) needs %d arguments after the shader, one for each of its parameters (%s), but has %d", name, e.Obj.Name(), want, strings.Join(names, ", "), len(args))
+		return
+	}
+	for i, a := range args {
+		p := params.At(first + i)
+		at := a.GetTypeInfo().Type
+		if at == nil {
+			continue
+		}
+		pt := types2.TypeString(p.Type(), qual)
+		if first+i < len(e.Attribute) && e.Attribute[first+i] {
+			if n, ok := types2.Unalias(at).(*types2.Named); !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != fgogpu.GPUPkg || n.Obj().Name() != "Buffer" || !types2.Identical(n.TypeArgs().At(0), p.Type()) {
+				errorAt(a.Pos(), "vertex attribute %s (%s) of vertex shader %s is bound to a gpu.Buffer[%s], not a value of type %s", p.Name(), pt, e.Obj.Name(), pt, types2.TypeString(at, qual))
+			}
+			continue
+		}
+		if !types2.Identical(at, p.Type()) {
+			errorAt(a.Pos(), "cannot bind a value of type %s to parameter %s (%s) of GPU %s shader %s", types2.TypeString(at, qual), p.Name(), pt, e.Stage, e.Obj.Name())
+		}
+	}
 }
 
 // forgoGPUDirective returns fd's GPU directive text, or "".

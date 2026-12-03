@@ -23,6 +23,7 @@ import (
 //go:cgo_ldflag "-lobjc"
 
 //go:cgo_import_dynamic fgo_gpu_objc_msgSend objc_msgSend "/usr/lib/libobjc.A.dylib"
+//go:cgo_import_dynamic fgo_gpu_objc_getClass objc_getClass "/usr/lib/libobjc.A.dylib"
 //go:cgo_import_dynamic fgo_gpu_sel_registerName sel_registerName "/usr/lib/libobjc.A.dylib"
 //go:cgo_import_dynamic fgo_gpu_objc_autoreleasePoolPush objc_autoreleasePoolPush "/usr/lib/libobjc.A.dylib"
 //go:cgo_import_dynamic fgo_gpu_objc_autoreleasePoolPop objc_autoreleasePoolPop "/usr/lib/libobjc.A.dylib"
@@ -31,6 +32,7 @@ import (
 //go:cgo_import_dynamic fgo_gpu_CFStringCreateWithBytes CFStringCreateWithBytes "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 
 func fgo_gpu_objc_msgSend_trampoline()
+func fgo_gpu_objc_getClass_trampoline()
 func fgo_gpu_sel_registerName_trampoline()
 func fgo_gpu_objc_autoreleasePoolPush_trampoline()
 func fgo_gpu_objc_autoreleasePoolPop_trampoline()
@@ -108,10 +110,17 @@ func nsError(e uintptr) error {
 	return errors.New(goString(msg(msg(e, "localizedDescription"), "UTF8String")))
 }
 
+// class returns the Objective-C class name.
+func class(name string) uintptr {
+	b := cstring(name)
+	return ccall(abi.FuncPCABI0(fgo_gpu_objc_getClass_trampoline), uintptr(unsafe.Pointer(&b[0])))
+}
+
 type metalDevice struct {
 	dev, queue uintptr
 	mu         sync.Mutex
 	pipelines  map[*program]uintptr
+	renders    map[*Pipeline]uintptr
 }
 
 var (
@@ -129,9 +138,9 @@ func Metal() (*Device, error) {
 			metalErr = errors.New("gpu: no Metal device")
 			return
 		}
-		m := &metalDevice{dev: dev, queue: msg(dev, "newCommandQueue"), pipelines: map[*program]uintptr{}}
+		m := &metalDevice{dev: dev, queue: msg(dev, "newCommandQueue"), pipelines: map[*program]uintptr{}, renders: map[*Pipeline]uintptr{}}
 		name := goString(msg(msg(dev, "name"), "UTF8String"))
-		metalDev = &Device{name: "metal: " + name, run: m.run, compile: m.compile}
+		metalDev = &Device{name: "metal: " + name, run: m.run, compile: m.compile, draw: m.draw}
 	})
 	return metalDev, metalErr
 }
@@ -175,12 +184,6 @@ func (m *metalDevice) pipeline(p *program) (uintptr, error) {
 	}
 	m.pipelines[p] = ps
 	return ps, nil
-}
-
-type sliceHeader struct {
-	data unsafe.Pointer
-	len  int
-	cap  int
 }
 
 func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) error {

@@ -41,13 +41,26 @@ type Vec4[T Scalar] struct{ X, Y, Z, W T }
 // Mat4 is a 4x4 float32 matrix, stored by columns.
 type Mat4 struct{ Cols [4]Vec4[float32] }
 
-// Texture2D is a two-dimensional texture of float32 RGBA texels, sampled
-// with Sample. It can only be a parameter of a GPU function.
-type Texture2D struct{ _ [0]func() }
+// Texture2D is a two-dimensional texture of RGBA texels, sampled with
+// Sample, which reads them as float32 components. It can only be a
+// parameter of a GPU function. Host code makes one with NewTexture2D;
+// the zero Texture2D holds no texture.
+type Texture2D struct {
+	_   [0]func()
+	tex *texture
+}
 
 // Sampler holds the filtering and addressing state used by Sample. It can
-// only be a parameter of a GPU function.
-type Sampler struct{ _ [0]func() }
+// only be a parameter of a GPU function. The zero Sampler reads the
+// nearest texel and clamps coordinates to the texture's edges.
+type Sampler struct {
+	_ [0]func()
+	// Filter is how texels are filtered, both when the texture is
+	// magnified and when it is minified.
+	Filter Filter
+	// Address is what is read outside [0, 1], along both axes.
+	Address AddressMode
+}
 
 // Built-in inputs of GPU functions. They hold the current invocation's
 // values while a GPU function runs, and are read-only in GPU code.
