@@ -574,9 +574,9 @@ and an exhaustive switch whose clauses all terminate is terminating.
 
 `gofmt`/`forgofmt` format enum declarations, `go/types` checks them (so
 `go vet` and other `go/types`-based tools understand them), and
-hot reload refuses a change to an enum's variants with "cannot reload
-without restarting" rather than applying it, since adding, removing or
-changing a variant changes the type's layout. `go/types` treats an
+hot reload applies a change to an enum's variants in place like any other
+type change: the enum's type is rebuilt, and the new code uses the new
+layout. `go/types` treats an
 exhaustive switch whose clauses all terminate as terminating, exactly as
 the compiler does, so `go vet` and gopls don't report a missing return
 either.
@@ -1181,25 +1181,27 @@ has the identical rule for a `State.build()` that's already mid-execution;
 this isn't a corner cut, it's inherent to reloading via call redirection
 rather than modifying a suspended stack frame in place.)
 
-#### What requires a restart
+#### Changing types, signatures and initialization
 
-Some changes cannot be applied to a process that is already running, and
-forgo refuses them rather than corrupting it. The program keeps running the
-old code and the watcher says why:
+No edit needs a restart. When an edit changes a type — a struct gains,
+loses or retypes a field, an enum's variants change — the type is thrown
+away and rebuilt: the reload carries a fresh type descriptor, and everything
+in the program that refers to the type (pointer and slice types built on it,
+itabs, the functions that use it) is rebuilt against it, so the new code
+sees the new type throughout. Values already in the process keep the
+descriptor they were built with, and package-level variables keep their
+values; a value of the old type is not the new type, so asserting it to the
+type yields false.
 
-```
-forgo: cannot reload without restarting — the type main.Point changed shape
-```
-
-- **A struct's layout changed.** Objects already on the heap were laid out
-  by the old descriptor, and code that is not being replaced still uses it.
-  This includes an enum's variants: adding, removing, reordering or
-  changing a variant, or its fields, changes the enum's layout.
-- **A function's signature changed.** Callers that are not being replaced
-  would still pass arguments the old way.
-- **A package's initialization changed.** Package `init` runs once per
-  process; re-running it would trample the state it already built, and
-  skipping it would leave the new code without state it expects.
+- **A function's signature changed.** The function is redirected to its new
+  body like any other, and everything that refers to it is rebuilt with it.
+- **A package's initialization changed.** Package initialization runs once
+  per process, so an `init` function the program already ran is not run
+  again, and a new one runs once. A package's variable initialization is a
+  single function covering all its variables; when it changes it is not
+  re-run, since that would reset the variables that hold the program's
+  state, and the watcher prints a note: a new variable that needs code to
+  initialize starts out zero.
 
 #### Limits
 

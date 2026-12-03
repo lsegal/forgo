@@ -23,10 +23,11 @@
 // call in the old code; the next call runs the new code. That is the same
 // bargain Dart's hot reload makes.
 //
-// Some changes cannot be applied to a running process — changing a struct's
-// layout, a function's signature, or a package's initialization. The linker
-// detects those and says so, and the program keeps running the old code until
-// it is restarted.
+// No edit needs a restart. A type that changed is thrown away and rebuilt:
+// the image carries a fresh type descriptor, and everything in the program
+// that refers to the type is rebuilt against it, so the new code sees the new
+// type throughout. Values already in the process keep the descriptor they
+// were built with.
 
 package run
 
@@ -433,11 +434,6 @@ func (w *watcher) reload() {
 		"-fgohotmanifest="+manifest,
 		"-T", fmt.Sprintf("%#x", w.nextBase+headroom))
 	if err != nil {
-		if reasons := refusals(manifest); len(reasons) > 0 {
-			fmt.Fprintf(os.Stderr, "forgo: cannot reload without restarting — %s\n",
-				strings.Join(reasons, "; "))
-			return
-		}
 		fmt.Fprintf(os.Stderr, "forgo: reload failed: %v\n", err)
 		return
 	}
@@ -465,9 +461,13 @@ func (w *watcher) reload() {
 	req.WriteString(string(linked))
 
 	npatch := 0
+	var notes []string
 	for _, line := range strings.Split(string(linked), "\n") {
 		if strings.HasPrefix(line, "patch ") {
 			npatch++
+		}
+		if n, ok := strings.CutPrefix(line, "note "); ok {
+			notes = append(notes, n)
 		}
 	}
 	if err := w.deliver(gen, image, req.String()); err != nil {
@@ -480,6 +480,9 @@ func (w *watcher) reload() {
 	w.record = newRecord
 	w.nextBase = (hi + generationGap - 1) &^ (generationGap - 1)
 	fmt.Fprintf(os.Stderr, "forgo: reloaded %s in %v\n", plural(npatch, "function"), time.Since(start).Round(time.Millisecond))
+	for _, n := range notes {
+		fmt.Fprintf(os.Stderr, "forgo: note: %s\n", n)
+	}
 }
 
 // deliver hands one image to the agent and waits for its verdict.
@@ -511,22 +514,6 @@ func (w *watcher) deliver(gen, image, manifest string) error {
 		return fmt.Errorf("%s", strings.TrimPrefix(text, "err "))
 	}
 	return fmt.Errorf("the program did not answer")
-}
-
-// refusals reports the reasons the linker gave for a reload it would not
-// produce.
-func refusals(manifest string) []string {
-	data, err := os.ReadFile(manifest)
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, line := range strings.Split(string(data), "\n") {
-		if r, ok := strings.CutPrefix(line, "refuse "); ok {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 // A loadSeg is one loadable piece of a linked image.

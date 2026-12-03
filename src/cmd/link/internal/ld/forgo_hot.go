@@ -16,6 +16,11 @@
 // descriptors and the same itabs as the code it replaces. Nothing is copied
 // and no state is migrated, because nothing moved.
 //
+// No change is refused. A type that changed is thrown away and rebuilt: the
+// image carries a fresh descriptor, and everything read-only that refers to
+// it — other descriptors, itabs, the functions using it — is rebuilt too (see
+// fgohotRebuildReferrers), so the new code uses the new type throughout.
+//
 // Two flags drive it:
 //
 //	-fgohotsyms file    when linking normally, record what was linked, so a
@@ -160,8 +165,8 @@ type fgohotState struct {
 	// packages that are new in this image and whose init must still run.
 	newInitTasks []loader.Sym
 
-	// reasons this reload cannot be applied to the running process.
-	refusals []string
+	// things the watcher should tell the user about this reload.
+	notes []string
 }
 
 type fgohotKey struct {
@@ -206,7 +211,12 @@ var fgohotNeverPin = map[string]bool{
 	"runtime.typelink": true, "runtime.itablink": true,
 	"runtime.runtime_inittasks": true,
 	"go:func.*":                 true,
-	"go:buildid":                true,
+	// The image's own list of init tasks to run. It names its tasks rather
+	// than describing them, so it digests the same when a task it lists
+	// changed, and reusing the running program's copy would point the image
+	// at the old, already finished task instead of the fresh one.
+	"go:main.inittasks": true,
+	"go:buildid":        true,
 }
 
 // fgohotAlwaysPin names the runtime's module list. A hot image describes
@@ -368,6 +378,10 @@ func fgohotPin(ctxt *Link) {
 	fgohot.isPinned = make(map[loader.Sym]bool, len(rec))
 	fgohot.stableText = make(map[loader.Sym]uint64)
 
+	// Symbols whose change has to be carried to everything that refers to
+	// them, and init tasks of packages the process already has that changed.
+	var retyped, changedInits []loader.Sym
+
 	for s, cur := range fgohot.snap {
 		if fgohotNeverPinKind[cur.kind] || ldr.AttrSubSymbol(s) || ldr.SubSym(s) != 0 {
 			// A subsymbol's address is never assigned on its own — only its
@@ -408,29 +422,38 @@ func fgohotPin(ctxt *Link) {
 			continue
 		}
 
-		// The symbol changed. Some kinds of change cannot be applied to a
-		// process that is already running.
+		// The symbol changed.
 		switch {
 		case strings.HasPrefix(cur.name, "type:"):
-			// Live objects on the heap were laid out by the old descriptor and
-			// code that is not being replaced still uses it.
-			fgohot.refusals = append(fgohot.refusals,
-				"the type "+strings.TrimPrefix(cur.name, "type:")+" changed shape")
+			// A changed type is thrown away and rebuilt: this image lays out
+			// a fresh descriptor (and fresh equality and hash functions,
+			// which belong to it rather than being redirected), and
+			// fgohotRebuildReferrers below rebuilds everything that refers
+			// to it so the new code uses the new type throughout. Values
+			// already in the process keep the descriptor they were built
+			// with.
+			retyped = append(retyped, s)
 		case strings.HasSuffix(cur.name, "..inittask"):
-			// Package initialization runs once per process. If the set of init
-			// functions changed, applying it would either skip the new ones or
-			// re-run the old ones over state they already built.
-			fgohot.refusals = append(fgohot.refusals,
-				"the initialization of package "+strings.TrimSuffix(cur.name, "..inittask")+" changed")
-		case cur.kind == sym.STEXT && old.args >= 0 && cur.args >= 0 && old.args != cur.args:
-			// Callers that are not being replaced would still pass arguments
-			// the old way.
-			fgohot.refusals = append(fgohot.refusals,
-				"the signature of "+cur.name+" changed")
+			changedInits = append(changedInits, s)
 		case cur.kind == sym.STEXT && !fgohotNeverPin[cur.name]:
 			fgohot.patches = append(fgohot.patches, fgohotPatch{cur.name, s, old.addr})
+			if old.args >= 0 && cur.args >= 0 && old.args != cur.args {
+				// Its calling convention changed: rebuild everything that
+				// refers to it too, so no caller left in the process keeps
+				// passing arguments the old way.
+				retyped = append(retyped, s)
+			}
+		case cur.kind > sym.STEXTEND && cur.kind < sym.SFirstWritable && !fgohotNeverPin[cur.name]:
+			// Other read-only data that changed under the same name, such
+			// as the static temporaries (pkg..stmp_N) the compiler numbers
+			// per package: what refers to it has to be rebuilt to see the
+			// new contents, exactly as for a type.
+			retyped = append(retyped, s)
 		}
 	}
+
+	fgohotRebuildReferrers(ldr, rec, retyped)
+	fgohotTrimInitTasks(ctxt, rec, changedInits)
 
 	// Package initialization runs exactly once per package for the life of the
 	// process. A package the running program already has keeps the state its
@@ -473,11 +496,115 @@ func fgohotPin(ctxt *Link) {
 	}
 	ctxt.Textp = textp
 
-	if len(fgohot.refusals) > 0 {
-		// Report through the manifest rather than as a link failure: the
-		// watcher turns it into an explanation of why a restart is needed.
-		fgohotWriteManifest(ctxt)
-		Exitf("hot reload not possible: %s", strings.Join(fgohot.refusals, "; "))
+}
+
+// fgohotRebuildReferrers throws away the running program's copy of
+// everything that refers to a changed type (or other changed read-only data),
+// or to a function whose calling convention changed, and rebuilds it in this
+// image.
+//
+// Digests name relocation targets rather than describing them, so a symbol
+// that only refers to a changed type digests the same as before and would
+// otherwise be reused: the running program's `*T`, `[]T`, itabs and method
+// tables would keep pointing at the old descriptor, and its functions would
+// keep allocating, comparing and converting with it. Instead, every read-only
+// symbol that refers to one is laid out fresh, and so is everything that
+// refers to that, transitively. A function reached this way is laid out
+// fresh and its stable entry point redirected to the new body, which is as
+// far as the change has to travel: everything that calls it already enters
+// through that entry point.
+//
+// Writable data is never rebuilt. It is the program's state — package-level
+// variables, including any that hold values of the old type — and keeps the
+// address and contents it has.
+func fgohotRebuildReferrers(ldr *loader.Loader, rec map[fgohotKey]*fgohotSym, seeds []loader.Sym) {
+	if len(seeds) == 0 {
+		return
+	}
+	referrers := make(map[loader.Sym][]loader.Sym)
+	for s := range fgohot.snap {
+		if !fgohot.isPinned[s] {
+			continue
+		}
+		relocs := ldr.Relocs(s)
+		for i := 0; i < relocs.Count(); i++ {
+			if rs := relocs.At(i).Sym(); rs != 0 {
+				referrers[rs] = append(referrers[rs], s)
+			}
+		}
+	}
+	done := make(map[loader.Sym]bool, len(seeds))
+	work := append([]loader.Sym(nil), seeds...)
+	for _, s := range seeds {
+		done[s] = true
+	}
+	for len(work) > 0 {
+		x := work[len(work)-1]
+		work = work[:len(work)-1]
+		for _, s := range referrers[x] {
+			if done[s] || !fgohot.isPinned[s] || fgohotAlwaysPin[ldr.SymName(s)] {
+				continue
+			}
+			cur := fgohot.snap[s]
+			if cur.kind >= sym.SFirstWritable && cur.kind < sym.SFirstUnallocated {
+				continue
+			}
+			done[s] = true
+			delete(fgohot.isPinned, s)
+			ldr.SetSymValue(s, 0)
+			ldr.SetAttrNotInSymbolTable(s, false)
+			if cur.kind == sym.STEXT && !strings.HasPrefix(cur.name, "type:") {
+				if old := rec[fgohotIdentity(cur)]; old != nil && !fgohotNeverPin[cur.name] {
+					fgohot.patches = append(fgohot.patches, fgohotPatch{cur.name, s, old.addr})
+				}
+				continue
+			}
+			work = append(work, s)
+		}
+	}
+}
+
+// fgohotTrimInitTasks reduces the changed init task of a package the
+// process already has to the init functions that are new to the process.
+//
+// Package initialization runs once per process, and the state it built is
+// exactly what a reload keeps, so the init functions the running program has
+// already run are not run again. A new `func init` runs, once. A package's
+// variable initialization is a single function covering every variable;
+// when that changed it is not re-run, since doing so would reset the
+// variables that already hold state, and the watcher says so.
+func fgohotTrimInitTasks(ctxt *Link, rec map[fgohotKey]*fgohotSym, tasks []loader.Sym) {
+	ldr := ctxt.loader
+	sort.Slice(tasks, func(i, j int) bool { return ldr.SymName(tasks[i]) < ldr.SymName(tasks[j]) })
+	for _, t := range tasks {
+		pkg := strings.TrimSuffix(ldr.SymName(t), "..inittask")
+		var deps, fns []loader.Sym
+		relocs := ldr.Relocs(t)
+		for i := 0; i < relocs.Count(); i++ {
+			r := relocs.At(i)
+			switch {
+			case r.Type() == objabi.R_INITORDER:
+				deps = append(deps, r.Sym())
+			case r.Sym() == 0:
+			case rec[fgohotKey{ldr.SymName(r.Sym()), ldr.SymVersion(r.Sym())}] == nil:
+				fns = append(fns, r.Sym())
+			case ldr.SymName(r.Sym()) == pkg+".init" && fgohot.snap[r.Sym()] != nil && !fgohot.isPinned[r.Sym()]:
+				fgohot.notes = append(fgohot.notes, "the variable initialization of package "+pkg+
+					" changed; its variables keep the values they have, and new ones that need code to initialize start out zero")
+			}
+		}
+		sb := ldr.MakeSymbolUpdater(t)
+		sb.SetData(make([]byte, 8))
+		sb.SetSize(8)
+		sb.ResetRelocs()
+		for _, d := range deps {
+			r, _ := sb.AddRel(objabi.R_INITORDER)
+			r.SetSym(d)
+		}
+		sb.SetUint32(ctxt.Arch, 4, uint32(len(fns)))
+		for _, f := range fns {
+			sb.AddAddr(ctxt.Arch, f)
+		}
 	}
 }
 
@@ -777,13 +904,6 @@ func fgohotWriteManifest(ctxt *Link) {
 	w := bufio.NewWriter(f)
 	defer w.Flush()
 
-	if len(fgohot.refusals) > 0 {
-		for _, r := range fgohot.refusals {
-			fmt.Fprintf(w, "refuse %s\n", r)
-		}
-		return
-	}
-
 	ldr := ctxt.loader
 	fmt.Fprintf(w, "moduledata %x\n", uint64(ldr.SymValue(ctxt.Moduledata)))
 	for _, p := range fgohot.patches {
@@ -815,5 +935,8 @@ func fgohotWriteManifest(ctxt *Link) {
 	}
 	for _, s := range fgohot.newInitTasks {
 		fmt.Fprintf(w, "newpkg %s\n", strings.TrimSuffix(ldr.SymName(s), "..inittask"))
+	}
+	for _, n := range fgohot.notes {
+		fmt.Fprintf(w, "note %s\n", n)
 	}
 }
