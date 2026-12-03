@@ -7,6 +7,7 @@ package gpu
 import (
 	"errors"
 	"internal/abi"
+	"runtime"
 	"strconv"
 	"unsafe"
 )
@@ -49,6 +50,9 @@ func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
 	if err != nil {
 		return 0, err
 	}
+	// The pool must be popped on the thread that pushed it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
 	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
 
@@ -117,6 +121,9 @@ func (m *metalDevice) draw(dc *drawCall) error {
 	if err != nil {
 		return err
 	}
+	// The pool must be popped on the thread that pushed it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
 	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
 	var release []uintptr

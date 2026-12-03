@@ -7,6 +7,7 @@ package gpu
 import (
 	"errors"
 	"internal/abi"
+	"runtime"
 	"sync"
 	"unsafe"
 )
@@ -187,12 +188,17 @@ func (m *metalDevice) pipeline(p *program) (uintptr, error) {
 }
 
 func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) error {
+	// An autorelease pool belongs to the thread that pushed it, and
+	// popping it on another thread crashes, so stay on this one.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
+	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
+
 	ps, err := m.pipeline(p)
 	if err != nil {
 		return err
 	}
-	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
-	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
 
 	cb := msg(m.queue, "commandBuffer")
 	enc := msg(cb, "computeCommandEncoder")

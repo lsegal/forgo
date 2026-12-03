@@ -18,7 +18,8 @@
 // //fgo:fragment a fragment shader. The function is type checked as Go,
 // then checked against the subset of Go that runs on a GPU, and the
 // compiler lowers it to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL),
-// WGSL (WebGPU) and, for kernels, OpenCL C, which it embeds in the binary. Source returns them. No
+// WGSL (WebGPU) and, for kernels, OpenCL C and PTX (CUDA), which it
+// embeds in the binary. Source returns them. No
 // shader source is written by hand.
 //
 // Host code launches a kernel through the generic LaunchN functions,
@@ -120,9 +121,10 @@ const (
 	GLSL                  // GLSL 4.50 for OpenGL
 	WGSL                  // WGSL for WebGPU
 	OpenCL                // OpenCL C, for kernels only
+	PTX                   // PTX for CUDA, for kernels only
 )
 
-var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl", OpenCL: "opencl"}
+var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl", OpenCL: "opencl", PTX: "ptx"}
 
 func (b Backend) String() string {
 	switch b {
@@ -136,6 +138,8 @@ func (b Backend) String() string {
 		return "WGSL"
 	case OpenCL:
 		return "OpenCL"
+	case PTX:
+		return "PTX"
 	}
 	return "Backend(" + strconv.Itoa(int(b)) + ")"
 }
@@ -218,6 +222,9 @@ func lookup(fn any) (*program, error) {
 // the kernel's bindings in order as arguments: a __global pointer to each
 // buffer, then a __global const pointer to the parameter block. Source
 // returns an error for a shader's OpenCL code.
+//
+// PTX, too, is generated for kernels only; for a shader, Source returns
+// an error.
 func Source(fn any, b Backend) (string, error) {
 	p, err := lookup(fn)
 	if err != nil {
@@ -227,8 +234,11 @@ func Source(fn any, b Backend) (string, error) {
 		return "", errors.New("gpu: unknown backend " + b.String())
 	}
 	src, ok := p.fields[backendKeys[b]]
-	if !ok && b == OpenCL {
-		return "", errors.New("gpu: " + p.name + " is a " + p.stage + " shader; OpenCL runs only kernels")
+	if !ok {
+		if b == OpenCL {
+			return "", errors.New("gpu: " + p.name + " is a " + p.stage + " shader; OpenCL runs only kernels")
+		}
+		return "", errors.New("gpu: " + p.name + " is a " + p.stage + " shader; " + b.String() + " is only generated for kernels")
 	}
 	return src, nil
 }
