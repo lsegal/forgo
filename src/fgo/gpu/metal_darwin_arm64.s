@@ -6,6 +6,8 @@
 
 TEXT ·fgo_gpu_objc_msgSend_trampoline(SB),NOSPLIT,$0-0
 	JMP	fgo_gpu_objc_msgSend(SB)
+TEXT ·fgo_gpu_objc_getClass_trampoline(SB),NOSPLIT,$0-0
+	JMP	fgo_gpu_objc_getClass(SB)
 TEXT ·fgo_gpu_sel_registerName_trampoline(SB),NOSPLIT,$0-0
 	JMP	fgo_gpu_sel_registerName(SB)
 TEXT ·fgo_gpu_objc_autoreleasePoolPush_trampoline(SB),NOSPLIT,$0-0

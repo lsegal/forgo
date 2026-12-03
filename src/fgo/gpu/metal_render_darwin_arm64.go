@@ -1,0 +1,230 @@
+// Copyright 2026 The Forgo Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gpu
+
+import (
+	"errors"
+	"internal/abi"
+	"strconv"
+	"unsafe"
+)
+
+// Metal constants used for drawing.
+const (
+	mtlPixelFormatRGBA8Unorm    = 70
+	mtlTextureUsageShaderRead   = 1
+	mtlTextureUsageRenderTarget = 4
+	mtlStorageModeShared        = 0
+	mtlLoadActionLoad           = 1
+	mtlStoreActionStore         = 1
+	mtlPrimitiveTypeTriangle    = 3
+	mtlVertexStepFunctionVertex = 1
+	mtlVertexFormatFloat        = 28 // Float2, Float3, Float4 follow
+	mtlVertexFormatInt          = 32 // likewise
+	mtlVertexFormatUInt         = 36 // likewise
+)
+
+// mtlAddressModes maps AddressMode to MTLSamplerAddressMode.
+var mtlAddressModes = [...]uintptr{ClampToEdge: 0, Repeat: 2, MirrorRepeat: 3}
+
+// metalAttributeBuffer is the Metal buffer index vertex attribute 0 is
+// read from; attribute i is read from metalAttributeBuffer-i. It must
+// match metalAttributeBuffer in cmd/compile/internal/fgogpu.
+const metalAttributeBuffer = 30
+
+// renderPipeline returns the Metal render pipeline state for p.
+func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ps, ok := m.renders[p]; ok {
+		return ps, nil
+	}
+	vfn, err := m.function(p.vertex)
+	if err != nil {
+		return 0, err
+	}
+	ffn, err := m.function(p.fragment)
+	if err != nil {
+		return 0, err
+	}
+	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
+	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
+
+	desc := msg(class("MTLRenderPipelineDescriptor"), "new")
+	defer msg(desc, "release")
+	msg(desc, "setVertexFunction:", vfn)
+	msg(desc, "setFragmentFunction:", ffn)
+	ca := msg(msg(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+	msg(ca, "setPixelFormat:", mtlPixelFormatRGBA8Unorm)
+	var vd uintptr
+	for _, l := range p.vertex.args {
+		if l.kind != 'a' {
+			continue
+		}
+		if vd == 0 {
+			vd = msg(class("MTLVertexDescriptor"), "vertexDescriptor")
+		}
+		format := uintptr(mtlVertexFormatFloat)
+		switch l.scalar {
+		case 'i':
+			format = mtlVertexFormatInt
+		case 'u':
+			format = mtlVertexFormatUInt
+		}
+		index := uintptr(metalAttributeBuffer - l.location)
+		a := msg(msg(vd, "attributes"), "objectAtIndexedSubscript:", uintptr(l.location))
+		msg(a, "setFormat:", format+uintptr(l.comps-1))
+		msg(a, "setOffset:", 0)
+		msg(a, "setBufferIndex:", index)
+		lay := msg(msg(vd, "layouts"), "objectAtIndexedSubscript:", index)
+		msg(lay, "setStride:", uintptr(4*l.comps))
+		msg(lay, "setStepFunction:", mtlVertexStepFunctionVertex)
+		msg(lay, "setStepRate:", 1)
+	}
+	if vd != 0 {
+		msg(desc, "setVertexDescriptor:", vd)
+	}
+	var errp uintptr
+	ps := msg(m.dev, "newRenderPipelineStateWithDescriptor:error:", desc, uintptr(unsafe.Pointer(&errp)))
+	msg(vfn, "release")
+	msg(ffn, "release")
+	if ps == 0 {
+		return 0, errors.New("gpu: creating the Metal render pipeline for " + p.vertex.name + " and " + p.fragment.name + ": " + nsError(errp).Error())
+	}
+	m.renders[p] = ps
+	return ps, nil
+}
+
+// texture returns a new shared RGBA8 Metal texture holding pix.
+func (m *metalDevice) texture(w, h int, pix []byte, usage uintptr) (uintptr, error) {
+	desc := msg(class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", mtlPixelFormatRGBA8Unorm, uintptr(w), uintptr(h), 0)
+	msg(desc, "setUsage:", usage)
+	msg(desc, "setStorageMode:", mtlStorageModeShared)
+	tex := msg(m.dev, "newTextureWithDescriptor:", desc)
+	if tex == 0 {
+		return 0, errors.New("gpu: cannot allocate a " + strconv.Itoa(w) + "×" + strconv.Itoa(h) + " Metal texture")
+	}
+	// MTLRegion is larger than 16 bytes, so arm64 passes it by reference.
+	region := &[6]uint64{0, 0, 0, uint64(w), uint64(h), 1}
+	msg(tex, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", uintptr(unsafe.Pointer(region)), 0, uintptr(unsafe.Pointer(&pix[0])), uintptr(4*w))
+	return tex, nil
+}
+
+func (m *metalDevice) draw(dc *drawCall) error {
+	ps, err := m.renderPipeline(dc.pipe)
+	if err != nil {
+		return err
+	}
+	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
+	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
+	var release []uintptr
+	defer func() {
+		for _, r := range release {
+			msg(r, "release")
+		}
+	}()
+
+	t := dc.target
+	target, err := m.texture(t.W, t.H, t.Pix, mtlTextureUsageRenderTarget|mtlTextureUsageShaderRead)
+	if err != nil {
+		return err
+	}
+	release = append(release, target)
+	rpd := msg(class("MTLRenderPassDescriptor"), "renderPassDescriptor")
+	ca := msg(msg(rpd, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+	msg(ca, "setTexture:", target)
+	msg(ca, "setLoadAction:", mtlLoadActionLoad)
+	msg(ca, "setStoreAction:", mtlStoreActionStore)
+
+	cb := msg(m.queue, "commandBuffer")
+	enc := msg(cb, "renderCommandEncoderWithDescriptor:", rpd)
+	msg(enc, "setRenderPipelineState:", ps)
+	bindErr := m.bindStage(enc, "Vertex", dc.pipe.vertex, dc.vertex, &release)
+	if bindErr == nil {
+		bindErr = m.bindStage(enc, "Fragment", dc.pipe.fragment, dc.fragment, &release)
+	}
+	if bindErr == nil {
+		msg(enc, "drawPrimitives:vertexStart:vertexCount:", mtlPrimitiveTypeTriangle, 0, uintptr(dc.vertices))
+	}
+	msg(enc, "endEncoding")
+	if bindErr != nil {
+		return bindErr
+	}
+	msg(cb, "commit")
+	msg(cb, "waitUntilCompleted")
+	if e := msg(cb, "error"); e != 0 {
+		return errors.New("gpu: drawing with " + dc.pipe.vertex.name + " and " + dc.pipe.fragment.name + " on Metal: " + nsError(e).Error())
+	}
+	region := &[6]uint64{0, 0, 0, uint64(t.W), uint64(t.H), 1}
+	msg(target, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", uintptr(unsafe.Pointer(&t.Pix[0])), uintptr(4*t.W), uintptr(unsafe.Pointer(region)), 0)
+	return nil
+}
+
+// bindStage binds the arguments vals of the shader s, of the stage
+// ("Vertex" or "Fragment"), to the render command encoder enc.
+func (m *metalDevice) bindStage(enc uintptr, stage string, s *program, vals []any, release *[]uintptr) error {
+	for i, l := range s.args {
+		v := vals[i]
+		switch l.kind {
+		case 'a', 'b':
+			data, n := bufferOf(v)
+			size := n * l.elemSize
+			index := uintptr(l.binding)
+			if l.kind == 'a' {
+				size = n * 4 * l.comps
+				index = uintptr(metalAttributeBuffer - l.location)
+			}
+			var mb uintptr
+			if size == 0 {
+				mb = msg(m.dev, "newBufferWithLength:options:", 16, 0)
+			} else {
+				mb = msg(m.dev, "newBufferWithBytes:length:options:", uintptr(data), uintptr(size), 0)
+			}
+			if mb == 0 {
+				return errors.New("gpu: cannot allocate a Metal buffer")
+			}
+			*release = append(*release, mb)
+			msg(enc, "set"+stage+"Buffer:offset:atIndex:", mb, 0, index)
+		case 'c':
+			block := make([]byte, max(l.size, 16))
+			src := efaceData(v)
+			for _, sg := range l.segs {
+				copy(block[sg[1]:sg[1]+sg[2]], unsafe.Slice((*byte)(unsafe.Add(src, sg[0])), sg[2]))
+			}
+			msg(enc, "set"+stage+"Bytes:length:atIndex:", uintptr(unsafe.Pointer(&block[0])), uintptr(max(l.size, 1)), uintptr(l.binding))
+		case 't':
+			tex := v.(Texture2D).tex
+			mt, err := m.texture(tex.w, tex.h, tex.pix, mtlTextureUsageShaderRead)
+			if err != nil {
+				return err
+			}
+			*release = append(*release, mt)
+			msg(enc, "set"+stage+"Texture:atIndex:", mt, uintptr(l.binding))
+		case 'm':
+			smp := v.(Sampler)
+			desc := msg(class("MTLSamplerDescriptor"), "new")
+			filter := uintptr(0)
+			if smp.Filter == Linear {
+				filter = 1
+			}
+			addr := uintptr(0)
+			if smp.Address >= 0 && int(smp.Address) < len(mtlAddressModes) {
+				addr = mtlAddressModes[smp.Address]
+			}
+			msg(desc, "setMinFilter:", filter)
+			msg(desc, "setMagFilter:", filter)
+			msg(desc, "setSAddressMode:", addr)
+			msg(desc, "setTAddressMode:", addr)
+			ss := msg(m.dev, "newSamplerStateWithDescriptor:", desc)
+			msg(desc, "release")
+			if ss == 0 {
+				return errors.New("gpu: cannot create a Metal sampler")
+			}
+			*release = append(*release, ss)
+			msg(enc, "set"+stage+"SamplerState:atIndex:", ss, uintptr(l.binding))
+		}
+	}
+	return nil
+}

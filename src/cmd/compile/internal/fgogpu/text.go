@@ -376,27 +376,48 @@ func (t *text) function(g *Func) {
 	t.line("")
 }
 
+// mslSlots returns the Metal argument table index of each of f's
+// resources: its buffer index for a buffer or uniform block, its texture
+// index for a texture, and its sampler index for a sampler.
+func mslSlots(f *Func) map[*Resource]int {
+	slots := map[*Resource]int{}
+	nbuf, ntex, nsamp := 0, 0, 0
+	for _, r := range f.Resources {
+		switch r.Kind {
+		case RBuffer:
+			slots[r] = r.Binding
+			nbuf = max(nbuf, r.Binding+1)
+		case RUniform:
+			slots[r] = nbuf
+			nbuf++
+		case RTexture:
+			slots[r] = ntex
+			ntex++
+		case RSampler:
+			slots[r] = nsamp
+			nsamp++
+		}
+	}
+	return slots
+}
+
 func (t *text) entryHeader(f *Func) {
 	switch t.lang {
 	case langGLSL:
 		t.line("void main() {")
 	case langMSL:
 		var params []string
-		nbuf, ntex, nsamp := 0, 0, 0
+		slots := mslSlots(f)
 		for _, r := range f.Resources {
 			switch r.Kind {
 			case RBuffer:
-				params = append(params, fmt.Sprintf("device %s* %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), r.Binding))
-				nbuf = max(nbuf, r.Binding+1)
+				params = append(params, fmt.Sprintf("device %s* %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), slots[r]))
 			case RUniform:
-				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), nbuf))
-				nbuf++
+				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), slots[r]))
 			case RTexture:
-				params = append(params, fmt.Sprintf("texture2d<float> %s [[texture(%d)]]", resName(r.Var), ntex))
-				ntex++
+				params = append(params, fmt.Sprintf("texture2d<float> %s [[texture(%d)]]", resName(r.Var), slots[r]))
 			case RSampler:
-				params = append(params, fmt.Sprintf("sampler %s [[sampler(%d)]]", resName(r.Var), nsamp))
-				nsamp++
+				params = append(params, fmt.Sprintf("sampler %s [[sampler(%d)]]", resName(r.Var), slots[r]))
 			}
 		}
 		if p := f.Params_; p != nil {

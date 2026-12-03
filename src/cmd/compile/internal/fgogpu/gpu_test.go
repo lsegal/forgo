@@ -231,11 +231,40 @@ func fragBarrier(v VaryingA) gpu.Vec4[float32] {
 	return v.Color
 }
 
+type Uni struct{ Scale float32 }
+
+//fgo:fragment
+func fragU(v VaryingA, u Uni, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, gpu.Vec2[float32]{u.Scale, 0}).Mul(v.Color)
+}
+
+//fgo:vertex
+func vertInt(n gpu.Vec2[int]) gpu.Vec4[float32] { // ERROR "vertex attribute n takes 16 bytes in Go but 8 on the GPU"
+	return gpu.Vec4[float32]{}
+}
+
 func main() {
 	_, _ = gpu.NewPipeline(vertA, fragA) // ok
 	_, _ = gpu.NewPipeline(vertA, fragB) // ERROR "vertex shader vertA writes varyings VaryingA, but fragment shader fragB reads VaryingB"
 	_, _ = gpu.NewPipeline(vertNone, fragA) // ERROR "fragment shader fragA reads varyings VaryingA, but vertex shader vertNone writes none"
 	_, _ = gpu.NewPipeline(fragA, vertA) // ERROR "the first argument of gpu.NewPipeline must be a //fgo:vertex function of this package"
+
+	pos := gpu.NewBuffer[gpu.Vec3[float32]](3)
+	host := make([]gpu.Vec3[float32], 3)
+	var tex gpu.Texture2D
+	_ = gpu.VertexArgs(vertA, pos) // ok
+	_ = gpu.FragmentArgs(fragA) // ok
+	_ = gpu.FragmentArgs(fragU, Uni{2}, tex, gpu.Sampler{Filter: gpu.Linear}) // ok
+	_ = gpu.VertexArgs(vertA, host) // ERROR "vertex attribute pos (gpu.Vec3[float32]) of vertex shader vertA is bound to a gpu.Buffer[gpu.Vec3[float32]], not a value of type []gpu.Vec3[float32]"
+	_ = gpu.VertexArgs(vertA, gpu.NewBuffer[gpu.Vec4[float32]](3)) // ERROR "not a value of type gpu.Buffer[gpu.Vec4[float32]]"
+	_ = gpu.VertexArgs(vertA) // ERROR "gpu.VertexArgs(vertA, ...) needs 1 arguments after the shader, one for each of its parameters (pos), but has 0"
+	_ = gpu.FragmentArgs(fragA, pos) // ERROR "needs 0 arguments after the shader"
+	_ = gpu.FragmentArgs(fragU, tex, tex, gpu.Sampler{}) // ERROR "cannot bind a value of type gpu.Texture2D to parameter u (Uni) of GPU fragment shader fragU"
+	_ = gpu.VertexArgs(fragA) // ERROR "the first argument of gpu.VertexArgs must be a //fgo:vertex function of this package"
+	args := []any{pos}
+	_ = gpu.VertexArgs(vertA, args...) // ERROR "gpu.VertexArgs needs the arguments of vertex shader vertA listed one by one"
+	f := fragA // ERROR "GPU fragment shader fragA can only be passed to gpu.NewPipeline, gpu.VertexArgs, gpu.FragmentArgs"
+	_ = f
 }
 `)
 	})
@@ -592,5 +621,187 @@ func validate(t *testing.T, dir, tool string, args ...string) {
 			src = nil
 		}
 		t.Errorf("%s %v: %v\n%s\n%s", tool, args, err, out, src)
+	}
+}
+
+// renderProgram draws two quads into a 32×32 target on the Metal device,
+// each from the same unit-square vertex buffer moved by a vertex shader
+// uniform: on the left, vertex colors interpolated across the quad and
+// tinted by a fragment shader uniform; on the right, a 4×4 texture
+// sampled with a repeating, nearest-texel sampler. It compares every
+// pixel against a reference image computed on the host from the same
+// scene.
+const renderProgram = `package main
+
+import (
+	"fmt"
+	"os"
+
+	"fgo/gpu"
+)
+
+type Transform struct {
+	Scale  gpu.Vec2[float32]
+	Offset gpu.Vec2[float32]
+}
+
+type Tint struct{ Color gpu.Vec4[float32] }
+
+type Shaded struct{ Color gpu.Vec3[float32] }
+
+type Textured struct{ UV gpu.Vec2[float32] }
+
+func place(pos gpu.Vec2[float32], xf Transform) gpu.Vec4[float32] {
+	p := pos.Mul(xf.Scale).Add(xf.Offset)
+	return gpu.Vec4[float32]{p.X, p.Y, 0, 1}
+}
+
+//fgo:vertex
+func shadedVert(pos gpu.Vec2[float32], color gpu.Vec3[float32], xf Transform) (gpu.Vec4[float32], Shaded) {
+	return place(pos, xf), Shaded{color}
+}
+
+//fgo:fragment
+func shadedFrag(v Shaded, t Tint) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{v.Color.X, v.Color.Y, v.Color.Z, 1}.Mul(t.Color)
+}
+
+//fgo:vertex
+func texVert(pos gpu.Vec2[float32], uv gpu.Vec2[float32], xf Transform) (gpu.Vec4[float32], Textured) {
+	return place(pos, xf), Textured{uv}
+}
+
+//fgo:fragment
+func texFrag(v Textured, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, v.UV)
+}
+
+const size = 32
+
+func check(cond bool, format string, args ...any) {
+	if !cond {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		os.Exit(1)
+	}
+}
+
+func texel(tx, ty int) [4]byte {
+	return [4]byte{byte(60 * tx), byte(60 * ty), byte(255 * ((tx + ty) % 2)), 255}
+}
+
+func unorm(v float64) byte { return byte(v*255 + 0.5) }
+
+// reference returns the expected color of pixel (x, y).
+func reference(x, y int) [4]byte {
+	if x < size/2 {
+		// The left quad spans 16 pixels from red to green, tinted by
+		// (1, 0.5, 1, 1).
+		u := (float64(x) + 0.5) / (size / 2)
+		return [4]byte{unorm(1 - u), unorm(0.5 * u), 0, 255}
+	}
+	// The right quad's u runs from 0 to 2 across it and its v from 0 at
+	// the top to 1, over a 4×4 texture that repeats.
+	u := 2 * (float64(x-size/2) + 0.5) / (size / 2)
+	v := (float64(y) + 0.5) / size
+	return texel(int(u*4)%4, int(v*4))
+}
+
+func main() {
+	dev, err := gpu.Metal()
+	if err != nil {
+		fmt.Println("metal:", err)
+		return
+	}
+	shaded, err := gpu.NewPipeline(shadedVert, shadedFrag)
+	check(err == nil, "NewPipeline: %v", err)
+	textured, err := gpu.NewPipeline(texVert, texFrag)
+	check(err == nil, "NewPipeline: %v", err)
+
+	// Two triangles covering the unit square, with y up.
+	square := gpu.Buffer[gpu.Vec2[float32]]{{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}}
+	colors := gpu.NewBuffer[gpu.Vec3[float32]](len(square))
+	uvs := gpu.NewBuffer[gpu.Vec2[float32]](len(square))
+	for i, p := range square {
+		colors[i] = gpu.Vec3[float32]{1 - p.X, p.X, 0}
+		uvs[i] = gpu.Vec2[float32]{2 * p.X, 1 - p.Y}
+	}
+	var pix []byte
+	for ty := range 4 {
+		for tx := range 4 {
+			c := texel(tx, ty)
+			pix = append(pix, c[:]...)
+		}
+	}
+	tex, err := gpu.NewTexture2D(4, 4, pix)
+	check(err == nil, "NewTexture2D: %v", err)
+
+	target := gpu.NewTarget(size, size)
+	target.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
+	left := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{-1, -1}}
+	right := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{0, -1}}
+	err = shaded.Draw(dev, target, len(square),
+		gpu.VertexArgs(shadedVert, square, colors, left),
+		gpu.FragmentArgs(shadedFrag, Tint{gpu.Vec4[float32]{1, 0.5, 1, 1}}))
+	check(err == nil, "metal: drawing the shaded quad: %v", err)
+	err = textured.Draw(dev, target, len(square),
+		gpu.VertexArgs(texVert, square, uvs, right),
+		gpu.FragmentArgs(texFrag, tex, gpu.Sampler{Filter: gpu.Nearest, Address: gpu.Repeat}))
+	check(err == nil, "metal: drawing the textured quad: %v", err)
+
+	bad := 0
+	for y := range size {
+		for x := range size {
+			want := reference(x, y)
+			got := target.Pix[4*(y*size+x):][:4]
+			for c := range 4 {
+				if d := int(got[c]) - int(want[c]); d < -2 || d > 2 {
+					if bad < 10 {
+						fmt.Fprintf(os.Stderr, "pixel (%d, %d) = %v, want %v\n", x, y, got, want)
+					}
+					bad++
+					break
+				}
+			}
+		}
+	}
+	check(bad == 0, "metal: %d of %d pixels differ from the reference", bad, size*size)
+
+	err = shaded.Draw(gpu.CPU(), target, 3, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
+	check(err != nil && err.Error() == "gpu: cpu cannot run shaders", "CPU draw: %v", err)
+	err = shaded.Draw(dev, target, 3, gpu.VertexArgs(texVert, square, uvs, left), gpu.FragmentArgs(shadedFrag, Tint{}))
+	check(err != nil && err.Error() == "gpu: arguments for texVert passed to a pipeline whose vertex shader is shadedVert", "mismatched draw: %v", err)
+	err = shaded.Draw(dev, target, 9, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
+	check(err != nil && err.Error() == "gpu: vertex attribute buffer 0 of shadedVert holds 6 elements, fewer than the 9 vertices drawn", "short draw: %v", err)
+	err = textured.Draw(dev, target, 6, gpu.VertexArgs(texVert, square, uvs, right), gpu.FragmentArgs(texFrag, gpu.Texture2D{}, gpu.Sampler{}))
+	check(err != nil && err.Error() == "gpu: parameter 1 of texFrag needs a texture made by NewTexture2D", "draw without a texture: %v", err)
+	fmt.Println("render: ok")
+}
+`
+
+// TestGPURender builds and runs renderProgram, which draws with two
+// vertex/fragment pipelines on the Metal device and compares the image
+// against a reference.
+func TestGPURender(t *testing.T) {
+	testenv.MustHaveGoRun(t)
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gpurender\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(renderProgram), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "run", ".")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(out, []byte("render: ok")) {
+		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
+			t.Errorf("Metal did not render")
+		}
+		t.Skipf("no Metal device: %s", out)
 	}
 }

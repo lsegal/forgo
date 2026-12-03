@@ -1178,7 +1178,18 @@ func main() {
   pairing: if the fragment shader's varyings aren't exactly the vertex
   shader's, that's a compile error, not a pipeline creation failure.
   `Pipeline.Compile(dev)` compiles both shaders with the device's own
-  compiler. Rendering itself isn't implemented yet.
+  compiler.
+- **Drawing.** `p.Draw(dev, target, n, gpu.VertexArgs(vert, ...),
+  gpu.FragmentArgs(frag, ...))` draws `n` vertices as triangles into a
+  `gpu.Target`, an offscreen RGBA8 image in Go memory (`gpu.NewTarget(w,
+  h)`, laid out like `image.RGBA`). `VertexArgs` and `FragmentArgs` bind
+  a shader's parameters in order, and the compiler checks each one: a
+  vertex attribute of type `T` takes a `gpu.Buffer[T]` with one `T` per
+  vertex, and uniform structs, buffers, textures (`gpu.NewTexture2D`)
+  and samplers (`gpu.Sampler{Filter: gpu.Linear, Address: gpu.Repeat}`)
+  take a value of exactly their parameter's type. Successive draws into
+  one target accumulate. Drawing runs on the Metal device; the CPU
+  device can't run shaders.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,

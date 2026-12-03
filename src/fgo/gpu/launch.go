@@ -18,11 +18,12 @@ type Size struct{ X, Y, Z uint32 }
 // Threads returns a one-dimensional Size of n invocations.
 func Threads(n int) Size { return Size{uint32(n), 1, 1} }
 
-// A Device runs kernels.
+// A Device runs kernels, and on a GPU draws with pipelines.
 type Device struct {
 	name    string
 	run     func(p *program, groups Size, args []arg, call func()) error
 	compile func(p *program) error // nil: the device cannot run shaders
+	draw    func(dc *drawCall) error
 }
 
 // String returns the device's name.
@@ -145,7 +146,14 @@ func Launch8[A, B, C, E, F, G, H, I any](d *Device, threads Size, k func(A, B, C
 	return launch(d, threads, k, []arg{argOf(&a), argOf(&b), argOf(&c), argOf(&e), argOf(&f), argOf(&g), argOf(&h), argOf(&i)}, func() { k(a, b, c, e, f, g, h, i) })
 }
 
-// A Pipeline is a vertex shader paired with a fragment shader.
+// A Pipeline is a vertex shader paired with a fragment shader. Draw draws
+// with it:
+//
+//	p, err := gpu.NewPipeline(vert, frag)
+//	target := gpu.NewTarget(256, 256)
+//	err = p.Draw(dev, target, len(positions),
+//		gpu.VertexArgs(vert, positions, colors, transform),
+//		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Linear}))
 type Pipeline struct {
 	vertex, fragment *program
 }
