@@ -17,8 +17,9 @@
 // //fgo:kernel marks a compute kernel, //fgo:vertex a vertex shader and
 // //fgo:fragment a fragment shader. The function is type checked as Go,
 // then checked against the subset of Go that runs on a GPU, and the
-// compiler lowers it to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL) and
-// WGSL (WebGPU), which it embeds in the binary. Source returns them. No
+// compiler lowers it to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL),
+// WGSL (WebGPU) and, for kernels, PTX (CUDA), which it embeds in the
+// binary. Source returns them. No
 // shader source is written by hand.
 //
 // Host code launches a kernel through the generic LaunchN functions,
@@ -91,9 +92,10 @@ const (
 	MSL                  // Metal Shading Language
 	GLSL                 // GLSL 4.50 for OpenGL
 	WGSL                 // WGSL for WebGPU
+	PTX                  // PTX for CUDA; kernels only
 )
 
-var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl"}
+var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl", PTX: "ptx"}
 
 func (b Backend) String() string {
 	switch b {
@@ -105,6 +107,8 @@ func (b Backend) String() string {
 		return "GLSL"
 	case WGSL:
 		return "WGSL"
+	case PTX:
+		return "PTX"
 	}
 	return "Backend(" + strconv.Itoa(int(b)) + ")"
 }
@@ -173,7 +177,8 @@ func lookup(fn any) (*program, error) {
 }
 
 // Source returns the code the compiler generated for the GPU function fn
-// in backend b. For SPIRV it is the binary module.
+// in backend b. For SPIRV it is the binary module. PTX is generated for
+// kernels only; for a shader, Source returns an error.
 func Source(fn any, b Backend) (string, error) {
 	p, err := lookup(fn)
 	if err != nil {
@@ -182,7 +187,11 @@ func Source(fn any, b Backend) (string, error) {
 	if b < 0 || int(b) >= len(backendKeys) {
 		return "", errors.New("gpu: unknown backend " + b.String())
 	}
-	return p.fields[backendKeys[b]], nil
+	src, ok := p.fields[backendKeys[b]]
+	if !ok {
+		return "", errors.New("gpu: no " + b.String() + " code for " + p.stage + " " + p.name + "; " + b.String() + " is only generated for kernels")
+	}
+	return src, nil
 }
 
 // EntryPoint returns the name of the entry point of the GPU function fn in

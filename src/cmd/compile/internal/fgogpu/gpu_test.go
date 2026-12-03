@@ -301,6 +301,7 @@ const runProgram = `package main
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"fgo/gpu"
 )
@@ -439,6 +440,13 @@ func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
 		check(os.WriteFile(file, []byte(src), 0o666) == nil, "write %s", file)
 	}
+	src, err := source(gpu.PTX)
+	if ext != "comp" {
+		check(err != nil && src == "", "%s: PTX for a shader: %q, %v", name, src, err)
+		return
+	}
+	check(err == nil && strings.Contains(src, ".entry fgo_"+name+"("), "%s: no PTX source: %v", name, err)
+	check(os.WriteFile(name+".ptx", []byte(src), 0o666) == nil, "write %s.ptx", name)
 }
 
 func runAll(dev *gpu.Device) (gpu.Buffer[float32], gpu.Buffer[Item], gpu.Buffer[uint32]) {
@@ -531,7 +539,8 @@ func main() {
 
 // TestGPURun builds and runs runProgram, then checks the code it writes
 // out with whichever of the backends' own validators are installed:
-// spirv-val, glslangValidator, the Metal compiler and naga.
+// spirv-val, glslangValidator, the Metal compiler, naga and, for the
+// kernels' PTX, ptxas.
 func TestGPURun(t *testing.T) {
 	testenv.MustHaveGoRun(t)
 	t.Parallel()
@@ -565,6 +574,9 @@ func TestGPURun(t *testing.T) {
 		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
 		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
 		validate(t, dir, "naga", n.name+".wgsl")
+		if n.stage == "comp" {
+			validate(t, dir, "ptxas", "-arch=sm_75", "-o", os.DevNull, n.name+".ptx")
+		}
 		if runtime.GOOS == "darwin" {
 			if _, err := exec.LookPath("xcrun"); err == nil {
 				validate(t, dir, "xcrun", "-sdk", "macosx", "metal", "-c", n.name+".metal", "-o", os.DevNull)
