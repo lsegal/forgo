@@ -211,10 +211,6 @@ func (t *text) clEntry(f *Func) {
 			t.line("    uint3 %s = (uint3)((uint)%s(0), (uint)%s(1), (uint)%s(2));", b[1], b[2], b[2], b[2])
 		}
 	}
-	// OpenCL C declares local memory in the kernel's own scope.
-	for _, v := range f.Shared {
-		t.line("    __local %s %s;", t.typ(v.Type), v.Name)
-	}
 }
 
 // clPlace returns e as an OpenCL C lvalue when it is one, with a packed
