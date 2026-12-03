@@ -26,6 +26,7 @@ func SPIRV(f *Func) []byte {
 		resVars:  map[*Resource]uint32{},
 		builtins: map[string]uint32{},
 		attrVars: map[int]uint32{},
+		shared:   map[*Var]uint32{},
 	}
 	words := s.module()
 	out := make([]byte, 4*len(words))
@@ -149,6 +150,7 @@ const (
 	scUniformConstant = 0
 	scInput           = 1
 	scOutput          = 3
+	scWorkgroup       = 4
 	scFunction        = 7
 	scStorageBuffer   = 12
 
@@ -196,6 +198,7 @@ type spv struct {
 	posVar   uint32
 	colorVar uint32
 	params   uint32 // the params block variable
+	shared   map[*Var]uint32
 
 	// The function being emitted.
 	cur        *Func
@@ -473,6 +476,9 @@ func (s *spv) module() []uint32 {
 			}
 		}
 	}
+	for _, v := range f.Shared {
+		s.shared[v] = s.global(scWorkgroup, s.typ(v.Type))
+	}
 	vec4 := s.typ(&Type{Kind: KVec, Elem: tFloat, N: 4})
 	switch f.Stage {
 	case Vertex:
@@ -684,8 +690,8 @@ func (s *spv) stmt(st Stmt) {
 		emit(&s.body, opStore, p, v)
 	case *Assign:
 		v := s.expr(st.RHS)
-		p, laid := s.lvalue(st.LHS)
-		if laid {
+		p, sc := s.lvalue(st.LHS)
+		if sc == scStorageBuffer {
 			v = s.toLayout(v, st.LHS.Type())
 		}
 		emit(&s.body, opStore, p, v)
@@ -813,35 +819,31 @@ func (s *spv) ret(st *Return) {
 
 // Expressions.
 
-// lvalue returns a pointer to the location e and whether it points to
-// laid-out storage.
-func (s *spv) lvalue(e Expr) (uint32, bool) {
+// lvalue returns a pointer to the location e and its storage class.
+// Only StorageBuffer storage holds laid-out types.
+func (s *spv) lvalue(e Expr) (uint32, uint32) {
 	switch e := e.(type) {
 	case *Ref:
-		return s.local(e.V), false
+		if e.V.Shared {
+			return s.shared[e.V], scWorkgroup
+		}
+		return s.local(e.V), scFunction
 	case *FieldOf:
-		base, laid := s.lvalue(e.X)
-		return s.chain(s.sc(laid), s.typeOf(e.T, laid), base, s.constUint(uint32(e.I))), laid
+		base, sc := s.lvalue(e.X)
+		return s.chain(sc, s.typeOf(e.T, sc == scStorageBuffer), base, s.constUint(uint32(e.I))), sc
 	case *Index:
 		if r, ok := e.X.(*Ref); ok && r.V.Res != nil {
 			i := s.expr(e.I)
-			return s.chain(scStorageBuffer, s.ltyp(e.T), s.resVars[r.V.Res], s.constUint(0), i), true
+			return s.chain(scStorageBuffer, s.ltyp(e.T), s.resVars[r.V.Res], s.constUint(0), i), scStorageBuffer
 		}
-		base, laid := s.lvalue(e.X)
+		base, sc := s.lvalue(e.X)
 		i := s.expr(e.I)
-		return s.chain(s.sc(laid), s.typeOf(e.T, laid), base, i), laid
+		return s.chain(sc, s.typeOf(e.T, sc == scStorageBuffer), base, i), sc
 	}
 	// Not addressable: materialize it.
 	p := s.temp(e.Type())
 	emit(&s.body, opStore, p, s.expr(e))
-	return p, false
-}
-
-func (s *spv) sc(laid bool) uint32 {
-	if laid {
-		return scStorageBuffer
-	}
-	return scFunction
+	return p, scFunction
 }
 
 func addressable(e Expr) bool {
@@ -866,7 +868,8 @@ func (s *spv) expr(e Expr) uint32 {
 	case *Zero:
 		return s.null(s.typ(e.T))
 	case *Ref:
-		return s.load(s.typ(e.V.Type), s.local(e.V))
+		p, _ := s.lvalue(e)
+		return s.load(s.typ(e.V.Type), p)
 	case *Builtin:
 		return s.builtin(e)
 	case *FieldOf:
@@ -920,7 +923,8 @@ func (s *spv) expr(e Expr) uint32 {
 }
 
 func (s *spv) loadLvalue(e Expr) uint32 {
-	p, laid := s.lvalue(e)
+	p, sc := s.lvalue(e)
+	laid := sc == scStorageBuffer
 	v := s.load(s.typeOf(e.Type(), laid), p)
 	if laid {
 		v = s.fromLayout(v, e.Type())

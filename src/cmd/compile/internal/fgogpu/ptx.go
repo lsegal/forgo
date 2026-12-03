@@ -26,7 +26,8 @@ import (
 //
 // Every value is held as its scalar components, one register each.
 // Variables holding arrays or matrices live in local memory, laid out as
-// in storage buffers, so they can be indexed at run time. Helper
+// in storage buffers, so they can be indexed at run time, and gpu.Shared
+// variables live in .shared memory with the same layout. Helper
 // functions are .func with their arguments and result passed as .param
 // byte arrays in the same layout.
 func PTX(f *Func) string {
@@ -71,8 +72,9 @@ func classOf(t *Type) ptxClass {
 // ptxVar is where a variable lives: its component registers, or a
 // local-memory symbol.
 type ptxVar struct {
-	regs []string
-	mem  string
+	regs  []string
+	mem   string
+	space string // mem's state space: local, or shared for a gpu.Shared
 }
 
 // ptxLoc is a location in memory: [base+off] in state space space. base
@@ -344,7 +346,7 @@ func (p *ptx) loc(e Expr) (ptxLoc, bool) {
 	switch e := e.(type) {
 	case *Ref:
 		if v := p.vars[e.V]; v != nil && v.mem != "" {
-			return ptxLoc{space: "local", base: v.mem}, true
+			return ptxLoc{space: v.space, base: v.mem}, true
 		}
 		if base, ok := p.bufs[e.V]; ok {
 			return ptxLoc{space: "global", base: base}, true
@@ -420,6 +422,11 @@ func (p *ptx) function(g *Func) {
 		if pr := g.Params_; pr != nil {
 			params = append(params, "\t"+paramDecl("fgo_params", pr.Type))
 		}
+		for _, v := range g.Shared {
+			size, align := layout(v.Type)
+			p.locals = append(p.locals, fmt.Sprintf(".shared .align %d .b8 %s[%d];", align, v.Name, max(size, 1)))
+			p.vars[v] = &ptxVar{mem: v.Name, space: "shared"}
+		}
 		header = fmt.Sprintf(".visible .entry %s(\n%s\n)\n.reqntid %d, %d, %d", g.Name, strings.Join(params, ",\n"), g.Workgroup[0], g.Workgroup[1], g.Workgroup[2])
 		offs := []int(nil)
 		if g.Params_ != nil {
@@ -470,7 +477,7 @@ func isReturn(s Stmt) bool {
 // declare creates the variable v holding vals.
 func (p *ptx) declare(v *Var, vals []string) {
 	if inMemory(v.Type) {
-		pv := &ptxVar{mem: p.local(v.Type)}
+		pv := &ptxVar{mem: p.local(v.Type), space: "local"}
 		p.vars[v] = pv
 		p.store(ptxLoc{space: "local", base: pv.mem}, v.Type, vals)
 		return
