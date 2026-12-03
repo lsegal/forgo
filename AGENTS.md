@@ -724,14 +724,18 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   pinned Go memory (`cmem`), and calls the loader through `vkLoad` and
   `vkCall`, which wrap `cLibrary`, `cSymbol` and `cCall`: cgo and dlopen
   on Linux (`ccall_linux.go`, so `fgo/gpu` is in cmd/dist's
-  `cgoPackages`), `syscall.SyscallN` on Windows (`ccall_windows.go`). Every kernel binding is a storage buffer in
-  descriptor set 0. It runs kernels only; it has no `draw`. The CUDA
-  device (`cuda.go`) loads the CUDA driver the same way, loads each kernel's PTX with
+  `cgoPackages`), `syscall.SyscallN` on Windows (`ccall_windows.go`).
+  Every kernel binding is a storage buffer in descriptor set 0. It runs
+  kernels only; it has no `draw`. The CUDA device (`cuda.go`) loads the
+  CUDA driver the same way, loads each kernel's PTX with
   `cuModuleLoadDataEx` in its primary context (cached per program), and
   launches it with one device pointer per buffer in binding order, then
   the parameter block by value. It also runs kernels only. Without a
-  GPU, Vulkan tests run on Mesa's lavapipe (`mesa-vulkan-drivers`), as
-  the Linux CI job does. The WebGPU device (`webgpu_js.go`, js/wasm only)
+  GPU, Vulkan tests run on Mesa's lavapipe: `mesa-vulkan-drivers` on
+  Linux, and on Windows lavapipe from mesa-dist-win with LunarG's
+  `vulkan-1.dll` copied into System32 and `lvp_icd.x86_64.json`
+  registered under `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` (an elevated
+  loader ignores `VK_DRIVER_FILES`), as the CI jobs do. The WebGPU device (`webgpu_js.go`, js/wasm only)
   calls `navigator.gpu` through `syscall/js`, with an explicit bind group
   layout (buffers, then the read-only `params` block, in group 0), and
   blocks on promises with `awaitJS`, so it must not run inside a
