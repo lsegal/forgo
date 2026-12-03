@@ -1112,8 +1112,8 @@ kernel (`//fgo:kernel`), a vertex shader (`//fgo:vertex`) or a fragment
 shader (`//fgo:fragment`). The compiler type checks it as Go, checks it
 against the subset of Go a GPU can run, and lowers it, with every function
 of its package it calls, to one GPU IR. It then generates **SPIR-V**
-(Vulkan), **MSL** (Metal), **GLSL** (OpenGL) and **WGSL** (WebGPU) from
-that IR and embeds them in the binary. Nobody writes or checks in shader
+(Vulkan), **MSL** (Metal), **GLSL** (OpenGL), **WGSL** (WebGPU) and, for
+kernels, **OpenCL C** from that IR and embeds them in the binary. Nobody writes or checks in shader
 source.
 
 ```go
@@ -1185,7 +1185,10 @@ func main() {
   OpenGL or WebGPU code. Resources are bound in parameter order. A kernel's
   value parameters and its buffers' lengths come last, in one read-only
   storage block. Fragment shaders use descriptor set (or bind group) 1;
-  in GLSL their bindings start at 8.
+  in GLSL their bindings start at 8. `gpu.Source(kernel, gpu.OpenCL)`
+  returns OpenCL C 1.2 for `clCreateProgramWithSource`: the kernel takes
+  each buffer as a `__global` pointer, then the parameter block as a
+  `__global const` pointer, in that same order, with the same layout.
 
 See [examples/gpu](examples/gpu/main.fgo), and the
 [`fgo/gpu` package documentation](src/fgo/gpu/gpu.go) for the full rules.
