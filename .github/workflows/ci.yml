@@ -148,8 +148,10 @@ jobs:
       # (vulkan-1.dll) from LunarG's Vulkan runtime components and Mesa's
       # lavapipe from mesa-dist-win, both pinned by version and SHA-256.
       # gpu.Vulkan() loads vulkan-1.dll from System32 only (see
-      # src/fgo/gpu/vulkan_windows.go), so the loader goes there, and
-      # VK_DRIVER_FILES points it at lavapipe's ICD manifest.
+      # src/fgo/gpu/vulkan_windows.go), so the loader goes there. The job
+      # runs elevated, and an elevated loader ignores VK_DRIVER_FILES, so
+      # lavapipe's ICD manifest is registered under
+      # HKLM\SOFTWARE\Khronos\Vulkan\Drivers instead.
       - name: Install Vulkan loader and lavapipe (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -183,7 +185,9 @@ jobs:
               if (-not (Test-Path $f)) { throw "$f is missing from $mesa" }
             }
 
-            $env:VK_DRIVER_FILES = $icd
+            $drivers = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+            New-Item -Path $drivers -Force | Out-Null
+            New-ItemProperty -Path $drivers -Name $icd -PropertyType DWord -Value 0 -Force | Out-Null
             & (Join-Path $dir "$rt\x64\vulkaninfo.exe") --summary
             if ($LASTEXITCODE -ne 0) {
               $env:VK_LOADER_DEBUG = "driver"
@@ -191,7 +195,6 @@ jobs:
               throw "vulkaninfo failed with exit code $LASTEXITCODE"
             }
 
-            "VK_DRIVER_FILES=$icd" >> $env:GITHUB_ENV
             "FORGO_GPU_REQUIRE_VULKAN=1" >> $env:GITHUB_ENV
           } catch {
             Write-Host "Vulkan loader or lavapipe unavailable; the Vulkan checks will be skipped: $_"
