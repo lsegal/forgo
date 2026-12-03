@@ -642,8 +642,9 @@ var depsRules = `
 	FMT, hash/maphash
 	< container/hash;
 
-	# forgo: GPU kernels and shaders written as Go (//fgo:kernel).
-	STR, errors
+	# forgo: GPU kernels and shaders written as Go (//fgo:kernel). The
+	# Vulkan device uses cgo on Linux and syscall on Windows.
+	STR, errors, SYSCALL, CGO
 	< fgo/gpu;
 
 	# forgo: what the //fgo:comptime interpreters share.
