@@ -106,6 +106,11 @@ type Var struct {
 	Name string // the emitted name, unique in its function
 	Type *Type
 	Res  *Resource // entry point resources (buffers, textures, samplers)
+
+	// Shared marks a kernel's workgroup-shared variable (a gpu.Shared's
+	// V). Its Name is unique in the module, because the SPIR-V, GLSL and
+	// WGSL backends declare it at module scope.
+	Shared bool
 }
 
 // ResKind is the kind of a Resource.
@@ -165,6 +170,7 @@ type Func struct {
 	Params_   *Resource // RParams, or nil
 	Varying   *Type     // vertex: varyings it returns; fragment: varyings it reads
 	Barrier   bool      // calls gpu.Barrier
+	Shared    []*Var    // kernels: its workgroup-shared variables
 	Helpers   []*Func   // every helper it reaches, callees first
 	Structs   []*Type   // every struct type it uses, dependencies first
 	Builtins  map[string]bool
