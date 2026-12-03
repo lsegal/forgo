@@ -27,6 +27,10 @@ static U fgo_dlopen(const char *name) {
 	return (U)dlopen(name, RTLD_NOW | RTLD_LOCAL);
 }
 
+static const char *fgo_dlerror(void) {
+	return dlerror();
+}
+
 static U fgo_dlsym(U h, const char *name) {
 	return (U)dlsym((void *)h, name);
 }
@@ -58,17 +62,21 @@ import (
 )
 
 // cLibrary loads the first of the shared libraries names that dlopen
-// finds and returns a handle to it.
+// finds and returns a handle to it. Its error is dlopen's for names[0].
 func cLibrary(names ...string) (uintptr, error) {
-	for _, name := range names {
+	var err error
+	for i, name := range names {
 		s := C.CString(name)
 		h := uintptr(C.fgo_dlopen(s))
 		C.free(unsafe.Pointer(s))
 		if h != 0 {
 			return h, nil
 		}
+		if i == 0 {
+			err = errors.New(C.GoString(C.fgo_dlerror()))
+		}
 	}
-	return 0, errors.New("cannot load " + names[0])
+	return 0, err
 }
 
 // cSymbol returns the address of the function name in the library lib,

@@ -16,7 +16,7 @@ import "errors"
 func vkLoad() (uintptr, error) {
 	lib, err := cLibrary("libvulkan.so.1", "libvulkan.so")
 	if err != nil {
-		return 0, errors.New("gpu: cannot load the Vulkan loader (libvulkan.so.1)")
+		return 0, errors.New("gpu: cannot load the Vulkan loader: " + err.Error())
 	}
 	p := cSymbol(lib, "vkGetInstanceProcAddr")
 	if p == 0 {

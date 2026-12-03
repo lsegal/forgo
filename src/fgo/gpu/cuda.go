@@ -103,7 +103,7 @@ func openCUDA() (*Device, error) {
 	}
 	lib, err := cLibrary(libs...)
 	if err != nil {
-		return nil, errors.New("gpu: cannot load the CUDA driver (" + libs[0] + "): " + err.Error())
+		return nil, errors.New("gpu: cannot load the CUDA driver: " + err.Error())
 	}
 	c := &cudaDevice{funcs: map[*program]uintptr{}}
 	f := &c.f

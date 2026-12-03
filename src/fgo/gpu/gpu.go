@@ -99,7 +99,10 @@
 //
 // Metal runs kernels on Metal (darwin/arm64). Vulkan runs them on a
 // Vulkan 1.1 device on Linux and Windows, loading the Vulkan loader the
-// first time it is called; on Linux it needs cgo. CPU runs them as plain
+// first time it is called; on Linux it needs cgo. CUDA runs them, from
+// their PTX, on an NVIDIA GPU through the CUDA driver on Linux and
+// Windows, loading the driver the first time it is called; on Linux it,
+// too, needs cgo. CPU runs them as plain
 // Go. Default picks Metal, then Vulkan, then the CPU device. Only
 // Metal draws so far.
 package gpu

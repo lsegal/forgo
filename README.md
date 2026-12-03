@@ -1147,7 +1147,11 @@ func main() {
   loading the Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`) when it's
   first called. On Windows it needs no cgo. On Linux it needs cgo, because
   the Vulkan driver is C code that needs the C library set up the way only
-  a cgo program does. `gpu.CPU()` runs kernels anywhere by calling the
+  a cgo program does. `gpu.CUDA()` runs kernels' PTX on an NVIDIA GPU
+  through the CUDA driver API on Linux and Windows, loading the driver
+  (`libcuda.so.1`, `nvcuda.dll`) when it's first called, with cgo on
+  Linux for the same reason; it needs a CUDA 11 driver and a device of
+  compute capability 5.2 or later. `gpu.CPU()` runs kernels anywhere by calling the
   kernel as plain Go, one invocation at a time, which is handy for tests.
   `gpu.Default()` picks Metal when it's there, then Vulkan, then the CPU.
   Buffers are copied to the device and back around each launch.
@@ -1223,8 +1227,8 @@ func main() {
   parameter block by value, with the same layout as in the other backends.
   Its `.reqntid` is the workgroup size, so launch it with that block size
   and a grid counted in workgroups. `gpu.Shared` variables become `.shared`
-  arrays. Shaders have no PTX. There's no CUDA
-  device yet, so loading and launching the PTX is up to you.
+  arrays. Shaders have no PTX. `gpu.CUDA()` loads and launches it for
+  you.
 
 See [examples/gpu](examples/gpu/main.fgo), and the
 [`fgo/gpu` package documentation](src/fgo/gpu/gpu.go) for the full rules.
