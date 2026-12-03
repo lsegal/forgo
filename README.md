@@ -1154,8 +1154,11 @@ func main() {
   and logical operators, numeric conversions, the `Vec`/`Mat` methods
   (`Add`, `Scale`, `Dot`, `MulVec`, ...), the `gpu` intrinsics (`Sqrt`,
   `Min`, `Clamp`, `Length`, `Cross`, `AtomicAdd`, `Barrier`, `Sample`, ...)
-  and plain functions and value-receiver methods of its package. Package
-  constants are folded in. Anything that needs the Go runtime is a
+  and plain functions and value-receiver methods of its package. Those
+  helpers can take `gpu.Buffer[T]` parameters that the entry point passes
+  through, so buffer reads, writes, `len` and atomics can live in a
+  helper. The compiler specializes such a helper for each set of buffers
+  it is called with. Package constants are folded in. Anything that needs the Go runtime is a
   compile error at the line that uses it: allocation, goroutines,
   channels, `defer`, maps, strings, interfaces, func values, closures,
   pointers, recursion, `panic`, package variables, `switch`, 64-bit and

@@ -44,7 +44,10 @@
 // goroutines, channels, select, defer, maps, strings, interfaces, func
 // values and closures, pointers, recursion, panics, package variables,
 // 64-bit and narrow numeric types, and calls to other packages. Only an
-// entry point's own parameters can be Buffers, textures or samplers.
+// entry point's own parameters can be textures or samplers. Helper
+// functions can take Buffer parameters, but each Buffer argument must be
+// one of the entry point's Buffer parameters (or a Buffer parameter of
+// the calling helper), passed through unchanged.
 //
 // # Kernels
 //

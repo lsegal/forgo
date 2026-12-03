@@ -141,7 +141,7 @@ func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, direct
 		info:    info,
 		sizes:   sizes,
 		decls:   map[*types2.Func]*syntax.FuncDecl{},
-		helpers: map[*types2.Func]*Func{},
+		helpers: map[helperKey]*Func{},
 		types:   map[string]*Type{},
 		names:   map[string]int{},
 		seenErr: map[syntax.Pos]bool{},
@@ -199,7 +199,7 @@ type compiler struct {
 	info      *types2.Info
 	sizes     types2.Sizes
 	decls     map[*types2.Func]*syntax.FuncDecl
-	helpers   map[*types2.Func]*Func
+	helpers   map[helperKey]*Func
 	lowering  map[*types2.Func]bool
 	entryObjs []*types2.Func
 	types     map[string]*Type
@@ -775,9 +775,34 @@ func (c *compiler) segments(goT types2.Type, t *Type, goOff, gpuOff int, out [][
 	return out
 }
 
+// helperKey identifies a lowered helper: the Go function and, for a
+// helper with gpu.Buffer parameters, the entry point buffers they are
+// bound to.
+type helperKey struct {
+	obj  *types2.Func
+	bufs string
+}
+
 // helper lowers the same-package function obj, called from GPU code.
-func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func) *Func {
-	if h := c.helpers[obj]; h != nil {
+//
+// bufs are the entry point buffer parameters passed for obj's
+// gpu.Buffer parameters, in order. Such a helper is specialized for
+// them: each buffer parameter is bound to its entry point buffer, so the
+// lowered helper refers to that buffer directly and its Params hold only
+// its value parameters. SPIR-V's logical addressing does not allow
+// pointers to storage buffers as function parameters, and GLSL and WGSL
+// buffers are globals, so this lets every backend use the buffer the
+// way the entry point does.
+func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []*Var) *Func {
+	key := helperKey{obj: obj}
+	if len(bufs) > 0 {
+		var b strings.Builder
+		for _, v := range bufs {
+			fmt.Fprintf(&b, "%p,", v)
+		}
+		key.bufs = b.String()
+	}
+	if h := c.helpers[key]; h != nil {
 		return h
 	}
 	if c.lowering == nil {
@@ -834,11 +859,17 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func) *Func {
 		pnodes = append(pnodes, fd.Type.ParamList[i].Pos())
 	}
 	ok := true
+	nbuf := 0
 	for i, p := range params {
 		t, why := c.typeOf(p.Type())
 		if t == nil {
 			c.errorf(pnodes[i], "parameter %s of %s, called from GPU code: %s", p.Name(), obj.Name(), why)
 			ok = false
+			continue
+		}
+		if t.Kind == KBuffer && nbuf < len(bufs) {
+			l.vars[p] = bufs[nbuf]
+			nbuf++
 			continue
 		}
 		if !t.IsValue() {
@@ -882,7 +913,7 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func) *Func {
 		c.errorf(fd.Body.Rbrace, "missing return")
 	}
 	h.Body = body
-	c.helpers[obj] = h
+	c.helpers[key] = h
 	return h
 }
 
@@ -1923,14 +1954,30 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 		c.errorf(x.Pos(), "calls to package %s are not supported in GPU code", fobj.Pkg().Name())
 		return nil
 	}
-	h := c.helper(x.Pos(), fobj, l.entry)
+	// gpu.Buffer arguments select the helper's specialization rather
+	// than being passed; see helper.
+	var bufs []*Var
+	vals := args[:0:0]
+	for _, a := range args {
+		if a.Type().Kind != KBuffer {
+			vals = append(vals, a)
+			continue
+		}
+		r, ok := a.(*Ref)
+		if !ok || r.V.Res == nil || r.V.Res.Kind != RBuffer {
+			c.errorf(x.Pos(), "a gpu.Buffer argument to %s must be a gpu.Buffer parameter", fobj.Name())
+			return nil
+		}
+		bufs = append(bufs, r.V)
+	}
+	h := c.helper(x.Pos(), fobj, l.entry, bufs)
 	if h == nil {
 		return nil
 	}
-	if len(args) != len(h.Params) {
+	if len(vals) != len(h.Params) {
 		return nil
 	}
-	return &Call{Fn: h, Args: args}
+	return &Call{Fn: h, Args: vals}
 }
 
 func derefRecv(t types2.Type) types2.Type {
