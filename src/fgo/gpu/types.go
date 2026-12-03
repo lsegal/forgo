@@ -258,8 +258,13 @@ func AtomicAdd[T ~int32 | ~uint32](b Buffer[T], i uint32, v T) T {
 
 // Barrier waits until every invocation of the workgroup reaches it, and
 // makes their earlier memory writes, to buffers and to Shared variables,
-// visible to each other. The CPU device runs invocations one at a time
-// and refuses kernels that call it.
+// visible to each other. Every invocation of the workgroup must reach the
+// same Barrier, so call it only where control flow is uniform: not after
+// a return, or inside an if or a loop, that depends on the invocation's
+// ID or on data it reads. The WebGPU device rejects a kernel whose
+// barrier is not in uniform control flow, as WGSL requires; other
+// devices may hang or give wrong results. The CPU device runs
+// invocations one at a time and refuses kernels that call it.
 func Barrier() {}
 
 // Sample returns the texel of t at the normalized coordinates uv,

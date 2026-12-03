@@ -486,6 +486,9 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	lid := gpu.LocalInvocationID
 	wid := gpu.WorkgroupID
 	i := gpu.GlobalInvocationID.Y*4 + gpu.GlobalInvocationID.X + wid.X*0
+	// Barrier must be reached by every invocation (WGSL rejects it
+	// after the early return below).
+	gpu.Barrier()
 	if i >= uint32(len(out)) {
 		return
 	}
@@ -493,7 +496,6 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	d := v.Dot(gpu.Vec4[int32]{1, 2, 3, 4})
 	w := v.Scale(2).Sub(gpu.Vec4[int32]{1, 1, 1, 1}).Div(gpu.Vec4[int32]{1, 1, 1, 1}).Mul(v)
 	u := uint32(gpu.Abs(d)) >> 1 << 2
-	gpu.Barrier()
 	n := gpu.Normalize(gpu.Cross(gpu.Vec3[float32]{1, 0, 0}, gpu.Vec3[float32]{0, 1, 0}))
 	f := gpu.Sqrt(float32(u)) + gpu.Ceil(0.5) + gpu.Sin(0) + gpu.Cos(0) + gpu.Exp(0) + gpu.Log(1) + gpu.Pow(2, 3) + gpu.Mix(0, 1, 0.5)
 	if !(f > 0) || lid.Z != 0 {

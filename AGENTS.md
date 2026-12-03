@@ -701,7 +701,7 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   pointer parameter. Tests are in
   `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
-  Metal and Vulkan devices and checks the output with `spirv-val`,
+  Metal, Vulkan and WebGPU devices and checks the output with `spirv-val`,
   `glslangValidator`, `naga`, the Metal compiler and `clang -x cl` when
   they're installed, and OpenCL struct layouts checked with clang.
 - `src/fgo/gpu/` is the host package: types and intrinsics with host
@@ -722,7 +722,13 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   (`vulkan_windows.go`). Every kernel binding is a storage buffer in
   descriptor set 0. It runs kernels only; it has no `draw`. Without a
   GPU, Vulkan tests run on Mesa's lavapipe (`mesa-vulkan-drivers`), as
-  the Linux CI job does.
+  the Linux CI job does. The WebGPU device (`webgpu_js.go`, js/wasm only)
+  calls `navigator.gpu` through `syscall/js`, with an explicit bind group
+  layout (buffers, then the read-only `params` block, in group 0), and
+  blocks on promises with `awaitJS`, so it must not run inside a
+  `js.FuncOf` callback. `fgogpu/webgpu_test.go` builds the run program
+  for js/wasm and runs it in headless Chrome (`FORGO_CHROME`,
+  `FORGO_GPU_REQUIRE_WEBGPU`), skipping without Chrome or an adapter.
 
 Reference counted (`//fgo:nogc`) code lives in:
 
