@@ -375,6 +375,31 @@ func mix(items gpu.Buffer[Item], counts gpu.Buffer[uint32], p Params, k uint32) 
 	_ = gpu.AtomicAdd(counts, 1, it.Flags)
 }
 
+// misc covers the intrinsics and operators the other kernels don't. It
+// calls Barrier, so the CPU device refuses it.
+//
+//fgo:kernel workgroup(4, 4, 1)
+func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
+	lid := gpu.LocalInvocationID
+	wid := gpu.WorkgroupID
+	i := gpu.GlobalInvocationID.Y*4 + gpu.GlobalInvocationID.X + wid.X*0
+	if i >= uint32(len(out)) {
+		return
+	}
+	v := ints[i]
+	d := v.Dot(gpu.Vec4[int32]{1, 2, 3, 4})
+	w := v.Scale(2).Sub(gpu.Vec4[int32]{1, 1, 1, 1}).Div(gpu.Vec4[int32]{1, 1, 1, 1}).Mul(v)
+	u := uint32(gpu.Abs(d)) >> 1 << 2
+	gpu.Barrier()
+	n := gpu.Normalize(gpu.Cross(gpu.Vec3[float32]{1, 0, 0}, gpu.Vec3[float32]{0, 1, 0}))
+	f := gpu.Sqrt(float32(u)) + gpu.Ceil(0.5) + gpu.Sin(0) + gpu.Cos(0) + gpu.Exp(0) + gpu.Log(1) + gpu.Pow(2, 3) + gpu.Mix(0, 1, 0.5)
+	if !(f > 0) || lid.Z != 0 {
+		f = -f
+	}
+	ints[i] = w
+	out[i] = gpu.Vec4[float32]{n.X, n.Y, n.Z + float32(d%5), f + float32(^u&7)}
+}
+
 type Uniforms struct {
 	MVP  gpu.Mat4
 	Tint gpu.Vec4[float32]
@@ -475,9 +500,25 @@ func main() {
 	}
 	_, err := gpu.NewPipeline(vert, frag)
 	check(err == nil, "NewPipeline: %v", err)
+	mout, mints := gpu.NewBuffer[gpu.Vec4[float32]](16), gpu.NewBuffer[gpu.Vec4[int32]](16)
+	err = gpu.Launch2(gpu.CPU(), gpu.Size{4, 4, 1}, misc, mout, mints)
+	check(err != nil && err.Error() == "gpu: the CPU device cannot run misc, which calls Barrier", "CPU misc: %v", err)
+	if dev, err := gpu.Metal(); err == nil {
+		for i := range mints {
+			mints[i] = gpu.Vec4[int32]{int32(i), -1, 2, 3}
+		}
+		err = gpu.Launch2(dev, gpu.Size{4, 4, 1}, misc, mout, mints)
+		check(err == nil, "metal: misc: %v", err)
+		// n = (0, 0, 1), d = i - 2 + 6 + 12 = i + 16.
+		for i := range mout {
+			d := int32(i) + 16
+			check(mout[i].X == 0 && mout[i].Z == 1+float32(d%5) && mints[i] == gpu.Vec4[int32]{int32(i) * (2*int32(i) - 1), 3, 6, 15}, "metal: misc[%d] = %v, %v", i, mout[i], mints[i])
+		}
+	}
 
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
 	dump("mix", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(mix, b) })
+	dump("misc", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(misc, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
 	entry, _ := gpu.EntryPoint(mix)
@@ -512,7 +553,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("Metal did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {

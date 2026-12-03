@@ -181,6 +181,14 @@ jobs:
           }
           if ($failed) { exit 1 }
 
+      # The GPU tests check the SPIR-V and GLSL the compiler generates
+      # with these validators when they are installed (see
+      # cmd/compile/internal/fgogpu/gpu_test.go).
+      - name: Install GPU code validators (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get install -y --no-install-recommends spirv-tools glslang-tools || echo "GPU validators unavailable; their checks will be skipped"
+
       - name: Compiler unit tests (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
