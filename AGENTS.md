@@ -689,21 +689,25 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   set, listed in `Func.Shared`, which every backend declares in workgroup
   memory. The noder rejects `gpu.Shared` outside GPU functions. Each
   backend works from the IR alone: `spirv.go` (binary SPIR-V 1.3 with
-  structured control flow and separate laid-out types for storage) and
+  structured control flow and separate laid-out types for storage),
   `text.go` (MSL, GLSL, WGSL and, with the helpers in `opencl.go`,
   OpenCL C for kernels: arrays wrapped in structs, packed Vec3 struct
-  fields and explicit padding, Mat4 as four float4 columns). A helper
+  fields and explicit padding, Mat4 as four float4 columns) and `ptx.go`
+  (PTX for CUDA, kernels only: every value is held as scalar registers,
+  variables holding arrays or matrices live in local memory, helpers are
+  `.func` with `.param` byte-array arguments). A helper
   with `gpu.Buffer` parameters is lowered once per set of entry point
   buffers it is called with (`helperKey`), its buffer parameters bound
   to those buffers, so the IR has no buffer parameters. SPIR-V, GLSL and
-  WGSL then use the global resource; MSL and OpenCL C pass each buffer
-  (and the params block, for `len`) that a helper uses as an extra
-  pointer parameter. Tests are in
+  WGSL then use the global resource; MSL, OpenCL C and PTX pass each
+  buffer (and the params block, or in PTX the buffer's length, for
+  `len`) that a helper uses as an extra parameter. Tests are in
   `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
-  Metal and Vulkan devices and checks the output with `spirv-val`,
-  `glslangValidator`, `naga`, the Metal compiler and `clang -x cl` when
-  they're installed, and OpenCL struct layouts checked with clang.
+  Metal, Vulkan and WebGPU devices and checks the output with `spirv-val`,
+  `glslangValidator`, `naga`, the Metal compiler, `clang -x cl` and
+  `ptxas` when they're installed, and OpenCL struct layouts checked with
+  clang. CI gets `ptxas` from the `nvidia-cuda-nvcc-cu12` wheel.
 - `src/fgo/gpu/` is the host package: types and intrinsics with host
   implementations, `Register`/`Source`, the descriptor parser,
   `LaunchN`, the CPU device, the Metal device
@@ -725,7 +729,13 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   Linux, and on Windows lavapipe from mesa-dist-win with LunarG's
   `vulkan-1.dll` copied into System32 and `lvp_icd.x86_64.json`
   registered under `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` (an elevated
-  loader ignores `VK_DRIVER_FILES`), as the CI jobs do.
+  loader ignores `VK_DRIVER_FILES`), as the CI jobs do. The WebGPU device (`webgpu_js.go`, js/wasm only)
+  calls `navigator.gpu` through `syscall/js`, with an explicit bind group
+  layout (buffers, then the read-only `params` block, in group 0), and
+  blocks on promises with `awaitJS`, so it must not run inside a
+  `js.FuncOf` callback. `fgogpu/webgpu_test.go` builds the run program
+  for js/wasm and runs it in headless Chrome (`FORGO_CHROME`,
+  `FORGO_GPU_REQUIRE_WEBGPU`), skipping without Chrome or an adapter.
 
 Reference counted (`//fgo:nogc`) code lives in:
 
