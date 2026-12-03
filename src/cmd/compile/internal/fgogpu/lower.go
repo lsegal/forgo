@@ -255,6 +255,8 @@ func (c *compiler) typeOf(t types2.Type) (*Type, string) {
 			return tSamp, ""
 		case "Size":
 			return nil, "gpu.Size is a host type"
+		case "Shared":
+			return nil, sharedOnly
 		}
 	}
 	switch u := t.Underlying().(type) {
@@ -379,15 +381,25 @@ func sanitize(s string) string {
 	return b.String()
 }
 
+// sharedOnly says where gpu.Shared can be used.
+const sharedOnly = "gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+
+// maxShared is the most workgroup-shared memory, in bytes, a kernel can
+// declare: the smallest limit Vulkan (maxComputeSharedMemorySize),
+// WebGPU (maxComputeWorkgroupStorageSize) and Metal guarantee.
+const maxShared = 16384
+
 // fn is the state of lowering one function.
 type fn struct {
-	c     *compiler
-	f     *Func
-	entry *Func // the entry point being compiled
-	vars  map[*types2.Var]*Var
-	names map[string]int
-	named []*Var // named results
-	loops int
+	c      *compiler
+	f      *Func
+	entry  *Func // the entry point being compiled
+	vars   map[*types2.Var]*Var
+	shared map[*types2.Var]*Var // the kernel's gpu.Shared variables
+	names  map[string]int
+	named  []*Var // named results
+	loops  int
+	depth  int // nesting of blocks; the function body is 1
 }
 
 func (l *fn) newVar(name string, t *Type) *Var {
@@ -433,7 +445,7 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 		Workgroup: dir.Workgroup,
 		Builtins:  map[string]bool{},
 	}
-	l := &fn{c: c, f: f, entry: f, vars: map[*types2.Var]*Var{}, names: map[string]int{}}
+	l := &fn{c: c, f: f, entry: f, vars: map[*types2.Var]*Var{}, shared: map[*types2.Var]*Var{}, names: map[string]int{}}
 	params := fd.Type.ParamList
 	paramPos := func(i int) syntax.Pos { return params[i].Pos() }
 
@@ -769,7 +781,7 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func) *Func {
 		}
 	}
 	h := &Func{Name: c.uniqueName(name), GoName: obj.Name()}
-	l := &fn{c: c, f: h, entry: entry, vars: map[*types2.Var]*Var{}, names: map[string]int{}}
+	l := &fn{c: c, f: h, entry: entry, vars: map[*types2.Var]*Var{}, shared: map[*types2.Var]*Var{}, names: map[string]int{}}
 	var params []*types2.Var
 	var pnodes []syntax.Pos
 	if sig.Recv() != nil {
@@ -897,6 +909,9 @@ func structsOf(f *Func) []*Type {
 	for _, in := range f.Inputs {
 		add(in.Var.Type)
 	}
+	for _, v := range f.Shared {
+		add(v.Type)
+	}
 	return order
 }
 
@@ -1017,6 +1032,8 @@ func terminates(list []Stmt) bool {
 // Statements.
 
 func (l *fn) block(list []syntax.Stmt) []Stmt {
+	l.depth++
+	defer func() { l.depth-- }()
 	var out []Stmt
 	for _, s := range list {
 		out = append(out, l.stmt(s)...)
@@ -1148,6 +1165,9 @@ func (l *fn) declare(pos syntax.Pos, obj *types2.Var, init Expr) []Stmt {
 		}
 		return nil
 	}
+	if n, name := gpuNamed(obj.Type()); name == "Shared" {
+		return l.declareShared(pos, obj, n, init)
+	}
 	t := l.c.posType(pos, obj.Type())
 	if t == nil {
 		return nil
@@ -1159,6 +1179,45 @@ func (l *fn) declare(pos syntax.Pos, obj *types2.Var, init Expr) []Stmt {
 	v := l.newVar(obj.Name(), t)
 	l.vars[obj] = v
 	return []Stmt{&Decl{V: v, Init: init}}
+}
+
+// declareShared declares obj, a variable of type n, a gpu.Shared. It
+// lowers to a variable of the type n holds, which the backends declare in
+// workgroup memory, and the variable can only be used through its V
+// field (see selector).
+func (l *fn) declareShared(pos syntax.Pos, obj *types2.Var, n *types2.Named, init Expr) []Stmt {
+	c := l.c
+	if l.f != l.entry || l.entry.Stage != Kernel || l.depth != 1 {
+		c.errorf(pos, "%s", sharedOnly)
+		return nil
+	}
+	if init != nil {
+		c.errorf(pos, "gpu.Shared variable %s cannot have an initializer; its invocations write it", obj.Name())
+		return nil
+	}
+	elem := n.TypeArgs().At(0)
+	t, why := c.typeOf(elem)
+	if t == nil {
+		c.errorf(pos, "gpu.Shared variable %s: %s", obj.Name(), why)
+		return nil
+	}
+	if !t.IsValue() {
+		c.errorf(pos, "gpu.Shared variable %s cannot hold a %s", obj.Name(), types2.TypeString(elem, func(p *types2.Package) string { return p.Name() }))
+		return nil
+	}
+	total, _ := layout(t)
+	for _, v := range l.entry.Shared {
+		size, _ := layout(v.Type)
+		total += size
+	}
+	if total > maxShared {
+		c.errorf(pos, "gpu.Shared variable %s makes kernel %s use %d bytes of workgroup memory; the limit is %d", obj.Name(), l.entry.GoName, total, maxShared)
+		return nil
+	}
+	v := &Var{Name: c.uniqueName("fgo_shared_" + sanitize(obj.Name())), Type: t, Shared: true}
+	l.shared[obj] = v
+	l.entry.Shared = append(l.entry.Shared, v)
+	return nil
 }
 
 func sideEffect(e Expr) Expr {
@@ -1360,6 +1419,10 @@ func (l *fn) name(x *syntax.Name) Expr {
 		if v := l.vars[obj]; v != nil {
 			return &Ref{V: v}
 		}
+		if l.shared[obj] != nil {
+			c.errorf(x.Pos(), "gpu.Shared variable %s can only be used through its V field", obj.Name())
+			return nil
+		}
 		if obj.Parent() == obj.Pkg().Scope() {
 			c.errorf(x.Pos(), "package variable %s cannot be used in GPU code", obj.Name())
 			return nil
@@ -1393,6 +1456,14 @@ var builtinStage = map[string]Stage{
 
 func (l *fn) selector(x *syntax.SelectorExpr) Expr {
 	c := l.c
+	// v.V, for a gpu.Shared variable v, is the shared value itself.
+	if n, ok := syntax.Unparen(x.X).(*syntax.Name); ok {
+		if obj, ok := c.info.Uses[n].(*types2.Var); ok && l.shared[obj] != nil {
+			if _, ok := c.info.Selections[x]; ok && x.Sel.Value == "V" {
+				return &Ref{V: l.shared[obj]}
+			}
+		}
+	}
 	if sel, ok := c.info.Selections[x]; ok {
 		switch sel.Kind() {
 		case types2.FieldVal:
@@ -2048,6 +2119,9 @@ func describe(f *Func, c *compiler) string {
 	}
 	if f.Barrier {
 		put("barrier", "1")
+	}
+	if len(f.Shared) > 0 {
+		put("shared", "1")
 	}
 	if f.Stage == Kernel {
 		var args []string

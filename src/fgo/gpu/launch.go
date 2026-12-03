@@ -39,7 +39,7 @@ func argOf[T any](v *T) arg { return arg{unsafe.Pointer(v), unsafe.Sizeof(*v)} }
 // CPU returns a device that runs kernels on the host, one invocation at a
 // time, by calling the kernel functions as ordinary Go. It needs no GPU,
 // which makes it useful for testing; it cannot run kernels that call
-// Barrier.
+// Barrier or use Shared memory.
 func CPU() *Device { return cpuDevice }
 
 var cpuDevice = &Device{name: "cpu", run: runCPU}
@@ -49,6 +49,9 @@ var cpuMu sync.Mutex // the built-in inputs are package variables
 func runCPU(p *program, groups Size, args []arg, call func()) error {
 	if p.barrier {
 		return errors.New("gpu: the CPU device cannot run " + p.name + ", which calls Barrier")
+	}
+	if p.shared {
+		return errors.New("gpu: the CPU device cannot run " + p.name + ", which uses workgroup shared memory")
 	}
 	cpuMu.Lock()
 	defer cpuMu.Unlock()
