@@ -400,6 +400,51 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	out[i] = gpu.Vec4[float32]{n.X, n.Y, n.Z + float32(d%5), f + float32(^u&7)}
 }
 
+// load, store, axpy and tally take gpu.Buffer parameters. axpy passes
+// its buffers on to other helpers, and bufhelp calls load with different
+// buffers, so each backend gets one specialization per binding.
+func load(b gpu.Buffer[float32], i uint32) float32 {
+	if i >= uint32(len(b)) {
+		return 0
+	}
+	return b[i]
+}
+
+func store(b gpu.Buffer[float32], i uint32, v float32) { b[i] = v }
+
+func axpy(dst gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32], i uint32) {
+	store(dst, i, a*load(x, i)+load(y, i))
+}
+
+func tally(c gpu.Buffer[uint32], v float32) {
+	if v > 10 {
+		gpu.AtomicAdd(c, 0, 1)
+	}
+}
+
+//fgo:kernel workgroup(64)
+func bufhelp(out gpu.Buffer[float32], x, y gpu.Buffer[float32], counts gpu.Buffer[uint32], a float32) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out)) {
+		return
+	}
+	axpy(out, a, x, y, i)
+	out[i] += load(y, i+1) - load(x, i+1)
+	tally(counts, out[i])
+}
+
+func runBufhelp(dev *gpu.Device) (gpu.Buffer[float32], gpu.Buffer[uint32]) {
+	const n = 100
+	x, y, out := gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n)
+	for i := range n {
+		x[i], y[i] = float32(i), float32(3*i)
+	}
+	counts := gpu.NewBuffer[uint32](1)
+	err := gpu.Launch5(dev, gpu.Threads(n), bufhelp, out, x, y, counts, 2)
+	check(err == nil, "%s: bufhelp: %v", dev, err)
+	return out, counts
+}
+
 type Uniforms struct {
 	MVP  gpu.Mat4
 	Tint gpu.Vec4[float32]
@@ -482,6 +527,19 @@ func main() {
 		check(out[i] == float32(5*i), "cpu: out[%d] = %v", i, out[i])
 	}
 	check(counts[0] == 13, "cpu: counts[0] = %d", counts[0])
+	bout, bcounts := runBufhelp(gpu.CPU())
+	over := uint32(0)
+	for i := range bout {
+		want := float32(5 * i)
+		if i+1 < len(bout) {
+			want += float32(2 * (i + 1))
+		}
+		check(bout[i] == want, "cpu: bufhelp out[%d] = %v, want %v", i, bout[i], want)
+		if want > 10 {
+			over++
+		}
+	}
+	check(bcounts[0] == over, "cpu: bufhelp counts[0] = %d, want %d", bcounts[0], over)
 	if dev, err := gpu.Metal(); err == nil {
 		mout, mitems, mcounts := runAll(dev)
 		for i := range out {
@@ -491,6 +549,11 @@ func main() {
 			check(mitems[i] == items[i], "metal: items[%d] = %+v, cpu %+v", i, mitems[i], items[i])
 		}
 		check(mcounts[0] == counts[0] && mcounts[1] == counts[1], "metal: counts = %v, cpu %v", mcounts, counts)
+		mbout, mbcounts := runBufhelp(dev)
+		for i := range bout {
+			check(mbout[i] == bout[i], "metal: bufhelp out[%d] = %v, cpu %v", i, mbout[i], bout[i])
+		}
+		check(mbcounts[0] == bcounts[0], "metal: bufhelp counts = %v, cpu %v", mbcounts, bcounts)
 		pl, err := gpu.NewPipeline(vert, frag)
 		check(err == nil, "NewPipeline: %v", err)
 		check(pl.Compile(dev) == nil, "metal: compiling the pipeline: %v", pl.Compile(dev))
@@ -519,6 +582,7 @@ func main() {
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
 	dump("mix", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(mix, b) })
 	dump("misc", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(misc, b) })
+	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
 	entry, _ := gpu.EntryPoint(mix)
@@ -553,7 +617,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("Metal did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"bufhelp", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {
