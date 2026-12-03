@@ -52,6 +52,16 @@ func syscall_rawsyscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 
 func syscallN_trampoline()
 
+// fgo_gpu_syscalln is used in fgo/gpu to call into Metal and the
+// Objective-C runtime.
+//
+//go:linkname fgo_gpu_syscalln fgo/gpu.syscalln
+//go:nosplit
+//go:uintptrkeepalive
+func fgo_gpu_syscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
+	return syscall_syscalln(fn, args...)
+}
+
 // crypto_x509_syscall is used in crypto/x509/internal/macos to call into Security.framework and CF.
 
 //go:linkname crypto_x509_syscall crypto/x509/internal/macos.syscall

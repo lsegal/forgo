@@ -1105,6 +1105,91 @@ last use. The same program without the directive, garbage collected,
 takes about 1.2s to insert and 0.62s to overwrite, with 91 and 18
 collections.
 
+### `//fgo:kernel` — GPU kernels and shaders written in Go
+
+A directive turns an ordinary function into a GPU entry point: a compute
+kernel (`//fgo:kernel`), a vertex shader (`//fgo:vertex`) or a fragment
+shader (`//fgo:fragment`). The compiler type checks it as Go, checks it
+against the subset of Go a GPU can run, and lowers it, with every function
+of its package it calls, to one GPU IR. It then generates **SPIR-V**
+(Vulkan), **MSL** (Metal), **GLSL** (OpenGL) and **WGSL** (WebGPU) from
+that IR and embeds them in the binary. Nobody writes or checks in shader
+source.
+
+```go
+import "fgo/gpu"
+
+//fgo:kernel workgroup(256)
+func saxpy(out gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	if i < uint32(len(out)) {
+		out[i] = a*x[i] + y[i]
+	}
+}
+
+func main() {
+	x, y, out := gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n)
+	err := gpu.Launch4(gpu.Default(), gpu.Threads(n), saxpy, out, 2, x, y)
+	...
+}
+```
+
+- **Typed launches.** `gpu.Launch0` to `gpu.Launch8` take their type
+  parameters from the kernel's own signature, so a missing, extra or
+  mistyped argument is a compile error. There's no reflection and no
+  kernel name strings. The kernel argument must be a `//fgo:kernel`
+  function of the same package, and each argument must have exactly its
+  parameter's type. `gpu.Buffer[T]` is its own type, so a host `[]float32`
+  must be converted (`gpu.Buffer[float32](s)`) rather than passed
+  silently. A kernel can't be called directly or used as a func value.
+- **Devices.** `gpu.Metal()` runs kernels on Metal (darwin/arm64, without
+  cgo). `gpu.CPU()` runs them anywhere by calling the kernel as plain Go,
+  one invocation at a time, which is handy for tests. `gpu.Default()`
+  picks Metal when it's there. Buffers are copied to the device and back
+  around each launch.
+- **The GPU subset.** GPU code can use `bool`, `int32`, `uint32` and
+  `float32` (`int` and `uint` are 32 bits on the GPU), `gpu.Vec2/3/4`,
+  `gpu.Mat4`, arrays and structs of those, `if`, `for` (including
+  `range` over an integer), `break`, `continue`, the arithmetic, bitwise
+  and logical operators, numeric conversions, the `Vec`/`Mat` methods
+  (`Add`, `Scale`, `Dot`, `MulVec`, ...), the `gpu` intrinsics (`Sqrt`,
+  `Min`, `Clamp`, `Length`, `Cross`, `AtomicAdd`, `Barrier`, `Sample`, ...)
+  and plain functions and value-receiver methods of its package. Package
+  constants are folded in. Anything that needs the Go runtime is a
+  compile error at the line that uses it: allocation, goroutines,
+  channels, `defer`, maps, strings, interfaces, func values, closures,
+  pointers, recursion, `panic`, package variables, `switch`, 64-bit and
+  narrow numeric types, and calls into other packages.
+- **Checked layouts.** A buffer's elements must be laid out the same way
+  in Go and on the GPU, because buffers are copied byte for byte. The
+  compiler reports element types that differ. A `Vec3` takes 16 bytes in
+  a GPU array, for example, and a `float32` followed by a `Vec2` is
+  padded on the GPU but not in Go. Value parameters are packed into the
+  kernel's parameter block field by field, so any layout works for them.
+- **Workgroup sizes.** `workgroup(x[, y[, z]])` (default 64) is checked
+  against limits every backend supports. Each dimension must be at least
+  1, x and y at most 1024, z at most 64, and the total at most 1024.
+- **Shaders.** A vertex shader's scalar and vector parameters are its
+  attributes. Its struct parameters are uniform blocks, and its `Buffer`,
+  `Texture2D` and `Sampler` parameters are resources. It returns the clip
+  position and, optionally, a struct of varyings. A fragment shader reads
+  those varyings in its first parameter and returns its color.
+  `gpu.NewPipeline(vert, frag)` pairs them, and the compiler checks the
+  pairing: if the fragment shader's varyings aren't exactly the vertex
+  shader's, that's a compile error, not a pipeline creation failure.
+  `Pipeline.Compile(dev)` compiles both shaders with the device's own
+  compiler. Rendering itself isn't implemented yet.
+- **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
+  `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
+  gives the entry point name for loading it into your own Vulkan,
+  OpenGL or WebGPU code. Resources are bound in parameter order. A kernel's
+  value parameters and its buffers' lengths come last, in one read-only
+  storage block. Fragment shaders use descriptor set (or bind group) 1;
+  in GLSL their bindings start at 8.
+
+See [examples/gpu](examples/gpu/main.fgo), and the
+[`fgo/gpu` package documentation](src/fgo/gpu/gpu.go) for the full rules.
+
 ### `forgo run --watch` — hot reload
 
 ```bash

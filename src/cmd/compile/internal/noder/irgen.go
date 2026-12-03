@@ -50,6 +50,7 @@ func checkFiles(m posMap, noders []*noder) (*types2.Package, *types2.Info, map[*
 	didMidway := false
 	didWith := false
 	didNogc := false
+	didGPU := false
 
 recheck:
 	// typechecking
@@ -210,6 +211,19 @@ recheck:
 		didWith = true
 		// forgo: lower with statements, which depends on their types.
 		if forgoLowerWith(m, info, noders) {
+			for _, p := range types.PkgMap() {
+				p.Direct = false
+			}
+			typecheck.Target.Imports = nil
+			goto recheck
+		}
+	}
+
+	if !didGPU {
+		didGPU = true
+		// forgo: compile //fgo:kernel, //fgo:vertex and //fgo:fragment
+		// functions, and register the generated code.
+		if forgoGPU(m, pkg, info, files) {
 			for _, p := range types.PkgMap() {
 				p.Direct = false
 			}

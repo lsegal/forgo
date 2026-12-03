@@ -1,0 +1,2116 @@
+// Copyright 2026 The Forgo Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package fgogpu
+
+import (
+	"fmt"
+	"go/constant"
+	"sort"
+	"strconv"
+	"strings"
+
+	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
+)
+
+// GPUPkg is the import path of the gpu package.
+const GPUPkg = "fgo/gpu"
+
+// Error is a compile error in GPU code.
+type Error struct {
+	Pos syntax.Pos
+	Msg string
+}
+
+// Entry is a compiled GPU entry point.
+type Entry struct {
+	Decl  *syntax.FuncDecl
+	Obj   *types2.Func
+	Stage Stage
+	// VaryingGo is the Go type of the varyings a vertex shader returns or
+	// a fragment shader reads, or nil.
+	VaryingGo types2.Type
+	Func      *Func
+	Desc      string // what gpu.Register decodes
+}
+
+// Directive is a parsed //fgo:kernel, //fgo:vertex or //fgo:fragment
+// directive.
+type Directive struct {
+	Stage     Stage
+	Workgroup [3]int
+}
+
+// ParseDirective parses the text of a GPU directive (without the leading
+// "//"). It reports ok=false when text is not a GPU directive at all.
+func ParseDirective(text string) (d Directive, ok bool, err error) {
+	word, rest, _ := strings.Cut(text, " ")
+	switch word {
+	case "fgo:kernel":
+		d.Stage = Kernel
+	case "fgo:vertex":
+		d.Stage = Vertex
+	case "fgo:fragment":
+		d.Stage = Fragment
+	default:
+		return d, false, nil
+	}
+	d.Workgroup = [3]int{64, 1, 1}
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return d, true, nil
+	}
+	if d.Stage != Kernel {
+		return d, true, fmt.Errorf("//%s takes no arguments", word)
+	}
+	args, ok := strings.CutPrefix(rest, "workgroup(")
+	if !ok || !strings.HasSuffix(args, ")") {
+		return d, true, fmt.Errorf("malformed //fgo:kernel directive: want //fgo:kernel workgroup(x[, y[, z]])")
+	}
+	parts := strings.Split(strings.TrimSuffix(args, ")"), ",")
+	if len(parts) > 3 {
+		return d, true, fmt.Errorf("workgroup size has %d dimensions, at most 3 allowed", len(parts))
+	}
+	for i, p := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil {
+			return d, true, fmt.Errorf("workgroup size %q is not an integer", strings.TrimSpace(p))
+		}
+		d.Workgroup[i] = n
+	}
+	if err := checkWorkgroup(d.Workgroup); err != nil {
+		return d, true, err
+	}
+	return d, true, nil
+}
+
+// Workgroup limits every backend supports (the minimums Vulkan, Metal
+// and WebGPU guarantee).
+const (
+	maxWorkgroupXY    = 1024
+	maxWorkgroupZ     = 64
+	maxWorkgroupTotal = 1024
+)
+
+func checkWorkgroup(wg [3]int) error {
+	names := [3]string{"x", "y", "z"}
+	for i, n := range wg {
+		if n < 1 {
+			return fmt.Errorf("workgroup size %s = %d must be at least 1", names[i], n)
+		}
+		limit := maxWorkgroupXY
+		if i == 2 {
+			limit = maxWorkgroupZ
+		}
+		if n > limit {
+			return fmt.Errorf("workgroup size %s = %d exceeds the limit of %d", names[i], n, limit)
+		}
+	}
+	if total := wg[0] * wg[1] * wg[2]; total > maxWorkgroupTotal {
+		return fmt.Errorf("workgroup has %d invocations, more than the limit of %d", total, maxWorkgroupTotal)
+	}
+	return nil
+}
+
+// Compile lowers every function in files that has a GPU directive.
+// directive returns a function declaration's directive text, or "".
+// It returns an Entry for every such function, with Func and Desc set
+// only when there were no errors.
+func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, directive func(*syntax.FuncDecl) string) ([]*Entry, []Error) {
+	c := &compiler{
+		info:    info,
+		sizes:   sizes,
+		decls:   map[*types2.Func]*syntax.FuncDecl{},
+		helpers: map[*types2.Func]*Func{},
+		types:   map[string]*Type{},
+		names:   map[string]int{},
+		seenErr: map[syntax.Pos]bool{},
+		goTypes: map[*Var]types2.Type{},
+		params:  map[*Func][]*Var{},
+	}
+	var entries []*Entry
+	for _, f := range files {
+		for _, d := range f.DeclList {
+			fd, ok := d.(*syntax.FuncDecl)
+			if !ok {
+				continue
+			}
+			if obj, _ := info.Defs[fd.Name].(*types2.Func); obj != nil {
+				c.decls[obj] = fd
+			}
+		}
+	}
+	for _, f := range files {
+		for _, d := range f.DeclList {
+			fd, ok := d.(*syntax.FuncDecl)
+			if !ok {
+				continue
+			}
+			text := directive(fd)
+			if text == "" {
+				continue
+			}
+			dir, ok, err := ParseDirective(text)
+			if !ok {
+				continue
+			}
+			if err != nil {
+				c.errorf(fd.Pos(), "%v", err)
+				continue
+			}
+			obj, _ := info.Defs[fd.Name].(*types2.Func)
+			if obj == nil {
+				continue
+			}
+			c.entryObjs = append(c.entryObjs, obj)
+			entries = append(entries, c.entry(fd, obj, dir))
+		}
+	}
+	if len(c.errs) > 0 {
+		return entries, c.errs
+	}
+	for _, e := range entries {
+		e.Desc = describe(e.Func, c)
+	}
+	return entries, nil
+}
+
+type compiler struct {
+	info      *types2.Info
+	sizes     types2.Sizes
+	decls     map[*types2.Func]*syntax.FuncDecl
+	helpers   map[*types2.Func]*Func
+	lowering  map[*types2.Func]bool
+	entryObjs []*types2.Func
+	types     map[string]*Type
+	names     map[string]int
+	errs      []Error
+	seenErr   map[syntax.Pos]bool
+	goTypes   map[*Var]types2.Type
+	params    map[*Func][]*Var
+}
+
+// entryParams returns an entry point's parameters, in order.
+func (c *compiler) entryParams(f *Func) []*Var { return c.params[f] }
+
+func (c *compiler) errorf(pos syntax.Pos, format string, args ...any) {
+	if c.seenErr[pos] {
+		return
+	}
+	c.seenErr[pos] = true
+	c.errs = append(c.errs, Error{pos, fmt.Sprintf(format, args...)})
+}
+
+// uniqueName returns an identifier based on base that no other call
+// returned.
+func (c *compiler) uniqueName(base string) string {
+	n := c.names[base]
+	c.names[base] = n + 1
+	if n == 0 {
+		return base
+	}
+	return fmt.Sprintf("%s_%d", base, n)
+}
+
+// gpuPkgType reports whether t is the named type name of package gpu.
+func gpuNamed(t types2.Type) (*types2.Named, string) {
+	n, ok := types2.Unalias(t).(*types2.Named)
+	if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != GPUPkg {
+		return nil, ""
+	}
+	return n, n.Obj().Name()
+}
+
+// typeOf converts a Go type to a GPU type. It returns nil, with a reason,
+// for types GPU code cannot use.
+func (c *compiler) typeOf(t types2.Type) (*Type, string) {
+	t = types2.Unalias(t)
+	if n, name := gpuNamed(t); n != nil {
+		switch name {
+		case "Vec2", "Vec3", "Vec4":
+			elem, why := c.typeOf(n.TypeArgs().At(0))
+			if elem == nil {
+				return nil, why
+			}
+			if !elem.IsNumeric() {
+				return nil, fmt.Sprintf("gpu.%s of %s is not supported", name, elem.Kind)
+			}
+			return c.intern(&Type{Kind: KVec, Elem: elem, N: int(name[3] - '0')}), ""
+		case "Mat4":
+			return tMat, ""
+		case "Buffer":
+			elem, why := c.typeOf(n.TypeArgs().At(0))
+			if elem == nil {
+				return nil, why
+			}
+			if !elem.IsValue() {
+				return nil, "a gpu.Buffer cannot hold " + types2.TypeString(n.TypeArgs().At(0), nil)
+			}
+			return c.intern(&Type{Kind: KBuffer, Elem: elem}), ""
+		case "Texture2D":
+			return tTex, ""
+		case "Sampler":
+			return tSamp, ""
+		case "Size":
+			return nil, "gpu.Size is a host type"
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types2.Basic:
+		switch u.Kind() {
+		case types2.Bool, types2.UntypedBool:
+			return tBool, ""
+		case types2.Int32, types2.Int, types2.UntypedInt, types2.UntypedRune:
+			return tInt, ""
+		case types2.Uint32, types2.Uint:
+			return tUint, ""
+		case types2.Float32, types2.UntypedFloat:
+			return tFloat, ""
+		case types2.String, types2.UntypedString:
+			return nil, "strings are not supported in GPU code"
+		case types2.Float64:
+			return nil, "float64 is not supported in GPU code (use float32)"
+		case types2.Int64, types2.Uint64, types2.Uintptr:
+			return nil, fmt.Sprintf("%s is not supported in GPU code (use a 32-bit integer type)", u)
+		case types2.UntypedNil:
+			return nil, "pointers are not supported in GPU code"
+		}
+		return nil, fmt.Sprintf("%s is not supported in GPU code", u)
+	case *types2.Array:
+		elem, why := c.typeOf(u.Elem())
+		if elem == nil {
+			return nil, why
+		}
+		if !elem.IsValue() {
+			return nil, "arrays of " + types2.TypeString(u.Elem(), nil) + " are not supported in GPU code"
+		}
+		return c.intern(&Type{Kind: KArray, Elem: elem, N: int(u.Len())}), ""
+	case *types2.Struct:
+		return c.structType(t, u)
+	case *types2.Slice:
+		return nil, "slices are not supported in GPU code (a GPU function takes a gpu.Buffer parameter instead)"
+	case *types2.Map:
+		return nil, "maps are not supported in GPU code"
+	case *types2.Chan:
+		return nil, "channels are not supported in GPU code"
+	case *types2.Interface:
+		return nil, "interfaces are not supported in GPU code"
+	case *types2.Pointer:
+		return nil, "pointers are not supported in GPU code"
+	case *types2.Signature:
+		return nil, "func values are not supported in GPU code"
+	case *types2.Tuple:
+		return nil, "multiple values are not supported in GPU code"
+	}
+	return nil, fmt.Sprintf("type %s is not supported in GPU code", types2.TypeString(t, nil))
+}
+
+func (k Kind) String() string {
+	return [...]string{"bool", "int32", "uint32", "float32", "vector", "matrix", "array", "struct", "buffer", "texture", "sampler"}[k]
+}
+
+func (c *compiler) intern(t *Type) *Type {
+	key := typeKey(t)
+	if old := c.types[key]; old != nil {
+		return old
+	}
+	c.types[key] = t
+	return t
+}
+
+func typeKey(t *Type) string {
+	switch t.Kind {
+	case KVec:
+		return fmt.Sprintf("vec%d<%s>", t.N, typeKey(t.Elem))
+	case KArray:
+		return fmt.Sprintf("[%d]%s", t.N, typeKey(t.Elem))
+	case KBuffer:
+		return "buffer<" + typeKey(t.Elem) + ">"
+	case KStruct:
+		return "struct " + t.Name
+	}
+	return t.Kind.String()
+}
+
+func (c *compiler) structType(t types2.Type, u *types2.Struct) (*Type, string) {
+	key := "go:" + types2.TypeString(t, nil)
+	if old := c.types[key]; old != nil {
+		return old, ""
+	}
+	goName := types2.TypeString(t, func(p *types2.Package) string { return "" })
+	base := "S"
+	if n, ok := t.(*types2.Named); ok {
+		base = n.Obj().Name()
+	}
+	st := &Type{Kind: KStruct, GoName: goName, Name: c.uniqueName("fgo_" + sanitize(base))}
+	c.types[key] = st
+	for i := 0; i < u.NumFields(); i++ {
+		f := u.Field(i)
+		ft, why := c.typeOf(f.Type())
+		if ft == nil {
+			delete(c.types, key)
+			return nil, why
+		}
+		if !ft.IsValue() {
+			delete(c.types, key)
+			return nil, fmt.Sprintf("struct field %s cannot be a %s; only a GPU function's parameters can be", f.Name(), types2.TypeString(f.Type(), func(p *types2.Package) string { return p.Name() }))
+		}
+		st.Fields = append(st.Fields, &Field{Name: fmt.Sprintf("f%d_%s", i, sanitize(f.Name())), Type: ft})
+	}
+	if len(st.Fields) == 0 {
+		delete(c.types, key)
+		return nil, "empty structs are not supported in GPU code"
+	}
+	c.types["struct "+st.Name] = st
+	return st, ""
+}
+
+func sanitize(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r < 128 && (r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+// fn is the state of lowering one function.
+type fn struct {
+	c     *compiler
+	f     *Func
+	entry *Func // the entry point being compiled
+	vars  map[*types2.Var]*Var
+	names map[string]int
+	named []*Var // named results
+	loops int
+}
+
+func (l *fn) newVar(name string, t *Type) *Var {
+	base := "v_" + sanitize(name)
+	n := l.names[base]
+	l.names[base] = n + 1
+	if n > 0 {
+		base = fmt.Sprintf("%s%d", base, n)
+	}
+	return &Var{Name: base, Type: t}
+}
+
+func (c *compiler) posType(pos syntax.Pos, t types2.Type) *Type {
+	gt, why := c.typeOf(t)
+	if gt == nil {
+		c.errorf(pos, "%s", why)
+	}
+	return gt
+}
+
+// entry lowers the entry point fd.
+func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *Entry {
+	sig := obj.Type().(*types2.Signature)
+	e := &Entry{Decl: fd, Obj: obj, Stage: dir.Stage}
+	before := len(c.errs)
+	if fd.Recv != nil {
+		c.errorf(fd.Pos(), "a GPU %s cannot be a method", dir.Stage)
+		return e
+	}
+	if sig.TypeParams().Len() > 0 {
+		c.errorf(fd.Pos(), "a GPU %s cannot be generic", dir.Stage)
+		return e
+	}
+	if fd.Body == nil {
+		c.errorf(fd.Pos(), "a GPU %s must have a body", dir.Stage)
+		return e
+	}
+	f := &Func{
+		Name:      "fgo_" + sanitize(fd.Name.Value),
+		GoName:    fd.Name.Value,
+		Entry:     true,
+		Stage:     dir.Stage,
+		Workgroup: dir.Workgroup,
+		Builtins:  map[string]bool{},
+	}
+	l := &fn{c: c, f: f, entry: f, vars: map[*types2.Var]*Var{}, names: map[string]int{}}
+	params := fd.Type.ParamList
+	paramPos := func(i int) syntax.Pos { return params[i].Pos() }
+
+	// Results.
+	res := sig.Results()
+	switch dir.Stage {
+	case Kernel:
+		if res.Len() > 0 {
+			c.errorf(fd.Pos(), "a GPU kernel cannot return results; it writes its output to a gpu.Buffer")
+		}
+	case Vertex:
+		if res.Len() < 1 || res.Len() > 2 || !isVec4f(res.At(0).Type()) {
+			c.errorf(fd.Pos(), "a vertex shader returns the position, a gpu.Vec4[float32], and optionally a struct of varyings")
+			break
+		}
+		if res.Len() == 2 {
+			vt := res.At(1).Type()
+			e.VaryingGo = vt
+			f.Varying = c.varyingType(fd.Type.ResultList[len(fd.Type.ResultList)-1].Pos(), vt)
+		}
+	case Fragment:
+		if res.Len() != 1 || !isVec4f(res.At(0).Type()) {
+			c.errorf(fd.Pos(), "a fragment shader returns its color, a gpu.Vec4[float32]")
+		}
+	}
+	if res.Len() > 0 && res.At(0).Name() != "" && res.At(0).Name() != "_" {
+		c.errorf(fd.Pos(), "a GPU %s cannot have named results", dir.Stage)
+	}
+
+	// Parameters.
+	var paramsBlock *Type
+	nbuf, binding, location := 0, 0, 0
+	var buffers []*Resource
+	for i := 0; i < sig.Params().Len(); i++ {
+		p := sig.Params().At(i)
+		t, why := c.typeOf(p.Type())
+		if t == nil {
+			c.errorf(paramPos(i), "parameter %s of GPU %s %s: %s", p.Name(), dir.Stage, obj.Name(), why)
+			continue
+		}
+		v := l.newVar(p.Name(), t)
+		l.vars[p] = v
+		c.goTypes[v] = p.Type()
+		c.params[f] = append(c.params[f], v)
+		switch t.Kind {
+		case KBuffer:
+			if !c.checkBufferLayout(paramPos(i), p.Type(), t.Elem) {
+				continue
+			}
+			r := &Resource{Kind: RBuffer, Binding: binding, Var: v, Type: t.Elem, Index: nbuf}
+			binding++
+			nbuf++
+			v.Res = r
+			buffers = append(buffers, r)
+			f.Resources = append(f.Resources, r)
+			continue
+		case KTexture, KSampler:
+			if dir.Stage == Kernel {
+				c.errorf(paramPos(i), "parameter %s: textures and samplers are only supported in shaders", p.Name())
+				continue
+			}
+			k := RTexture
+			if t.Kind == KSampler {
+				k = RSampler
+			}
+			r := &Resource{Kind: k, Binding: binding, Var: v}
+			binding++
+			v.Res = r
+			f.Resources = append(f.Resources, r)
+			continue
+		}
+		if !c.checkStorable(paramPos(i), t, "parameter "+p.Name()) {
+			continue
+		}
+		switch dir.Stage {
+		case Kernel:
+			if paramsBlock == nil {
+				paramsBlock = &Type{Kind: KStruct, Name: c.uniqueName(f.Name + "_params"), GoName: obj.Name() + " parameters"}
+			}
+			paramsBlock.Fields = append(paramsBlock.Fields, &Field{Name: "p_" + sanitize(p.Name()) + strconv.Itoa(i), Type: t})
+			f.Inputs = append(f.Inputs, &Input{Kind: InParam, Var: v, Field: len(paramsBlock.Fields) - 1})
+		case Vertex:
+			if t.Kind == KStruct {
+				r := &Resource{Kind: RUniform, Binding: binding, Var: v, Type: t}
+				binding++
+				f.Resources = append(f.Resources, r)
+				f.Inputs = append(f.Inputs, &Input{Kind: InUniform, Var: v, Res: r})
+				continue
+			}
+			if !(t.IsNumeric() || t.Kind == KVec) {
+				c.errorf(paramPos(i), "vertex attribute %s must be a scalar or vector, not %s", p.Name(), types2.TypeString(p.Type(), nil))
+				continue
+			}
+			f.Inputs = append(f.Inputs, &Input{Kind: InAttribute, Var: v, Location: location})
+			location++
+		case Fragment:
+			if t.Kind == KStruct && i == 0 {
+				f.Varying = c.varyingType(paramPos(i), p.Type())
+				e.VaryingGo = p.Type()
+				f.Inputs = append(f.Inputs, &Input{Kind: InVarying, Var: v})
+				continue
+			}
+			if t.Kind == KStruct {
+				r := &Resource{Kind: RUniform, Binding: binding, Var: v, Type: t}
+				binding++
+				f.Resources = append(f.Resources, r)
+				f.Inputs = append(f.Inputs, &Input{Kind: InUniform, Var: v, Res: r})
+				continue
+			}
+			c.errorf(paramPos(i), "fragment shader parameter %s must be its varyings struct (first), a uniform struct, a gpu.Buffer, a texture or a sampler", p.Name())
+		}
+	}
+	if dir.Stage == Kernel && (paramsBlock != nil || nbuf > 0) {
+		// The params block starts with the buffers' lengths.
+		blk := &Type{Kind: KStruct, Name: f.Name + "_params", GoName: obj.Name() + " parameters"}
+		for i := range nbuf {
+			blk.Fields = append(blk.Fields, &Field{Name: fmt.Sprintf("len%d", i), Type: tUint})
+		}
+		if paramsBlock != nil {
+			for _, in := range f.Inputs {
+				in.Field += nbuf
+			}
+			blk.Fields = append(blk.Fields, paramsBlock.Fields...)
+		}
+		f.Params_ = &Resource{Kind: RParams, Binding: binding, Type: blk}
+	}
+	if len(c.errs) > before {
+		return e
+	}
+	f.Body = l.block(fd.Body.List)
+	if dir.Stage != Kernel && !terminates(f.Body) {
+		c.errorf(fd.Body.Rbrace, "missing return")
+	}
+	if len(c.errs) > before {
+		return e
+	}
+	f.Helpers = c.reach(f)
+	f.Structs = structsOf(f)
+	e.Func = f
+	return e
+}
+
+func isVec4f(t types2.Type) bool {
+	n, name := gpuNamed(t)
+	if n == nil || name != "Vec4" {
+		return false
+	}
+	b, ok := n.TypeArgs().At(0).(*types2.Basic)
+	return ok && b.Kind() == types2.Float32
+}
+
+// varyingType checks the varyings struct t.
+func (c *compiler) varyingType(pos syntax.Pos, t types2.Type) *Type {
+	gt := c.posType(pos, t)
+	if gt == nil {
+		return nil
+	}
+	if gt.Kind != KStruct {
+		c.errorf(pos, "varyings must be a struct, not %s", types2.TypeString(t, nil))
+		return nil
+	}
+	for i, f := range gt.Fields {
+		if f.Type.Scalar().Kind != KFloat || !(f.Type.Kind == KFloat || f.Type.Kind == KVec) {
+			name := t.Underlying().(*types2.Struct).Field(i).Name()
+			c.errorf(pos, "varying %s must be a float32 or float32 vector", name)
+			return nil
+		}
+	}
+	return gt
+}
+
+// checkStorable reports whether values of t can be stored in GPU memory.
+func (c *compiler) checkStorable(pos syntax.Pos, t *Type, what string) bool {
+	switch t.Kind {
+	case KBool:
+		c.errorf(pos, "%s: bool cannot be stored in GPU memory (use uint32)", what)
+		return false
+	case KArray:
+		if t.Elem.Kind == KVec && t.Elem.N == 3 {
+			c.errorf(pos, "%s: arrays of gpu.Vec3 cannot be stored in GPU memory (use gpu.Vec4)", what)
+			return false
+		}
+		return c.checkStorable(pos, t.Elem, what)
+	case KStruct:
+		for _, f := range t.Fields {
+			if !c.checkStorable(pos, f.Type, what) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// checkBufferLayout checks that elem, the GPU type of the Go type goElem's
+// buffer elements, is laid out in GPU memory exactly as Go lays it out,
+// so buffers can be copied byte for byte.
+func (c *compiler) checkBufferLayout(pos syntax.Pos, bufType types2.Type, elem *Type) bool {
+	if !c.checkStorable(pos, elem, "buffer element") {
+		return false
+	}
+	n, _ := gpuNamed(bufType)
+	goElem := n.TypeArgs().At(0)
+	if why := c.sameLayout(goElem, elem); why != "" {
+		c.errorf(pos, "gpu.Buffer element type %s is laid out differently on the GPU: %s", types2.TypeString(goElem, func(p *types2.Package) string { return p.Name() }), why)
+		return false
+	}
+	return true
+}
+
+func (c *compiler) sameLayout(goT types2.Type, t *Type) string {
+	if t.Kind == KVec && t.N == 3 {
+		return "a Vec3 takes 16 bytes in a GPU array but 12 in Go; use a Vec4, or a struct holding the Vec3 and a 4-byte field"
+	}
+	switch t.Kind {
+	case KStruct:
+		st := types2.Unalias(goT).Underlying().(*types2.Struct)
+		var fields []*types2.Var
+		for i := 0; i < st.NumFields(); i++ {
+			fields = append(fields, st.Field(i))
+		}
+		goOffs := c.sizes.Offsetsof(fields)
+		for i, off := range fieldOffsets(t) {
+			if int64(off) != goOffs[i] {
+				return fmt.Sprintf("field %s is at offset %d on the GPU but %d in Go; reorder or pad the fields", fields[i].Name(), off, goOffs[i])
+			}
+			if why := c.sameInner(fields[i].Type(), t.Fields[i].Type); why != "" {
+				return why
+			}
+		}
+	case KArray:
+		if why := c.sameLayout(types2.Unalias(goT).Underlying().(*types2.Array).Elem(), t.Elem); why != "" {
+			return why
+		}
+	}
+	if goSize := c.sizes.Sizeof(goT); int64(stride(t)) != goSize {
+		return fmt.Sprintf("it takes %d bytes on the GPU but %d in Go; pad it to %d bytes", stride(t), goSize, stride(t))
+	}
+	return ""
+}
+
+// sameInner checks a struct field, where a Vec3 can be followed by a
+// 4-byte field in the same 16 bytes.
+func (c *compiler) sameInner(goT types2.Type, t *Type) string {
+	if t.Kind == KVec && t.N == 3 {
+		return ""
+	}
+	return c.sameLayout(goT, t)
+}
+
+// segments returns, for a value of Go type goT and GPU type t placed at
+// gpuOff in a parameter block, the byte ranges to copy: {host offset,
+// block offset, size}.
+func (c *compiler) segments(goT types2.Type, t *Type, goOff, gpuOff int, out [][3]int) [][3]int {
+	switch t.Kind {
+	case KInt, KUint, KFloat:
+		if n := len(out); n > 0 && out[n-1][0]+out[n-1][2] == goOff && out[n-1][1]+out[n-1][2] == gpuOff {
+			out[n-1][2] += 4
+			return out
+		}
+		return append(out, [3]int{goOff, gpuOff, 4})
+	case KVec:
+		for i := range t.N {
+			out = c.segments(nil, t.Elem, goOff+4*i, gpuOff+4*i, out)
+		}
+	case KMat:
+		for i := range 16 {
+			out = c.segments(nil, tFloat, goOff+4*i, gpuOff+4*i, out)
+		}
+	case KArray:
+		at := types2.Unalias(goT).Underlying().(*types2.Array)
+		goStride := int(c.sizes.Sizeof(at.Elem()))
+		for i := range t.N {
+			out = c.segments(at.Elem(), t.Elem, goOff+i*goStride, gpuOff+i*stride(t.Elem), out)
+		}
+	case KStruct:
+		st := types2.Unalias(goT).Underlying().(*types2.Struct)
+		var fields []*types2.Var
+		for i := 0; i < st.NumFields(); i++ {
+			fields = append(fields, st.Field(i))
+		}
+		goOffs := c.sizes.Offsetsof(fields)
+		for i, off := range fieldOffsets(t) {
+			out = c.segments(fields[i].Type(), t.Fields[i].Type, goOff+int(goOffs[i]), gpuOff+off, out)
+		}
+	}
+	return out
+}
+
+// helper lowers the same-package function obj, called from GPU code.
+func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func) *Func {
+	if h := c.helpers[obj]; h != nil {
+		return h
+	}
+	if c.lowering == nil {
+		c.lowering = map[*types2.Func]bool{}
+	}
+	if c.lowering[obj] {
+		c.errorf(pos, "recursive call to %s: recursion is not supported in GPU code", obj.Name())
+		return nil
+	}
+	for _, e := range c.entryObjs {
+		if e == obj {
+			c.errorf(pos, "GPU code cannot call the GPU entry point %s", obj.Name())
+			return nil
+		}
+	}
+	fd := c.decls[obj]
+	if fd == nil || fd.Body == nil {
+		c.errorf(pos, "GPU code cannot call %s, which has no Go body", obj.Name())
+		return nil
+	}
+	sig := obj.Type().(*types2.Signature)
+	if sig.TypeParams().Len() > 0 || sig.RecvTypeParams().Len() > 0 {
+		c.errorf(pos, "GPU code cannot call the generic function %s", obj.Name())
+		return nil
+	}
+	if sig.Variadic() {
+		c.errorf(pos, "GPU code cannot call the variadic function %s", obj.Name())
+		return nil
+	}
+	c.lowering[obj] = true
+	defer delete(c.lowering, obj)
+
+	name := "fgo_f_" + sanitize(obj.Name())
+	if sig.Recv() != nil {
+		rt := sig.Recv().Type()
+		if _, ok := rt.(*types2.Pointer); ok {
+			c.errorf(pos, "GPU code cannot call %s, which has a pointer receiver", obj.Name())
+			return nil
+		}
+		if n, ok := types2.Unalias(rt).(*types2.Named); ok {
+			name = "fgo_m_" + sanitize(n.Obj().Name()) + "_" + sanitize(obj.Name())
+		}
+	}
+	h := &Func{Name: c.uniqueName(name), GoName: obj.Name()}
+	l := &fn{c: c, f: h, entry: entry, vars: map[*types2.Var]*Var{}, names: map[string]int{}}
+	var params []*types2.Var
+	var pnodes []syntax.Pos
+	if sig.Recv() != nil {
+		params = append(params, sig.Recv())
+		pnodes = append(pnodes, fd.Recv.Pos())
+	}
+	for i := 0; i < sig.Params().Len(); i++ {
+		params = append(params, sig.Params().At(i))
+		pnodes = append(pnodes, fd.Type.ParamList[i].Pos())
+	}
+	ok := true
+	for i, p := range params {
+		t, why := c.typeOf(p.Type())
+		if t == nil {
+			c.errorf(pnodes[i], "parameter %s of %s, called from GPU code: %s", p.Name(), obj.Name(), why)
+			ok = false
+			continue
+		}
+		if !t.IsValue() {
+			c.errorf(pnodes[i], "parameter %s of %s, called from GPU code: only a GPU entry point's parameters can be %s", p.Name(), obj.Name(), types2.TypeString(p.Type(), func(p *types2.Package) string { return p.Name() }))
+			ok = false
+			continue
+		}
+		v := l.newVar(p.Name(), t)
+		l.vars[p] = v
+		h.Params = append(h.Params, v)
+	}
+	switch sig.Results().Len() {
+	case 0:
+	case 1:
+		r := sig.Results().At(0)
+		t, why := c.typeOf(r.Type())
+		if t == nil {
+			c.errorf(fd.Pos(), "result of %s, called from GPU code: %s", obj.Name(), why)
+			ok = false
+			break
+		}
+		h.Result = t
+		if r.Name() != "" && r.Name() != "_" {
+			v := l.newVar(r.Name(), t)
+			l.vars[r] = v
+			l.named = append(l.named, v)
+		}
+	default:
+		c.errorf(fd.Pos(), "%s, called from GPU code, returns %d results; GPU helper functions return at most one", obj.Name(), sig.Results().Len())
+		ok = false
+	}
+	if !ok {
+		return nil
+	}
+	var body []Stmt
+	for _, v := range l.named {
+		body = append(body, &Decl{V: v})
+	}
+	body = append(body, l.block(fd.Body.List)...)
+	if h.Result != nil && !terminates(body) {
+		c.errorf(fd.Body.Rbrace, "missing return")
+	}
+	h.Body = body
+	c.helpers[obj] = h
+	return h
+}
+
+// reach returns the helpers f calls, directly or not, callees first.
+func (c *compiler) reach(f *Func) []*Func {
+	var order []*Func
+	seen := map[*Func]bool{}
+	var visit func(*Func)
+	visit = func(g *Func) {
+		walkFunc(g, func(e Expr) {
+			if call, ok := e.(*Call); ok && !seen[call.Fn] {
+				seen[call.Fn] = true
+				visit(call.Fn)
+				order = append(order, call.Fn)
+			}
+		})
+	}
+	visit(f)
+	return order
+}
+
+// structsOf returns every struct type f and its helpers use, each after
+// the structs it contains.
+func structsOf(f *Func) []*Type {
+	var order []*Type
+	seen := map[*Type]bool{}
+	var add func(t *Type)
+	add = func(t *Type) {
+		if t == nil {
+			return
+		}
+		switch t.Kind {
+		case KArray, KBuffer, KVec:
+			add(t.Elem)
+		case KStruct:
+			if seen[t] {
+				return
+			}
+			seen[t] = true
+			for _, fl := range t.Fields {
+				add(fl.Type)
+			}
+			order = append(order, t)
+		}
+	}
+	add(f.Varying)
+	for _, r := range f.Resources {
+		add(r.Type)
+	}
+	if f.Params_ != nil {
+		add(f.Params_.Type)
+	}
+	for _, g := range append(append([]*Func(nil), f.Helpers...), f) {
+		add(g.Result)
+		for _, p := range g.Params {
+			add(p.Type)
+		}
+		walkFunc(g, func(e Expr) { add(e.Type()) })
+		walkStmts(g.Body, func(s Stmt) {
+			if d, ok := s.(*Decl); ok {
+				add(d.V.Type)
+			}
+		})
+	}
+	for _, in := range f.Inputs {
+		add(in.Var.Type)
+	}
+	return order
+}
+
+// walkFunc calls fn for every expression in g's body.
+func walkFunc(g *Func, fn func(Expr)) {
+	walkStmts(g.Body, func(s Stmt) {
+		switch s := s.(type) {
+		case *Decl:
+			walkExpr(s.Init, fn)
+		case *Assign:
+			walkExpr(s.LHS, fn)
+			walkExpr(s.RHS, fn)
+		case *ExprStmt:
+			walkExpr(s.X, fn)
+		case *If:
+			walkExpr(s.Cond, fn)
+		case *Loop:
+			walkExpr(s.Cond, fn)
+		case *Return:
+			for _, r := range s.Results {
+				walkExpr(r, fn)
+			}
+		}
+	})
+}
+
+func walkStmts(list []Stmt, fn func(Stmt)) {
+	for _, s := range list {
+		fn(s)
+		switch s := s.(type) {
+		case *If:
+			walkStmts(s.Then, fn)
+			walkStmts(s.Else, fn)
+		case *Loop:
+			walkStmts(s.Post, fn)
+			walkStmts(s.Body, fn)
+		case *Block:
+			walkStmts(s.Body, fn)
+		}
+	}
+}
+
+func walkExpr(e Expr, fn func(Expr)) {
+	if e == nil {
+		return
+	}
+	fn(e)
+	switch e := e.(type) {
+	case *Unary:
+		walkExpr(e.X, fn)
+	case *Binary:
+		walkExpr(e.X, fn)
+		walkExpr(e.Y, fn)
+	case *Conv:
+		walkExpr(e.X, fn)
+	case *FieldOf:
+		walkExpr(e.X, fn)
+	case *Index:
+		walkExpr(e.X, fn)
+		walkExpr(e.I, fn)
+	case *Call:
+		for _, a := range e.Args {
+			walkExpr(a, fn)
+		}
+	case *Intrinsic:
+		for _, a := range e.Args {
+			walkExpr(a, fn)
+		}
+	case *Composite:
+		for _, a := range e.Elems {
+			walkExpr(a, fn)
+		}
+	}
+}
+
+// terminates reports whether list ends in a statement that leaves the
+// function.
+func terminates(list []Stmt) bool {
+	if len(list) == 0 {
+		return false
+	}
+	switch s := list[len(list)-1].(type) {
+	case *Return:
+		return true
+	case *Block:
+		return terminates(s.Body)
+	case *If:
+		return terminates(s.Then) && terminates(s.Else)
+	case *Loop:
+		if s.Cond != nil {
+			return false
+		}
+		hasBreak := false
+		var scan func([]Stmt, int)
+		scan = func(list []Stmt, depth int) {
+			for _, st := range list {
+				switch st := st.(type) {
+				case *Branch:
+					if st.Break && depth == 0 {
+						hasBreak = true
+					}
+				case *If:
+					scan(st.Then, depth)
+					scan(st.Else, depth)
+				case *Block:
+					scan(st.Body, depth)
+				case *Loop:
+					scan(st.Body, depth+1)
+				}
+			}
+		}
+		scan(s.Body, 0)
+		return !hasBreak
+	}
+	return false
+}
+
+// Statements.
+
+func (l *fn) block(list []syntax.Stmt) []Stmt {
+	var out []Stmt
+	for _, s := range list {
+		out = append(out, l.stmt(s)...)
+	}
+	return out
+}
+
+func (l *fn) stmt(s syntax.Stmt) []Stmt {
+	c := l.c
+	switch s := s.(type) {
+	case nil, *syntax.EmptyStmt:
+		return nil
+	case *syntax.DeclStmt:
+		var out []Stmt
+		for _, d := range s.DeclList {
+			vd, ok := d.(*syntax.VarDecl)
+			if !ok {
+				continue // constants are folded; local types need no code
+			}
+			values := syntax.UnpackListExpr(vd.Values)
+			if len(values) > 0 && len(values) != len(vd.NameList) {
+				c.errorf(vd.Pos(), "multiple-value calls are not supported in GPU code")
+				continue
+			}
+			var inits []Expr
+			for _, v := range values {
+				inits = append(inits, l.expr(v))
+			}
+			for i, n := range vd.NameList {
+				obj, _ := c.info.Defs[n].(*types2.Var)
+				if obj == nil {
+					continue
+				}
+				var init Expr
+				if inits != nil {
+					init = inits[i]
+				}
+				out = append(out, l.declare(n.Pos(), obj, init)...)
+			}
+		}
+		return out
+	case *syntax.AssignStmt:
+		return l.assign(s)
+	case *syntax.ExprStmt:
+		call, ok := syntax.Unparen(s.X).(*syntax.CallExpr)
+		if !ok {
+			c.errorf(s.Pos(), "only calls can be used as statements")
+			return nil
+		}
+		e := l.expr(call)
+		if e == nil {
+			return nil
+		}
+		return []Stmt{&ExprStmt{X: e}}
+	case *syntax.BlockStmt:
+		return []Stmt{&Block{Body: l.block(s.List)}}
+	case *syntax.IfStmt:
+		var out []Stmt
+		if s.Init != nil {
+			out = append(out, l.stmt(s.Init)...)
+		}
+		is := &If{Cond: l.cond(s.Cond), Then: l.block(s.Then.List)}
+		if s.Else != nil {
+			is.Else = l.stmt(s.Else)
+		}
+		out = append(out, is)
+		if s.Init != nil {
+			return []Stmt{&Block{Body: out}}
+		}
+		return out
+	case *syntax.ForStmt:
+		return l.forStmt(s)
+	case *syntax.BranchStmt:
+		if s.Label != nil {
+			c.errorf(s.Pos(), "labels are not supported in GPU code")
+			return nil
+		}
+		switch s.Tok {
+		case syntax.Break, syntax.Continue:
+			if l.loops == 0 {
+				c.errorf(s.Pos(), "%s outside a for loop is not supported in GPU code", s.Tok)
+				return nil
+			}
+			return []Stmt{&Branch{Break: s.Tok == syntax.Break}}
+		}
+		c.errorf(s.Pos(), "%s is not supported in GPU code", s.Tok)
+		return nil
+	case *syntax.ReturnStmt:
+		results := syntax.UnpackListExpr(s.Results)
+		r := &Return{}
+		if len(results) == 0 {
+			for _, v := range l.named {
+				r.Results = append(r.Results, &Ref{V: v})
+			}
+		}
+		for _, x := range results {
+			r.Results = append(r.Results, l.expr(x))
+		}
+		return []Stmt{r}
+	case *syntax.CallStmt:
+		if s.Tok == syntax.Go {
+			c.errorf(s.Pos(), "goroutines are not supported in GPU code")
+		} else {
+			c.errorf(s.Pos(), "defer is not supported in GPU code")
+		}
+		return nil
+	case *syntax.SendStmt:
+		c.errorf(s.Pos(), "channels are not supported in GPU code")
+		return nil
+	case *syntax.SelectStmt:
+		c.errorf(s.Pos(), "select is not supported in GPU code")
+		return nil
+	case *syntax.SwitchStmt:
+		c.errorf(s.Pos(), "switch is not supported in GPU code (use if)")
+		return nil
+	case *syntax.LabeledStmt:
+		c.errorf(s.Pos(), "labels are not supported in GPU code")
+		return nil
+	}
+	c.errorf(s.Pos(), "this statement is not supported in GPU code")
+	return nil
+}
+
+// declare declares the local variable obj.
+func (l *fn) declare(pos syntax.Pos, obj *types2.Var, init Expr) []Stmt {
+	if obj.Name() == "_" {
+		if call := sideEffect(init); call != nil {
+			return []Stmt{&ExprStmt{X: call}}
+		}
+		return nil
+	}
+	t := l.c.posType(pos, obj.Type())
+	if t == nil {
+		return nil
+	}
+	if !t.IsValue() {
+		l.c.errorf(pos, "a %s can only be used as a GPU function's parameter, not held in a variable", types2.TypeString(obj.Type(), func(p *types2.Package) string { return p.Name() }))
+		return nil
+	}
+	v := l.newVar(obj.Name(), t)
+	l.vars[obj] = v
+	return []Stmt{&Decl{V: v, Init: init}}
+}
+
+func sideEffect(e Expr) Expr {
+	switch e := e.(type) {
+	case *Call:
+		return e
+	case *Intrinsic:
+		if e.Name == "AtomicAdd" || e.Name == "Barrier" {
+			return e
+		}
+	}
+	return nil
+}
+
+func (l *fn) assign(s *syntax.AssignStmt) []Stmt {
+	c := l.c
+	if s.Rhs == nil { // x++, x--
+		lhs := l.lvalue(s.Lhs)
+		if lhs == nil {
+			return nil
+		}
+		one := &Const{T: lhs.Type(), Val: constant.MakeInt64(1)}
+		return []Stmt{&Assign{LHS: lhs, RHS: &Binary{Op: s.Op, X: lhs, Y: one, T: lhs.Type()}}}
+	}
+	if s.Op != 0 && s.Op != syntax.Def { // x op= y
+		lhs := l.lvalue(s.Lhs)
+		rhs := l.expr(s.Rhs)
+		if lhs == nil || rhs == nil {
+			return nil
+		}
+		return []Stmt{&Assign{LHS: lhs, RHS: l.binary(s.Pos(), s.Op, lhs, rhs, lhs.Type())}}
+	}
+	lhsList := syntax.UnpackListExpr(s.Lhs)
+	rhsList := syntax.UnpackListExpr(s.Rhs)
+	if len(lhsList) != len(rhsList) {
+		c.errorf(s.Pos(), "multiple-value calls are not supported in GPU code")
+		return nil
+	}
+	var rhs []Expr
+	for _, r := range rhsList {
+		rhs = append(rhs, l.expr(r))
+	}
+	var out []Stmt
+	if len(lhsList) > 1 {
+		// Evaluate every right-hand side first.
+		for i, r := range rhs {
+			if r == nil {
+				return nil
+			}
+			tmp := l.newVar("tmp", r.Type())
+			out = append(out, &Decl{V: tmp, Init: r})
+			rhs[i] = &Ref{V: tmp}
+		}
+	}
+	for i, x := range lhsList {
+		if rhs[i] == nil {
+			continue
+		}
+		if n, ok := x.(*syntax.Name); ok {
+			if n.Value == "_" {
+				if call := sideEffect(rhs[i]); call != nil {
+					out = append(out, &ExprStmt{X: call})
+				}
+				continue
+			}
+			if s.Op == syntax.Def {
+				if obj, _ := c.info.Defs[n].(*types2.Var); obj != nil {
+					out = append(out, l.declare(n.Pos(), obj, rhs[i])...)
+					continue
+				}
+			}
+		}
+		lhs := l.lvalue(x)
+		if lhs == nil {
+			continue
+		}
+		out = append(out, &Assign{LHS: lhs, RHS: rhs[i]})
+	}
+	return out
+}
+
+func (l *fn) forStmt(s *syntax.ForStmt) []Stmt {
+	c := l.c
+	var out []Stmt
+	loop := &Loop{}
+	if rc, ok := s.Init.(*syntax.RangeClause); ok {
+		xt := rc.X.GetTypeInfo().Type
+		if b, ok := types2.Unalias(xt).Underlying().(*types2.Basic); !ok || b.Info()&types2.IsInteger == 0 {
+			c.errorf(rc.X.Pos(), "GPU code can only range over integers")
+			return nil
+		}
+		n := l.expr(rc.X)
+		if n == nil {
+			return nil
+		}
+		var iv *Var
+		if name, ok := rc.Lhs.(*syntax.Name); ok && rc.Def && name.Value != "_" {
+			obj, _ := c.info.Defs[name].(*types2.Var)
+			if obj != nil {
+				t := c.posType(name.Pos(), obj.Type())
+				if t == nil {
+					return nil
+				}
+				iv = l.newVar(obj.Name(), t)
+				l.vars[obj] = iv
+			}
+		} else if rc.Lhs != nil && !rc.Def {
+			c.errorf(rc.Pos(), "range loops in GPU code must declare their variable with :=")
+			return nil
+		}
+		if iv == nil {
+			iv = l.newVar("i", n.Type())
+		}
+		limit := l.newVar("n", n.Type())
+		out = append(out, &Decl{V: limit, Init: n}, &Decl{V: iv, Init: &Const{T: iv.Type, Val: constant.MakeInt64(0)}})
+		loop.Cond = &Binary{Op: syntax.Lss, X: &Ref{V: iv}, Y: &Ref{V: limit}, T: tBool}
+		loop.Post = []Stmt{&Assign{LHS: &Ref{V: iv}, RHS: &Binary{Op: syntax.Add, X: &Ref{V: iv}, Y: &Const{T: iv.Type, Val: constant.MakeInt64(1)}, T: iv.Type}}}
+	} else {
+		if s.Init != nil {
+			out = append(out, l.stmt(s.Init)...)
+		}
+		if s.Cond != nil {
+			loop.Cond = l.cond(s.Cond)
+		}
+		if s.Post != nil {
+			loop.Post = l.stmt(s.Post)
+			for _, p := range loop.Post {
+				if _, ok := p.(*Assign); !ok {
+					c.errorf(s.Post.Pos(), "this for loop post statement is not supported in GPU code")
+				}
+			}
+		}
+	}
+	l.loops++
+	loop.Body = l.block(s.Body.List)
+	l.loops--
+	out = append(out, loop)
+	return []Stmt{&Block{Body: out}}
+}
+
+func (l *fn) cond(x syntax.Expr) Expr {
+	e := l.expr(x)
+	if e != nil && e.Type().Kind != KBool {
+		l.c.errorf(x.Pos(), "condition must be a bool")
+		return nil
+	}
+	return e
+}
+
+// Expressions.
+
+// expr lowers x. It returns nil after reporting an error.
+func (l *fn) expr(x syntax.Expr) Expr {
+	c := l.c
+	tv := x.GetTypeInfo()
+	if tv.Value != nil {
+		t := c.posType(x.Pos(), tv.Type)
+		if t == nil {
+			return nil
+		}
+		if !t.IsScalar() {
+			c.errorf(x.Pos(), "constant of type %s is not supported in GPU code", types2.TypeString(tv.Type, nil))
+			return nil
+		}
+		return &Const{T: t, Val: tv.Value}
+	}
+	switch x := x.(type) {
+	case *syntax.ParenExpr:
+		return l.expr(x.X)
+	case *syntax.Name:
+		return l.name(x)
+	case *syntax.SelectorExpr:
+		return l.selector(x)
+	case *syntax.Operation:
+		return l.operation(x)
+	case *syntax.CallExpr:
+		return l.call(x)
+	case *syntax.IndexExpr:
+		return l.index(x)
+	case *syntax.CompositeLit:
+		return l.composite(x)
+	case *syntax.FuncLit:
+		c.errorf(x.Pos(), "closures are not supported in GPU code")
+	case *syntax.SliceExpr:
+		c.errorf(x.Pos(), "slicing is not supported in GPU code")
+	case *syntax.AssertExpr, *syntax.TypeSwitchGuard:
+		c.errorf(x.Pos(), "interfaces are not supported in GPU code")
+	default:
+		c.errorf(x.Pos(), "this expression is not supported in GPU code")
+	}
+	return nil
+}
+
+func (l *fn) name(x *syntax.Name) Expr {
+	c := l.c
+	obj := c.info.Uses[x]
+	switch obj := obj.(type) {
+	case *types2.Var:
+		if v := l.vars[obj]; v != nil {
+			return &Ref{V: v}
+		}
+		if obj.Parent() == obj.Pkg().Scope() {
+			c.errorf(x.Pos(), "package variable %s cannot be used in GPU code", obj.Name())
+			return nil
+		}
+		// A local variable whose declaration was already reported.
+	case *types2.Func:
+		c.errorf(x.Pos(), "func values are not supported in GPU code")
+	case *types2.Nil:
+		c.errorf(x.Pos(), "pointers are not supported in GPU code")
+	default:
+		c.errorf(x.Pos(), "%s cannot be used in GPU code", x.Value)
+	}
+	return nil
+}
+
+var builtinVars = map[string]bool{
+	"GlobalInvocationID": true,
+	"LocalInvocationID":  true,
+	"WorkgroupID":        true,
+	"VertexIndex":        true,
+	"FragCoord":          true,
+}
+
+var builtinStage = map[string]Stage{
+	"GlobalInvocationID": Kernel,
+	"LocalInvocationID":  Kernel,
+	"WorkgroupID":        Kernel,
+	"VertexIndex":        Vertex,
+	"FragCoord":          Fragment,
+}
+
+func (l *fn) selector(x *syntax.SelectorExpr) Expr {
+	c := l.c
+	if sel, ok := c.info.Selections[x]; ok {
+		switch sel.Kind() {
+		case types2.FieldVal:
+			e := l.expr(x.X)
+			if e == nil {
+				return nil
+			}
+			t := types2.Unalias(x.X.GetTypeInfo().Type)
+			for _, i := range sel.Index() {
+				et := e.Type()
+				switch et.Kind {
+				case KVec:
+					e = &FieldOf{X: e, I: i, T: et.Elem}
+				case KStruct:
+					e = &FieldOf{X: e, I: i, T: et.Fields[i].Type}
+				case KMat:
+					c.errorf(x.Pos(), "a gpu.Mat4's Cols can only be indexed in GPU code")
+					return nil
+				default:
+					c.errorf(x.Pos(), "selecting a field of %s is not supported in GPU code", types2.TypeString(t, nil))
+					return nil
+				}
+			}
+			return e
+		case types2.MethodVal, types2.MethodExpr:
+			c.errorf(x.Pos(), "method values are not supported in GPU code")
+			return nil
+		}
+	}
+	// A qualified identifier.
+	obj := c.info.Uses[x.Sel]
+	if obj == nil || obj.Pkg() == nil {
+		c.errorf(x.Pos(), "this expression is not supported in GPU code")
+		return nil
+	}
+	if obj.Pkg().Path() == GPUPkg {
+		if _, ok := obj.(*types2.Var); ok && builtinVars[obj.Name()] {
+			name := obj.Name()
+			if l.f != l.entry {
+				c.errorf(x.Pos(), "gpu.%s can only be read in the GPU entry point itself; pass it to %s", name, l.f.GoName)
+				return nil
+			}
+			if st := builtinStage[name]; st != l.entry.Stage {
+				c.errorf(x.Pos(), "gpu.%s is only available in a %s", name, st)
+				return nil
+			}
+			t := c.posType(x.Pos(), obj.Type())
+			if t == nil {
+				return nil
+			}
+			l.entry.Builtins[name] = true
+			return &Builtin{Name: name, T: t}
+		}
+	}
+	switch obj.(type) {
+	case *types2.Var:
+		c.errorf(x.Pos(), "package variable %s.%s cannot be used in GPU code", obj.Pkg().Name(), obj.Name())
+	case *types2.Func:
+		c.errorf(x.Pos(), "func values are not supported in GPU code")
+	default:
+		c.errorf(x.Pos(), "%s.%s cannot be used in GPU code", obj.Pkg().Name(), obj.Name())
+	}
+	return nil
+}
+
+func (l *fn) operation(x *syntax.Operation) Expr {
+	c := l.c
+	t := x.GetTypeInfo().Type
+	if x.Y == nil {
+		switch x.Op {
+		case syntax.And:
+			if _, ok := syntax.Unparen(x.X).(*syntax.CompositeLit); ok {
+				c.errorf(x.Pos(), "allocation is not supported in GPU code")
+			} else {
+				c.errorf(x.Pos(), "taking addresses is not supported in GPU code")
+			}
+			return nil
+		case syntax.Mul:
+			c.errorf(x.Pos(), "pointers are not supported in GPU code")
+			return nil
+		case syntax.Recv:
+			c.errorf(x.Pos(), "channels are not supported in GPU code")
+			return nil
+		}
+		e := l.expr(x.X)
+		if e == nil {
+			return nil
+		}
+		switch x.Op {
+		case syntax.Add:
+			return e
+		case syntax.Sub:
+			if !e.Type().IsNumeric() {
+				break
+			}
+			return &Unary{Op: syntax.Sub, X: e}
+		case syntax.Not:
+			return &Unary{Op: syntax.Not, X: e}
+		case syntax.Xor:
+			if e.Type().Kind == KInt || e.Type().Kind == KUint {
+				return &Unary{Op: syntax.Xor, X: e}
+			}
+		}
+		c.errorf(x.Pos(), "operator %s on %s is not supported in GPU code", x.Op, types2.TypeString(t, nil))
+		return nil
+	}
+	a := l.expr(x.X)
+	b := l.expr(x.Y)
+	if a == nil || b == nil {
+		return nil
+	}
+	rt := c.posType(x.Pos(), t)
+	if rt == nil {
+		return nil
+	}
+	return l.binary(x.Pos(), x.Op, a, b, rt)
+}
+
+func (l *fn) binary(pos syntax.Pos, op syntax.Operator, a, b Expr, rt *Type) Expr {
+	c := l.c
+	at := a.Type()
+	switch op {
+	case syntax.OrOr, syntax.AndAnd:
+		return &Binary{Op: op, X: a, Y: b, T: tBool}
+	case syntax.Eql, syntax.Neq:
+		if !at.IsScalar() {
+			c.errorf(pos, "comparing %s values is not supported in GPU code; compare their components", at.Kind)
+			return nil
+		}
+		return &Binary{Op: op, X: a, Y: b, T: tBool}
+	case syntax.Lss, syntax.Leq, syntax.Gtr, syntax.Geq:
+		if !at.IsNumeric() {
+			c.errorf(pos, "operator %s on %s is not supported in GPU code", op, at.Kind)
+			return nil
+		}
+		return &Binary{Op: op, X: a, Y: b, T: tBool}
+	case syntax.Shl, syntax.Shr:
+		if at.Kind != KInt && at.Kind != KUint {
+			break
+		}
+		if b.Type() != at {
+			b = &Conv{T: at, X: b}
+		}
+		return &Binary{Op: op, X: a, Y: b, T: at}
+	case syntax.Add, syntax.Sub, syntax.Mul, syntax.Div:
+		if !at.IsNumeric() {
+			c.errorf(pos, "operator %s on %s is not supported in GPU code; use the Vec and Mat methods", op, at.Kind)
+			return nil
+		}
+		return &Binary{Op: op, X: a, Y: b, T: rt}
+	case syntax.Rem, syntax.And, syntax.Or, syntax.Xor, syntax.AndNot:
+		if at.Kind != KInt && at.Kind != KUint {
+			break
+		}
+		return &Binary{Op: op, X: a, Y: b, T: rt}
+	}
+	c.errorf(pos, "operator %s on %s is not supported in GPU code", op, at.Kind)
+	return nil
+}
+
+func (l *fn) index(x *syntax.IndexExpr) Expr {
+	c := l.c
+	// m.Cols[i] indexes a matrix's columns.
+	if sel, ok := syntax.Unparen(x.X).(*syntax.SelectorExpr); ok && sel.Sel.Value == "Cols" {
+		if n, name := gpuNamed(sel.X.GetTypeInfo().Type); n != nil && name == "Mat4" {
+			m := l.expr(sel.X)
+			i := l.expr(x.Index)
+			if m == nil || i == nil {
+				return nil
+			}
+			return &Index{X: m, I: l.indexValue(i), T: c.intern(&Type{Kind: KVec, Elem: tFloat, N: 4})}
+		}
+	}
+	if _, ok := c.info.Instances[nameOf(x.X)]; ok {
+		c.errorf(x.Pos(), "generic functions are not supported in GPU code")
+		return nil
+	}
+	xe := l.expr(x.X)
+	i := l.expr(x.Index)
+	if xe == nil || i == nil {
+		return nil
+	}
+	switch xt := xe.Type(); xt.Kind {
+	case KArray:
+		return &Index{X: xe, I: l.indexValue(i), T: xt.Elem}
+	case KBuffer:
+		return &Index{X: xe, I: l.indexValue(i), T: xt.Elem}
+	}
+	c.errorf(x.Pos(), "indexing %s is not supported in GPU code", xe.Type().Kind)
+	return nil
+}
+
+// indexValue converts an index to uint32.
+func (l *fn) indexValue(i Expr) Expr {
+	if i.Type() == tUint {
+		return i
+	}
+	if k, ok := i.(*Const); ok {
+		return &Const{T: tUint, Val: k.Val}
+	}
+	return &Conv{T: tUint, X: i}
+}
+
+func nameOf(x syntax.Expr) *syntax.Name {
+	switch x := syntax.Unparen(x).(type) {
+	case *syntax.Name:
+		return x
+	case *syntax.SelectorExpr:
+		return x.Sel
+	}
+	return nil
+}
+
+func (l *fn) composite(x *syntax.CompositeLit) Expr {
+	c := l.c
+	gt := x.GetTypeInfo().Type
+	t := c.posType(x.Pos(), gt)
+	if t == nil {
+		return nil
+	}
+	n := 0
+	switch t.Kind {
+	case KVec:
+		n = t.N
+	case KMat:
+		return l.matLiteral(x)
+	case KArray:
+		n = t.N
+	case KStruct:
+		n = len(t.Fields)
+	default:
+		c.errorf(x.Pos(), "composite literals of %s are not supported in GPU code", types2.TypeString(gt, nil))
+		return nil
+	}
+	elemType := func(i int) *Type {
+		switch t.Kind {
+		case KVec:
+			return t.Elem
+		case KArray:
+			return t.Elem
+		}
+		return t.Fields[i].Type
+	}
+	elems := make([]Expr, n)
+	pos := 0
+	for _, el := range x.ElemList {
+		v := el
+		if kv, ok := el.(*syntax.KeyValueExpr); ok {
+			v = kv.Value
+			switch t.Kind {
+			case KArray:
+				kt := kv.Key.GetTypeInfo()
+				if kt.Value == nil {
+					c.errorf(kv.Key.Pos(), "array literal index must be constant")
+					return nil
+				}
+				k, _ := constant.Int64Val(kt.Value)
+				pos = int(k)
+			default:
+				name, _ := kv.Key.(*syntax.Name)
+				if name == nil {
+					return nil
+				}
+				pos = fieldIndex(types2.Unalias(gt).Underlying().(*types2.Struct), name.Value)
+			}
+		}
+		if pos < 0 || pos >= n {
+			return nil
+		}
+		e := l.expr(v)
+		if e == nil {
+			return nil
+		}
+		elems[pos] = e
+		pos++
+	}
+	for i, e := range elems {
+		if e == nil {
+			elems[i] = &Zero{T: elemType(i)}
+		}
+	}
+	return &Composite{T: t, Elems: elems}
+}
+
+func fieldIndex(st *types2.Struct, name string) int {
+	for i := 0; i < st.NumFields(); i++ {
+		if st.Field(i).Name() == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (l *fn) matLiteral(x *syntax.CompositeLit) Expr {
+	c := l.c
+	vec4 := c.intern(&Type{Kind: KVec, Elem: tFloat, N: 4})
+	cols := make([]Expr, 4)
+	for i := range cols {
+		cols[i] = &Zero{T: vec4}
+	}
+	for _, el := range x.ElemList {
+		v := el
+		if kv, ok := el.(*syntax.KeyValueExpr); ok {
+			v = kv.Value
+		}
+		arr, ok := syntax.Unparen(v).(*syntax.CompositeLit)
+		if !ok {
+			e := l.expr(v)
+			if e == nil {
+				return nil
+			}
+			c.errorf(v.Pos(), "a gpu.Mat4 literal in GPU code must list its columns: gpu.Mat4{Cols: [4]gpu.Vec4[float32]{...}}")
+			return nil
+		}
+		a := l.composite(arr)
+		if a == nil {
+			return nil
+		}
+		ca, ok := a.(*Composite)
+		if !ok {
+			return nil
+		}
+		cols = ca.Elems
+	}
+	return &Composite{T: tMat, Elems: cols}
+}
+
+// intrinsics maps gpu package functions and Vec and Mat methods to their
+// number of arguments (counting the receiver). Each backend implements
+// every name in this one table.
+var intrinsics = map[string]int{
+	"Sqrt": 1, "Abs": 1, "Floor": 1, "Ceil": 1, "Sin": 1, "Cos": 1, "Exp": 1, "Log": 1,
+	"Pow": 2, "Min": 2, "Max": 2, "Clamp": 3, "Mix": 3,
+	"Length": 1, "Normalize": 1, "Cross": 2,
+	"AtomicAdd": 3, "Barrier": 0, "Sample": 3,
+	// methods
+	"Vec.Add": 2, "Vec.Sub": 2, "Vec.Mul": 2, "Vec.Div": 2, "Vec.Scale": 2, "Vec.Dot": 2,
+	"Mat4.MulVec": 2, "Mat4.Mul": 2,
+}
+
+func (l *fn) call(x *syntax.CallExpr) Expr {
+	c := l.c
+	ftv := x.Fun.GetTypeInfo()
+	if ftv.IsType() {
+		return l.conversion(x)
+	}
+	if x.HasDots {
+		c.errorf(x.Pos(), "variadic calls are not supported in GPU code")
+		return nil
+	}
+	fun := syntax.Unparen(x.Fun)
+	if ix, ok := fun.(*syntax.IndexExpr); ok {
+		fun = ix.X // explicit instantiation: gpu.Min[float32](...)
+	}
+	if ftv.IsBuiltin() {
+		return l.builtinCall(x, fun)
+	}
+	var obj types2.Object
+	var recv syntax.Expr
+	switch f := fun.(type) {
+	case *syntax.Name:
+		obj = c.info.Uses[f]
+	case *syntax.SelectorExpr:
+		if sel, ok := c.info.Selections[f]; ok {
+			if sel.Kind() != types2.MethodVal {
+				c.errorf(x.Pos(), "calling func values is not supported in GPU code")
+				return nil
+			}
+			obj = sel.Obj()
+			recv = f.X
+		} else {
+			obj = c.info.Uses[f.Sel]
+		}
+	}
+	fobj, _ := obj.(*types2.Func)
+	if fobj == nil {
+		c.errorf(x.Pos(), "calling func values is not supported in GPU code")
+		return nil
+	}
+	var args []Expr
+	if recv != nil {
+		if r := l.expr(recv); r != nil {
+			args = append(args, r)
+		} else {
+			return nil
+		}
+	}
+	for _, a := range x.ArgList {
+		e := l.expr(a)
+		if e == nil {
+			return nil
+		}
+		args = append(args, e)
+	}
+	rt := x.GetTypeInfo().Type
+	if fobj.Pkg() != nil && fobj.Pkg().Path() == GPUPkg {
+		name := fobj.Name()
+		if recv != nil {
+			if n, tn := gpuNamed(derefRecv(recv.GetTypeInfo().Type)); n != nil {
+				switch tn {
+				case "Vec2", "Vec3", "Vec4":
+					name = "Vec." + name
+				default:
+					name = tn + "." + name
+				}
+			}
+		}
+		if _, ok := intrinsics[name]; !ok {
+			c.errorf(x.Pos(), "gpu.%s cannot be called from GPU code", fobj.Name())
+			return nil
+		}
+		return l.intrinsic(x, name, args, rt)
+	}
+	if fobj.Pkg() != c.pkgOf() {
+		c.errorf(x.Pos(), "calls to package %s are not supported in GPU code", fobj.Pkg().Name())
+		return nil
+	}
+	h := c.helper(x.Pos(), fobj, l.entry)
+	if h == nil {
+		return nil
+	}
+	if len(args) != len(h.Params) {
+		return nil
+	}
+	return &Call{Fn: h, Args: args}
+}
+
+func derefRecv(t types2.Type) types2.Type {
+	if p, ok := types2.Unalias(t).(*types2.Pointer); ok {
+		return p.Elem()
+	}
+	return t
+}
+
+// pkgOf returns the package being compiled.
+func (c *compiler) pkgOf() *types2.Package {
+	for obj := range c.decls {
+		return obj.Pkg()
+	}
+	return nil
+}
+
+func (l *fn) intrinsic(x *syntax.CallExpr, name string, args []Expr, goResult types2.Type) Expr {
+	c := l.c
+	var rt *Type
+	if tup, ok := goResult.(*types2.Tuple); !ok || tup.Len() > 0 {
+		if rt = c.posType(x.Pos(), goResult); rt == nil {
+			return nil
+		}
+	}
+	switch name {
+	case "Sample":
+		if l.entry.Stage != Fragment {
+			c.errorf(x.Pos(), "gpu.Sample is only available in a fragment shader")
+			return nil
+		}
+		if _, ok := args[0].(*Ref); !ok {
+			return nil
+		}
+		if _, ok := args[1].(*Ref); !ok {
+			return nil
+		}
+	case "Barrier":
+		if l.entry.Stage != Kernel {
+			c.errorf(x.Pos(), "gpu.Barrier is only available in a kernel")
+			return nil
+		}
+		l.entry.Barrier = true
+	case "AtomicAdd":
+		if l.entry.Stage != Kernel {
+			c.errorf(x.Pos(), "gpu.AtomicAdd is only available in a kernel")
+			return nil
+		}
+		if r, ok := args[0].(*Ref); !ok || r.V.Res == nil {
+			c.errorf(x.Pos(), "gpu.AtomicAdd needs a gpu.Buffer parameter of the kernel")
+			return nil
+		}
+		args[1] = l.indexValue(args[1])
+	}
+	for _, a := range args {
+		if a.Type().Kind == KBuffer && name != "AtomicAdd" {
+			c.errorf(x.Pos(), "a gpu.Buffer cannot be passed to gpu.%s", name)
+			return nil
+		}
+	}
+	return &Intrinsic{Name: name, Args: args, T: rt}
+}
+
+func (l *fn) builtinCall(x *syntax.CallExpr, fun syntax.Expr) Expr {
+	c := l.c
+	name := ""
+	if n, ok := fun.(*syntax.Name); ok {
+		name = n.Value
+	}
+	switch name {
+	case "len":
+		e := l.expr(x.ArgList[0])
+		if e == nil {
+			return nil
+		}
+		if r, ok := e.(*Ref); ok && r.V.Res != nil && r.V.Res.Kind == RBuffer {
+			return &Len{Buf: r.V}
+		}
+		c.errorf(x.Pos(), "len is only supported on gpu.Buffer parameters and arrays in GPU code")
+		return nil
+	case "min", "max":
+		var args []Expr
+		for _, a := range x.ArgList {
+			e := l.expr(a)
+			if e == nil {
+				return nil
+			}
+			args = append(args, e)
+		}
+		rt := c.posType(x.Pos(), x.GetTypeInfo().Type)
+		if rt == nil || !rt.IsNumeric() {
+			return nil
+		}
+		iname := "Min"
+		if name == "max" {
+			iname = "Max"
+		}
+		e := args[0]
+		for _, a := range args[1:] {
+			e = &Intrinsic{Name: iname, Args: []Expr{e, a}, T: rt}
+		}
+		return e
+	case "make", "new", "append":
+		c.errorf(x.Pos(), "allocation (%s) is not supported in GPU code", name)
+	case "panic", "print", "println":
+		c.errorf(x.Pos(), "%s is not supported in GPU code", name)
+	case "close":
+		c.errorf(x.Pos(), "channels are not supported in GPU code")
+	default:
+		c.errorf(x.Pos(), "the built-in function %s is not supported in GPU code", name)
+	}
+	return nil
+}
+
+func (l *fn) conversion(x *syntax.CallExpr) Expr {
+	c := l.c
+	t := c.posType(x.Pos(), x.GetTypeInfo().Type)
+	if t == nil || len(x.ArgList) != 1 {
+		return nil
+	}
+	e := l.expr(x.ArgList[0])
+	if e == nil {
+		return nil
+	}
+	if e.Type() == t {
+		return e
+	}
+	if t.IsScalar() && e.Type().IsScalar() && t.Kind != KBool && e.Type().Kind != KBool {
+		return &Conv{T: t, X: e}
+	}
+	c.errorf(x.Pos(), "converting %s to %s is not supported in GPU code", e.Type().Kind, t.Kind)
+	return nil
+}
+
+// lvalue lowers an assignment target.
+func (l *fn) lvalue(x syntax.Expr) Expr {
+	c := l.c
+	switch y := syntax.Unparen(x).(type) {
+	case *syntax.Name:
+		e := l.name(y)
+		if e == nil {
+			return nil
+		}
+		if r := e.(*Ref); r.V.Res != nil {
+			c.errorf(x.Pos(), "cannot assign to the %s parameter %s", r.V.Type.Kind, y.Value)
+			return nil
+		}
+		return e
+	case *syntax.SelectorExpr:
+		if _, ok := c.info.Selections[y]; !ok {
+			if obj := c.info.Uses[y.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == GPUPkg && builtinVars[obj.Name()] {
+				c.errorf(x.Pos(), "gpu.%s is read-only", obj.Name())
+				return nil
+			}
+		}
+		e := l.selector(y)
+		if e == nil {
+			return nil
+		}
+		if b := builtinRoot(e); b != nil {
+			c.errorf(x.Pos(), "gpu.%s is read-only", b.Name)
+			return nil
+		}
+		if !l.assignable(e) {
+			c.errorf(x.Pos(), "cannot assign to this in GPU code")
+			return nil
+		}
+		return e
+	case *syntax.IndexExpr:
+		e := l.index(y)
+		if e == nil {
+			return nil
+		}
+		if !l.assignable(e) {
+			c.errorf(x.Pos(), "cannot assign to this in GPU code")
+			return nil
+		}
+		return e
+	case *syntax.Operation:
+		if y.Op == syntax.Mul && y.Y == nil {
+			c.errorf(x.Pos(), "pointers are not supported in GPU code")
+			return nil
+		}
+	}
+	c.errorf(x.Pos(), "cannot assign to this in GPU code")
+	return nil
+}
+
+func builtinRoot(e Expr) *Builtin {
+	for {
+		switch x := e.(type) {
+		case *Builtin:
+			return x
+		case *FieldOf:
+			e = x.X
+		default:
+			return nil
+		}
+	}
+}
+
+func (l *fn) assignable(e Expr) bool {
+	switch e := e.(type) {
+	case *Ref:
+		return e.V.Res == nil
+	case *FieldOf:
+		return l.assignable(e.X)
+	case *Index:
+		if r, ok := e.X.(*Ref); ok && r.V.Res != nil {
+			return r.V.Res.Kind == RBuffer
+		}
+		return l.assignable(e.X)
+	}
+	return false
+}
+
+// describe encodes what gpu.Register needs to know about f.
+func describe(f *Func, c *compiler) string {
+	var b strings.Builder
+	put := func(k, v string) {
+		fmt.Fprintf(&b, "%s %d %s\n", k, len(v), v)
+	}
+	put("name", f.GoName)
+	put("stage", f.Stage.String())
+	put("entry", f.Name)
+	if f.Stage == Kernel {
+		put("workgroup", fmt.Sprintf("%d,%d,%d", f.Workgroup[0], f.Workgroup[1], f.Workgroup[2]))
+	}
+	if f.Barrier {
+		put("barrier", "1")
+	}
+	if f.Stage == Kernel {
+		var args []string
+		var offs []int
+		if f.Params_ != nil {
+			offs = fieldOffsets(f.Params_.Type)
+			size, _ := layout(f.Params_.Type)
+			put("params", fmt.Sprintf("%d,%d", size, f.Params_.Binding))
+		}
+		inputs := map[*Var]*Input{}
+		for _, in := range f.Inputs {
+			inputs[in.Var] = in
+		}
+		for _, v := range c.entryParams(f) {
+			if v.Res != nil {
+				args = append(args, fmt.Sprintf("b%d,%d", v.Res.Binding, stride(v.Res.Type)))
+				continue
+			}
+			in := inputs[v]
+			if in == nil {
+				args = append(args, "u")
+				continue
+			}
+			segs := c.segments(c.goTypes[v], v.Type, 0, offs[in.Field], nil)
+			var parts []string
+			for _, s := range segs {
+				parts = append(parts, fmt.Sprintf("%d/%d/%d", s[0], s[1], s[2]))
+			}
+			args = append(args, "u"+strings.Join(parts, ","))
+		}
+		put("args", strings.Join(args, ";"))
+	}
+	put("bindings", bindings(f))
+	put("spirv", string(SPIRV(f)))
+	put("msl", MSL(f))
+	put("glsl", GLSL(f))
+	put("wgsl", WGSL(f))
+	return b.String()
+}
+
+// bindings describes f's resources for people.
+func bindings(f *Func) string {
+	var lines []string
+	all := append([]*Resource(nil), f.Resources...)
+	if f.Params_ != nil {
+		all = append(all, f.Params_)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Binding < all[j].Binding })
+	for _, r := range all {
+		what := ""
+		switch r.Kind {
+		case RBuffer:
+			what = "buffer " + r.Var.Name
+		case RUniform:
+			what = "uniform " + r.Var.Name
+		case RParams:
+			what = "parameters"
+		case RTexture:
+			what = "texture " + r.Var.Name
+		case RSampler:
+			what = "sampler " + r.Var.Name
+		}
+		lines = append(lines, fmt.Sprintf("%d: %s", r.Binding, what))
+	}
+	return strings.Join(lines, "\n")
+}

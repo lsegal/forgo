@@ -1,0 +1,154 @@
+// Command gpu shows GPU kernels and shaders written as ordinary forgo
+// functions. The compiler checks them against the subset of Go a GPU can
+// run and lowers them to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL) and
+// WGSL (WebGPU); host code launches a kernel through gpu.LaunchN, whose
+// type parameters come from the kernel itself.
+//
+//	forgo run ./examples/gpu
+//
+// It runs the kernel on the platform's GPU when there is one (Metal on
+// darwin/arm64) and always on the CPU device, which calls the kernel as
+// plain Go, and checks the two agree.
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"fgo/gpu"
+)
+
+// saxpy computes out = a*x + y, one element per invocation.
+//
+//fgo:kernel workgroup(64)
+func saxpy(out gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	if i < uint32(len(out)) {
+		out[i] = a*x[i] + y[i]
+	}
+}
+
+// Particle is laid out the same way in Go and on the GPU, so a buffer of
+// them is copied byte for byte.
+type Particle struct {
+	Pos  gpu.Vec2[float32]
+	Vel  gpu.Vec2[float32]
+	Life float32
+	Hits uint32
+	_    [2]float32
+}
+
+// step advances every particle by dt and bounces it off the unit box,
+// using a helper function, a loop and the Vec methods.
+//
+//fgo:kernel workgroup(32)
+func step(ps gpu.Buffer[Particle], dt float32, substeps int) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(ps)) {
+		return
+	}
+	p := ps[i]
+	for range substeps {
+		p.Pos = p.Pos.Add(p.Vel.Scale(dt / float32(substeps)))
+		if v := bounce(p.Pos.X, p.Vel.X); v != p.Vel.X {
+			p.Vel.X = v
+			p.Hits++
+		}
+		if v := bounce(p.Pos.Y, p.Vel.Y); v != p.Vel.Y {
+			p.Vel.Y = v
+			p.Hits++
+		}
+	}
+	p.Life = gpu.Max(p.Life-dt, 0)
+	ps[i] = p
+}
+
+// bounce returns the velocity v reversed when x has left [0, 1] in its
+// direction. GPU code can call plain functions of its package.
+func bounce(x, v float32) float32 {
+	if x < 0 && v < 0 || x > 1 && v > 0 {
+		return -v
+	}
+	return v
+}
+
+// Uniforms is a uniform block of the vertex shader.
+type Uniforms struct {
+	MVP  gpu.Mat4
+	Tint gpu.Vec4[float32]
+}
+
+// Varying is what the vertex shader hands the fragment shader. The
+// compiler checks the two agree when they are paired with NewPipeline.
+type Varying struct {
+	Color gpu.Vec4[float32]
+	UV    gpu.Vec2[float32]
+}
+
+//fgo:vertex
+func vert(pos gpu.Vec3[float32], color gpu.Vec4[float32], uv gpu.Vec2[float32], u Uniforms) (gpu.Vec4[float32], Varying) {
+	p := u.MVP.MulVec(gpu.Vec4[float32]{X: pos.X, Y: pos.Y, Z: pos.Z, W: 1})
+	return p, Varying{Color: color.Mul(u.Tint), UV: uv}
+}
+
+//fgo:fragment
+func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, v.UV).Mul(v.Color)
+}
+
+func main() {
+	const n = 1000
+	x, y := gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n)
+	for i := range n {
+		x[i], y[i] = float32(i), float32(2*i)
+	}
+	run := func(dev *gpu.Device) gpu.Buffer[float32] {
+		out := gpu.NewBuffer[float32](n)
+		if err := gpu.Launch4(dev, gpu.Threads(n), saxpy, out, 3, x, y); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return out
+	}
+	cpu := run(gpu.CPU())
+	for i := range n {
+		if want := 3*x[i] + y[i]; cpu[i] != want {
+			fmt.Fprintf(os.Stderr, "cpu: out[%d] = %v, want %v\n", i, cpu[i], want)
+			os.Exit(1)
+		}
+	}
+	fmt.Println("saxpy on the CPU device: ok")
+	if dev, err := gpu.Metal(); err == nil {
+		got := run(dev)
+		for i := range n {
+			if got[i] != cpu[i] {
+				fmt.Fprintf(os.Stderr, "metal: out[%d] = %v, want %v\n", i, got[i], cpu[i])
+				os.Exit(1)
+			}
+		}
+		fmt.Println("saxpy on Metal: ok")
+	}
+
+	ps := gpu.NewBuffer[Particle](3)
+	for i := range ps {
+		ps[i] = Particle{Pos: gpu.Vec2[float32]{X: 0.5, Y: 0.5}, Vel: gpu.Vec2[float32]{X: float32(i), Y: 1}, Life: 1}
+	}
+	if err := gpu.Launch3(gpu.Default(), gpu.Threads(len(ps)), step, ps, 0.25, 4); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Printf("particle 2 after one step: pos %v, vel %v, hits %d, life %v\n", ps[2].Pos, ps[2].Vel, ps[2].Hits, ps[2].Life)
+
+	p, err := gpu.NewPipeline(vert, frag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	for _, b := range []gpu.Backend{gpu.SPIRV, gpu.MSL, gpu.GLSL, gpu.WGSL} {
+		fmt.Printf("%s: vertex shader %d bytes, fragment shader %d bytes\n", b, len(p.VertexSource(b)), len(p.FragmentSource(b)))
+	}
+	wgsl, _ := gpu.Source(saxpy, gpu.WGSL)
+	fmt.Println("saxpy in WGSL:")
+	fmt.Println(strings.TrimSpace(wgsl))
+}
