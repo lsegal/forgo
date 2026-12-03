@@ -172,6 +172,25 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 			return true
 		})
 	}
+	// gpu.Shared outside GPU functions. fgogpu checks its uses in GPU
+	// functions, where only kernels can declare shared variables.
+	for _, file := range files {
+		for _, d := range file.DeclList {
+			if fd, ok := d.(*syntax.FuncDecl); ok && forgoGPUDirective(fd) != "" {
+				continue
+			}
+			syntax.Inspect(d, func(n syntax.Node) bool {
+				name, ok := n.(*syntax.Name)
+				if !ok {
+					return true
+				}
+				if tn, ok := info.Uses[name].(*types2.TypeName); ok && tn.Pkg() != nil && tn.Pkg().Path() == fgogpu.GPUPkg && tn.Name() == "Shared" {
+					errorAt(name.Pos(), "gpu.Shared can only be used in a //fgo:kernel function")
+				}
+				return true
+			})
+		}
+	}
 	base.ExitIfErrors()
 
 	// Register the generated code.

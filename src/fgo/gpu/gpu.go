@@ -54,7 +54,9 @@
 // nothing. workgroup(x[, y[, z]]) sets its workgroup size (default 64),
 // which the compiler checks against the limits every backend supports:
 // each dimension at least 1, x and y at most 1024, z at most 64, and at
-// most 1024 invocations in total.
+// most 1024 invocations in total. A kernel can declare workgroup-shared
+// variables of type Shared, which the invocations of a workgroup
+// exchange data through around a Barrier.
 //
 // # Shaders
 //
@@ -136,6 +138,7 @@ type program struct {
 	entry     string
 	workgroup [3]uint32
 	barrier   bool
+	shared    bool // uses workgroup-shared memory
 	args      []argLayout
 	params    int // size of the parameter block, 0 if there is none
 	paramsAt  int // its binding index
@@ -267,6 +270,7 @@ func parseProgram(desc string) (p *program, err error) {
 	p.stage = p.fields["stage"]
 	p.entry = p.fields["entry"]
 	p.barrier = p.fields["barrier"] == "1"
+	p.shared = p.fields["shared"] != ""
 	if wg := p.fields["workgroup"]; wg != "" {
 		for i, s := range strings.Split(wg, ",") {
 			if i < 3 {

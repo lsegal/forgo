@@ -246,6 +246,9 @@ func (t *text) globals() {
 		if f.Stage == Fragment {
 			t.line("layout(location = 0) out vec4 fgo_color;")
 		}
+		for _, v := range f.Shared {
+			t.line("shared %s %s;", t.typ(v.Type), v.Name)
+		}
 	case langWGSL:
 		g := t.group()
 		for _, r := range f.Resources {
@@ -266,6 +269,9 @@ func (t *text) globals() {
 		}
 		if p := f.Params_; p != nil {
 			t.line("@group(%d) @binding(%d) var<storage, read> fgo_params: %s;", g, p.Binding, p.Type.Name)
+		}
+		for _, v := range f.Shared {
+			t.line("var<workgroup> %s: %s;", v.Name, t.typ(v.Type))
 		}
 		if f.Stage == Vertex || f.Stage == Fragment {
 			name := "fgo_vout"
@@ -381,6 +387,12 @@ func (t *text) function(g *Func) {
 	default:
 		t.entryHeader(g)
 		t.indent++
+		if t.lang == langMSL {
+			// MSL declares threadgroup memory in the kernel's own scope.
+			for _, v := range g.Shared {
+				t.line("threadgroup %s %s;", t.typ(v.Type), v.Name)
+			}
+		}
 		t.prologue(g)
 	}
 	t.stmts(g.Body)
@@ -577,6 +589,9 @@ func (t *text) stmt(s Stmt) {
 				t.line("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);")
 			case langGLSL:
 				t.line("memoryBarrierBuffer();")
+				if len(t.f.Shared) > 0 {
+					t.line("memoryBarrierShared();")
+				}
 				t.line("barrier();")
 			case langWGSL:
 				t.line("storageBarrier();")
