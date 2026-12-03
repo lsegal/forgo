@@ -176,19 +176,29 @@ jobs:
             Invoke-WebRequest "https://github.com/pal1000/mesa-dist-win/releases/download/$env:MESA_VERSION/$mesa" -OutFile $mesa7z
             if ((Get-FileHash $mesa7z -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw "$mesa checksum mismatch" }
             $mesaDir = Join-Path $dir "mesa"
-            & 7z x $mesa7z "-o$mesaDir" x64\vulkan_lvp.dll x64\lvp_icd.x86_64.json -y | Out-Null
+            & 7z x $mesa7z "-o$mesaDir" -y | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
             $icd = Join-Path $mesaDir "x64\lvp_icd.x86_64.json"
+            foreach ($f in @($icd, (Join-Path $mesaDir "x64\vulkan_lvp.dll"))) {
+              if (-not (Test-Path $f)) { throw "$f is missing from $mesa" }
+            }
 
             $env:VK_DRIVER_FILES = $icd
             & (Join-Path $dir "$rt\x64\vulkaninfo.exe") --summary
-            if ($LASTEXITCODE -ne 0) { throw "vulkaninfo failed with exit code $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) {
+              $env:VK_LOADER_DEBUG = "driver"
+              & (Join-Path $dir "$rt\x64\vulkaninfo.exe") --summary
+              throw "vulkaninfo failed with exit code $LASTEXITCODE"
+            }
 
             "VK_DRIVER_FILES=$icd" >> $env:GITHUB_ENV
             "FORGO_GPU_REQUIRE_VULKAN=1" >> $env:GITHUB_ENV
           } catch {
             Write-Host "Vulkan loader or lavapipe unavailable; the Vulkan checks will be skipped: $_"
           }
+          # The runner exits with the last native command's exit code, which
+          # is vulkaninfo's when the install is skipped.
+          exit 0
 
       - name: Run examples (Linux/macOS)
         if: runner.os != 'Windows'
