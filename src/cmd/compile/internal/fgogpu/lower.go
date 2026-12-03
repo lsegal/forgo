@@ -147,6 +147,7 @@ func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, direct
 		seenErr: map[syntax.Pos]bool{},
 		goTypes: map[*Var]types2.Type{},
 		params:  map[*Func][]*Var{},
+		pos:     map[any]syntax.Pos{},
 	}
 	var entries []*Entry
 	for _, f := range files {
@@ -208,6 +209,11 @@ type compiler struct {
 	seenErr   map[syntax.Pos]bool
 	goTypes   map[*Var]types2.Type
 	params    map[*Func][]*Var
+
+	// pos holds the positions of the IR nodes the uniformity analysis
+	// reports about: Ifs, Loops, && and || Binaries, Calls and Barrier
+	// Intrinsics.
+	pos map[any]syntax.Pos
 }
 
 // entryParams returns an entry point's parameters, in order.
@@ -625,6 +631,23 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	}
 	f.Helpers = c.reach(f)
 	f.Structs = structsOf(f)
+	if f.Stage == Kernel {
+		// A helper lowered for an earlier kernel is reused without
+		// lowering it again, so look for barriers in every helper.
+		for _, h := range f.Helpers {
+			walkFunc(h, func(x Expr) {
+				if in, ok := x.(*Intrinsic); ok && in.Name == "Barrier" {
+					f.Barrier = true
+				}
+			})
+		}
+		if f.Barrier {
+			c.checkUniformity(f)
+			if len(c.errs) > before {
+				return e
+			}
+		}
+	}
 	e.Func = f
 	return e
 }
@@ -1172,6 +1195,7 @@ func (l *fn) stmt(s syntax.Stmt) []Stmt {
 			out = append(out, l.stmt(s.Init)...)
 		}
 		is := &If{Cond: l.cond(s.Cond), Then: l.block(s.Then.List)}
+		c.pos[is] = s.Pos()
 		if s.Else != nil {
 			is.Else = l.stmt(s.Else)
 		}
@@ -1376,6 +1400,7 @@ func (l *fn) forStmt(s *syntax.ForStmt) []Stmt {
 	c := l.c
 	var out []Stmt
 	loop := &Loop{}
+	c.pos[loop] = s.Pos()
 	if rc, ok := s.Init.(*syntax.RangeClause); ok {
 		xt := rc.X.GetTypeInfo().Type
 		if b, ok := types2.Unalias(xt).Underlying().(*types2.Basic); !ok || b.Info()&types2.IsInteger == 0 {
@@ -1660,7 +1685,9 @@ func (l *fn) binary(pos syntax.Pos, op syntax.Operator, a, b Expr, rt *Type) Exp
 	at := a.Type()
 	switch op {
 	case syntax.OrOr, syntax.AndAnd:
-		return &Binary{Op: op, X: a, Y: b, T: tBool}
+		e := &Binary{Op: op, X: a, Y: b, T: tBool}
+		c.pos[e] = pos
+		return e
 	case syntax.Eql, syntax.Neq:
 		if !at.IsScalar() {
 			c.errorf(pos, "comparing %s values is not supported in GPU code; compare their components", at.Kind)
@@ -1948,7 +1975,11 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 			c.errorf(x.Pos(), "gpu.%s cannot be called from GPU code", fobj.Name())
 			return nil
 		}
-		return l.intrinsic(x, name, args, rt)
+		e := l.intrinsic(x, name, args, rt)
+		if e != nil {
+			c.pos[e] = x.Pos()
+		}
+		return e
 	}
 	if fobj.Pkg() != c.pkgOf() {
 		c.errorf(x.Pos(), "calls to package %s are not supported in GPU code", fobj.Pkg().Name())
@@ -1977,7 +2008,9 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 	if len(vals) != len(h.Params) {
 		return nil
 	}
-	return &Call{Fn: h, Args: vals}
+	call := &Call{Fn: h, Args: vals}
+	c.pos[call] = x.Pos()
+	return call
 }
 
 func derefRecv(t types2.Type) types2.Type {
