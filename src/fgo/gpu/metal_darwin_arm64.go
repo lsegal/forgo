@@ -177,12 +177,6 @@ func (m *metalDevice) pipeline(p *program) (uintptr, error) {
 	return ps, nil
 }
 
-type sliceHeader struct {
-	data unsafe.Pointer
-	len  int
-	cap  int
-}
-
 func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) error {
 	ps, err := m.pipeline(p)
 	if err != nil {
