@@ -87,11 +87,11 @@ import (
 type Backend int
 
 const (
-	SPIRV Backend = iota // SPIR-V for Vulkan, as a binary module
-	MSL                  // Metal Shading Language
-	GLSL                 // GLSL 4.50 for OpenGL
-	WGSL                 // WGSL for WebGPU
-	OpenCL               // OpenCL C, for kernels only
+	SPIRV  Backend = iota // SPIR-V for Vulkan, as a binary module
+	MSL                   // Metal Shading Language
+	GLSL                  // GLSL 4.50 for OpenGL
+	WGSL                  // WGSL for WebGPU
+	OpenCL                // OpenCL C, for kernels only
 )
 
 var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl", OpenCL: "opencl"}
