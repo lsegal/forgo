@@ -270,6 +270,77 @@ func main() {
 	})
 }
 
+// TestGPUSharedErrors checks that gpu.Shared is a compile error outside
+// the top-level block of a kernel, and that its variables can only be
+// used through V.
+func TestGPUSharedErrors(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+	expectErrors(t, `package main
+
+import "fgo/gpu"
+
+type Holder struct {
+	S gpu.Shared[float32] // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+}
+
+func helper() float32 {
+	var h gpu.Shared[float32] // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+	return h.V
+}
+
+func sum(xs [4]float32) float32 { return xs[0] + xs[1] + xs[2] + xs[3] }
+
+func take(s gpu.Shared[[4]float32]) {} // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+
+//fgo:kernel workgroup(4)
+func shared(out gpu.Buffer[float32], bad gpu.Buffer[gpu.Shared[float32]]) { // ERROR "parameter bad of GPU kernel shared: gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+}
+
+//fgo:kernel workgroup(4)
+func uses(out gpu.Buffer[float32]) {
+	var tile gpu.Shared[[4]float32]
+	lid := gpu.LocalInvocationID.X
+	tile.V[lid] = out[lid]
+	gpu.Barrier()
+	out[lid] = sum(tile.V) // ok: a copy of the shared value
+	copied := tile // ERROR "gpu.Shared variable tile can only be used through its V field"
+	_ = copied
+	if lid == 0 {
+		var inner gpu.Shared[float32] // ERROR "gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+		inner.V = 1
+	}
+	var init gpu.Shared[float32] = gpu.Shared[float32]{} // ERROR "gpu.Shared variable init cannot have an initializer; its invocations write it"
+	_ = init
+	var slice gpu.Shared[[]float32] // ERROR "gpu.Shared variable slice: slices are not supported in GPU code"
+	_ = slice
+	_ = helper()
+}
+
+//fgo:kernel workgroup(4)
+func huge(out gpu.Buffer[float32]) {
+	var a gpu.Shared[[4000]float32]
+	var b gpu.Shared[[100]float32] // ERROR "gpu.Shared variable b makes kernel huge use 16400 bytes of workgroup memory; the limit is 16384"
+	a.V[0] = b.V[0]
+	out[0] = a.V[0]
+}
+
+//fgo:vertex
+func vert(pos gpu.Vec3[float32]) gpu.Vec4[float32] {
+	var v gpu.Shared[float32] // ERROR "gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+	_ = v.V
+	return gpu.Vec4[float32]{pos.X, pos.Y, pos.Z, 1}
+}
+
+func main() {
+	var s gpu.Shared[int32] // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+	_ = s
+	_ = Holder{}
+	take(gpu.Shared[[4]float32]{}) // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+}
+`)
+}
+
 // expectErrors builds src, the main package, and checks that it fails
 // with an error starting with "gpu: " and containing msg on each line
 // marked // ERROR "msg", and with no errors on other lines.
@@ -476,6 +547,60 @@ func runBufhelp(dev *gpu.Device) (gpu.Buffer[float32], gpu.Buffer[uint32]) {
 	return out, counts
 }
 
+type Stat struct {
+	Sum, Max float32
+}
+
+// reduce sums and takes the maximum of each workgroup's 64 elements of in
+// with tree reductions in workgroup-shared memory, and writes them to
+// out[2*w] and out[2*w+1] for workgroup w.
+//
+//fgo:kernel workgroup(64)
+func reduce(out, in gpu.Buffer[float32]) {
+	var sums gpu.Shared[[64]float32]
+	var maxes gpu.Shared[[64]float32]
+	var stat gpu.Shared[Stat]
+	lid := gpu.LocalInvocationID.X
+	i := gpu.GlobalInvocationID.X
+	v := float32(0)
+	if i < uint32(len(in)) {
+		v = in[i]
+	}
+	sums.V[lid] = v
+	maxes.V[lid] = v
+	gpu.Barrier()
+	for s := uint32(32); s > 0; s >>= 1 {
+		if lid < s {
+			sums.V[lid] += sums.V[lid+s]
+			maxes.V[lid] = gpu.Max(maxes.V[lid], maxes.V[lid+s])
+		}
+		gpu.Barrier()
+	}
+	if lid == 0 {
+		stat.V = Stat{Sum: sums.V[0]}
+		stat.V.Max = maxes.V[0]
+	}
+	gpu.Barrier()
+	if lid == 1 {
+		// Another invocation reads what invocation 0 wrote.
+		st := stat.V
+		all := maxes.V
+		w := gpu.WorkgroupID.X
+		out[2*w] = st.Sum
+		out[2*w+1] = gpu.Min(st.Max, all[0])
+	}
+}
+
+// scratch uses a shared scalar without Barrier, so only the shared
+// memory makes the CPU device refuse it.
+//
+//fgo:kernel workgroup(1)
+func scratch(out gpu.Buffer[uint32]) {
+	var n gpu.Shared[uint32]
+	n.V = 7
+	out[gpu.GlobalInvocationID.X] = n.V
+}
+
 type Uniforms struct {
 	MVP  gpu.Mat4
 	Tint gpu.Vec4[float32]
@@ -617,7 +742,35 @@ func main() {
 		}
 	}
 
+	const nin = 1000
+	in, sums := gpu.NewBuffer[float32](nin), gpu.NewBuffer[float32](2*((nin+63)/64))
+	for i := range in {
+		in[i] = float32(i%37) - 5
+	}
+	err = gpu.Launch2(gpu.CPU(), gpu.Threads(nin), reduce, sums, in)
+	check(err != nil && err.Error() == "gpu: the CPU device cannot run reduce, which calls Barrier", "CPU reduce: %v", err)
+	err = gpu.Launch1(gpu.CPU(), gpu.Threads(1), scratch, gpu.NewBuffer[uint32](1))
+	check(err != nil && err.Error() == "gpu: the CPU device cannot run scratch, which uses workgroup shared memory", "CPU scratch: %v", err)
+	if dev, err := gpu.Metal(); err == nil {
+		err = gpu.Launch2(dev, gpu.Threads(nin), reduce, sums, in)
+		check(err == nil, "metal: reduce: %v", err)
+		for w := range len(sums) / 2 {
+			sum, mx := float32(0), float32(-5)
+			for i := w * 64; i < min(nin, (w+1)*64); i++ {
+				sum += in[i]
+				mx = max(mx, in[i])
+			}
+			check(sums[2*w] == sum && sums[2*w+1] == mx, "metal: reduce group %d = %v, %v; want %v, %v", w, sums[2*w], sums[2*w+1], sum, mx)
+		}
+		sc := gpu.NewBuffer[uint32](3)
+		err = gpu.Launch1(dev, gpu.Threads(3), scratch, sc)
+		check(err == nil && sc[0] == 7 && sc[1] == 7 && sc[2] == 7, "metal: scratch = %v, %v", sc, err)
+		fmt.Println("metal: shared ok")
+	}
+
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
+	dump("reduce", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(reduce, b) })
+	dump("scratch", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(scratch, b) })
 	dump("mix", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(mix, b) })
 	dump("misc", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(misc, b) })
 	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
@@ -652,11 +805,13 @@ func TestGPURun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && !bytes.Contains(out, []byte("metal: ok")) && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
-		t.Errorf("Metal did not run")
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
+		if !bytes.Contains(out, []byte("metal: ok")) || !bytes.Contains(out, []byte("metal: shared ok")) {
+			t.Errorf("Metal did not run")
+		}
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"bufhelp", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {

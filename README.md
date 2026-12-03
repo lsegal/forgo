@@ -1172,6 +1172,16 @@ func main() {
 - **Workgroup sizes.** `workgroup(x[, y[, z]])` (default 64) is checked
   against limits every backend supports. Each dimension must be at least
   1, x and y at most 1024, z at most 64, and the total at most 1024.
+- **Workgroup shared memory.** A kernel declares a shared variable with
+  `var tile gpu.Shared[[256]float32]` in its top-level block and uses it
+  through `tile.V`. Every invocation of a workgroup sees the same value,
+  so together with `gpu.Barrier` it's what reductions and tiling are
+  built on. It becomes Workgroup storage in SPIR-V, `threadgroup` memory
+  in MSL, a `shared` variable in GLSL and `var<workgroup>` in WGSL. Using
+  `gpu.Shared` anywhere else (host code, helpers, shaders, nested blocks,
+  with an initializer) is a compile error, and so is declaring more than
+  16 KiB of it in one kernel. Shared memory starts out undefined, so write
+  it before reading it. The CPU device refuses kernels that use it.
 - **Shaders.** A vertex shader's scalar and vector parameters are its
   attributes. Its struct parameters are uniform blocks, and its `Buffer`,
   `Texture2D` and `Sampler` parameters are resources. It returns the clip

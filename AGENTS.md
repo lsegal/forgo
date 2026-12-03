@@ -519,7 +519,14 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
 - Buffer element types must have the same layout in Go and on the GPU:
   no `Vec3` elements, and pad structs so that every `Vec2`/`Vec4`/`Mat4`
   field is naturally aligned. The compiler names the offending field.
+- Workgroup-shared memory is `var tile gpu.Shared[[256]float32]`,
+  declared with `var` and no initializer in the kernel's top-level block,
+  and used only through `tile.V` (`tile.V[lid] = x`, then `gpu.Barrier()`).
+  It is a compile error anywhere else, and a kernel's shared variables are
+  limited to 16384 bytes. Its contents start out undefined.
 - Use `gpu.CPU()` in tests: it runs kernels as plain Go on any machine.
+  It refuses kernels that call `gpu.Barrier` or use `gpu.Shared`, so test
+  those on Metal.
 - Shaders: scalar/vector vertex parameters are attributes, struct
   parameters are uniform blocks, and the varyings struct is the vertex
   shader's second result and the fragment shader's first parameter. Pair
@@ -677,7 +684,10 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
 - `src/cmd/compile/internal/fgogpu/` holds the compiler side.
   `lower.go` turns types2-checked syntax into the GPU IR (`ir.go`),
   enforces the subset and buffer layouts, parses directives and
-  workgroup limits, and encodes the descriptor (`describe`). Each
+  workgroup limits, and encodes the descriptor (`describe`). A kernel's
+  `gpu.Shared` variables (`declareShared`) become `Var`s with `Shared`
+  set, listed in `Func.Shared`, which every backend declares in workgroup
+  memory. The noder rejects `gpu.Shared` outside GPU functions. Each
   backend works from the IR alone: `spirv.go` (binary SPIR-V 1.3 with
   structured control flow and separate laid-out types for storage) and
   `text.go` (MSL, GLSL, WGSL and, with the helpers in `opencl.go`,
