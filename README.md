@@ -1113,7 +1113,7 @@ shader (`//fgo:fragment`). The compiler type checks it as Go, checks it
 against the subset of Go a GPU can run, and lowers it, with every function
 of its package it calls, to one GPU IR. It then generates **SPIR-V**
 (Vulkan), **MSL** (Metal), **GLSL** (OpenGL), **WGSL** (WebGPU) and, for
-kernels, **PTX** (CUDA) from that IR and embeds them in the binary. Nobody writes or checks in shader
+kernels, **OpenCL C** and **PTX** (CUDA) from that IR and embeds them in the binary. Nobody writes or checks in shader
 source.
 
 ```go
@@ -1178,14 +1178,28 @@ func main() {
   pairing: if the fragment shader's varyings aren't exactly the vertex
   shader's, that's a compile error, not a pipeline creation failure.
   `Pipeline.Compile(dev)` compiles both shaders with the device's own
-  compiler. Rendering itself isn't implemented yet.
+  compiler.
+- **Drawing.** `p.Draw(dev, target, n, gpu.VertexArgs(vert, ...),
+  gpu.FragmentArgs(frag, ...))` draws `n` vertices as triangles into a
+  `gpu.Target`, an offscreen RGBA8 image in Go memory (`gpu.NewTarget(w,
+  h)`, laid out like `image.RGBA`). `VertexArgs` and `FragmentArgs` bind
+  a shader's parameters in order, and the compiler checks each one: a
+  vertex attribute of type `T` takes a `gpu.Buffer[T]` with one `T` per
+  vertex, and uniform structs, buffers, textures (`gpu.NewTexture2D`)
+  and samplers (`gpu.Sampler{Filter: gpu.Linear, Address: gpu.Repeat}`)
+  take a value of exactly their parameter's type. Successive draws into
+  one target accumulate. Drawing runs on the Metal device; the CPU
+  device can't run shaders.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,
   OpenGL or WebGPU code. Resources are bound in parameter order. A kernel's
   value parameters and its buffers' lengths come last, in one read-only
   storage block. Fragment shaders use descriptor set (or bind group) 1;
-  in GLSL their bindings start at 8.
+  in GLSL their bindings start at 8. `gpu.Source(kernel, gpu.OpenCL)`
+  returns OpenCL C 1.2 for `clCreateProgramWithSource`: the kernel takes
+  each buffer as a `__global` pointer, then the parameter block as a
+  `__global const` pointer, in that same order, with the same layout.
 - **CUDA.** `gpu.Source(fn, gpu.PTX)` returns a kernel's PTX (ISA 7.0,
   `sm_52` and later), ready for `cuModuleLoadData`. The entry point takes a
   `.u64` device pointer for each buffer, in parameter order, then the

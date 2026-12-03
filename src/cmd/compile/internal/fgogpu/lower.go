@@ -32,8 +32,15 @@ type Entry struct {
 	// VaryingGo is the Go type of the varyings a vertex shader returns or
 	// a fragment shader reads, or nil.
 	VaryingGo types2.Type
-	Func      *Func
-	Desc      string // what gpu.Register decodes
+	// Attribute reports, for each parameter of a vertex shader, whether
+	// it is a vertex attribute, which host code binds as a gpu.Buffer of
+	// the parameter's type.
+	Attribute []bool
+	// VaryingParam reports whether a fragment shader's first parameter is
+	// its varyings, which host code does not bind.
+	VaryingParam bool
+	Func         *Func
+	Desc         string // what gpu.Register decodes
 }
 
 // Directive is a parsed //fgo:kernel, //fgo:vertex or //fgo:fragment
@@ -93,6 +100,17 @@ const (
 	maxWorkgroupZ     = 64
 	maxWorkgroupTotal = 1024
 )
+
+// maxAttributes is the most vertex attributes a vertex shader can have
+// (the minimum OpenGL guarantees). On Metal, attribute i is read from
+// vertex buffer metalAttributeBuffer-i.
+const maxAttributes = 16
+
+// metalAttributeBuffer is the Metal buffer index vertex attribute 0 is
+// read from; attribute i is read from metalAttributeBuffer-i, so the
+// attributes' buffers stay clear of the shader's own buffer arguments,
+// which count up from 0.
+const metalAttributeBuffer = 30
 
 func checkWorkgroup(wg [3]int) error {
 	names := [3]string{"x", "y", "z"}
@@ -478,6 +496,7 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 		l.vars[p] = v
 		c.goTypes[v] = p.Type()
 		c.params[f] = append(c.params[f], v)
+		e.Attribute = append(e.Attribute, false)
 		switch t.Kind {
 		case KBuffer:
 			if !c.checkBufferLayout(paramPos(i), p.Type(), t.Elem) {
@@ -527,12 +546,26 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 				c.errorf(paramPos(i), "vertex attribute %s must be a scalar or vector, not %s", p.Name(), types2.TypeString(p.Type(), nil))
 				continue
 			}
+			comps := 1
+			if t.Kind == KVec {
+				comps = t.N
+			}
+			if goSize := c.sizes.Sizeof(p.Type()); goSize != int64(4*comps) {
+				c.errorf(paramPos(i), "vertex attribute %s takes %d bytes in Go but %d on the GPU; use 32-bit components (int32, uint32 or float32)", p.Name(), goSize, 4*comps)
+				continue
+			}
+			if location == maxAttributes {
+				c.errorf(paramPos(i), "vertex shader %s has more than %d vertex attributes", obj.Name(), maxAttributes)
+				continue
+			}
+			e.Attribute[len(e.Attribute)-1] = true
 			f.Inputs = append(f.Inputs, &Input{Kind: InAttribute, Var: v, Location: location})
 			location++
 		case Fragment:
 			if t.Kind == KStruct && i == 0 {
 				f.Varying = c.varyingType(paramPos(i), p.Type())
 				e.VaryingGo = p.Type()
+				e.VaryingParam = true
 				f.Inputs = append(f.Inputs, &Input{Kind: InVarying, Var: v})
 				continue
 			}
@@ -559,6 +592,14 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 			blk.Fields = append(blk.Fields, paramsBlock.Fields...)
 		}
 		f.Params_ = &Resource{Kind: RParams, Binding: binding, Type: blk}
+	}
+	if dir.Stage == Vertex && location > 0 {
+		for r, slot := range mslSlots(f) {
+			if (r.Kind == RBuffer || r.Kind == RUniform) && slot > metalAttributeBuffer-location {
+				c.errorf(fd.Pos(), "vertex shader %s has too many buffers, uniform blocks and vertex attributes together; Metal has %d buffer slots", obj.Name(), metalAttributeBuffer+1)
+				break
+			}
+		}
 	}
 	if len(c.errs) > before {
 		return e
@@ -2079,6 +2120,8 @@ func describe(f *Func, c *compiler) string {
 			args = append(args, "u"+strings.Join(parts, ","))
 		}
 		put("args", strings.Join(args, ";"))
+	} else {
+		put("args", shaderArgs(f, c))
 	}
 	put("bindings", bindings(f))
 	put("spirv", string(SPIRV(f)))
@@ -2086,9 +2129,66 @@ func describe(f *Func, c *compiler) string {
 	put("glsl", GLSL(f))
 	put("wgsl", WGSL(f))
 	if f.Stage == Kernel {
+		put("opencl", OpenCL(f))
 		put("ptx", PTX(f))
 	}
 	return b.String()
+}
+
+// shaderArgs encodes how host code binds each parameter of the shader
+// f on Metal, separated by semicolons:
+//
+//	a<location>,<f|i|u>,<components>  a vertex attribute
+//	c<slot>,<size>,<segment>...      a uniform block; segments are
+//	                                  host offset/block offset/size
+//	b<slot>,<stride>                  a buffer
+//	t<slot>                           a texture
+//	m<slot>                           a sampler
+//	v                                 the fragment shader's varyings
+func shaderArgs(f *Func, c *compiler) string {
+	slots := mslSlots(f)
+	inputs := map[*Var]*Input{}
+	for _, in := range f.Inputs {
+		inputs[in.Var] = in
+	}
+	var args []string
+	for _, v := range c.entryParams(f) {
+		if r := v.Res; r != nil {
+			switch r.Kind {
+			case RBuffer:
+				args = append(args, fmt.Sprintf("b%d,%d", slots[r], stride(r.Type)))
+			case RTexture:
+				args = append(args, fmt.Sprintf("t%d", slots[r]))
+			case RSampler:
+				args = append(args, fmt.Sprintf("m%d", slots[r]))
+			}
+			continue
+		}
+		in := inputs[v]
+		if in == nil {
+			args = append(args, "")
+			continue
+		}
+		switch in.Kind {
+		case InAttribute:
+			comps := 1
+			if v.Type.Kind == KVec {
+				comps = v.Type.N
+			}
+			kind := map[Kind]string{KFloat: "f", KInt: "i", KUint: "u"}[v.Type.Scalar().Kind]
+			args = append(args, fmt.Sprintf("a%d,%s,%d", in.Location, kind, comps))
+		case InUniform:
+			size, _ := layout(v.Type)
+			a := fmt.Sprintf("c%d,%d", slots[in.Res], size)
+			for _, s := range c.segments(c.goTypes[v], v.Type, 0, 0, nil) {
+				a += fmt.Sprintf(",%d/%d/%d", s[0], s[1], s[2])
+			}
+			args = append(args, a)
+		case InVarying:
+			args = append(args, "v")
+		}
+	}
+	return strings.Join(args, ";")
 }
 
 // bindings describes f's resources for people.
