@@ -7,7 +7,7 @@
 //	forgo run ./examples/gpu
 //
 // It runs the kernel on each GPU device there is (Metal on darwin/arm64,
-// Vulkan on Linux and Windows) and always on the CPU device, which calls
+// Vulkan on Linux and Windows, WebGPU on js/wasm) and always on the CPU device, which calls
 // the kernel as plain Go, and checks they agree.
 package main
 
@@ -122,7 +122,7 @@ func main() {
 	for _, d := range []struct {
 		name string
 		open func() (*gpu.Device, error)
-	}{{"Metal", gpu.Metal}, {"Vulkan", gpu.Vulkan}} {
+	}{{"Metal", gpu.Metal}, {"Vulkan", gpu.Vulkan}, {"WebGPU", gpu.WebGPU}} {
 		dev, err := d.open()
 		if err != nil {
 			continue
