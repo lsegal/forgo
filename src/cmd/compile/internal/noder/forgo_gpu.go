@@ -22,6 +22,8 @@ import (
 // kernel argument of a gpu.LaunchN call in its own package, with
 // arguments of exactly its parameter types, and shaders only as the
 // arguments of gpu.NewPipeline, whose two shaders' varyings must match.
+// Both can also be passed to gpu.Source, gpu.EntryPoint and
+// gpu.WorkgroupSize.
 //
 // For each GPU function it adds
 //
@@ -56,10 +58,6 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 	entries, errs := fgogpu.Compile(info, sizes, files, forgoGPUDirective)
 	for _, e := range errs {
 		errorAt(e.Pos, "%s", e.Msg)
-	}
-	if len(errs) > 0 {
-		base.ExitIfErrors()
-		return false
 	}
 	byObj := map[types2.Object]*fgogpu.Entry{}
 	for _, e := range entries {
@@ -111,6 +109,12 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 							types2.TypeString(at, qual), p.Name(), pt, e.Obj.Name(), pt)
 					}
 				}
+			case name == "Source" || name == "EntryPoint" || name == "WorkgroupSize":
+				if len(call.ArgList) > 0 {
+					if n, ok := syntax.Unparen(call.ArgList[0]).(*syntax.Name); ok && byObj[info.Uses[n]] != nil {
+						allowed[n] = true
+					}
+				}
 			case name == "NewPipeline":
 				if len(call.ArgList) != 2 {
 					return true
@@ -142,9 +146,9 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 				return true
 			}
 			if e.Stage == fgogpu.Kernel {
-				errorAt(name.Pos(), "GPU kernel %s can only be launched with gpu.LaunchN", name.Value)
+				errorAt(name.Pos(), "GPU kernel %s can only be launched with gpu.LaunchN (or passed to gpu.Source, gpu.EntryPoint or gpu.WorkgroupSize)", name.Value)
 			} else {
-				errorAt(name.Pos(), "GPU %s shader %s can only be passed to gpu.NewPipeline", e.Stage, name.Value)
+				errorAt(name.Pos(), "GPU %s shader %s can only be passed to gpu.NewPipeline (or gpu.Source or gpu.EntryPoint)", e.Stage, name.Value)
 			}
 			return true
 		})

@@ -116,6 +116,8 @@ func checkWorkgroup(wg [3]int) error {
 
 // Compile lowers every function in files that has a GPU directive.
 // directive returns a function declaration's directive text, or "".
+// It returns an Entry for every such function, with Func and Desc set
+// only when there were no errors.
 func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, directive func(*syntax.FuncDecl) string) ([]*Entry, []Error) {
 	c := &compiler{
 		info:    info,
@@ -163,14 +165,11 @@ func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, direct
 				continue
 			}
 			c.entryObjs = append(c.entryObjs, obj)
-			e := c.entry(fd, obj, dir)
-			if e != nil {
-				entries = append(entries, e)
-			}
+			entries = append(entries, c.entry(fd, obj, dir))
 		}
 	}
 	if len(c.errs) > 0 {
-		return nil, c.errs
+		return entries, c.errs
 	}
 	for _, e := range entries {
 		e.Desc = describe(e.Func, c)
@@ -412,17 +411,19 @@ func (c *compiler) posType(pos syntax.Pos, t types2.Type) *Type {
 // entry lowers the entry point fd.
 func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *Entry {
 	sig := obj.Type().(*types2.Signature)
+	e := &Entry{Decl: fd, Obj: obj, Stage: dir.Stage}
+	before := len(c.errs)
 	if fd.Recv != nil {
 		c.errorf(fd.Pos(), "a GPU %s cannot be a method", dir.Stage)
-		return nil
+		return e
 	}
 	if sig.TypeParams().Len() > 0 {
 		c.errorf(fd.Pos(), "a GPU %s cannot be generic", dir.Stage)
-		return nil
+		return e
 	}
 	if fd.Body == nil {
 		c.errorf(fd.Pos(), "a GPU %s must have a body", dir.Stage)
-		return nil
+		return e
 	}
 	f := &Func{
 		Name:      "fgo_" + sanitize(fd.Name.Value),
@@ -433,7 +434,6 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 		Builtins:  map[string]bool{},
 	}
 	l := &fn{c: c, f: f, entry: f, vars: map[*types2.Var]*Var{}, names: map[string]int{}}
-	e := &Entry{Decl: fd, Obj: obj, Stage: dir.Stage, Func: f}
 	params := fd.Type.ParamList
 	paramPos := func(i int) syntax.Pos { return params[i].Pos() }
 
@@ -560,15 +560,19 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 		}
 		f.Params_ = &Resource{Kind: RParams, Binding: binding, Type: blk}
 	}
-	if len(c.errs) > 0 {
-		return nil
+	if len(c.errs) > before {
+		return e
 	}
 	f.Body = l.block(fd.Body.List)
 	if dir.Stage != Kernel && !terminates(f.Body) {
 		c.errorf(fd.Body.Rbrace, "missing return")
 	}
+	if len(c.errs) > before {
+		return e
+	}
 	f.Helpers = c.reach(f)
 	f.Structs = structsOf(f)
+	e.Func = f
 	return e
 }
 
@@ -640,12 +644,8 @@ func (c *compiler) checkBufferLayout(pos syntax.Pos, bufType types2.Type, elem *
 }
 
 func (c *compiler) sameLayout(goT types2.Type, t *Type) string {
-	goSize := c.sizes.Sizeof(goT)
 	if t.Kind == KVec && t.N == 3 {
 		return "a Vec3 takes 16 bytes in a GPU array but 12 in Go; use a Vec4, or a struct holding the Vec3 and a 4-byte field"
-	}
-	if int64(stride(t)) != goSize {
-		return fmt.Sprintf("it takes %d bytes on the GPU but %d in Go", stride(t), goSize)
 	}
 	switch t.Kind {
 	case KStruct:
@@ -664,7 +664,12 @@ func (c *compiler) sameLayout(goT types2.Type, t *Type) string {
 			}
 		}
 	case KArray:
-		return c.sameLayout(types2.Unalias(goT).Underlying().(*types2.Array).Elem(), t.Elem)
+		if why := c.sameLayout(types2.Unalias(goT).Underlying().(*types2.Array).Elem(), t.Elem); why != "" {
+			return why
+		}
+	}
+	if goSize := c.sizes.Sizeof(goT); int64(stride(t)) != goSize {
+		return fmt.Sprintf("it takes %d bytes on the GPU but %d in Go; pad it to %d bytes", stride(t), goSize, stride(t))
 	}
 	return ""
 }
@@ -1359,7 +1364,7 @@ func (l *fn) name(x *syntax.Name) Expr {
 			c.errorf(x.Pos(), "package variable %s cannot be used in GPU code", obj.Name())
 			return nil
 		}
-		c.errorf(x.Pos(), "%s cannot be used here in GPU code", obj.Name())
+		// A local variable whose declaration was already reported.
 	case *types2.Func:
 		c.errorf(x.Pos(), "func values are not supported in GPU code")
 	case *types2.Nil:
@@ -1972,6 +1977,10 @@ func (l *fn) lvalue(x syntax.Expr) Expr {
 		if e == nil {
 			return nil
 		}
+		if b := builtinRoot(e); b != nil {
+			c.errorf(x.Pos(), "gpu.%s is read-only", b.Name)
+			return nil
+		}
 		if !l.assignable(e) {
 			c.errorf(x.Pos(), "cannot assign to this in GPU code")
 			return nil
@@ -1995,6 +2004,19 @@ func (l *fn) lvalue(x syntax.Expr) Expr {
 	}
 	c.errorf(x.Pos(), "cannot assign to this in GPU code")
 	return nil
+}
+
+func builtinRoot(e Expr) *Builtin {
+	for {
+		switch x := e.(type) {
+		case *Builtin:
+			return x
+		case *FieldOf:
+			e = x.X
+		default:
+			return nil
+		}
+	}
 }
 
 func (l *fn) assignable(e Expr) bool {

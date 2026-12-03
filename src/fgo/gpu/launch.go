@@ -20,8 +20,9 @@ func Threads(n int) Size { return Size{uint32(n), 1, 1} }
 
 // A Device runs kernels.
 type Device struct {
-	name string
-	run  func(p *program, groups Size, args []arg, call func()) error
+	name    string
+	run     func(p *program, groups Size, args []arg, call func()) error
+	compile func(p *program) error // nil: the device cannot run shaders
 }
 
 // String returns the device's name.
@@ -166,6 +167,19 @@ func NewPipeline(vertex, fragment any) (*Pipeline, error) {
 		return nil, errors.New("gpu: NewPipeline needs a vertex and a fragment shader")
 	}
 	return &Pipeline{v, f}, nil
+}
+
+// Compile compiles the pipeline's shaders for d, reporting whatever the
+// device's own shader compiler rejects. The CPU device cannot run
+// shaders.
+func (p *Pipeline) Compile(d *Device) error {
+	if d.compile == nil {
+		return errors.New("gpu: " + d.name + " cannot run shaders")
+	}
+	if err := d.compile(p.vertex); err != nil {
+		return err
+	}
+	return d.compile(p.fragment)
 }
 
 // VertexSource returns the vertex shader's code in backend b.

@@ -38,7 +38,8 @@ func fgo_gpu_MTLCreateSystemDefaultDevice_trampoline()
 func fgo_gpu_CGMainDisplayID_trampoline()
 func fgo_gpu_CFStringCreateWithBytes_trampoline()
 
-//go:linkname syscalln syscall.syscalln
+// syscalln is implemented in the runtime package (runtime/sys_darwin.go).
+//
 //go:noescape
 func syscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr)
 
@@ -130,17 +131,13 @@ func Metal() (*Device, error) {
 		}
 		m := &metalDevice{dev: dev, queue: msg(dev, "newCommandQueue"), pipelines: map[*program]uintptr{}}
 		name := goString(msg(msg(dev, "name"), "UTF8String"))
-		metalDev = &Device{name: "metal: " + name, run: m.run}
+		metalDev = &Device{name: "metal: " + name, run: m.run, compile: m.compile}
 	})
 	return metalDev, metalErr
 }
 
-func (m *metalDevice) pipeline(p *program) (uintptr, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if ps, ok := m.pipelines[p]; ok {
-		return ps, nil
-	}
+// function compiles p's MSL and returns its entry point function.
+func (m *metalDevice) function(p *program) (uintptr, error) {
 	var errp uintptr
 	lib := msg(m.dev, "newLibraryWithSource:options:error:", nsString(p.fields["msl"]), 0, uintptr(unsafe.Pointer(&errp)))
 	if lib == 0 {
@@ -150,7 +147,28 @@ func (m *metalDevice) pipeline(p *program) (uintptr, error) {
 	if fn == 0 {
 		return 0, errors.New("gpu: no Metal function " + p.entry)
 	}
-	errp = 0
+	return fn, nil
+}
+
+func (m *metalDevice) compile(p *program) error {
+	fn, err := m.function(p)
+	if err == nil {
+		msg(fn, "release")
+	}
+	return err
+}
+
+func (m *metalDevice) pipeline(p *program) (uintptr, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ps, ok := m.pipelines[p]; ok {
+		return ps, nil
+	}
+	fn, err := m.function(p)
+	if err != nil {
+		return 0, err
+	}
+	var errp uintptr
 	ps := msg(m.dev, "newComputePipelineStateWithFunction:error:", fn, uintptr(unsafe.Pointer(&errp)))
 	if ps == 0 {
 		return 0, errors.New("gpu: creating the Metal pipeline for " + p.name + ": " + nsError(errp).Error())
