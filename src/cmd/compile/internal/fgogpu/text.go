@@ -13,7 +13,7 @@ import (
 	"cmd/compile/internal/syntax"
 )
 
-// The text backends (MSL, GLSL, WGSL) share this emitter; lang selects
+// The text backends (MSL, GLSL, WGSL, OpenCL C) share this emitter; lang selects
 // each language's spelling.
 
 type lang int
@@ -22,6 +22,7 @@ const (
 	langMSL lang = iota
 	langGLSL
 	langWGSL
+	langCL // OpenCL C; see OpenCL
 )
 
 // MSL returns f as Metal Shading Language source.
@@ -95,7 +96,7 @@ func (t *text) typ(ty *Type) string {
 		return t.scalarName(ty.Kind)
 	case KVec:
 		switch t.lang {
-		case langMSL:
+		case langMSL, langCL:
 			return t.scalarName(ty.Elem.Kind) + strconv.Itoa(ty.N)
 		case langGLSL:
 			return map[Kind]string{KFloat: "", KInt: "i", KUint: "u", KBool: "b"}[ty.Elem.Kind] + "vec" + strconv.Itoa(ty.N)
@@ -105,11 +106,16 @@ func (t *text) typ(ty *Type) string {
 		switch t.lang {
 		case langMSL:
 			return "float4x4"
+		case langCL:
+			return "fgo_mat4"
 		case langGLSL:
 			return "mat4"
 		}
 		return "mat4x4<f32>"
 	case KArray:
+		if t.lang == langCL {
+			return t.clArrayName(ty)
+		}
 		if t.lang == langGLSL {
 			return fmt.Sprintf("%s[%d]", t.typ(ty.Elem), ty.N)
 		}
@@ -322,9 +328,16 @@ func (t *text) emit() string {
 			t.line("layout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;", f.Workgroup[0], f.Workgroup[1], f.Workgroup[2])
 		}
 		t.line("")
+	case langCL:
+		t.line("// OpenCL C 1.2")
+		t.line("")
 	}
-	t.structs()
-	t.globals()
+	if t.lang == langCL {
+		t.clDecls()
+	} else {
+		t.structs()
+		t.globals()
+	}
 	for _, h := range f.Helpers {
 		t.function(h)
 	}
@@ -378,6 +391,8 @@ func (t *text) function(g *Func) {
 
 func (t *text) entryHeader(f *Func) {
 	switch t.lang {
+	case langCL:
+		t.clEntry(f)
 	case langGLSL:
 		t.line("void main() {")
 	case langMSL:
@@ -468,7 +483,14 @@ func (t *text) prologue(f *Func) {
 		var src string
 		switch in.Kind {
 		case InParam:
-			src = "fgo_params." + f.Params_.Type.Fields[in.Field].Name
+			fl := f.Params_.Type.Fields[in.Field]
+			src = "fgo_params." + fl.Name
+			if t.lang == langCL {
+				src = "fgo_params->" + fl.Name
+				if isVec3(fl.Type) {
+					src = fmt.Sprintf("fgo_unpack_%s(%s)", t.typ(fl.Type), src)
+				}
+			}
 		case InUniform:
 			src = resName(in.Var)
 			if t.lang == langGLSL {
@@ -538,6 +560,8 @@ func (t *text) stmt(s Stmt) {
 			case langWGSL:
 				t.line("storageBarrier();")
 				t.line("workgroupBarrier();")
+			case langCL:
+				t.line("barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);")
 			}
 			return
 		}
@@ -608,6 +632,13 @@ func (t *text) stmt(s Stmt) {
 }
 
 func (t *text) assign(s *Assign) string {
+	if t.lang == langCL {
+		rhs := t.expr(s.RHS)
+		if clPacked(s.LHS) {
+			rhs = t.clStore(s.LHS.Type(), rhs)
+		}
+		return fmt.Sprintf("%s = %s", t.clPlace(s.LHS), rhs)
+	}
 	if ix, ok := s.LHS.(*Index); ok && t.lang == langWGSL {
 		if r, ok := ix.X.(*Ref); ok && t.atomic[r.V] {
 			return fmt.Sprintf("atomicStore(&%s[%s], %s)", resName(r.V), t.expr(ix.I), t.expr(s.RHS))
@@ -677,6 +708,8 @@ func (t *text) ret(s *Return) {
 
 func (t *text) zero(ty *Type) string {
 	switch t.lang {
+	case langCL:
+		return t.clZero(ty)
 	case langMSL:
 		return t.typ(ty) + "{}"
 	case langWGSL:
@@ -812,8 +845,14 @@ func (t *text) expr(e Expr) string {
 		}
 		return fmt.Sprintf("(%s %s %s)", x, opText[e.Op], y)
 	case *Conv:
+		if t.lang == langCL {
+			return t.clConv(e.T, e.X.Type(), t.expr(e.X))
+		}
 		return t.conv(e.T, t.expr(e.X))
 	case *FieldOf:
+		if t.lang == langCL {
+			return t.clRead(e)
+		}
 		x := t.expr(e.X)
 		if xt := e.X.Type(); xt.Kind == KVec {
 			return x + "." + components[e.I]
@@ -821,6 +860,9 @@ func (t *text) expr(e Expr) string {
 			return x + "." + xt.Fields[e.I].Name
 		}
 	case *Index:
+		if t.lang == langCL {
+			return t.clPlace(e)
+		}
 		if r, ok := e.X.(*Ref); ok && r.V.Res != nil {
 			name := resName(r.V)
 			idx := t.expr(e.I)
@@ -834,12 +876,18 @@ func (t *text) expr(e Expr) string {
 		}
 		return fmt.Sprintf("%s[%s]", t.expr(e.X), t.expr(e.I))
 	case *Len:
+		if t.lang == langCL {
+			return fmt.Sprintf("((int)fgo_params->len%d)", e.Buf.Res.Index)
+		}
 		return t.conv(tInt, fmt.Sprintf("fgo_params.len%d", e.Buf.Res.Index))
 	case *Call:
 		return fmt.Sprintf("%s(%s)", e.Fn.Name, strings.Join(t.exprs(e.Args), ", "))
 	case *Intrinsic:
 		return t.intrinsic(e)
 	case *Composite:
+		if t.lang == langCL {
+			return t.clComposite(e)
+		}
 		elems := strings.Join(t.exprs(e.Elems), ", ")
 		switch e.T.Kind {
 		case KStruct:
@@ -861,6 +909,24 @@ func (t *text) expr(e Expr) string {
 
 func (t *text) intrinsic(e *Intrinsic) string {
 	a := t.exprs(e.Args)
+	if t.lang == langCL {
+		switch e.Name {
+		case "Abs":
+			switch e.T.Scalar().Kind {
+			case KFloat:
+				return fmt.Sprintf("fabs(%s)", a[0])
+			case KUint:
+				return a[0]
+			}
+			return fmt.Sprintf("as_%s(abs(%s))", t.typ(e.T), a[0])
+		case "Mat4.MulVec":
+			return fmt.Sprintf("fgo_mat4_mulvec(%s, %s)", a[0], a[1])
+		case "Mat4.Mul":
+			return fmt.Sprintf("fgo_mat4_mul(%s, %s)", a[0], a[1])
+		case "AtomicAdd":
+			return fmt.Sprintf("atomic_add(&%s[%s], %s)", resName(e.Args[0].(*Ref).V), a[1], a[2])
+		}
+	}
 	switch e.Name {
 	case "Sqrt", "Abs", "Floor", "Ceil", "Sin", "Cos", "Exp", "Log", "Pow", "Min", "Max", "Clamp", "Mix",
 		"Length", "Normalize", "Cross":
