@@ -17,8 +17,8 @@
 // //fgo:kernel marks a compute kernel, //fgo:vertex a vertex shader and
 // //fgo:fragment a fragment shader. The function is type checked as Go,
 // then checked against the subset of Go that runs on a GPU, and the
-// compiler lowers it to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL) and
-// WGSL (WebGPU), which it embeds in the binary. Source returns them. No
+// compiler lowers it to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL),
+// WGSL (WebGPU) and, for kernels, OpenCL C, which it embeds in the binary. Source returns them. No
 // shader source is written by hand.
 //
 // Host code launches a kernel through the generic LaunchN functions,
@@ -76,6 +76,21 @@
 // checks the pair: the fragment shader's varyings must be exactly the
 // vertex shader's, so a mismatch is a compile error rather than a
 // pipeline creation failure at run time.
+//
+// Pipeline.Draw draws triangles into a Target, an offscreen RGBA image
+// in Go memory:
+//
+//	target := gpu.NewTarget(256, 256)
+//	err := p.Draw(dev, target, len(positions),
+//		gpu.VertexArgs(vert, positions, colors, transform),
+//		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Linear}))
+//
+// VertexArgs and FragmentArgs bind a shader's parameters in order, and
+// the compiler checks every argument: a vertex attribute of type T takes
+// a Buffer[T] holding one T per vertex, and a uniform struct, Buffer,
+// Texture2D (made by NewTexture2D) or Sampler parameter takes a value of
+// exactly its type. A fragment shader's varyings take no argument.
+// Drawing runs on the Metal device.
 package gpu
 
 import (
@@ -90,13 +105,14 @@ import (
 type Backend int
 
 const (
-	SPIRV Backend = iota // SPIR-V for Vulkan, as a binary module
-	MSL                  // Metal Shading Language
-	GLSL                 // GLSL 4.50 for OpenGL
-	WGSL                 // WGSL for WebGPU
+	SPIRV  Backend = iota // SPIR-V for Vulkan, as a binary module
+	MSL                   // Metal Shading Language
+	GLSL                  // GLSL 4.50 for OpenGL
+	WGSL                  // WGSL for WebGPU
+	OpenCL                // OpenCL C, for kernels only
 )
 
-var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl"}
+var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl", OpenCL: "opencl"}
 
 func (b Backend) String() string {
 	switch b {
@@ -108,6 +124,8 @@ func (b Backend) String() string {
 		return "GLSL"
 	case WGSL:
 		return "WGSL"
+	case OpenCL:
+		return "OpenCL"
 	}
 	return "Backend(" + strconv.Itoa(int(b)) + ")"
 }
@@ -126,12 +144,19 @@ type program struct {
 	paramsAt  int // its binding index
 }
 
-// argLayout says how a kernel argument reaches the device.
+// argLayout says how a kernel or shader argument reaches the device.
 type argLayout struct {
 	buffer   bool
 	binding  int
 	elemSize int
 	segs     [][3]int // value arguments: {host offset, block offset, size}
+
+	// Shaders only.
+	kind     byte // 'a' attribute, 'c' uniform block, 'b' buffer, 't' texture, 'm' sampler, 'v' varyings
+	location int  // 'a': the attribute's location
+	scalar   byte // 'a': 'f', 'i' or 'u'
+	comps    int  // 'a': the number of components
+	size     int  // 'c': the size of the block
 }
 
 var (
@@ -177,6 +202,11 @@ func lookup(fn any) (*program, error) {
 
 // Source returns the code the compiler generated for the GPU function fn
 // in backend b. For SPIRV it is the binary module.
+//
+// OpenCL runs only kernels. Its source is OpenCL C 1.2 whose kernel takes
+// the kernel's bindings in order as arguments: a __global pointer to each
+// buffer, then a __global const pointer to the parameter block. Source
+// returns an error for a shader's OpenCL code.
 func Source(fn any, b Backend) (string, error) {
 	p, err := lookup(fn)
 	if err != nil {
@@ -185,7 +215,11 @@ func Source(fn any, b Backend) (string, error) {
 	if b < 0 || int(b) >= len(backendKeys) {
 		return "", errors.New("gpu: unknown backend " + b.String())
 	}
-	return p.fields[backendKeys[b]], nil
+	src, ok := p.fields[backendKeys[b]]
+	if !ok && b == OpenCL {
+		return "", errors.New("gpu: " + p.name + " is a " + p.stage + " shader; OpenCL runs only kernels")
+	}
+	return src, nil
 }
 
 // EntryPoint returns the name of the entry point of the GPU function fn in
@@ -251,7 +285,11 @@ func parseProgram(desc string) (p *program, err error) {
 			p.paramsAt, _ = strconv.Atoi(f[1])
 		}
 	}
-	if s := p.fields["args"]; s != "" {
+	if s := p.fields["args"]; s != "" && p.stage != "kernel" {
+		for _, a := range strings.Split(s, ";") {
+			p.args = append(p.args, parseShaderArg(a))
+		}
+	} else if s != "" {
 		for _, a := range strings.Split(s, ";") {
 			var l argLayout
 			switch {
@@ -281,4 +319,47 @@ func parseProgram(desc string) (p *program, err error) {
 		}
 	}
 	return p, nil
+}
+
+// parseShaderArg decodes one shader argument of the compiler's
+// description (see fgogpu's shaderArgs).
+func parseShaderArg(a string) argLayout {
+	var l argLayout
+	if a == "" {
+		return l
+	}
+	l.kind = a[0]
+	f := strings.Split(a[1:], ",")
+	num := func(i int) int {
+		if i >= len(f) {
+			return 0
+		}
+		n, _ := strconv.Atoi(f[i])
+		return n
+	}
+	switch l.kind {
+	case 'a':
+		l.location = num(0)
+		if len(f) > 1 && f[1] != "" {
+			l.scalar = f[1][0]
+		}
+		l.comps = num(2)
+	case 'c':
+		l.binding, l.size = num(0), num(1)
+		for _, seg := range f[min(2, len(f)):] {
+			var s [3]int
+			for i, v := range strings.Split(seg, "/") {
+				if i < 3 {
+					s[i], _ = strconv.Atoi(v)
+				}
+			}
+			l.segs = append(l.segs, s)
+		}
+	case 'b':
+		l.buffer = true
+		l.binding, l.elemSize = num(0), num(1)
+	case 't', 'm':
+		l.binding = num(0)
+	}
+	return l
 }

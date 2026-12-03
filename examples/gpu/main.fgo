@@ -148,7 +148,52 @@ func main() {
 	for _, b := range []gpu.Backend{gpu.SPIRV, gpu.MSL, gpu.GLSL, gpu.WGSL} {
 		fmt.Printf("%s: vertex shader %d bytes, fragment shader %d bytes\n", b, len(p.VertexSource(b)), len(p.FragmentSource(b)))
 	}
+	if dev, err := gpu.Metal(); err == nil {
+		draw(dev, p)
+	}
 	wgsl, _ := gpu.Source(saxpy, gpu.WGSL)
 	fmt.Println("saxpy in WGSL:")
 	fmt.Println(strings.TrimSpace(wgsl))
+}
+
+// draw renders one triangle covering an 8×8 target with the pipeline p on
+// dev, textured with a texture whose left half is red and right half
+// blue, and prints the image.
+func draw(dev *gpu.Device, p *gpu.Pipeline) {
+	positions := gpu.Buffer[gpu.Vec3[float32]]{{X: -1, Y: -1}, {X: 3, Y: -1}, {X: -1, Y: 3}}
+	white := gpu.Vec4[float32]{X: 1, Y: 1, Z: 1, W: 1}
+	colors := gpu.Buffer[gpu.Vec4[float32]]{white, white, white}
+	uvs := gpu.Buffer[gpu.Vec2[float32]]{{X: 0, Y: 1}, {X: 2, Y: 1}, {X: 0, Y: -1}}
+	var u Uniforms
+	u.MVP.Cols = [4]gpu.Vec4[float32]{{X: 1}, {Y: 1}, {Z: 1}, {W: 1}}
+	u.Tint = white
+	tex, err := gpu.NewTexture2D(2, 1, []byte{255, 0, 0, 255, 0, 0, 255, 255})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	target := gpu.NewTarget(8, 8)
+	err = p.Draw(dev, target, len(positions),
+		gpu.VertexArgs(vert, positions, colors, uvs, u),
+		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Nearest}))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println("drawn on Metal:")
+	for y := range target.H {
+		row := ""
+		for x := range target.W {
+			px := target.Pix[4*(y*target.W+x):]
+			switch {
+			case px[0] > 128:
+				row += "R"
+			case px[2] > 128:
+				row += "B"
+			default:
+				row += "."
+			}
+		}
+		fmt.Println(row)
+	}
 }

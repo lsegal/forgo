@@ -483,7 +483,8 @@ func checksum(d int) int {
 
 When code needs GPU compute or shaders, write them as ordinary Go functions
 in the same package, not as CUDA/GLSL/MSL/WGSL source strings or separate
-shader files. The compiler lowers them to SPIR-V, MSL, GLSL and WGSL.
+shader files. The compiler lowers them to SPIR-V, MSL, GLSL and WGSL, and
+kernels also to OpenCL C.
 
 ```go
 //fgo:kernel workgroup(256)
@@ -502,8 +503,8 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   and every argument must have exactly its parameter's type. Convert host
   slices explicitly: `gpu.Buffer[float32](s)`. Never call a GPU function
   directly or store it in a variable. The only other places it may appear
-  are `gpu.NewPipeline`, `gpu.Source`, `gpu.EntryPoint` and
-  `gpu.WorkgroupSize`.
+  are `gpu.NewPipeline`, `gpu.VertexArgs`, `gpu.FragmentArgs`,
+  `gpu.Source`, `gpu.EntryPoint` and `gpu.WorkgroupSize`.
 - GPU code is a restricted subset: `bool`/`int32`/`uint32`/`float32`
   (plus `int`/`uint` as 32-bit), `gpu.Vec2/3/4`, `gpu.Mat4`, arrays and
   structs of those, `if`, `for`, and plain same-package helper functions
@@ -523,7 +524,11 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   parameters are uniform blocks, and the varyings struct is the vertex
   shader's second result and the fragment shader's first parameter. Pair
   them with `gpu.NewPipeline(vert, frag)` so the compiler checks that
-  they match.
+  they match, and draw with `p.Draw(dev, target, n,
+  gpu.VertexArgs(vert, ...), gpu.FragmentArgs(frag, ...))`: a vertex
+  attribute of type `T` takes a `gpu.Buffer[T]`, every other parameter a
+  value of exactly its type (`gpu.NewTexture2D`, `gpu.Sampler{...}`,
+  uniform structs), and the fragment shader's varyings take nothing.
 - Only reach for this for real data-parallel work. Plain Go stays the
   default for everything else.
 
@@ -663,7 +668,9 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   first type check, in `checkFiles`' `didGPU` step before the nogc pass.
   It calls `fgogpu.Compile`, checks host uses (the `gpu.LaunchN` kernel
   argument and exact argument types, `gpu.NewPipeline` stage pairs and
-  varyings, no other uses of GPU functions besides `gpu.Source`,
+  varyings, `gpu.VertexArgs`/`FragmentArgs` arguments against the
+  shader's parameters (`forgoGPUShaderArgs`; attributes take a
+  `gpu.Buffer[T]`), no other uses of GPU functions besides `gpu.Source`,
   `EntryPoint` and `WorkgroupSize`), appends
   `var _ = gpu.Register(fn, "<desc>")` to a file importing `fgo/gpu`,
   and has the package type checked again.
@@ -673,20 +680,29 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   workgroup limits, and encodes the descriptor (`describe`). Each
   backend works from the IR alone: `spirv.go` (binary SPIR-V 1.3 with
   structured control flow and separate laid-out types for storage) and
-  `text.go` (MSL, GLSL and WGSL). A helper with `gpu.Buffer` parameters
-  is lowered once per set of entry point buffers it is called with
-  (`helperKey`), its buffer parameters bound to those buffers, so the IR
-  has no buffer parameters. SPIR-V, GLSL and WGSL then use the global
-  resource; MSL passes each buffer (and the params block, for `len`)
-  that a helper uses as an extra `device T*` parameter. Tests are in `fgogpu/gpu_test.go`: the
+  `text.go` (MSL, GLSL, WGSL and, with the helpers in `opencl.go`,
+  OpenCL C for kernels: arrays wrapped in structs, packed Vec3 struct
+  fields and explicit padding, Mat4 as four float4 columns). A helper
+  with `gpu.Buffer` parameters is lowered once per set of entry point
+  buffers it is called with (`helperKey`), its buffer parameters bound
+  to those buffers, so the IR has no buffer parameters. SPIR-V, GLSL and
+  WGSL then use the global resource; MSL and OpenCL C pass each buffer
+  (and the params block, for `len`) that a helper uses as an extra
+  pointer parameter. Tests are in
+  `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
   Metal devices and checks the output with `spirv-val`,
-  `glslangValidator`, `naga` and the Metal compiler when they're
-  installed.
+  `glslangValidator`, `naga`, the Metal compiler and `clang -x cl` when
+  they're installed, and OpenCL struct layouts checked with clang.
 - `src/fgo/gpu/` is the host package: types and intrinsics with host
   implementations, `Register`/`Source`, the descriptor parser,
   `LaunchN`, the CPU device, and the Metal device
-  (`metal_darwin_arm64.go`). The Metal device calls objc_msgSend through
+  (`metal_darwin_arm64.go`). `render.go` holds `Target`,
+  `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`, and
+  `metal_render_darwin_arm64.go` draws on Metal. A shader's descriptor
+  carries an `args` record per parameter with its Metal slot
+  (`fgogpu.shaderArgs`, `mslSlots`); vertex attribute `i` is read from
+  Metal vertex buffer 30-`i`. The Metal device calls objc_msgSend through
   `runtime/sys_darwin.go`'s `fgo_gpu_syscalln`, the way
   `crypto/x509/internal/macos` does.
 
