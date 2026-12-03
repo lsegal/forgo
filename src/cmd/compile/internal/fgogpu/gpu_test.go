@@ -401,6 +401,56 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	out[i] = gpu.Vec4[float32]{n.X, n.Y, n.Z + float32(d%5), f + float32(^u&7)}
 }
 
+type pair struct {
+	A, B gpu.Vec2[float32]
+}
+
+func swapped(p pair) pair {
+	p.A, p.B = p.B, p.A
+	return p
+}
+
+func noop(x int32) {
+	if x < 0 {
+		return
+	}
+}
+
+// regs covers the rest of the code generation paths: run-time indexes
+// into local arrays, matrices and composite values, swaps between
+// variables held in registers, comparisons of booleans, a helper
+// returning a struct and one returning nothing.
+//
+//fgo:kernel workgroup(16)
+func regs(out gpu.Buffer[float32], flags gpu.Buffer[uint32]) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out)) {
+		return
+	}
+	var a [4]float32
+	for j := range 4 {
+		a[j] = float32(j) * 2
+	}
+	k := i % 4
+	a[k] = a[k] + 1
+	var m gpu.Mat4
+	m.Cols[k] = gpu.Vec4[float32]{1, 2, 3, 4}
+	m = m.Mul(m)
+	v := gpu.Vec2[float32]{float32(i), 1}
+	v.X, v.Y = v.Y, v.X
+	p := swapped(pair{A: v, B: gpu.Vec2[float32]{3, 4}})
+	odd := i%2 == 1
+	big := i > 7
+	noop(int32(i))
+	f := a[k] + [3]float32{5, 6, 7}[k%3] + m.Cols[k].Y + p.A.X + p.B.X
+	if odd == big || !(f != f) && (odd || big) {
+		flags[i] = 1
+	} else {
+		flags[i] = 0
+	}
+	out[i] = f
+}
+
 type Uniforms struct {
 	MVP  gpu.Mat4
 	Tint gpu.Vec4[float32]
@@ -527,6 +577,16 @@ func main() {
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
 	dump("mix", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(mix, b) })
 	dump("misc", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(misc, b) })
+	rout, rflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
+	check(gpu.Launch2(gpu.CPU(), gpu.Threads(16), regs, rout, rflags) == nil, "cpu: regs")
+	if dev, err := gpu.Metal(); err == nil {
+		mout, mflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
+		check(gpu.Launch2(dev, gpu.Threads(16), regs, mout, mflags) == nil, "metal: regs")
+		for i := range rout {
+			check(mout[i] == rout[i] && mflags[i] == rflags[i], "metal: regs[%d] = %v, %v; cpu %v, %v", i, mout[i], mflags[i], rout[i], rflags[i])
+		}
+	}
+	dump("regs", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(regs, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
 	entry, _ := gpu.EntryPoint(mix)
@@ -562,7 +622,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("Metal did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {

@@ -443,7 +443,9 @@ func (p *ptx) function(g *Func) {
 		}
 	}
 	p.stmts(g.Body)
-	p.ins("ret")
+	if n := len(g.Body); n == 0 || !isReturn(g.Body[n-1]) {
+		p.ins("ret")
+	}
 
 	p.line("%s", header)
 	p.line("{")
@@ -458,6 +460,11 @@ func (p *ptx) function(g *Func) {
 	p.out.WriteString(p.b.String())
 	p.line("}")
 	p.line("")
+}
+
+func isReturn(s Stmt) bool {
+	_, ok := s.(*Return)
+	return ok
 }
 
 // declare creates the variable v holding vals.
@@ -515,10 +522,19 @@ func (p *ptx) stmt(s Stmt) {
 		p.expr(s.X)
 	case *If:
 		cond := p.expr(s.Cond)[0]
-		els, end := p.newLabel(), p.newLabel()
+		end := p.newLabel()
+		if len(s.Else) == 0 {
+			p.ins("@!%s bra %s", cond, end)
+			p.stmts(s.Then)
+			p.place(end)
+			return
+		}
+		els := p.newLabel()
 		p.ins("@!%s bra %s", cond, els)
 		p.stmts(s.Then)
-		p.ins("bra %s", end)
+		if !terminates(s.Then) {
+			p.ins("bra %s", end)
+		}
 		p.place(els)
 		p.stmts(s.Else)
 		p.place(end)

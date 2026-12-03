@@ -671,12 +671,16 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   enforces the subset and buffer layouts, parses directives and
   workgroup limits, and encodes the descriptor (`describe`). Each
   backend works from the IR alone: `spirv.go` (binary SPIR-V 1.3 with
-  structured control flow and separate laid-out types for storage) and
-  `text.go` (MSL, GLSL and WGSL). Tests are in `fgogpu/gpu_test.go`: the
+  structured control flow and separate laid-out types for storage),
+  `text.go` (MSL, GLSL and WGSL) and `ptx.go` (PTX for CUDA, kernels
+  only: every value is held as scalar registers, variables holding arrays
+  or matrices live in local memory, helpers are `.func` with `.param`
+  byte-array arguments). Tests are in `fgogpu/gpu_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
   Metal devices and checks the output with `spirv-val`,
-  `glslangValidator`, `naga` and the Metal compiler when they're
-  installed.
+  `glslangValidator`, `naga`, the Metal compiler and `ptxas` when
+  they're installed. CI gets `ptxas` from the `nvidia-cuda-nvcc-cu12`
+  wheel.
 - `src/fgo/gpu/` is the host package: types and intrinsics with host
   implementations, `Register`/`Source`, the descriptor parser,
   `LaunchN`, the CPU device, and the Metal device
