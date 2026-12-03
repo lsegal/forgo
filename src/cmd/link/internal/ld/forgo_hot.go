@@ -211,7 +211,12 @@ var fgohotNeverPin = map[string]bool{
 	"runtime.typelink": true, "runtime.itablink": true,
 	"runtime.runtime_inittasks": true,
 	"go:func.*":                 true,
-	"go:buildid":                true,
+	// The image's own list of init tasks to run. It names its tasks rather
+	// than describing them, so it digests the same when a task it lists
+	// changed, and reusing the running program's copy would point the image
+	// at the old, already finished task instead of the fresh one.
+	"go:main.inittasks": true,
+	"go:buildid":        true,
 }
 
 // fgohotAlwaysPin names the runtime's module list. A hot image describes
@@ -438,6 +443,12 @@ func fgohotPin(ctxt *Link) {
 				// passing arguments the old way.
 				retyped = append(retyped, s)
 			}
+		case cur.kind > sym.STEXTEND && cur.kind < sym.SFirstWritable && !fgohotNeverPin[cur.name]:
+			// Other read-only data that changed under the same name, such
+			// as the static temporaries (pkg..stmp_N) the compiler numbers
+			// per package: what refers to it has to be rebuilt to see the
+			// new contents, exactly as for a type.
+			retyped = append(retyped, s)
 		}
 	}
 
@@ -488,8 +499,9 @@ func fgohotPin(ctxt *Link) {
 }
 
 // fgohotRebuildReferrers throws away the running program's copy of
-// everything that refers to a changed type, or to a function whose calling
-// convention changed, and rebuilds it in this image.
+// everything that refers to a changed type (or other changed read-only data),
+// or to a function whose calling convention changed, and rebuilds it in this
+// image.
 //
 // Digests name relocation targets rather than describing them, so a symbol
 // that only refers to a changed type digests the same as before and would

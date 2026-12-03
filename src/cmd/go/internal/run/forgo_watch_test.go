@@ -229,7 +229,7 @@ var watchTypeChangeGen0 = map[string]string{
 	"DESCRIBE":    `return fmt.Sprint("A=", it.A)`,
 	"LABELPARAMS": "n int",
 	"LABELBODY":   `return fmt.Sprint("label ", n)`,
-	"INIT":        "",
+	"INIT":        `func init() { inited += "a" }`,
 	"RENDER": `fmt.Println("gen0", i, item{A: i}.describe(), label(i))
 	return false`,
 }
@@ -271,15 +271,17 @@ func TestWatchReloadTypeChange(t *testing.T) {
 			want: []string{"gen1 label 5! true"},
 		},
 		{
-			// The package gains an init function: it runs once, and the
+			// The package gains an init function: it runs once, the one
+			// the program already ran does not run again, and the
 			// package's existing state is kept.
 			name: "init",
 			gen1: map[string]string{
-				"INIT": `func init() { inited += "ran" }`,
+				"INIT": `func init() { inited += "a" }
+func init() { inited += "b" }`,
 				"RENDER": `fmt.Println("gen1 init", inited, ticks > 1)
 	return true`,
 			},
-			want: []string{"gen1 init ran true"},
+			want: []string{"gen1 init ab true"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
