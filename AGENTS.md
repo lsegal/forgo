@@ -721,8 +721,10 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   in cmd/dist's `cgoPackages`), `syscall.SyscallN` on Windows
   (`vulkan_windows.go`). Every kernel binding is a storage buffer in
   descriptor set 0. It runs kernels only; it has no `draw`. Without a
-  GPU, Vulkan tests run on Mesa's lavapipe (`mesa-vulkan-drivers`), as
-  the Linux CI job does.
+  GPU, Vulkan tests run on Mesa's lavapipe: `mesa-vulkan-drivers` on
+  Linux, and on Windows lavapipe from mesa-dist-win with LunarG's
+  `vulkan-1.dll` copied into System32 and `VK_DRIVER_FILES` naming
+  `lvp_icd.x86_64.json`, as the CI jobs do.
 
 Reference counted (`//fgo:nogc`) code lives in:
 
