@@ -6,7 +6,6 @@ package gpu
 
 import (
 	"errors"
-	"internal/abi"
 	"strconv"
 	"unsafe"
 )
@@ -41,16 +40,17 @@ func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
 	if ps, ok := m.renders[p]; ok {
 		return ps, nil
 	}
+	defer popPool(pushPool())
 	vfn, err := m.function(p.vertex)
 	if err != nil {
 		return 0, err
 	}
+	defer msg(vfn, "release")
 	ffn, err := m.function(p.fragment)
 	if err != nil {
 		return 0, err
 	}
-	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
-	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
+	defer msg(ffn, "release")
 
 	desc := msg(class("MTLRenderPipelineDescriptor"), "new")
 	defer msg(desc, "release")
@@ -88,8 +88,6 @@ func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
 	}
 	var errp uintptr
 	ps := msg(m.dev, "newRenderPipelineStateWithDescriptor:error:", desc, uintptr(unsafe.Pointer(&errp)))
-	msg(vfn, "release")
-	msg(ffn, "release")
 	if ps == 0 {
 		return 0, errors.New("gpu: creating the Metal render pipeline for " + p.vertex.name + " and " + p.fragment.name + ": " + nsError(errp).Error())
 	}
@@ -117,8 +115,10 @@ func (m *metalDevice) draw(dc *drawCall) error {
 	if err != nil {
 		return err
 	}
-	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
-	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
+	defer popPool(pushPool())
+	// Objects in release were created with new… and are owned here; the
+	// pass descriptor, command buffer, and encoder are autoreleased and
+	// owned by the pool, so they are never sent release.
 	var release []uintptr
 	defer func() {
 		for _, r := range release {

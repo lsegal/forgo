@@ -7,6 +7,7 @@ package gpu
 import (
 	"errors"
 	"internal/abi"
+	"runtime"
 	"sync"
 	"unsafe"
 )
@@ -53,6 +54,26 @@ func syscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr)
 func ccall(fn uintptr, args ...uintptr) uintptr {
 	r1, _, _ := syscalln(fn, args...)
 	return r1
+}
+
+// pushPool locks the calling goroutine to its OS thread and pushes an
+// Objective-C autorelease pool on it. Autorelease pools belong to a
+// thread, so the goroutine must stay on that thread until popPool pops
+// the pool; otherwise the pop runs on another thread, where it can drain
+// a pool another goroutine pushed and free objects still in use. Use it
+// as
+//
+//	defer popPool(pushPool())
+func pushPool() uintptr {
+	runtime.LockOSThread()
+	return ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
+}
+
+// popPool pops the autorelease pool pushPool returned and unlocks the OS
+// thread.
+func popPool(pool uintptr) {
+	ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
+	runtime.UnlockOSThread()
 }
 
 func cstring(s string) []byte { return append([]byte(s), 0) }
@@ -132,6 +153,7 @@ var (
 // Metal returns the system's default Metal device.
 func Metal() (*Device, error) {
 	metalOnce.Do(func() {
+		defer popPool(pushPool())
 		_ = abi.FuncPCABI0(fgo_gpu_CGMainDisplayID_trampoline) // links CoreGraphics, which headless Metal needs
 		dev := ccall(abi.FuncPCABI0(fgo_gpu_MTLCreateSystemDefaultDevice_trampoline))
 		if dev == 0 {
@@ -160,6 +182,7 @@ func (m *metalDevice) function(p *program) (uintptr, error) {
 }
 
 func (m *metalDevice) compile(p *program) error {
+	defer popPool(pushPool())
 	fn, err := m.function(p)
 	if err == nil {
 		msg(fn, "release")
@@ -173,6 +196,7 @@ func (m *metalDevice) pipeline(p *program) (uintptr, error) {
 	if ps, ok := m.pipelines[p]; ok {
 		return ps, nil
 	}
+	defer popPool(pushPool())
 	fn, err := m.function(p)
 	if err != nil {
 		return 0, err
@@ -191,9 +215,10 @@ func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) erro
 	if err != nil {
 		return err
 	}
-	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
-	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
+	defer popPool(pushPool())
 
+	// The command buffer and encoder are autoreleased: the pool owns
+	// them, so they are never sent release.
 	cb := msg(m.queue, "commandBuffer")
 	enc := msg(cb, "computeCommandEncoder")
 	msg(enc, "setComputePipelineState:", ps)
@@ -206,6 +231,11 @@ func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) erro
 	}
 	var backs []copyBack
 	var release []uintptr
+	defer func() {
+		for _, r := range release {
+			msg(r, "release")
+		}
+	}()
 	nbuf := 0
 	for i, l := range p.args {
 		a := args[i]
@@ -254,9 +284,6 @@ func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) erro
 	for _, b := range backs {
 		contents := msg(b.buf, "contents")
 		copy(unsafe.Slice((*byte)(b.dst), b.n), unsafe.Slice((*byte)(unsafe.Pointer(contents)), b.n))
-	}
-	for _, r := range release {
-		msg(r, "release")
 	}
 	return nil
 }
