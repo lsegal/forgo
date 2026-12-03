@@ -292,12 +292,12 @@ func (u *uniformity) report(barrier *Intrinsic, cf *reason) {
 	for i := len(u.calls) - 1; i >= 0; i-- {
 		msg += fmt.Sprintf(" (in %s, called at %s)", u.calls[i].fn.GoName, where(u.calls[i].pos, pos))
 	}
-	u.c.errorf(pos, "%s: %s", msg, describe(cf, pos, 0))
+	u.c.errorf(pos, "%s: %s", msg, explain(cf, pos, 0))
 }
 
-// describe explains cf, a non-uniform control flow, in a message about
+// explain explains cf, a non-uniform control flow, in a message about
 // something at rel.
-func describe(cf *reason, rel syntax.Pos, depth int) string {
+func explain(cf *reason, rel syntax.Pos, depth int) string {
 	s := fmt.Sprintf("the %s at %s depends on ", cf.kind, where(cf.pos, rel))
 	switch {
 	case cf.cond.kind == "":
@@ -305,7 +305,7 @@ func describe(cf *reason, rel syntax.Pos, depth int) string {
 	case depth >= 4:
 		s += "a value assigned in non-uniform control flow"
 	default:
-		s += "a value assigned where " + describe(cf.cond, rel, depth+1)
+		s += "a value assigned where " + explain(cf.cond, rel, depth+1)
 	}
 	return s
 }

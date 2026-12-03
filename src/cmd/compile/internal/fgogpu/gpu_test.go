@@ -153,6 +153,158 @@ func main() {}
 `)
 	})
 
+	t.Run("uniformity", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `+"`"+`package main
+
+import "fgo/gpu"
+
+func sync() {
+	gpu.Barrier() // ERROR "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow (in sync, called at line 0): the if at line 0 depends on gpu.LocalInvocationID"
+}
+
+func syncIf(n uint32) {
+	if n > 2 {
+		gpu.Barrier() // ERROR "(in syncIf, called at line 0): the if at line 0 depends on gpu.GlobalInvocationID"
+	}
+}
+
+func syncReady() bool {
+	gpu.Barrier() // ERROR "(in syncReady, called at line 0): the right operand of && at line 0 depends on gpu.LocalInvocationID"
+	return true
+}
+
+func outer(n uint32) {
+	inner(n)
+}
+
+func inner(n uint32) {
+	for k := uint32(0); k < n; k++ {
+		gpu.Barrier() // ERROR "(in inner, called at line 0) (in outer, called at line 0): the for loop at line 0 depends on data read from a gpu.Buffer"
+	}
+}
+
+func first(b gpu.Buffer[float32]) float32 { return b[0] }
+
+// twice returns a uniform value from a non-uniform argument.
+func twice(x uint32) uint32 { return 2 }
+
+//fgo:kernel workgroup(64)
+func early(out gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out)) {
+		return
+	}
+	gpu.Barrier() // ERROR "non-uniform control flow: the if at line 0 depends on gpu.GlobalInvocationID"
+}
+
+//fgo:kernel workgroup(64)
+func loopCond(out gpu.Buffer[float32]) {
+	for j := gpu.LocalInvocationID.X; j < 64; j++ {
+		gpu.Barrier() // ERROR "non-uniform control flow: the for loop at line 0 depends on gpu.LocalInvocationID"
+	}
+}
+
+//fgo:kernel workgroup(64)
+func loopRange(out gpu.Buffer[float32]) {
+	for range gpu.LocalInvocationID.X {
+		out[0] = 1
+	}
+	gpu.Barrier() // ERROR "non-uniform control flow: the for loop at line 0 depends on gpu.LocalInvocationID"
+}
+
+//fgo:kernel workgroup(64)
+func loopBreak(out gpu.Buffer[float32], n uint32) {
+	for k := uint32(0); k < n; k++ {
+		if k == gpu.LocalInvocationID.X {
+			break
+		}
+		gpu.Barrier() // ERROR "non-uniform control flow: the if at line 0 depends on gpu.LocalInvocationID"
+	}
+}
+
+//fgo:kernel workgroup(64)
+func loopContinue(out gpu.Buffer[float32], flags gpu.Buffer[uint32], n uint32) {
+	for k := uint32(0); k < n; k++ {
+		if flags[k] == 0 {
+			continue
+		}
+		out[k] = 1
+	}
+	gpu.Barrier() // ERROR "non-uniform control flow: the if at line 0 depends on data read from a gpu.Buffer"
+}
+
+//fgo:kernel workgroup(64)
+func derived(out gpu.Buffer[float32], flags gpu.Buffer[uint32], n uint32) {
+	lid := gpu.LocalInvocationID.X
+	half := lid / 2
+	if half+n > 3 {
+		gpu.Barrier() // ERROR "the if at line 0 depends on gpu.LocalInvocationID"
+	}
+	if out[lid] > 0 {
+		gpu.Barrier() // ERROR "the if at line 0 depends on data read from a gpu.Buffer"
+	}
+	m := uint32(0)
+	if lid > 0 {
+		m = 1
+	}
+	if m == 1 {
+		gpu.Barrier() // ERROR "the if at line 0 depends on a value assigned where the if at line 0 depends on gpu.LocalInvocationID"
+	}
+	if first(out) > 0 {
+		gpu.Barrier() // ERROR "the if at line 0 depends on data read from a gpu.Buffer"
+	}
+	if gpu.AtomicAdd(flags, 0, 1) == 0 {
+		gpu.Barrier() // ERROR "the if at line 0 depends on gpu.AtomicAdd's result"
+	}
+	if lid < 2 {
+		sync()
+	}
+	syncIf(gpu.GlobalInvocationID.X)
+	if lid > 1 && syncReady() {
+		out[0] = 1
+	}
+	outer(flags[0])
+}
+
+//fgo:kernel workgroup(64)
+func uniform(out gpu.Buffer[float32], n uint32) {
+	lid := gpu.LocalInvocationID.X
+	wid := gpu.WorkgroupID.X
+	if n > 4 || uint32(len(out)) < 64 || wid == 3 {
+		gpu.Barrier() // ok: kernel parameters, lengths and the workgroup ID are uniform
+	}
+	if n == 0 {
+		return // ok: a uniform early return
+	}
+	v := float32(0)
+	if lid < uint32(len(out)) {
+		v = out[lid]
+	}
+	gpu.Barrier() // ok: control flow reconverges after the if
+	for k := uint32(0); k < n; k++ {
+		if lid == k {
+			v += 1
+		}
+		gpu.Barrier() // ok: the loop condition is uniform
+	}
+	for range 4 {
+		gpu.Barrier()
+	}
+	sync()
+	syncIf(n)
+	if twice(lid) > 2 {
+		gpu.Barrier() // ok: twice's result does not depend on its argument
+	}
+	if wid == 0 && syncReady() {
+		out[lid] = v
+	}
+}
+
+func main() {}
+`+"`"+`)
+	})
+
 	t.Run("host", func(t *testing.T) {
 		t.Parallel()
 		expectErrors(t, `package main
@@ -315,6 +467,18 @@ func uses(out gpu.Buffer[float32]) {
 	var slice gpu.Shared[[]float32] // ERROR "gpu.Shared variable slice: slices are not supported in GPU code"
 	_ = slice
 	_ = helper()
+}
+
+//fgo:kernel workgroup(4)
+func sharedCond(out gpu.Buffer[float32]) {
+	var flag gpu.Shared[uint32]
+	if gpu.LocalInvocationID.X == 0 {
+		flag.V = 1
+	}
+	gpu.Barrier()
+	if flag.V == 1 {
+		gpu.Barrier() // ERROR "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow: the if at line 0 depends on data read from gpu.Shared memory"
+	}
 }
 
 //fgo:kernel workgroup(4)
