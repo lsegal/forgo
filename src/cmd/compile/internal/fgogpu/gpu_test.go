@@ -393,15 +393,16 @@ func expectErrors(t *testing.T, src string) {
 }
 
 // runProgram is a program with GPU functions that runs its kernels on the
-// CPU device and on each GPU device there is (Metal, Vulkan), checks the
-// results, and writes every GPU function's generated code to the current
-// directory as NAME.spv, NAME.metal, NAME.EXT.glsl, NAME.wgsl and, for
-// kernels, NAME.cl.
+// CPU device and on each GPU device there is (Metal, Vulkan, WebGPU),
+// checks the results, and, except on js/wasm, writes every GPU function's
+// generated code to the current directory as NAME.spv, NAME.metal,
+// NAME.EXT.glsl, NAME.wgsl and, for kernels, NAME.cl.
 const runProgram = `package main
 
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 
 	"fgo/gpu"
@@ -700,7 +701,7 @@ func gpuDevices() (names []string, devs []*gpu.Device) {
 	for _, d := range []struct {
 		name string
 		open func() (*gpu.Device, error)
-	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}} {
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}} {
 		dev, err := d.open()
 		if err != nil {
 			fmt.Printf("%s: %v\n", d.name, err)
@@ -808,6 +809,11 @@ func main() {
 		fmt.Printf("%s: shared ok\n", name)
 	}
 
+	if runtime.GOOS == "js" {
+		// A browser has no file system to write the code to.
+		fmt.Println("ok")
+		return
+	}
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
 	dump("reduce", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(reduce, b) })
 	dump("scratch", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(scratch, b) })
