@@ -212,7 +212,12 @@ func forgoGPUShaderArgs(info *types2.Info, e *fgogpu.Entry, call *syntax.CallExp
 		first = 1
 	}
 	args := call.ArgList[1:]
-	qual := func(p *types2.Package) string { return p.Name() }
+	qual := func(p *types2.Package) string {
+		if p == e.Obj.Pkg() {
+			return ""
+		}
+		return p.Name()
+	}
 	if want := params.Len() - first; len(args) != want {
 		var names []string
 		for i := first; i < params.Len(); i++ {

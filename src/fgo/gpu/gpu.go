@@ -73,6 +73,21 @@
 // checks the pair: the fragment shader's varyings must be exactly the
 // vertex shader's, so a mismatch is a compile error rather than a
 // pipeline creation failure at run time.
+//
+// Pipeline.Draw draws triangles into a Target, an offscreen RGBA image
+// in Go memory:
+//
+//	target := gpu.NewTarget(256, 256)
+//	err := p.Draw(dev, target, len(positions),
+//		gpu.VertexArgs(vert, positions, colors, transform),
+//		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Linear}))
+//
+// VertexArgs and FragmentArgs bind a shader's parameters in order, and
+// the compiler checks every argument: a vertex attribute of type T takes
+// a Buffer[T] holding one T per vertex, and a uniform struct, Buffer,
+// Texture2D (made by NewTexture2D) or Sampler parameter takes a value of
+// exactly its type. A fragment shader's varyings take no argument.
+// Drawing runs on the Metal device.
 package gpu
 
 import (
