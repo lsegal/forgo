@@ -1,0 +1,910 @@
+// Copyright 2026 The Forgo Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package fgogpu
+
+import (
+	"fmt"
+	"go/constant"
+	"strconv"
+	"strings"
+
+	"cmd/compile/internal/syntax"
+)
+
+// The text backends (MSL, GLSL, WGSL) share this emitter; lang selects
+// each language's spelling.
+
+type lang int
+
+const (
+	langMSL lang = iota
+	langGLSL
+	langWGSL
+)
+
+// MSL returns f as Metal Shading Language source.
+func MSL(f *Func) string { return newText(langMSL, f).emit() }
+
+// GLSL returns f as GLSL 4.50 source for OpenGL. Its entry point is
+// main. Fragment shader resources are bound from 8 up, so they do not
+// collide with the vertex shader's; Sampler parameters are not declared
+// (OpenGL binds samplers to texture units), and Sample reads the
+// texture with whatever sampler is bound to its unit.
+func GLSL(f *Func) string { return newText(langGLSL, f).emit() }
+
+// WGSL returns f as WGSL source for WebGPU.
+func WGSL(f *Func) string { return newText(langWGSL, f).emit() }
+
+type text struct {
+	lang   lang
+	f      *Func // the entry point
+	cur    *Func // the function being emitted
+	b      strings.Builder
+	indent int
+	atomic map[*Var]bool // WGSL: buffers used atomically
+	tmp    int
+}
+
+func newText(l lang, f *Func) *text {
+	t := &text{lang: l, f: f, atomic: map[*Var]bool{}}
+	walkFunc(f, func(e Expr) {
+		if in, ok := e.(*Intrinsic); ok && in.Name == "AtomicAdd" {
+			t.atomic[in.Args[0].(*Ref).V] = true
+		}
+	})
+	return t
+}
+
+func (t *text) line(format string, args ...any) {
+	t.b.WriteString(strings.Repeat("    ", t.indent))
+	fmt.Fprintf(&t.b, format, args...)
+	t.b.WriteByte('\n')
+}
+
+// group returns the descriptor set or bind group of the entry point's
+// resources: 0, or 1 for a fragment shader.
+func (t *text) group() int {
+	if t.f.Stage == Fragment {
+		return 1
+	}
+	return 0
+}
+
+func (t *text) glslBinding(r *Resource) int {
+	if t.f.Stage == Fragment {
+		return r.Binding + 8
+	}
+	return r.Binding
+}
+
+// Types.
+
+func (t *text) scalarName(k Kind) string {
+	switch t.lang {
+	case langWGSL:
+		return [...]string{KBool: "bool", KInt: "i32", KUint: "u32", KFloat: "f32"}[k]
+	}
+	return [...]string{KBool: "bool", KInt: "int", KUint: "uint", KFloat: "float"}[k]
+}
+
+func (t *text) typ(ty *Type) string {
+	switch ty.Kind {
+	case KBool, KInt, KUint, KFloat:
+		return t.scalarName(ty.Kind)
+	case KVec:
+		switch t.lang {
+		case langMSL:
+			return t.scalarName(ty.Elem.Kind) + strconv.Itoa(ty.N)
+		case langGLSL:
+			return map[Kind]string{KFloat: "", KInt: "i", KUint: "u", KBool: "b"}[ty.Elem.Kind] + "vec" + strconv.Itoa(ty.N)
+		}
+		return fmt.Sprintf("vec%d<%s>", ty.N, t.scalarName(ty.Elem.Kind))
+	case KMat:
+		switch t.lang {
+		case langMSL:
+			return "float4x4"
+		case langGLSL:
+			return "mat4"
+		}
+		return "mat4x4<f32>"
+	case KArray:
+		if t.lang == langGLSL {
+			return fmt.Sprintf("%s[%d]", t.typ(ty.Elem), ty.N)
+		}
+		return fmt.Sprintf("array<%s, %d>", t.typ(ty.Elem), ty.N)
+	case KStruct:
+		return ty.Name
+	}
+	return "?"
+}
+
+// mslLayout returns the size and alignment of ty in an MSL struct whose
+// three-component vectors are packed.
+func mslLayout(ty *Type) (size, align int) {
+	switch ty.Kind {
+	case KBool:
+		return 1, 1
+	case KVec:
+		if ty.N == 3 {
+			return 12, 4
+		}
+	case KArray:
+		s, a := mslLayout(ty.Elem)
+		return ty.N * roundUp(s, a), a
+	case KStruct:
+		size, _ := layout(ty) // every MSL struct is padded to its std430 size
+		_, a := layout(ty)
+		return size, a
+	}
+	return layout(ty)
+}
+
+// Declarations.
+
+func (t *text) structs() {
+	for _, st := range t.f.Structs {
+		switch t.lang {
+		case langMSL:
+			t.line("struct %s {", st.Name)
+			t.indent++
+			off := 0
+			pad := 0
+			for i, f := range st.Fields {
+				want := fieldOffsets(st)[i]
+				s, a := mslLayout(f.Type)
+				off = roundUp(off, a)
+				if off < want {
+					t.line("char fgo_pad%d[%d];", pad, want-off)
+					pad++
+					off = want
+				}
+				ty := t.typ(f.Type)
+				if f.Type.Kind == KVec && f.Type.N == 3 {
+					ty = "packed_" + ty
+				}
+				t.line("%s %s;", ty, f.Name)
+				off += s
+			}
+			if size, _ := layout(st); off < size {
+				t.line("char fgo_pad%d[%d];", pad, size-off)
+			}
+			t.indent--
+			t.line("};")
+			// A constructor, since padding defeats aggregate initialization.
+			var params, sets []string
+			for i, f := range st.Fields {
+				params = append(params, fmt.Sprintf("%s a%d", t.typ(f.Type), i))
+				sets = append(sets, fmt.Sprintf("s.%s = a%d;", f.Name, i))
+			}
+			t.line("static inline %s %s_make(%s) { %s s = {}; %s return s; }", st.Name, st.Name, strings.Join(params, ", "), st.Name, strings.Join(sets, " "))
+		case langGLSL:
+			t.line("struct %s {", st.Name)
+			t.indent++
+			for _, f := range st.Fields {
+				t.line("%s %s;", t.typ(f.Type), f.Name)
+			}
+			t.indent--
+			t.line("};")
+		case langWGSL:
+			t.line("struct %s {", st.Name)
+			t.indent++
+			for _, f := range st.Fields {
+				t.line("%s: %s,", f.Name, t.typ(f.Type))
+			}
+			t.indent--
+			t.line("};")
+		}
+		t.line("")
+	}
+}
+
+func resName(v *Var) string { return "r" + strings.TrimPrefix(v.Name, "v") }
+
+func (t *text) globals() {
+	f := t.f
+	switch t.lang {
+	case langGLSL:
+		for _, r := range f.Resources {
+			switch r.Kind {
+			case RBuffer:
+				t.line("layout(std430, binding = %d) buffer fgo_buf%d { %s data[]; } %s;", t.glslBinding(r), r.Binding, t.typ(r.Type), resName(r.Var))
+			case RUniform:
+				t.line("layout(std430, binding = %d) readonly buffer fgo_uniform%d { %s data; } %s;", t.glslBinding(r), r.Binding, t.typ(r.Type), resName(r.Var))
+			case RTexture:
+				t.line("layout(binding = %d) uniform sampler2D %s;", t.glslBinding(r), resName(r.Var))
+			}
+		}
+		if p := f.Params_; p != nil {
+			t.line("layout(std430, binding = %d) readonly buffer fgo_params_block {", t.glslBinding(p))
+			for _, fl := range p.Type.Fields {
+				t.line("    %s %s;", t.typ(fl.Type), fl.Name)
+			}
+			t.line("} fgo_params;")
+		}
+		for _, in := range f.Inputs {
+			if in.Kind == InAttribute {
+				t.line("layout(location = %d) in %s fgo_attr%d;", in.Location, t.typ(in.Var.Type), in.Location)
+			}
+		}
+		if f.Varying != nil {
+			dir := "out"
+			if f.Stage == Fragment {
+				dir = "in"
+			}
+			for i, fl := range f.Varying.Fields {
+				t.line("layout(location = %d) %s %s fgo_vary%d;", i, dir, t.typ(fl.Type), i)
+			}
+		}
+		if f.Stage == Fragment {
+			t.line("layout(location = 0) out vec4 fgo_color;")
+		}
+	case langWGSL:
+		g := t.group()
+		for _, r := range f.Resources {
+			switch r.Kind {
+			case RBuffer:
+				elem := t.typ(r.Type)
+				if t.atomic[r.Var] {
+					elem = "atomic<" + elem + ">"
+				}
+				t.line("@group(%d) @binding(%d) var<storage, read_write> %s: array<%s>;", g, r.Binding, resName(r.Var), elem)
+			case RUniform:
+				t.line("@group(%d) @binding(%d) var<storage, read> %s: %s;", g, r.Binding, resName(r.Var), t.typ(r.Type))
+			case RTexture:
+				t.line("@group(%d) @binding(%d) var %s: texture_2d<f32>;", g, r.Binding, resName(r.Var))
+			case RSampler:
+				t.line("@group(%d) @binding(%d) var %s: sampler;", g, r.Binding, resName(r.Var))
+			}
+		}
+		if p := f.Params_; p != nil {
+			t.line("@group(%d) @binding(%d) var<storage, read> fgo_params: %s;", g, p.Binding, p.Type.Name)
+		}
+		if f.Stage == Vertex || f.Stage == Fragment {
+			name := "fgo_vout"
+			if f.Stage == Fragment {
+				name = "fgo_fin"
+			}
+			t.line("struct %s {", name)
+			t.line("    @builtin(position) position: vec4<f32>,")
+			if f.Varying != nil {
+				for i, fl := range f.Varying.Fields {
+					t.line("    @location(%d) vary%d: %s,", i, i, t.typ(fl.Type))
+				}
+			}
+			t.line("};")
+		}
+	case langMSL:
+		if f.Stage == Vertex || f.Stage == Fragment {
+			if f.Stage == Vertex {
+				var attrs []*Input
+				for _, in := range f.Inputs {
+					if in.Kind == InAttribute {
+						attrs = append(attrs, in)
+					}
+				}
+				if len(attrs) > 0 {
+					t.line("struct fgo_vin {")
+					for _, in := range attrs {
+						t.line("    %s attr%d [[attribute(%d)]];", t.typ(in.Var.Type), in.Location, in.Location)
+					}
+					t.line("};")
+				}
+			}
+			name := "fgo_vout"
+			if f.Stage == Fragment {
+				name = "fgo_fin"
+			}
+			t.line("struct %s {", name)
+			t.line("    float4 position [[position]];")
+			if f.Varying != nil {
+				for i, fl := range f.Varying.Fields {
+					t.line("    %s vary%d [[user(locn%d)]];", t.typ(fl.Type), i, i)
+				}
+			}
+			t.line("};")
+		}
+	}
+	t.line("")
+}
+
+func (t *text) emit() string {
+	f := t.f
+	switch t.lang {
+	case langMSL:
+		t.line("#include <metal_stdlib>")
+		t.line("using namespace metal;")
+		t.line("")
+	case langGLSL:
+		t.line("#version 450")
+		if f.Stage == Kernel {
+			t.line("layout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;", f.Workgroup[0], f.Workgroup[1], f.Workgroup[2])
+		}
+		t.line("")
+	}
+	t.structs()
+	t.globals()
+	for _, h := range f.Helpers {
+		t.function(h)
+	}
+	t.function(f)
+	return t.b.String()
+}
+
+func (t *text) function(g *Func) {
+	t.cur = g
+	var params []string
+	switch {
+	case !g.Entry:
+		for _, p := range g.Params {
+			switch t.lang {
+			case langWGSL:
+				params = append(params, fmt.Sprintf("p%s: %s", p.Name, t.typ(p.Type)))
+			default:
+				params = append(params, fmt.Sprintf("%s %s", t.typ(p.Type), p.Name))
+			}
+		}
+		switch t.lang {
+		case langWGSL:
+			res := ""
+			if g.Result != nil {
+				res = " -> " + t.typ(g.Result)
+			}
+			t.line("fn %s(%s)%s {", g.Name, strings.Join(params, ", "), res)
+		default:
+			res := "void"
+			if g.Result != nil {
+				res = t.typ(g.Result)
+			}
+			t.line("%s %s(%s) {", res, g.Name, strings.Join(params, ", "))
+		}
+		t.indent++
+		if t.lang == langWGSL {
+			for _, p := range g.Params {
+				t.line("var %s = p%s;", p.Name, p.Name)
+			}
+		}
+	default:
+		t.entryHeader(g)
+		t.indent++
+		t.prologue(g)
+	}
+	t.stmts(g.Body)
+	t.indent--
+	t.line("}")
+	t.line("")
+}
+
+func (t *text) entryHeader(f *Func) {
+	switch t.lang {
+	case langGLSL:
+		t.line("void main() {")
+	case langMSL:
+		var params []string
+		nbuf, ntex, nsamp := 0, 0, 0
+		for _, r := range f.Resources {
+			switch r.Kind {
+			case RBuffer:
+				params = append(params, fmt.Sprintf("device %s* %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), r.Binding))
+				nbuf = max(nbuf, r.Binding+1)
+			case RUniform:
+				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), nbuf))
+				nbuf++
+			case RTexture:
+				params = append(params, fmt.Sprintf("texture2d<float> %s [[texture(%d)]]", resName(r.Var), ntex))
+				ntex++
+			case RSampler:
+				params = append(params, fmt.Sprintf("sampler %s [[sampler(%d)]]", resName(r.Var), nsamp))
+				nsamp++
+			}
+		}
+		if p := f.Params_; p != nil {
+			params = append(params, fmt.Sprintf("constant %s& fgo_params [[buffer(%d)]]", p.Type.Name, p.Binding))
+		}
+		switch f.Stage {
+		case Kernel:
+			for _, b := range [][3]string{
+				{"GlobalInvocationID", "fgo_gid", "thread_position_in_grid"},
+				{"LocalInvocationID", "fgo_lid", "thread_position_in_threadgroup"},
+				{"WorkgroupID", "fgo_wid", "threadgroup_position_in_grid"},
+			} {
+				if f.Builtins[b[0]] {
+					params = append(params, fmt.Sprintf("uint3 %s [[%s]]", b[1], b[2]))
+				}
+			}
+			t.line("kernel void %s(%s) {", f.Name, strings.Join(params, ", "))
+		case Vertex:
+			for _, in := range f.Inputs {
+				if in.Kind == InAttribute {
+					params = append([]string{"fgo_vin fgo_in [[stage_in]]"}, params...)
+					break
+				}
+			}
+			if f.Builtins["VertexIndex"] {
+				params = append(params, "uint fgo_vid [[vertex_id]]")
+			}
+			t.line("vertex fgo_vout %s(%s) {", f.Name, strings.Join(params, ", "))
+		case Fragment:
+			params = append([]string{"fgo_fin fgo_in [[stage_in]]"}, params...)
+			t.line("fragment float4 %s(%s) {", f.Name, strings.Join(params, ", "))
+		}
+	case langWGSL:
+		var params []string
+		switch f.Stage {
+		case Kernel:
+			for _, b := range [][3]string{
+				{"GlobalInvocationID", "fgo_gid", "global_invocation_id"},
+				{"LocalInvocationID", "fgo_lid", "local_invocation_id"},
+				{"WorkgroupID", "fgo_wid", "workgroup_id"},
+			} {
+				if f.Builtins[b[0]] {
+					params = append(params, fmt.Sprintf("@builtin(%s) %s: vec3<u32>", b[2], b[1]))
+				}
+			}
+			t.line("@compute @workgroup_size(%d, %d, %d)", f.Workgroup[0], f.Workgroup[1], f.Workgroup[2])
+			t.line("fn %s(%s) {", f.Name, strings.Join(params, ", "))
+		case Vertex:
+			for _, in := range f.Inputs {
+				if in.Kind == InAttribute {
+					params = append(params, fmt.Sprintf("@location(%d) fgo_attr%d: %s", in.Location, in.Location, t.typ(in.Var.Type)))
+				}
+			}
+			if f.Builtins["VertexIndex"] {
+				params = append(params, "@builtin(vertex_index) fgo_vid: u32")
+			}
+			t.line("@vertex")
+			t.line("fn %s(%s) -> fgo_vout {", f.Name, strings.Join(params, ", "))
+		case Fragment:
+			t.line("@fragment")
+			t.line("fn %s(fgo_in: fgo_fin) -> @location(0) vec4<f32> {", f.Name)
+		}
+	}
+}
+
+// prologue copies the entry point's value parameters into variables.
+func (t *text) prologue(f *Func) {
+	for _, in := range f.Inputs {
+		var src string
+		switch in.Kind {
+		case InParam:
+			src = "fgo_params." + f.Params_.Type.Fields[in.Field].Name
+		case InUniform:
+			src = resName(in.Var)
+			if t.lang == langGLSL {
+				src += ".data"
+			}
+		case InAttribute:
+			src = fmt.Sprintf("fgo_attr%d", in.Location)
+			if t.lang == langMSL {
+				src = "fgo_in." + strings.TrimPrefix(src, "fgo_")
+			}
+		case InVarying:
+			var fields []string
+			for i := range f.Varying.Fields {
+				switch t.lang {
+				case langGLSL:
+					fields = append(fields, fmt.Sprintf("fgo_vary%d", i))
+				default:
+					fields = append(fields, fmt.Sprintf("fgo_in.vary%d", i))
+				}
+			}
+			ctor := f.Varying.Name
+			if t.lang == langMSL {
+				ctor += "_make"
+			}
+			src = fmt.Sprintf("%s(%s)", ctor, strings.Join(fields, ", "))
+		}
+		t.decl(in.Var, src)
+	}
+}
+
+func (t *text) decl(v *Var, init string) {
+	if t.lang == langWGSL {
+		t.line("var %s: %s = %s;", v.Name, t.typ(v.Type), init)
+		return
+	}
+	t.line("%s %s = %s;", t.typ(v.Type), v.Name, init)
+}
+
+// Statements.
+
+func (t *text) stmts(list []Stmt) {
+	for _, s := range list {
+		t.stmt(s)
+	}
+}
+
+func (t *text) stmt(s Stmt) {
+	switch s := s.(type) {
+	case *Decl:
+		init := ""
+		if s.Init != nil {
+			init = t.expr(s.Init)
+		} else {
+			init = t.zero(s.V.Type)
+		}
+		t.decl(s.V, init)
+	case *Assign:
+		t.line("%s;", t.assign(s))
+	case *ExprStmt:
+		if in, ok := s.X.(*Intrinsic); ok && in.Name == "Barrier" {
+			switch t.lang {
+			case langMSL:
+				t.line("threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);")
+			case langGLSL:
+				t.line("memoryBarrierBuffer();")
+				t.line("barrier();")
+			case langWGSL:
+				t.line("storageBarrier();")
+				t.line("workgroupBarrier();")
+			}
+			return
+		}
+		if t.lang == langWGSL && s.X.Type() != nil {
+			t.line("_ = %s;", t.expr(s.X))
+			return
+		}
+		t.line("%s;", t.expr(s.X))
+	case *If:
+		t.line("if (%s) {", t.expr(s.Cond))
+		t.indent++
+		t.stmts(s.Then)
+		t.indent--
+		if len(s.Else) > 0 {
+			t.line("} else {")
+			t.indent++
+			t.stmts(s.Else)
+			t.indent--
+		}
+		t.line("}")
+	case *Loop:
+		if t.lang == langWGSL {
+			t.line("loop {")
+			t.indent++
+			if s.Cond != nil {
+				t.line("if (!(%s)) { break; }", t.expr(s.Cond))
+			}
+			t.stmts(s.Body)
+			if len(s.Post) > 0 {
+				t.line("continuing {")
+				t.indent++
+				t.stmts(s.Post)
+				t.indent--
+				t.line("}")
+			}
+			t.indent--
+			t.line("}")
+			return
+		}
+		cond := ""
+		if s.Cond != nil {
+			cond = t.expr(s.Cond)
+		}
+		var post []string
+		for _, p := range s.Post {
+			post = append(post, t.assign(p.(*Assign)))
+		}
+		t.line("for (; %s; %s) {", cond, strings.Join(post, ", "))
+		t.indent++
+		t.stmts(s.Body)
+		t.indent--
+		t.line("}")
+	case *Block:
+		t.line("{")
+		t.indent++
+		t.stmts(s.Body)
+		t.indent--
+		t.line("}")
+	case *Branch:
+		if s.Break {
+			t.line("break;")
+		} else {
+			t.line("continue;")
+		}
+	case *Return:
+		t.ret(s)
+	}
+}
+
+func (t *text) assign(s *Assign) string {
+	if ix, ok := s.LHS.(*Index); ok && t.lang == langWGSL {
+		if r, ok := ix.X.(*Ref); ok && t.atomic[r.V] {
+			return fmt.Sprintf("atomicStore(&%s[%s], %s)", resName(r.V), t.expr(ix.I), t.expr(s.RHS))
+		}
+	}
+	return fmt.Sprintf("%s = %s", t.expr(s.LHS), t.expr(s.RHS))
+}
+
+func (t *text) ret(s *Return) {
+	g := t.cur
+	if !g.Entry {
+		if len(s.Results) == 0 {
+			t.line("return;")
+		} else {
+			t.line("return %s;", t.expr(s.Results[0]))
+		}
+		return
+	}
+	switch g.Stage {
+	case Kernel:
+		t.line("return;")
+	case Fragment:
+		if t.lang == langGLSL {
+			t.line("{ fgo_color = %s; return; }", t.expr(s.Results[0]))
+			return
+		}
+		t.line("return %s;", t.expr(s.Results[0]))
+	case Vertex:
+		t.line("{")
+		t.indent++
+		pos := t.expr(s.Results[0])
+		vary := ""
+		if g.Varying != nil {
+			t.tmp++
+			vary = fmt.Sprintf("fgo_ret%d", t.tmp)
+			t.decl(&Var{Name: vary, Type: g.Varying}, t.expr(s.Results[1]))
+		}
+		switch t.lang {
+		case langGLSL:
+			t.line("gl_Position = %s;", pos)
+			if g.Varying != nil {
+				for i, fl := range g.Varying.Fields {
+					t.line("fgo_vary%d = %s.%s;", i, vary, fl.Name)
+				}
+			}
+			t.line("return;")
+		default:
+			if t.lang == langWGSL {
+				t.line("var fgo_out: fgo_vout;")
+			} else {
+				t.line("fgo_vout fgo_out;")
+			}
+			t.line("fgo_out.position = %s;", pos)
+			if g.Varying != nil {
+				for i, fl := range g.Varying.Fields {
+					t.line("fgo_out.vary%d = %s.%s;", i, vary, fl.Name)
+				}
+			}
+			t.line("return fgo_out;")
+		}
+		t.indent--
+		t.line("}")
+	}
+}
+
+// Expressions.
+
+func (t *text) zero(ty *Type) string {
+	switch t.lang {
+	case langMSL:
+		return t.typ(ty) + "{}"
+	case langWGSL:
+		return t.typ(ty) + "()"
+	}
+	switch ty.Kind {
+	case KBool:
+		return "false"
+	case KInt:
+		return "0"
+	case KUint:
+		return "0u"
+	case KFloat:
+		return "0.0"
+	case KVec, KMat:
+		return t.typ(ty) + "(" + t.zero(ty.Scalar()) + ")"
+	case KArray:
+		var elems []string
+		for range ty.N {
+			elems = append(elems, t.zero(ty.Elem))
+		}
+		return t.typ(ty) + "(" + strings.Join(elems, ", ") + ")"
+	case KStruct:
+		var elems []string
+		for _, f := range ty.Fields {
+			elems = append(elems, t.zero(f.Type))
+		}
+		return ty.Name + "(" + strings.Join(elems, ", ") + ")"
+	}
+	return "?"
+}
+
+func (t *text) constant(ty *Type, v constant.Value) string {
+	switch ty.Kind {
+	case KBool:
+		if constant.BoolVal(v) {
+			return "true"
+		}
+		return "false"
+	case KInt:
+		n, _ := constant.Int64Val(constant.ToInt(v))
+		s := strconv.FormatInt(n, 10)
+		suffix := ""
+		if t.lang == langWGSL {
+			suffix = "i"
+		}
+		if n == -1<<31 {
+			return "(-2147483647" + suffix + " - 1" + suffix + ")"
+		}
+		if n < 0 {
+			return "(" + s + suffix + ")"
+		}
+		return s + suffix
+	case KUint:
+		n, _ := constant.Uint64Val(constant.ToInt(v))
+		return strconv.FormatUint(n, 10) + "u"
+	case KFloat:
+		f, _ := constant.Float64Val(constant.ToFloat(v))
+		s := strconv.FormatFloat(float64(float32(f)), 'g', -1, 32)
+		if !strings.ContainsAny(s, ".e") {
+			s += ".0"
+		}
+		if t.lang != langGLSL {
+			s += "f"
+		}
+		if f < 0 {
+			return "(" + s + ")"
+		}
+		return s
+	}
+	return "?"
+}
+
+var opText = map[syntax.Operator]string{
+	syntax.OrOr: "||", syntax.AndAnd: "&&",
+	syntax.Eql: "==", syntax.Neq: "!=", syntax.Lss: "<", syntax.Leq: "<=", syntax.Gtr: ">", syntax.Geq: ">=",
+	syntax.Add: "+", syntax.Sub: "-", syntax.Or: "|", syntax.Xor: "^",
+	syntax.Mul: "*", syntax.Div: "/", syntax.Rem: "%", syntax.And: "&", syntax.Shl: "<<", syntax.Shr: ">>",
+}
+
+var components = [...]string{"x", "y", "z", "w"}
+
+func (t *text) builtin(name string) string {
+	switch t.lang {
+	case langGLSL:
+		return map[string]string{
+			"GlobalInvocationID": "gl_GlobalInvocationID",
+			"LocalInvocationID":  "gl_LocalInvocationID",
+			"WorkgroupID":        "gl_WorkGroupID",
+			"VertexIndex":        "uint(gl_VertexID)",
+			"FragCoord":          "gl_FragCoord",
+		}[name]
+	}
+	return map[string]string{
+		"GlobalInvocationID": "fgo_gid",
+		"LocalInvocationID":  "fgo_lid",
+		"WorkgroupID":        "fgo_wid",
+		"VertexIndex":        "fgo_vid",
+		"FragCoord":          "fgo_in.position",
+	}[name]
+}
+
+func (t *text) conv(ty *Type, x string) string {
+	return t.typ(ty) + "(" + x + ")"
+}
+
+func (t *text) exprs(list []Expr) []string {
+	var out []string
+	for _, e := range list {
+		out = append(out, t.expr(e))
+	}
+	return out
+}
+
+func (t *text) expr(e Expr) string {
+	switch e := e.(type) {
+	case *Const:
+		return t.constant(e.T, e.Val)
+	case *Ref:
+		return e.V.Name
+	case *Builtin:
+		return t.builtin(e.Name)
+	case *Unary:
+		op := map[syntax.Operator]string{syntax.Sub: "-", syntax.Not: "!", syntax.Xor: "~"}[e.Op]
+		return "(" + op + t.expr(e.X) + ")"
+	case *Binary:
+		x, y := t.expr(e.X), t.expr(e.Y)
+		if e.Op == syntax.AndNot {
+			return fmt.Sprintf("(%s & ~%s)", x, y)
+		}
+		if (e.Op == syntax.Shl || e.Op == syntax.Shr) && t.lang == langWGSL && e.Y.Type().Kind != KUint {
+			y = "u32(" + y + ")"
+		}
+		return fmt.Sprintf("(%s %s %s)", x, opText[e.Op], y)
+	case *Conv:
+		return t.conv(e.T, t.expr(e.X))
+	case *FieldOf:
+		x := t.expr(e.X)
+		if xt := e.X.Type(); xt.Kind == KVec {
+			return x + "." + components[e.I]
+		} else {
+			return x + "." + xt.Fields[e.I].Name
+		}
+	case *Index:
+		if r, ok := e.X.(*Ref); ok && r.V.Res != nil {
+			name := resName(r.V)
+			idx := t.expr(e.I)
+			switch {
+			case t.lang == langGLSL:
+				return fmt.Sprintf("%s.data[%s]", name, idx)
+			case t.lang == langWGSL && t.atomic[r.V]:
+				return fmt.Sprintf("atomicLoad(&%s[%s])", name, idx)
+			}
+			return fmt.Sprintf("%s[%s]", name, idx)
+		}
+		return fmt.Sprintf("%s[%s]", t.expr(e.X), t.expr(e.I))
+	case *Len:
+		return t.conv(tInt, fmt.Sprintf("fgo_params.len%d", e.Buf.Res.Index))
+	case *Call:
+		return fmt.Sprintf("%s(%s)", e.Fn.Name, strings.Join(t.exprs(e.Args), ", "))
+	case *Intrinsic:
+		return t.intrinsic(e)
+	case *Composite:
+		elems := strings.Join(t.exprs(e.Elems), ", ")
+		switch e.T.Kind {
+		case KStruct:
+			if t.lang == langMSL {
+				return fmt.Sprintf("%s_make(%s)", e.T.Name, elems)
+			}
+			return fmt.Sprintf("%s(%s)", e.T.Name, elems)
+		case KArray:
+			if t.lang == langMSL {
+				return fmt.Sprintf("%s{%s}", t.typ(e.T), elems)
+			}
+		}
+		return fmt.Sprintf("%s(%s)", t.typ(e.T), elems)
+	case *Zero:
+		return t.zero(e.T)
+	}
+	return "?"
+}
+
+func (t *text) intrinsic(e *Intrinsic) string {
+	a := t.exprs(e.Args)
+	switch e.Name {
+	case "Sqrt", "Abs", "Floor", "Ceil", "Sin", "Cos", "Exp", "Log", "Pow", "Min", "Max", "Clamp", "Mix",
+		"Length", "Normalize", "Cross":
+		return fmt.Sprintf("%s(%s)", strings.ToLower(e.Name), strings.Join(a, ", "))
+	case "Vec.Add":
+		return fmt.Sprintf("(%s + %s)", a[0], a[1])
+	case "Vec.Sub":
+		return fmt.Sprintf("(%s - %s)", a[0], a[1])
+	case "Vec.Mul", "Vec.Scale", "Mat4.MulVec", "Mat4.Mul":
+		return fmt.Sprintf("(%s * %s)", a[0], a[1])
+	case "Vec.Div":
+		return fmt.Sprintf("(%s / %s)", a[0], a[1])
+	case "Vec.Dot":
+		if e.T.Kind == KFloat {
+			return fmt.Sprintf("dot(%s, %s)", a[0], a[1])
+		}
+		var terms []string
+		for i := range e.Args[0].Type().N {
+			terms = append(terms, fmt.Sprintf("%s.%s * %s.%s", a[0], components[i], a[1], components[i]))
+		}
+		return "(" + strings.Join(terms, " + ") + ")"
+	case "AtomicAdd":
+		buf := resName(e.Args[0].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			at := "atomic_uint"
+			if e.T.Kind == KInt {
+				at = "atomic_int"
+			}
+			return fmt.Sprintf("atomic_fetch_add_explicit((device %s*)&%s[%s], %s, memory_order_relaxed)", at, buf, a[1], a[2])
+		case langGLSL:
+			return fmt.Sprintf("atomicAdd(%s.data[%s], %s)", buf, a[1], a[2])
+		}
+		return fmt.Sprintf("atomicAdd(&%s[%s], %s)", buf, a[1], a[2])
+	case "Sample":
+		tex := resName(e.Args[0].(*Ref).V)
+		samp := resName(e.Args[1].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			return fmt.Sprintf("%s.sample(%s, %s)", tex, samp, a[2])
+		case langGLSL:
+			return fmt.Sprintf("texture(%s, %s)", tex, a[2])
+		}
+		return fmt.Sprintf("textureSample(%s, %s, %s)", tex, samp, a[2])
+	}
+	return "?"
+}

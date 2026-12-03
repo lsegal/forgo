@@ -181,8 +181,9 @@ type pragmas struct {
 	// forgo.go's pragma-text handling.
 	IsComptime bool
 	IsMacro    bool
-	IsNogc     bool // //fgo:nogc, see forgo_nogc.go
-	IsStrict   bool // //fgo:nogc strict
+	IsNogc     bool   // //fgo:nogc, see forgo_nogc.go
+	IsStrict   bool   // //fgo:nogc strict
+	GPU        string // //fgo:kernel, //fgo:vertex, //fgo:fragment directive text, see forgo_gpu.go
 }
 
 func (p *pragmas) Nointerface() bool {

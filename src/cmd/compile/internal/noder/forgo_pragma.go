@@ -4,8 +4,11 @@
 
 package noder
 
+import "strings"
+
 // forgoPragma recognizes forgo's own directive comments ("//fgo:comptime",
-// "//fgo:macro", "//fgo:nogc", "//fgo:nogc strict") and records them on pragma. It reports whether text was
+// "//fgo:macro", "//fgo:nogc", "//fgo:nogc strict", "//fgo:kernel",
+// "//fgo:vertex", "//fgo:fragment") and records them on pragma. It reports whether text was
 // a forgo directive, so noder.pragma can skip its normal //go:... switch
 // for it.
 func forgoPragma(pragma *pragmas, text string) bool {
@@ -20,6 +23,11 @@ func forgoPragma(pragma *pragmas, text string) bool {
 		pragma.IsNogc = true
 		pragma.IsStrict = true
 	default:
+		switch word, _, _ := strings.Cut(text, " "); word {
+		case "fgo:kernel", "fgo:vertex", "fgo:fragment":
+			pragma.GPU = text // parsed and checked by forgoGPU
+			return true
+		}
 		return false
 	}
 	return true
