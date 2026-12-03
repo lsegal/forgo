@@ -22,16 +22,16 @@ import (
 type Kind int
 
 const (
-	KBool Kind = iota
-	KInt       // 32-bit signed
-	KUint      // 32-bit unsigned
-	KFloat     // 32-bit float
-	KVec       // Elem, N components
-	KMat       // 4x4 float, by columns
-	KArray     // Elem, N elements
-	KStruct    // Fields
-	KBuffer    // storage buffer of Elem
-	KTexture   // 2D float4 texture
+	KBool    Kind = iota
+	KInt          // 32-bit signed
+	KUint         // 32-bit unsigned
+	KFloat        // 32-bit float
+	KVec          // Elem, N components
+	KMat          // 4x4 float, by columns
+	KArray        // Elem, N elements
+	KStruct       // Fields
+	KBuffer       // storage buffer of Elem
+	KTexture      // 2D float4 texture
 	KSampler
 )
 
@@ -175,7 +175,10 @@ type Stmt interface{ stmt() }
 
 type (
 	// Decl declares V, initialized to Init (or zero when nil).
-	Decl struct{ V *Var; Init Expr }
+	Decl struct {
+		V    *Var
+		Init Expr
+	}
 	// Assign stores RHS in the location LHS.
 	Assign struct{ LHS, RHS Expr }
 	// ExprStmt evaluates a call for its effects.

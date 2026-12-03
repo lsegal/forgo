@@ -642,6 +642,10 @@ var depsRules = `
 	FMT, hash/maphash
 	< container/hash;
 
+	# forgo: GPU kernels and shaders written as Go (//fgo:kernel).
+	STR, errors
+	< fgo/gpu;
+
 	# forgo: what the //fgo:comptime interpreters share.
 	encoding/json, go/constant, FMT
 	< internal/fgoeval;

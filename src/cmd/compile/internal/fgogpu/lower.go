@@ -608,6 +608,10 @@ func (c *compiler) checkStorable(pos syntax.Pos, t *Type, what string) bool {
 		c.errorf(pos, "%s: bool cannot be stored in GPU memory (use uint32)", what)
 		return false
 	case KArray:
+		if t.Elem.Kind == KVec && t.Elem.N == 3 {
+			c.errorf(pos, "%s: arrays of gpu.Vec3 cannot be stored in GPU memory (use gpu.Vec4)", what)
+			return false
+		}
 		return c.checkStorable(pos, t.Elem, what)
 	case KStruct:
 		for _, f := range t.Fields {
@@ -1276,6 +1280,11 @@ func (l *fn) forStmt(s *syntax.ForStmt) []Stmt {
 		}
 		if s.Post != nil {
 			loop.Post = l.stmt(s.Post)
+			for _, p := range loop.Post {
+				if _, ok := p.(*Assign); !ok {
+					c.errorf(s.Post.Pos(), "this for loop post statement is not supported in GPU code")
+				}
+			}
 		}
 	}
 	l.loops++
@@ -1417,6 +1426,10 @@ func (l *fn) selector(x *syntax.SelectorExpr) Expr {
 	if obj.Pkg().Path() == GPUPkg {
 		if _, ok := obj.(*types2.Var); ok && builtinVars[obj.Name()] {
 			name := obj.Name()
+			if l.f != l.entry {
+				c.errorf(x.Pos(), "gpu.%s can only be read in the GPU entry point itself; pass it to %s", name, l.f.GoName)
+				return nil
+			}
 			if st := builtinStage[name]; st != l.entry.Stage {
 				c.errorf(x.Pos(), "gpu.%s is only available in a %s", name, st)
 				return nil
