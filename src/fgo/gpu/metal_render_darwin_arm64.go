@@ -6,8 +6,6 @@ package gpu
 
 import (
 	"errors"
-	"internal/abi"
-	"runtime"
 	"strconv"
 	"unsafe"
 )
