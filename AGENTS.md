@@ -524,6 +524,13 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   and used only through `tile.V` (`tile.V[lid] = x`, then `gpu.Barrier()`).
   It is a compile error anywhere else, and a kernel's shared variables are
   limited to 16384 bytes. Its contents start out undefined.
+- `gpu.Barrier()` must be in uniform control flow: not inside an `if` or
+  `for`, or after a `return`/`break`/`continue`, that depends on
+  `GlobalInvocationID`, `LocalInvocationID`, data read from a `Buffer` or
+  `Shared`, or values derived from them. Kernel parameters, `len(buf)`,
+  `WorkgroupID` and constants are uniform. The compiler checks this
+  (WGSL's rules), also through helpers: put the barrier before an early
+  `return`, as in `if i >= n { return }`.
 - Use `gpu.CPU()` in tests: it runs kernels as plain Go on any machine.
   It refuses kernels that call `gpu.Barrier` or use `gpu.Shared`, so test
   those on Metal.
@@ -701,7 +708,10 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   to those buffers, so the IR has no buffer parameters. SPIR-V, GLSL and
   WGSL then use the global resource; MSL, OpenCL C and PTX pass each
   buffer (and the params block, or in PTX the buffer's length, for
-  `len`) that a helper uses as an extra parameter. Tests are in
+  `len`) that a helper uses as an extra parameter. `uniform.go` checks
+  that every `gpu.Barrier` a kernel reaches, directly or through
+  helpers, is in uniform control flow, following WGSL's uniformity rules
+  over the IR (positions come from `compiler.pos`). Tests are in
   `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
   Metal, Vulkan and WebGPU devices and checks the output with `spirv-val`,

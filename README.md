@@ -1192,6 +1192,14 @@ func main() {
   with an initializer) is a compile error, and so is declaring more than
   16 KiB of it in one kernel. Shared memory starts out undefined, so write
   it before reading it. The CPU device refuses kernels that use it.
+- **Barriers in uniform control flow.** Every invocation of a workgroup
+  must reach the same `gpu.Barrier`, so the compiler rejects one inside an
+  `if` or `for`, or after a `return`, `break` or `continue`, whose
+  condition depends on the invocation (`GlobalInvocationID`,
+  `LocalInvocationID`, data read from a `Buffer` or `Shared`, or values
+  derived from them), also through helper functions. It follows WGSL's
+  uniformity rules, which WebGPU enforces and which on other backends
+  avoid hangs and wrong results.
 - **Shaders.** A vertex shader's scalar and vector parameters are its
   attributes. Its struct parameters are uniform blocks, and its `Buffer`,
   `Texture2D` and `Sampler` parameters are resources. It returns the clip
