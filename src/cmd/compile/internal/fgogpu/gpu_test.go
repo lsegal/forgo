@@ -324,12 +324,14 @@ func expectErrors(t *testing.T, src string) {
 // runProgram is a program with GPU functions that runs its kernels on the
 // CPU device and, when there is one, the Metal device, checks the
 // results, and writes every GPU function's generated code to the current
-// directory as NAME.spv, NAME.metal, NAME.EXT.glsl and NAME.wgsl.
+// directory as NAME.spv, NAME.metal, NAME.EXT.glsl, NAME.wgsl and, for
+// kernels, NAME.cl.
 const runProgram = `package main
 
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"fgo/gpu"
 )
@@ -463,7 +465,14 @@ func check(cond bool, format string, args ...any) {
 }
 
 func dump(name, ext string, source func(gpu.Backend) (string, error)) {
-	for b, file := range map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"} {
+	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
+	if ext == "comp" {
+		files[gpu.OpenCL] = name + ".cl"
+	} else {
+		_, err := source(gpu.OpenCL)
+		check(err != nil && strings.Contains(err.Error(), "OpenCL runs only kernels"), "%s: OpenCL source of a shader: %v", name, err)
+	}
+	for b, file := range files {
 		src, err := source(b)
 		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
 		check(os.WriteFile(file, []byte(src), 0o666) == nil, "write %s", file)
@@ -560,7 +569,8 @@ func main() {
 
 // TestGPURun builds and runs runProgram, then checks the code it writes
 // out with whichever of the backends' own validators are installed:
-// spirv-val, glslangValidator, the Metal compiler and naga.
+// spirv-val, glslangValidator, the Metal compiler, naga and clang for
+// OpenCL C.
 func TestGPURun(t *testing.T) {
 	testenv.MustHaveGoRun(t)
 	t.Parallel()
@@ -594,12 +604,33 @@ func TestGPURun(t *testing.T) {
 		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
 		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
 		validate(t, dir, "naga", n.name+".wgsl")
+		if n.stage == "comp" {
+			validateOpenCL(t, dir, n.name+".cl")
+		}
 		if runtime.GOOS == "darwin" {
 			if _, err := exec.LookPath("xcrun"); err == nil {
 				validate(t, dir, "xcrun", "-sdk", "macosx", "metal", "-c", n.name+".metal", "-o", os.DevNull)
 			}
 		}
 	}
+}
+
+// validateOpenCL checks the OpenCL C file with clang for OpenCL C 1.2 and
+// 3.0 and, when the SPIR-V translator is installed, compiles it to an
+// OpenCL SPIR-V module and checks that with spirv-val.
+func validateOpenCL(t *testing.T, dir, file string) {
+	t.Helper()
+	for _, std := range []string{"CL1.2", "CL3.0"} {
+		validate(t, dir, "clang", "-x", "cl", "-cl-std="+std, "-Xclang", "-finclude-default-header", "-fsyntax-only", "-Werror", file)
+	}
+	if _, err := exec.LookPath("llvm-spirv"); err != nil {
+		return
+	}
+	if _, err := exec.LookPath("spirv-val"); err != nil {
+		return
+	}
+	validate(t, dir, "clang", "-x", "cl", "-cl-std=CL2.0", "-Xclang", "-finclude-default-header", "--target=spirv64", "-c", "-o", file+".spv", file)
+	validate(t, dir, "spirv-val", "--target-env", "opencl2.2", file+".spv")
 }
 
 // validate runs a validator when it is installed.

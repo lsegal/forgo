@@ -483,7 +483,8 @@ func checksum(d int) int {
 
 When code needs GPU compute or shaders, write them as ordinary Go functions
 in the same package, not as CUDA/GLSL/MSL/WGSL source strings or separate
-shader files. The compiler lowers them to SPIR-V, MSL, GLSL and WGSL.
+shader files. The compiler lowers them to SPIR-V, MSL, GLSL and WGSL, and
+kernels also to OpenCL C.
 
 ```go
 //fgo:kernel workgroup(256)
@@ -678,11 +679,14 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   workgroup limits, and encodes the descriptor (`describe`). Each
   backend works from the IR alone: `spirv.go` (binary SPIR-V 1.3 with
   structured control flow and separate laid-out types for storage) and
-  `text.go` (MSL, GLSL and WGSL). Tests are in `fgogpu/gpu_test.go`: the
+  `text.go` (MSL, GLSL, WGSL and, with the helpers in `opencl.go`,
+  OpenCL C for kernels: arrays wrapped in structs, packed Vec3 struct
+  fields and explicit padding, Mat4 as four float4 columns). Tests are in
+  `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
   Metal devices and checks the output with `spirv-val`,
-  `glslangValidator`, `naga` and the Metal compiler when they're
-  installed.
+  `glslangValidator`, `naga`, the Metal compiler and `clang -x cl` when
+  they're installed, and OpenCL struct layouts checked with clang.
 - `src/fgo/gpu/` is the host package: types and intrinsics with host
   implementations, `Register`/`Source`, the descriptor parser,
   `LaunchN`, the CPU device, and the Metal device
