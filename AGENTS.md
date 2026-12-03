@@ -508,7 +508,8 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
 - GPU code is a restricted subset: `bool`/`int32`/`uint32`/`float32`
   (plus `int`/`uint` as 32-bit), `gpu.Vec2/3/4`, `gpu.Mat4`, arrays and
   structs of those, `if`, `for`, and plain same-package helper functions
-  with at most one result. Vector math goes through methods (`v.Add(w)`,
+  with at most one result. Helpers can take `gpu.Buffer[T]` parameters
+  that the entry point passes through. Vector math goes through methods (`v.Add(w)`,
   `v.Scale(s)`, `m.MulVec(v)`), because Go has no operator overloading.
   Allocation, goroutines, channels, `defer`, maps, strings, interfaces,
   closures, func values, pointers, recursion, `panic`, `switch`, package
@@ -691,7 +692,13 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   structured control flow and separate laid-out types for storage) and
   `text.go` (MSL, GLSL, WGSL and, with the helpers in `opencl.go`,
   OpenCL C for kernels: arrays wrapped in structs, packed Vec3 struct
-  fields and explicit padding, Mat4 as four float4 columns). Tests are in
+  fields and explicit padding, Mat4 as four float4 columns). A helper
+  with `gpu.Buffer` parameters is lowered once per set of entry point
+  buffers it is called with (`helperKey`), its buffer parameters bound
+  to those buffers, so the IR has no buffer parameters. SPIR-V, GLSL and
+  WGSL then use the global resource; MSL and OpenCL C pass each buffer
+  (and the params block, for `len`) that a helper uses as an extra
+  pointer parameter. Tests are in
   `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
   Metal devices and checks the output with `spirv-val`,
