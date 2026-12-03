@@ -158,6 +158,65 @@ jobs:
             echo "Chrome unavailable; the WebGPU checks will be skipped"
           fi
 
+      # Windows runners have no Vulkan loader or driver. Install the loader
+      # (vulkan-1.dll) from LunarG's Vulkan runtime components and Mesa's
+      # lavapipe from mesa-dist-win, both pinned by version and SHA-256.
+      # gpu.Vulkan() loads vulkan-1.dll from System32 only (see
+      # src/fgo/gpu/vulkan_windows.go), so the loader goes there. The job
+      # runs elevated, and an elevated loader ignores VK_DRIVER_FILES, so
+      # lavapipe's ICD manifest is registered under
+      # HKLM\SOFTWARE\Khronos\Vulkan\Drivers instead.
+      - name: Install Vulkan loader and lavapipe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VULKAN_RT_VERSION: "1.4.363.0"
+          VULKAN_RT_SHA256: "a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a"
+          MESA_VERSION: "26.3.1"
+          MESA_SHA256: "64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          try {
+            $dir = Join-Path $env:RUNNER_TEMP "vulkan"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+
+            $rt = "VulkanRT-X64-$env:VULKAN_RT_VERSION-Components"
+            $rtZip = Join-Path $dir "$rt.zip"
+            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$env:VULKAN_RT_VERSION/windows/$rt.zip" -OutFile $rtZip
+            if ((Get-FileHash $rtZip -Algorithm SHA256).Hash -ne $env:VULKAN_RT_SHA256) { throw "$rt.zip checksum mismatch" }
+            Expand-Archive $rtZip -DestinationPath $dir -Force
+            Copy-Item (Join-Path $dir "$rt\x64\vulkan-1.dll") "$env:SystemRoot\System32\vulkan-1.dll" -Force
+
+            $mesa = "mesa3d-$env:MESA_VERSION-release-msvc.7z"
+            $mesa7z = Join-Path $dir $mesa
+            Invoke-WebRequest "https://github.com/pal1000/mesa-dist-win/releases/download/$env:MESA_VERSION/$mesa" -OutFile $mesa7z
+            if ((Get-FileHash $mesa7z -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw "$mesa checksum mismatch" }
+            $mesaDir = Join-Path $dir "mesa"
+            & 7z x $mesa7z "-o$mesaDir" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+            $icd = Join-Path $mesaDir "x64\lvp_icd.x86_64.json"
+            foreach ($f in @($icd, (Join-Path $mesaDir "x64\vulkan_lvp.dll"))) {
+              if (-not (Test-Path $f)) { throw "$f is missing from $mesa" }
+            }
+
+            $drivers = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+            New-Item -Path $drivers -Force | Out-Null
+            New-ItemProperty -Path $drivers -Name $icd -PropertyType DWord -Value 0 -Force | Out-Null
+            & (Join-Path $dir "$rt\x64\vulkaninfo.exe") --summary
+            if ($LASTEXITCODE -ne 0) {
+              $env:VK_LOADER_DEBUG = "driver"
+              & (Join-Path $dir "$rt\x64\vulkaninfo.exe") --summary
+              throw "vulkaninfo failed with exit code $LASTEXITCODE"
+            }
+
+            "FORGO_GPU_REQUIRE_VULKAN=1" >> $env:GITHUB_ENV
+          } catch {
+            Write-Host "Vulkan loader or lavapipe unavailable; the Vulkan checks will be skipped: $_"
+          }
+          # The runner exits with the last native command's exit code, which
+          # is vulkaninfo's when the install is skipped.
+          exit 0
+
       - name: Run examples (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash
@@ -201,9 +260,12 @@ jobs:
             }
             Write-Host "=== $($_.Name) ==="
             Push-Location $_.FullName
-            & forgo run .
+            & forgo run . | Tee-Object -Variable out
             if ($LASTEXITCODE -ne 0) {
               Write-Host "!!! example $($_.Name) failed"
+              $failed = $true
+            } elseif ($_.Name -eq "gpu" -and $env:FORGO_GPU_REQUIRE_VULKAN -and -not ($out -match "^saxpy on Vulkan .*: ok$")) {
+              Write-Host "!!! example gpu did not run saxpy on Vulkan"
               $failed = $true
             }
             Pop-Location
