@@ -293,7 +293,7 @@ func expectErrors(t *testing.T, src string) {
 }
 
 // runProgram is a program with GPU functions that runs its kernels on the
-// CPU device and, when there is one, the Metal device, checks the
+// CPU device and on each GPU device there is (Metal, Vulkan), checks the
 // results, and writes every GPU function's generated code to the current
 // directory as NAME.spv, NAME.metal, NAME.EXT.glsl and NAME.wgsl.
 const runProgram = `package main
@@ -400,6 +400,17 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	out[i] = gpu.Vec4[float32]{n.X, n.Y, n.Z + float32(d%5), f + float32(^u&7)}
 }
 
+// fill writes each element's index plus one, over a 3D grid.
+//
+//fgo:kernel workgroup(16, 4, 2)
+func fill(grid gpu.Buffer[uint32]) {
+	id := gpu.GlobalInvocationID
+	if id.X < 40 && id.Y < 6 && id.Z < 3 {
+		i := (id.Z*6+id.Y)*40 + id.X
+		grid[i] = i + 1
+	}
+}
+
 type Uniforms struct {
 	MVP  gpu.Mat4
 	Tint gpu.Vec4[float32]
@@ -476,44 +487,72 @@ func runAll(dev *gpu.Device) (gpu.Buffer[float32], gpu.Buffer[Item], gpu.Buffer[
 	return out, items, counts
 }
 
+// gpuDevices returns the GPU devices this machine has, by name.
+func gpuDevices() (names []string, devs []*gpu.Device) {
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}} {
+		dev, err := d.open()
+		if err != nil {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		names, devs = append(names, d.name), append(devs, dev)
+	}
+	return
+}
+
 func main() {
 	out, items, counts := runAll(gpu.CPU())
 	for i := range out {
 		check(out[i] == float32(5*i), "cpu: out[%d] = %v", i, out[i])
 	}
 	check(counts[0] == 13, "cpu: counts[0] = %d", counts[0])
-	if dev, err := gpu.Metal(); err == nil {
-		mout, mitems, mcounts := runAll(dev)
-		for i := range out {
-			check(mout[i] == out[i], "metal: out[%d] = %v, cpu %v", i, mout[i], out[i])
-		}
-		for i := range items {
-			check(mitems[i] == items[i], "metal: items[%d] = %+v, cpu %+v", i, mitems[i], items[i])
-		}
-		check(mcounts[0] == counts[0] && mcounts[1] == counts[1], "metal: counts = %v, cpu %v", mcounts, counts)
-		pl, err := gpu.NewPipeline(vert, frag)
-		check(err == nil, "NewPipeline: %v", err)
-		check(pl.Compile(dev) == nil, "metal: compiling the pipeline: %v", pl.Compile(dev))
-		fmt.Println("metal: ok")
-	} else {
-		fmt.Println("metal:", err)
-	}
 	_, err := gpu.NewPipeline(vert, frag)
 	check(err == nil, "NewPipeline: %v", err)
 	mout, mints := gpu.NewBuffer[gpu.Vec4[float32]](16), gpu.NewBuffer[gpu.Vec4[int32]](16)
 	err = gpu.Launch2(gpu.CPU(), gpu.Size{4, 4, 1}, misc, mout, mints)
 	check(err != nil && err.Error() == "gpu: the CPU device cannot run misc, which calls Barrier", "CPU misc: %v", err)
-	if dev, err := gpu.Metal(); err == nil {
+
+	names, devs := gpuDevices()
+	for d, dev := range devs {
+		name := names[d]
+		gout, gitems, gcounts := runAll(dev)
+		for i := range out {
+			check(gout[i] == out[i], "%s: out[%d] = %v, cpu %v", name, i, gout[i], out[i])
+		}
+		for i := range items {
+			check(gitems[i] == items[i], "%s: items[%d] = %+v, cpu %+v", name, i, gitems[i], items[i])
+		}
+		check(gcounts[0] == counts[0] && gcounts[1] == counts[1], "%s: counts = %v, cpu %v", name, gcounts, counts)
+		pl, err := gpu.NewPipeline(vert, frag)
+		check(err == nil, "NewPipeline: %v", err)
+		check(pl.Compile(dev) == nil, "%s: compiling the pipeline: %v", name, pl.Compile(dev))
+
 		for i := range mints {
 			mints[i] = gpu.Vec4[int32]{int32(i), -1, 2, 3}
 		}
 		err = gpu.Launch2(dev, gpu.Size{4, 4, 1}, misc, mout, mints)
-		check(err == nil, "metal: misc: %v", err)
+		check(err == nil, "%s: misc: %v", name, err)
 		// n = (0, 0, 1), d = i - 2 + 6 + 12 = i + 16.
 		for i := range mout {
 			d := int32(i) + 16
-			check(mout[i].X == 0 && mout[i].Z == 1+float32(d%5) && mints[i] == gpu.Vec4[int32]{int32(i) * (2*int32(i) - 1), 3, 6, 15}, "metal: misc[%d] = %v, %v", i, mout[i], mints[i])
+			check(mout[i].X == 0 && mout[i].Z == 1+float32(d%5) && mints[i] == gpu.Vec4[int32]{int32(i) * (2*int32(i) - 1), 3, 6, 15}, "%s: misc[%d] = %v, %v", name, i, mout[i], mints[i])
 		}
+
+		// Empty buffers, and a launch larger than one workgroup in every
+		// dimension.
+		empty := gpu.NewBuffer[float32](0)
+		err = gpu.Launch4(dev, gpu.Threads(64), saxpy, empty, 2, empty, empty)
+		check(err == nil, "%s: empty launch: %v", name, err)
+		grid := gpu.NewBuffer[uint32](40 * 6 * 3)
+		err = gpu.Launch1(dev, gpu.Size{40, 6, 3}, fill, grid)
+		check(err == nil, "%s: fill: %v", name, err)
+		for i, v := range grid {
+			check(v == uint32(i)+1, "%s: grid[%d] = %d", name, i, v)
+		}
+		fmt.Printf("%s: ok\n", name)
 	}
 
 	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
@@ -551,6 +590,9 @@ func TestGPURun(t *testing.T) {
 	}
 	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && !bytes.Contains(out, []byte("metal: ok")) && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
 		t.Errorf("Metal did not run")
+	}
+	if !bytes.Contains(out, []byte("vulkan: ok")) && os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" {
+		t.Errorf("Vulkan did not run")
 	}
 
 	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"vert", "vert"}, {"frag", "frag"}}

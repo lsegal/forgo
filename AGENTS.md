@@ -674,15 +674,22 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   structured control flow and separate laid-out types for storage) and
   `text.go` (MSL, GLSL and WGSL). Tests are in `fgogpu/gpu_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
-  Metal devices and checks the output with `spirv-val`,
+  Metal and Vulkan devices and checks the output with `spirv-val`,
   `glslangValidator`, `naga` and the Metal compiler when they're
   installed.
 - `src/fgo/gpu/` is the host package: types and intrinsics with host
   implementations, `Register`/`Source`, the descriptor parser,
-  `LaunchN`, the CPU device, and the Metal device
-  (`metal_darwin_arm64.go`). The Metal device calls objc_msgSend through
-  `runtime/sys_darwin.go`'s `fgo_gpu_syscalln`, the way
-  `crypto/x509/internal/macos` does.
+  `LaunchN`, the CPU device, the Metal device
+  (`metal_darwin_arm64.go`) and the Vulkan device (`vulkan.go`). The
+  Metal device calls objc_msgSend through `runtime/sys_darwin.go`'s
+  `fgo_gpu_syscalln`, the way `crypto/x509/internal/macos` does. The
+  Vulkan device builds every Vulkan struct itself, at 64-bit offsets, in
+  pinned Go memory (`cmem`), and calls the loader through `vkLoad` and
+  `vkCall`: cgo and dlopen on Linux (`vulkan_linux.go`, so `fgo/gpu` is
+  in cmd/dist's `cgoPackages`), `syscall.SyscallN` on Windows
+  (`vulkan_windows.go`). Every kernel binding is a storage buffer in
+  descriptor set 0. Without a GPU, Vulkan tests run on Mesa's lavapipe
+  (`mesa-vulkan-drivers`), as the Linux CI job does.
 
 Reference counted (`//fgo:nogc`) code lives in:
 
