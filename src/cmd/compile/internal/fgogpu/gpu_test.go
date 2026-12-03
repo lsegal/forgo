@@ -1008,12 +1008,15 @@ func validate(t *testing.T, dir, tool string, args ...string) {
 // tinted by a fragment shader uniform; on the right, a 4×4 texture
 // sampled with a repeating, nearest-texel sampler. It compares every
 // pixel against a reference image computed on the host from the same
-// scene.
+// scene. It then draws the same scene from several goroutines at once,
+// which moves the drawing goroutines between OS threads.
 const renderProgram = `package main
 
 import (
 	"fmt"
 	"os"
+	"runtime"
+	"sync"
 
 	"fgo/gpu"
 )
@@ -1113,36 +1116,78 @@ func main() {
 	tex, err := gpu.NewTexture2D(4, 4, pix)
 	check(err == nil, "NewTexture2D: %v", err)
 
-	target := gpu.NewTarget(size, size)
-	target.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
 	left := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{-1, -1}}
 	right := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{0, -1}}
-	err = shaded.Draw(dev, target, len(square),
-		gpu.VertexArgs(shadedVert, square, colors, left),
-		gpu.FragmentArgs(shadedFrag, Tint{gpu.Vec4[float32]{1, 0.5, 1, 1}}))
-	check(err == nil, "metal: drawing the shaded quad: %v", err)
-	err = textured.Draw(dev, target, len(square),
-		gpu.VertexArgs(texVert, square, uvs, right),
-		gpu.FragmentArgs(texFrag, tex, gpu.Sampler{Filter: gpu.Nearest, Address: gpu.Repeat}))
-	check(err == nil, "metal: drawing the textured quad: %v", err)
-
-	bad := 0
-	for y := range size {
-		for x := range size {
-			want := reference(x, y)
-			got := target.Pix[4*(y*size+x):][:4]
-			for c := range 4 {
-				if d := int(got[c]) - int(want[c]); d < -2 || d > 2 {
-					if bad < 10 {
-						fmt.Fprintf(os.Stderr, "pixel (%d, %d) = %v, want %v\n", x, y, got, want)
+	// scene draws both quads into a new target.
+	scene := func() (*gpu.Target, error) {
+		target := gpu.NewTarget(size, size)
+		target.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
+		err := shaded.Draw(dev, target, len(square),
+			gpu.VertexArgs(shadedVert, square, colors, left),
+			gpu.FragmentArgs(shadedFrag, Tint{gpu.Vec4[float32]{1, 0.5, 1, 1}}))
+		if err != nil {
+			return nil, fmt.Errorf("drawing the shaded quad: %v", err)
+		}
+		err = textured.Draw(dev, target, len(square),
+			gpu.VertexArgs(texVert, square, uvs, right),
+			gpu.FragmentArgs(texFrag, tex, gpu.Sampler{Filter: gpu.Nearest, Address: gpu.Repeat}))
+		if err != nil {
+			return nil, fmt.Errorf("drawing the textured quad: %v", err)
+		}
+		return target, nil
+	}
+	// differing returns how many pixels of target differ from the
+	// reference, printing the first few if verbose.
+	differing := func(target *gpu.Target, verbose bool) int {
+		bad := 0
+		for y := range size {
+			for x := range size {
+				want := reference(x, y)
+				got := target.Pix[4*(y*size+x):][:4]
+				for c := range 4 {
+					if d := int(got[c]) - int(want[c]); d < -2 || d > 2 {
+						if verbose && bad < 10 {
+							fmt.Fprintf(os.Stderr, "pixel (%d, %d) = %v, want %v\n", x, y, got, want)
+						}
+						bad++
+						break
 					}
-					bad++
-					break
 				}
 			}
 		}
+		return bad
 	}
+	target, err := scene()
+	check(err == nil, "metal: %v", err)
+	bad := differing(target, true)
 	check(bad == 0, "metal: %d of %d pixels differ from the reference", bad, size*size)
+
+	// Each draw holds an Objective-C autorelease pool, which belongs to
+	// an OS thread. Draw from several goroutines at once, yielding
+	// between draws, so drawing goroutines move between threads.
+	var wg sync.WaitGroup
+	failures := make(chan string, 8)
+	for range 8 {
+		wg.Go(func() {
+			for range 25 {
+				target, err := scene()
+				if err != nil {
+					failures <- err.Error()
+					return
+				}
+				if bad := differing(target, false); bad != 0 {
+					failures <- fmt.Sprintf("%d of %d pixels differ from the reference", bad, size*size)
+					return
+				}
+				runtime.Gosched()
+			}
+		})
+	}
+	wg.Wait()
+	close(failures)
+	for f := range failures {
+		check(false, "metal: concurrent draw: %s", f)
+	}
 
 	err = shaded.Draw(gpu.CPU(), target, 3, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
 	check(err != nil && err.Error() == "gpu: cpu cannot run shaders", "CPU draw: %v", err)
