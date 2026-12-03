@@ -50,26 +50,26 @@ const (
 )
 
 const (
-	stApplicationInfo         = 0
-	stInstanceCreateInfo      = 1
-	stDeviceQueueCreateInfo   = 2
-	stDeviceCreateInfo        = 3
-	stSubmitInfo              = 4
-	stMemoryAllocateInfo      = 5
-	stFenceCreateInfo         = 8
-	stBufferCreateInfo        = 12
-	stShaderModuleCreateInfo  = 16
-	stShaderStageCreateInfo   = 18
-	stComputePipelineInfo     = 29
-	stPipelineLayoutInfo      = 30
-	stDescSetLayoutInfo       = 32
-	stDescPoolInfo            = 33
-	stDescSetAllocateInfo     = 34
-	stWriteDescriptorSet      = 35
-	stCommandPoolCreateInfo   = 39
-	stCommandBufferAllocInfo  = 40
-	stCommandBufferBeginInfo  = 42
-	stMemoryBarrier           = 46
+	stApplicationInfo        = 0
+	stInstanceCreateInfo     = 1
+	stDeviceQueueCreateInfo  = 2
+	stDeviceCreateInfo       = 3
+	stSubmitInfo             = 4
+	stMemoryAllocateInfo     = 5
+	stFenceCreateInfo        = 8
+	stBufferCreateInfo       = 12
+	stShaderModuleCreateInfo = 16
+	stShaderStageCreateInfo  = 18
+	stComputePipelineInfo    = 29
+	stPipelineLayoutInfo     = 30
+	stDescSetLayoutInfo      = 32
+	stDescPoolInfo           = 33
+	stDescSetAllocateInfo    = 34
+	stWriteDescriptorSet     = 35
+	stCommandPoolCreateInfo  = 39
+	stCommandBufferAllocInfo = 40
+	stCommandBufferBeginInfo = 42
+	stMemoryBarrier          = 46
 )
 
 // cmem is memory handed to Vulkan: Go memory that stays in place, and
@@ -93,8 +93,8 @@ func (m *cmem) cstr(s string) unsafe.Pointer {
 
 func (m *cmem) free() { m.pin.Unpin() }
 
-func put32(p unsafe.Pointer, off uintptr, v uint32)  { *(*uint32)(unsafe.Add(p, off)) = v }
-func put64(p unsafe.Pointer, off uintptr, v uint64)  { *(*uint64)(unsafe.Add(p, off)) = v }
+func put32(p unsafe.Pointer, off uintptr, v uint32) { *(*uint32)(unsafe.Add(p, off)) = v }
+func put64(p unsafe.Pointer, off uintptr, v uint64) { *(*uint64)(unsafe.Add(p, off)) = v }
 func putp(p unsafe.Pointer, off uintptr, v unsafe.Pointer) {
 	*(*uintptr)(unsafe.Add(p, off)) = uintptr(v)
 }
@@ -137,7 +137,7 @@ type vulkanDevice struct {
 	dev      uintptr
 	queue    uintptr
 	family   uint32
-	memType  uint32   // a host-visible, host-coherent memory type
+	memType  uint32    // a host-visible, host-coherent memory type
 	maxCount [3]uint32 // maxComputeWorkGroupCount
 	maxSize  [3]uint32 // maxComputeWorkGroupSize
 	maxInvoc uint32    // maxComputeWorkGroupInvocations
