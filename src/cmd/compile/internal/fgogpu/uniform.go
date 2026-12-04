@@ -31,8 +31,10 @@ import (
 //     condition is non-uniform (including the right operand of && and ||
 //     after a non-uniform left operand). After an if, it is uniform again
 //     when neither branch can return, break or continue; otherwise it
-//     stays as non-uniform as either branch ends. A loop's control flow
-//     is as non-uniform as its body ever ends, and stays so after it.
+//     stays as non-uniform as either branch ends. Inside a loop, control
+//     flow is as non-uniform as the loop's body ever ends (a non-uniform
+//     break or continue makes the next iteration non-uniform). After the
+//     loop it is uniform again unless the body can return.
 //   - A helper is analyzed at each call, with its parameters as uniform
 //     as the arguments and the caller's control flow; its result is
 //     non-uniform when it returns a non-uniform value or returns from
@@ -156,7 +158,11 @@ func (u *uniformity) stmt(s Stmt, cf *reason) (*reason, behaviors) {
 			}
 			head = next
 		}
-		return head, bNext | beh&bReturn
+		if beh&bReturn == 0 {
+			// Invocations that left the loop wait for the others.
+			return cf, bNext
+		}
+		return join(cf, head), bNext | bReturn
 	case *Branch:
 		if s.Break {
 			return cf, bBreak

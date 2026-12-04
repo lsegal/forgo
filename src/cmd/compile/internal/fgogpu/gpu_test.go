@@ -155,22 +155,22 @@ func main() {}
 
 	t.Run("uniformity", func(t *testing.T) {
 		t.Parallel()
-		expectErrors(t, `+"`"+`package main
+		expectErrors(t, `package main
 
 import "fgo/gpu"
 
 func sync() {
-	gpu.Barrier() // ERROR "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow (in sync, called at line 0): the if at line 0 depends on gpu.LocalInvocationID"
+	gpu.Barrier() // ERROR "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow (in sync, called at line 113): the if at line 112 depends on gpu.LocalInvocationID"
 }
 
 func syncIf(n uint32) {
 	if n > 2 {
-		gpu.Barrier() // ERROR "(in syncIf, called at line 0): the if at line 0 depends on gpu.GlobalInvocationID"
+		gpu.Barrier() // ERROR "(in syncIf, called at line 115): the if at line 10 depends on gpu.GlobalInvocationID"
 	}
 }
 
 func syncReady() bool {
-	gpu.Barrier() // ERROR "(in syncReady, called at line 0): the right operand of && at line 0 depends on gpu.LocalInvocationID"
+	gpu.Barrier() // ERROR "(in syncReady, called at line 116): the right operand of && at line 116 depends on gpu.LocalInvocationID"
 	return true
 }
 
@@ -180,7 +180,7 @@ func outer(n uint32) {
 
 func inner(n uint32) {
 	for k := uint32(0); k < n; k++ {
-		gpu.Barrier() // ERROR "(in inner, called at line 0) (in outer, called at line 0): the for loop at line 0 depends on data read from a gpu.Buffer"
+		gpu.Barrier() // ERROR "(in inner, called at line 21) (in outer, called at line 119): the for loop at line 25 depends on data read from a gpu.Buffer"
 	}
 }
 
@@ -195,22 +195,21 @@ func early(out gpu.Buffer[float32]) {
 	if i >= uint32(len(out)) {
 		return
 	}
-	gpu.Barrier() // ERROR "non-uniform control flow: the if at line 0 depends on gpu.GlobalInvocationID"
+	gpu.Barrier() // ERROR "non-uniform control flow: the if at line 38 depends on gpu.GlobalInvocationID"
 }
 
 //fgo:kernel workgroup(64)
 func loopCond(out gpu.Buffer[float32]) {
 	for j := gpu.LocalInvocationID.X; j < 64; j++ {
-		gpu.Barrier() // ERROR "non-uniform control flow: the for loop at line 0 depends on gpu.LocalInvocationID"
+		gpu.Barrier() // ERROR "non-uniform control flow: the for loop at line 46 depends on gpu.LocalInvocationID"
 	}
 }
 
 //fgo:kernel workgroup(64)
 func loopRange(out gpu.Buffer[float32]) {
 	for range gpu.LocalInvocationID.X {
-		out[0] = 1
+		gpu.Barrier() // ERROR "non-uniform control flow: the for loop at line 53 depends on gpu.LocalInvocationID"
 	}
-	gpu.Barrier() // ERROR "non-uniform control flow: the for loop at line 0 depends on gpu.LocalInvocationID"
 }
 
 //fgo:kernel workgroup(64)
@@ -219,19 +218,29 @@ func loopBreak(out gpu.Buffer[float32], n uint32) {
 		if k == gpu.LocalInvocationID.X {
 			break
 		}
-		gpu.Barrier() // ERROR "non-uniform control flow: the if at line 0 depends on gpu.LocalInvocationID"
+		gpu.Barrier() // ERROR "non-uniform control flow: the if at line 61 depends on gpu.LocalInvocationID"
 	}
 }
 
 //fgo:kernel workgroup(64)
-func loopContinue(out gpu.Buffer[float32], flags gpu.Buffer[uint32], n uint32) {
+func loopContinue(out gpu.Buffer[float32], n uint32) {
 	for k := uint32(0); k < n; k++ {
-		if flags[k] == 0 {
+		gpu.Barrier() // ERROR "non-uniform control flow: the if at line 72 depends on data read from a gpu.Buffer"
+		if out[k] == 0 {
 			continue
 		}
 		out[k] = 1
 	}
-	gpu.Barrier() // ERROR "non-uniform control flow: the if at line 0 depends on data read from a gpu.Buffer"
+}
+
+//fgo:kernel workgroup(64)
+func loopReturn(out gpu.Buffer[float32], n uint32) {
+	for k := uint32(0); k < n; k++ {
+		if out[k] == 0 {
+			return
+		}
+	}
+	gpu.Barrier() // ERROR "non-uniform control flow: the if at line 82 depends on data read from a gpu.Buffer"
 }
 
 //fgo:kernel workgroup(64)
@@ -239,23 +248,23 @@ func derived(out gpu.Buffer[float32], flags gpu.Buffer[uint32], n uint32) {
 	lid := gpu.LocalInvocationID.X
 	half := lid / 2
 	if half+n > 3 {
-		gpu.Barrier() // ERROR "the if at line 0 depends on gpu.LocalInvocationID"
+		gpu.Barrier() // ERROR "the if at line 93 depends on gpu.LocalInvocationID"
 	}
 	if out[lid] > 0 {
-		gpu.Barrier() // ERROR "the if at line 0 depends on data read from a gpu.Buffer"
+		gpu.Barrier() // ERROR "the if at line 96 depends on data read from a gpu.Buffer"
 	}
 	m := uint32(0)
 	if lid > 0 {
 		m = 1
 	}
 	if m == 1 {
-		gpu.Barrier() // ERROR "the if at line 0 depends on a value assigned where the if at line 0 depends on gpu.LocalInvocationID"
+		gpu.Barrier() // ERROR "the if at line 103 depends on a value assigned where the if at line 100 depends on gpu.LocalInvocationID"
 	}
 	if first(out) > 0 {
-		gpu.Barrier() // ERROR "the if at line 0 depends on data read from a gpu.Buffer"
+		gpu.Barrier() // ERROR "the if at line 106 depends on data read from a gpu.Buffer"
 	}
 	if gpu.AtomicAdd(flags, 0, 1) == 0 {
-		gpu.Barrier() // ERROR "the if at line 0 depends on gpu.AtomicAdd's result"
+		gpu.Barrier() // ERROR "the if at line 109 depends on gpu.AtomicAdd's result"
 	}
 	if lid < 2 {
 		sync()
@@ -291,6 +300,19 @@ func uniform(out gpu.Buffer[float32], n uint32) {
 	for range 4 {
 		gpu.Barrier()
 	}
+	for j := lid; j < uint32(len(out)); j += 64 {
+		if out[j] < 0 {
+			break
+		}
+		out[j] = 0
+	}
+	gpu.Barrier() // ok: control flow reconverges after a loop that cannot return
+	if n > 1 {
+		for range lid {
+			v += 1
+		}
+	}
+	gpu.Barrier()
 	sync()
 	syncIf(n)
 	if twice(lid) > 2 {
@@ -302,7 +324,7 @@ func uniform(out gpu.Buffer[float32], n uint32) {
 }
 
 func main() {}
-`+"`"+`)
+`)
 	})
 
 	t.Run("host", func(t *testing.T) {
@@ -477,7 +499,7 @@ func sharedCond(out gpu.Buffer[float32]) {
 	}
 	gpu.Barrier()
 	if flag.V == 1 {
-		gpu.Barrier() // ERROR "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow: the if at line 0 depends on data read from gpu.Shared memory"
+		gpu.Barrier() // ERROR "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow: the if at line 49 depends on data read from gpu.Shared memory"
 	}
 }
 
