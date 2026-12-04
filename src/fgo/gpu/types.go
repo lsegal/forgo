@@ -261,9 +261,9 @@ func AtomicAdd[T ~int32 | ~uint32](b Buffer[T], i uint32, v T) T {
 // visible to each other. Every invocation of the workgroup must reach the
 // same Barrier, so call it only where control flow is uniform: not after
 // a return, or inside an if or a loop, that depends on the invocation's
-// ID or on data it reads. The WebGPU device rejects a kernel whose
-// barrier is not in uniform control flow, as WGSL requires; other
-// devices may hang or give wrong results. The CPU device runs
+// ID or on data it reads. The compiler reports a Barrier, called
+// directly or through helpers, that is not in uniform control flow,
+// following WGSL's uniformity rules. The CPU device runs
 // invocations one at a time and refuses kernels that call it.
 func Barrier() {}
 
