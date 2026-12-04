@@ -721,7 +721,8 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
 - `src/fgo/gpu/` is the host package: types and intrinsics with host
   implementations, `Register`/`Source`, the descriptor parser,
   `LaunchN`, the CPU device, the Metal device
-  (`metal_darwin_arm64.go`) and the Vulkan device (`vulkan.go`). `render.go` holds `Target`,
+  (`metal_darwin_arm64.go`), the Vulkan device (`vulkan.go`) and the
+  CUDA device (`cuda.go`). `render.go` holds `Target`,
   `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`, and
   `metal_render_darwin_arm64.go` draws on Metal. A shader's descriptor
   carries an `args` record per parameter with its Metal slot
@@ -731,10 +732,15 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   `crypto/x509/internal/macos` does. The
   Vulkan device builds every Vulkan struct itself, at 64-bit offsets, in
   pinned Go memory (`cmem`), and calls the loader through `vkLoad` and
-  `vkCall`: cgo and dlopen on Linux (`vulkan_linux.go`, so `fgo/gpu` is
-  in cmd/dist's `cgoPackages`), `syscall.SyscallN` on Windows
-  (`vulkan_windows.go`). Every kernel binding is a storage buffer in
-  descriptor set 0. It runs kernels only; it has no `draw`. Without a
+  `vkCall`, which wrap `cLibrary`, `cSymbol` and `cCall`: cgo and dlopen
+  on Linux (`ccall_linux.go`, so `fgo/gpu` is in cmd/dist's
+  `cgoPackages`), `syscall.SyscallN` on Windows (`ccall_windows.go`).
+  Every kernel binding is a storage buffer in descriptor set 0. It runs
+  kernels only; it has no `draw`. The CUDA device (`cuda.go`) loads the
+  CUDA driver the same way, loads each kernel's PTX with
+  `cuModuleLoadDataEx` in its primary context (cached per program), and
+  launches it with one device pointer per buffer in binding order, then
+  the parameter block by value. It also runs kernels only. Without a
   GPU, Vulkan tests run on Mesa's lavapipe: `mesa-vulkan-drivers` on
   Linux, and on Windows lavapipe from mesa-dist-win with LunarG's
   `vulkan-1.dll` copied into System32 and `lvp_icd.x86_64.json`

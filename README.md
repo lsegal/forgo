@@ -1152,7 +1152,11 @@ func main() {
   the browser while the JavaScript event loop keeps running. Don't launch
   from inside a `js.FuncOf` callback, which holds up the event loop until
   it returns: that deadlocks. Launch from `main` or from a goroutine the
-  callback starts. `gpu.CPU()` runs kernels anywhere by calling the
+  callback starts. `gpu.CUDA()` runs kernels' PTX on an NVIDIA GPU
+  through the CUDA driver API on Linux and Windows, loading the driver
+  (`libcuda.so.1`, `nvcuda.dll`) when it's first called, with cgo on
+  Linux, as for Vulkan; it needs a CUDA 11 driver and a device of
+  compute capability 5.2 or later. `gpu.CPU()` runs kernels anywhere by calling the
   kernel as plain Go, one invocation at a time, which is handy for tests.
   `gpu.Default()` picks Metal when it's there, then Vulkan, then WebGPU,
   then the CPU.
@@ -1237,8 +1241,8 @@ func main() {
   parameter block by value, with the same layout as in the other backends.
   Its `.reqntid` is the workgroup size, so launch it with that block size
   and a grid counted in workgroups. `gpu.Shared` variables become `.shared`
-  arrays. Shaders have no PTX. There's no CUDA
-  device yet, so loading and launching the PTX is up to you.
+  arrays. Shaders have no PTX. `gpu.CUDA()` loads and launches it for
+  you.
 
 See [examples/gpu](examples/gpu/main.fgo), and the
 [`fgo/gpu` package documentation](src/fgo/gpu/gpu.go) for the full rules.

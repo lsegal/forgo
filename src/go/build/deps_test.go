@@ -643,7 +643,7 @@ var depsRules = `
 	< container/hash;
 
 	# forgo: GPU kernels and shaders written as Go (//fgo:kernel). The
-	# Vulkan device uses cgo on Linux and syscall on Windows.
+	# Vulkan and CUDA devices use cgo on Linux and syscall on Windows.
 	STR, errors, SYSCALL, CGO
 	< fgo/gpu;
 
