@@ -579,10 +579,10 @@ func expectErrors(t *testing.T, src string) {
 }
 
 // runProgram is a program with GPU functions that runs its kernels on the
-// CPU device and on each GPU device there is (Metal, Vulkan, WebGPU),
-// checks the results, and, except on js/wasm, writes every GPU function's
-// generated code to the current directory as NAME.spv, NAME.metal,
-// NAME.EXT.glsl, NAME.wgsl and, for kernels, NAME.cl.
+// CPU device and on each GPU device there is (Metal, Vulkan, WebGPU,
+// CUDA), checks the results, and, except on js/wasm, writes every GPU
+// function's generated code to the current directory as NAME.spv,
+// NAME.metal, NAME.EXT.glsl, NAME.wgsl and, for kernels, NAME.cl.
 const runProgram = `package main
 
 import (
@@ -949,7 +949,7 @@ func gpuDevices() (names []string, devs []*gpu.Device) {
 	for _, d := range []struct {
 		name string
 		open func() (*gpu.Device, error)
-	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}} {
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}, {"cuda", gpu.CUDA}} {
 		dev, err := d.open()
 		if err != nil {
 			fmt.Printf("%s: %v\n", d.name, err)
@@ -1130,6 +1130,9 @@ func TestGPURun(t *testing.T) {
 	}
 	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: ok")) || !bytes.Contains(out, []byte("vulkan: shared ok"))) {
 		t.Errorf("Vulkan did not run")
+	}
+	if os.Getenv("FORGO_GPU_REQUIRE_CUDA") != "" && (!bytes.Contains(out, []byte("cuda: ok")) || !bytes.Contains(out, []byte("cuda: shared ok"))) {
+		t.Errorf("CUDA did not run")
 	}
 
 	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
