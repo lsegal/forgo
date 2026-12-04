@@ -111,6 +111,23 @@ func nsError(e uintptr) error {
 	return errors.New(goString(msg(msg(e, "localizedDescription"), "UTF8String")))
 }
 
+// autoreleasePool pushes an autorelease pool and returns the function
+// that pops it. Objects autoreleased with no pool go to the thread's
+// implicit pool, which is only drained when the thread exits, and Go
+// never exits its threads, so every path that makes Objective-C calls
+// that may autorelease must hold a pool. A pool belongs to the thread
+// that pushed it, and popping it on another thread crashes, so the
+// goroutine stays locked to its thread until the pool is popped. Use it
+// as defer autoreleasePool()().
+func autoreleasePool() (pop func()) {
+	runtime.LockOSThread()
+	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
+	return func() {
+		ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
+		runtime.UnlockOSThread()
+	}
+}
+
 // class returns the Objective-C class name.
 func class(name string) uintptr {
 	b := cstring(name)
@@ -133,6 +150,7 @@ var (
 // Metal returns the system's default Metal device.
 func Metal() (*Device, error) {
 	metalOnce.Do(func() {
+		defer autoreleasePool()()
 		_ = abi.FuncPCABI0(fgo_gpu_CGMainDisplayID_trampoline) // links CoreGraphics, which headless Metal needs
 		dev := ccall(abi.FuncPCABI0(fgo_gpu_MTLCreateSystemDefaultDevice_trampoline))
 		if dev == 0 {
@@ -146,14 +164,21 @@ func Metal() (*Device, error) {
 	return metalDev, metalErr
 }
 
-// function compiles p's MSL and returns its entry point function.
+// function compiles p's MSL and returns its entry point function, which
+// the caller must release. The caller must hold an autorelease pool:
+// the compile error is autoreleased.
 func (m *metalDevice) function(p *program) (uintptr, error) {
+	src := nsString(p.fields["msl"])
+	defer msg(src, "release")
 	var errp uintptr
-	lib := msg(m.dev, "newLibraryWithSource:options:error:", nsString(p.fields["msl"]), 0, uintptr(unsafe.Pointer(&errp)))
+	lib := msg(m.dev, "newLibraryWithSource:options:error:", src, 0, uintptr(unsafe.Pointer(&errp)))
 	if lib == 0 {
 		return 0, errors.New("gpu: compiling " + p.name + " for Metal: " + nsError(errp).Error())
 	}
-	fn := msg(lib, "newFunctionWithName:", nsString(p.entry))
+	defer msg(lib, "release") // the function keeps its library alive
+	entry := nsString(p.entry)
+	defer msg(entry, "release")
+	fn := msg(lib, "newFunctionWithName:", entry)
 	if fn == 0 {
 		return 0, errors.New("gpu: no Metal function " + p.entry)
 	}
@@ -161,6 +186,7 @@ func (m *metalDevice) function(p *program) (uintptr, error) {
 }
 
 func (m *metalDevice) compile(p *program) error {
+	defer autoreleasePool()()
 	fn, err := m.function(p)
 	if err == nil {
 		msg(fn, "release")
@@ -174,12 +200,14 @@ func (m *metalDevice) pipeline(p *program) (uintptr, error) {
 	if ps, ok := m.pipelines[p]; ok {
 		return ps, nil
 	}
+	defer autoreleasePool()()
 	fn, err := m.function(p)
 	if err != nil {
 		return 0, err
 	}
 	var errp uintptr
 	ps := msg(m.dev, "newComputePipelineStateWithFunction:error:", fn, uintptr(unsafe.Pointer(&errp)))
+	msg(fn, "release")
 	if ps == 0 {
 		return 0, errors.New("gpu: creating the Metal pipeline for " + p.name + ": " + nsError(errp).Error())
 	}
@@ -188,12 +216,7 @@ func (m *metalDevice) pipeline(p *program) (uintptr, error) {
 }
 
 func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) error {
-	// An autorelease pool belongs to the thread that pushed it, and
-	// popping it on another thread crashes, so stay on this one.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	pool := ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPush_trampoline))
-	defer ccall(abi.FuncPCABI0(fgo_gpu_objc_autoreleasePoolPop_trampoline), pool)
+	defer autoreleasePool()()
 
 	ps, err := m.pipeline(p)
 	if err != nil {
@@ -212,6 +235,11 @@ func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) erro
 	}
 	var backs []copyBack
 	var release []uintptr
+	defer func() {
+		for _, r := range release {
+			msg(r, "release")
+		}
+	}()
 	nbuf := 0
 	for i, l := range p.args {
 		a := args[i]
@@ -260,9 +288,6 @@ func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) erro
 	for _, b := range backs {
 		contents := msg(b.buf, "contents")
 		copy(unsafe.Slice((*byte)(b.dst), b.n), unsafe.Slice((*byte)(unsafe.Pointer(contents)), b.n))
-	}
-	for _, r := range release {
-		msg(r, "release")
 	}
 	return nil
 }
