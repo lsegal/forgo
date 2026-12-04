@@ -18,12 +18,14 @@ if (-not $env:FORGO_REPO) { $env:FORGO_REPO = "lsegal/forgo" }
 
 function Invoke-Installer {
     # Same host and flags runUpgrade uses (src/cmd/go/internal/upgrade).
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -Version latest
+    # Send its output to the host so it isn't captured as this function's
+    # return value.
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -Version latest | Out-Host
     return $LASTEXITCODE
 }
 
 function Assert-ForgoRuns([string]$What) {
-    & $forgo version
+    & $forgo version | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "$What`: forgo version failed" }
 }
 
