@@ -15,6 +15,126 @@ $ErrorActionPreference = "Stop"
 
 $Repo = if ($env:FORGO_REPO) { $env:FORGO_REPO } else { "lsegal/forgo" }
 $InstallDir = if ($env:FORGO_INSTALL_DIR) { $env:FORGO_INSTALL_DIR } else { Join-Path $HOME ".forgo" }
+# Normalize to an absolute path without a trailing separator, since sibling
+# staging and backup directories are named by appending to it.
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir).TrimEnd('\', '/')
+$InstallParent = Split-Path $InstallDir -Parent
+$InstallLeaf = Split-Path $InstallDir -Leaf
+
+function New-SiblingPath([string]$Kind) {
+    # Short random suffix: these sit next to $InstallDir on the same volume,
+    # so moves into and out of them are renames, and the names stay short so
+    # deep GOROOT paths don't run into MAX_PATH under Windows PowerShell.
+    return "$InstallDir.$Kind-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+}
+
+function Get-RelativePath([string]$Root, [string]$Path) {
+    return $Path.Substring($Root.Length).TrimStart('\', '/')
+}
+
+function Move-FileCreatingParent([string]$Source, [string]$Destination) {
+    $parent = Split-Path $Destination -Parent
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force $parent | Out-Null
+    }
+    [System.IO.File]::Move($Source, $Destination)
+}
+
+# Swaps a whole install file by file. Used when the install directory itself
+# can't be renamed, which is the normal case during `forgo upgrade`: the
+# running forgo.exe (and possibly a shell's working directory) keeps the
+# directory busy. Windows can't delete or overwrite a running executable, but
+# it can rename/move one, so each old file is moved aside into $Backup and each
+# new file moved into place. On any failure the moves are undone, so the
+# previous install is restored.
+function Install-ForgoFiles([string]$New, [string]$Target, [string]$Backup) {
+    $movedAside = New-Object System.Collections.Generic.List[string]
+    $placed = New-Object System.Collections.Generic.List[string]
+    # Use the provider's spelling of each root so relative paths line up with
+    # the FullName values Get-ChildItem returns.
+    $Target = (Get-Item -LiteralPath $Target -Force).FullName.TrimEnd('\', '/')
+    $New = (Get-Item -LiteralPath $New -Force).FullName.TrimEnd('\', '/')
+    try {
+        New-Item -ItemType Directory -Force $Backup | Out-Null
+        foreach ($file in @(Get-ChildItem -LiteralPath $Target -Recurse -File -Force)) {
+            $rel = Get-RelativePath $Target $file.FullName
+            Move-FileCreatingParent $file.FullName (Join-Path $Backup $rel)
+            $movedAside.Add($rel)
+        }
+        foreach ($file in @(Get-ChildItem -LiteralPath $New -Recurse -File -Force)) {
+            $rel = Get-RelativePath $New $file.FullName
+            Move-FileCreatingParent $file.FullName (Join-Path $Target $rel)
+            $placed.Add($rel)
+        }
+    } catch {
+        $err = $_
+        foreach ($rel in $placed) {
+            Remove-Item -LiteralPath (Join-Path $Target $rel) -Force -ErrorAction SilentlyContinue
+        }
+        foreach ($rel in $movedAside) {
+            try {
+                Move-FileCreatingParent (Join-Path $Backup $rel) (Join-Path $Target $rel)
+            } catch {
+                Write-Host "warning: could not restore $rel from $Backup"
+            }
+        }
+        throw $err
+    }
+
+    # Drop directories the old install had but the new one doesn't, deepest
+    # first. Ones still in use (e.g. someone's working directory) stay.
+    $dirs = @(Get-ChildItem -LiteralPath $Target -Recurse -Directory -Force | Sort-Object { $_.FullName.Length } -Descending)
+    foreach ($dir in $dirs) {
+        if (-not (Get-ChildItem -LiteralPath $dir.FullName -Force | Select-Object -First 1)) {
+            Remove-Item -LiteralPath $dir.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# Puts the extracted install $New at $Target. A fresh install just moves it
+# into place. An existing install is renamed aside first rather than deleted
+# (the running forgo.exe can't be deleted, but it can be renamed), and is
+# renamed back if the new install can't be moved into place.
+function Install-ForgoDir([string]$New, [string]$Target) {
+    if (-not (Test-Path -LiteralPath $Target)) {
+        [System.IO.Directory]::Move($New, $Target)
+        return
+    }
+
+    $backup = New-SiblingPath "old"
+    $renamed = $false
+    try {
+        [System.IO.Directory]::Move($Target, $backup)
+        $renamed = $true
+    } catch {
+        # Something inside is in use; fall back to swapping file by file.
+    }
+
+    if ($renamed) {
+        try {
+            [System.IO.Directory]::Move($New, $Target)
+        } catch {
+            $err = $_
+            try {
+                [System.IO.Directory]::Move($backup, $Target)
+            } catch {
+                Write-Host "warning: could not move the previous install back from $backup to $Target"
+            }
+            throw $err
+        }
+    } else {
+        Install-ForgoFiles $New $Target $backup
+    }
+}
+
+# Best-effort removal of renamed-aside installs, including ones left by
+# earlier upgrades. Files still locked (the forgo.exe running this upgrade)
+# are left for the next install or upgrade to remove.
+function Remove-OldForgoDirs {
+    foreach ($dir in @(Get-ChildItem -LiteralPath $InstallParent -Directory -Force -Filter "$InstallLeaf.old-*" -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 $goos = "windows"
 # $env:PROCESSOR_ARCHITEW6432 is set instead of PROCESSOR_ARCHITECTURE when running a
@@ -43,7 +163,10 @@ Write-Host "  from: $url"
 Write-Host "  to:   $InstallDir"
 
 $tmpZip = Join-Path ([System.IO.Path]::GetTempPath()) ("forgo-install-" + [System.Guid]::NewGuid() + ".zip")
-$tmpExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("forgo-install-" + [System.Guid]::NewGuid())
+# Extract next to the install directory so moving it into place is a rename on
+# the same volume, never a cross-volume copy.
+New-Item -ItemType Directory -Force $InstallParent | Out-Null
+$tmpExtract = New-SiblingPath "new"
 
 try {
     # GitHub occasionally serves a transient error (e.g. 503) for a release
@@ -87,9 +210,13 @@ try {
         exit 1
     }
 
-    if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir }
-    New-Item -ItemType Directory -Force (Split-Path $InstallDir -Parent) | Out-Null
-    Move-Item $inner.FullName $InstallDir
+    try {
+        Install-ForgoDir $inner.FullName $InstallDir
+    } catch {
+        Write-Error "failed to move the new install into $InstallDir; the previous install was left in place: $_"
+        exit 1
+    }
+    Remove-OldForgoDirs
 } finally {
     Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $tmpExtract -ErrorAction SilentlyContinue
