@@ -26,6 +26,21 @@ jobs:
           npm install
           npx @vscode/vsce package --out /tmp/forgo-ci.vsix
 
+  # Runs this branch's install/install.ps1 the way `forgo upgrade` does on
+  # Windows: over an existing install whose forgo.exe is still running (#93),
+  # plus the rollback and leftover-cleanup paths. Installs the latest published
+  # release, so it doesn't need to build the toolchain.
+  windows-installer-upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test install.ps1 upgrade over a running forgo.exe
+        shell: pwsh
+        run: ./scripts/test-install-ps1-upgrade.ps1 -WorkDir $env:RUNNER_TEMP
+
   # The build-and-test matrix's macos-latest is Apple Silicon only, so this is
   # the only job that runs forgo on darwin/amd64 (for example the per-runtime
   # g TLS slot from #17, and hot reload). It is a separate job, not a matrix entry, so that it
