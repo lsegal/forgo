@@ -16,6 +16,15 @@ import (
 // interpreter's NodeVal.
 type SyntaxTree interface{ IsSyntaxTree() }
 
+// An ArgError is an error about Node, a node of the host's tree that is
+// part of a macro's arguments.
+type ArgError struct {
+	Node any
+	Msg  string
+}
+
+func (e *ArgError) Error() string { return e.Msg }
+
 // MaxMacroDepth bounds how deeply macro calls may expand into further
 // macro calls, so that a macro that never stops is an error.
 const MaxMacroDepth = 1000

@@ -19,7 +19,9 @@ import (
 // change to a function's body changes what its importers' build IDs depend
 // on.
 //
-// Src is a Go source file holding the functions. In it, every identifier
+// Src is a Go source file holding the functions, and the types that the
+// comptime ones use with those types' methods (without a body or directive
+// if they are not comptime). In it, every identifier
 // that does not refer to something declared in the function it is in is
 // resolved already, and written as a marked identifier (see Marked) that
 // Resolve turns into a qualified name.
@@ -122,6 +124,18 @@ func NativePackage(path string) string {
 		return "embed"
 	case "comptime/json":
 		return "json"
+	}
+	return ""
+}
+
+// UsualImport is an Interp's Import for code whose imports are not known: the
+// packages NativePackage knows go by their usual names.
+func UsualImport(pkg, name string) string {
+	switch pkg {
+	case "fmt", "strconv":
+		return Qualified(pkg, name)
+	case "embed", "json":
+		return Qualified("comptime/"+pkg, name)
 	}
 	return ""
 }

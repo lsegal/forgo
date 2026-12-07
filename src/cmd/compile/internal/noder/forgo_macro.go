@@ -40,9 +40,8 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		consts:   map[string]bool{},
 	}
 	ex.interp = &forgo.Interp{
-		Funcs:      maps.Clone(forgo.LibraryFuncs),
-		BeforeCall: ex.beforeCall,
-		Const:      ex.constant,
+		Prepare: ex.prepare,
+		Const:   ex.constant,
 		Import: func(pos syntax.Pos, pkg, name string) string {
 			for _, p := range noders {
 				if p.file.Pos().FileBase() == pos.FileBase() {
@@ -52,6 +51,7 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 			return ""
 		},
 	}
+	ex.interp.DeclareLibrary(&forgo.Imported)
 	macros := map[*syntax.File][]*syntax.FuncDecl{}
 	for _, p := range noders {
 		kept := p.file.DeclList[:0]
@@ -67,9 +67,9 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 					ex.macros[fgoeval.Qualified(base.Ctxt.Pkgpath, d.Name.Value)] = d
 					continue
 				}
-				if d.Recv == nil && forgoIsComptime(d.Pragma) {
-					ex.interp.Funcs[d.Name.Value] = d
-				}
+				ex.interp.DeclareFunc(d, forgoIsComptime(d.Pragma))
+			case *syntax.TypeDecl:
+				ex.interp.DeclareType(d)
 			}
 			kept = append(kept, d)
 		}
@@ -89,7 +89,7 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 	for _, p := range noders {
 		for _, d := range p.file.DeclList {
 			if fd, ok := d.(*syntax.FuncDecl); ok && fd.Body != nil {
-				ex.pos = fd.Pos()
+				ex.fn = fd
 				ex.funcBody(fd)
 			}
 		}
@@ -120,7 +120,7 @@ type forgoExpander struct {
 	macros map[string]*syntax.FuncDecl // by qualified name
 	interp *forgo.Interp
 
-	pos syntax.Pos // of the function of this package being expanded
+	fn *syntax.FuncDecl // the function of this package being expanded
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
@@ -234,9 +234,9 @@ func (ex *forgoExpander) funcBody(fd *syntax.FuncDecl) {
 	ex.bodies[fd] = forgoBodyExpanded
 }
 
-// beforeCall readies comptime function fd to be run by a macro: the macro
+// prepare readies comptime function fd to be run by a macro: the macro
 // calls in its own body must be expanded first.
-func (ex *forgoExpander) beforeCall(fd *syntax.FuncDecl) {
+func (ex *forgoExpander) prepare(fd *syntax.FuncDecl) {
 	if fd.Body == nil {
 		return
 	}
@@ -248,16 +248,17 @@ func (ex *forgoExpander) beforeCall(fd *syntax.FuncDecl) {
 
 // constant implements Interp's Const. The values of constants are not known
 // yet, so using one is an error.
-func (ex *forgoExpander) constant(name string, local bool) (constant.Value, string, bool) {
+func (ex *forgoExpander) constant(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
 	if path, _, ok := fgoeval.SplitQualified(name); ok && path != "" || !ok && ex.consts[name] {
 		fgoeval.Fail("forgo: cannot use %s in a macro, or in a comptime function it calls: macros are expanded before constants are evaluated", name)
 	}
-	return nil, "", false
+	return nil, nil, false
 }
 
-// hasFunc reports whether macros can call the function with qualified name q.
+// hasFunc reports whether macros can use the function or type with qualified
+// name q.
 func (ex *forgoExpander) hasFunc(q string) bool {
-	if ex.interp.Funcs[q] != nil {
+	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) {
 		return true
 	}
 	path, name, _ := fgoeval.SplitQualified(q)
@@ -308,12 +309,12 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		}
 		return syntax.MakePos(b, pos.Line(), pos.Col())
 	}
-	node, err := ex.interp.EvalMacro(fdecl, ex.pos, argNodes)
+	node, err := ex.interp.EvalMacro(fdecl, ex.fn, argNodes)
 	if err != nil {
 		pos := syntax.StartPos(call)
-		var pe *forgo.PosError
-		if errors.As(err, &pe) {
-			pos = pe.Pos
+		var ae *fgoeval.ArgError
+		if errors.As(err, &ae) {
+			pos = syntax.StartPos(ae.Node.(syntax.Node))
 		}
 		ex.errorf(pos, "macro %s: %v", fdecl.Name.Value, err)
 		return nil

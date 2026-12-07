@@ -12,13 +12,57 @@ import (
 	"reflect"
 )
 
+// quote returns the expression evaluating call, a call of Quote in a macro.
+// Its arguments are those of the Splice calls in the template.
+func (in *Interp) quote(call *syntax.CallExpr) fgoeval.Expr {
+	h := &fgoeval.Host{Src: at(call)}
+	splices := map[*syntax.CallExpr]int{}
+	syntax.Inspect(call, func(n syntax.Node) bool {
+		c, ok := n.(*syntax.CallExpr)
+		if !ok || spliceCall(c) == nil {
+			return true
+		}
+		if len(c.ArgList) == 1 {
+			splices[c] = len(h.Args)
+			h.Args = append(h.Args, in.expr(c.ArgList[0]))
+		}
+		return false
+	})
+	h.Eval = func(arg func(i int) Value) Value {
+		return in.evalQuote(call, func(c *syntax.CallExpr) Value {
+			i, ok := splices[c]
+			if !ok {
+				fail("forgo: Splice takes exactly one argument")
+			}
+			return arg(i)
+		})
+	}
+	return h
+}
+
+// literal returns the expression evaluating call, a call of Literal in a
+// macro.
+func (in *Interp) literal(call *syntax.CallExpr) fgoeval.Expr {
+	h := &fgoeval.Host{Src: at(call)}
+	for _, a := range call.ArgList {
+		h.Args = append(h.Args, in.expr(a))
+	}
+	h.Eval = func(arg func(i int) Value) Value {
+		if len(h.Args) != 1 {
+			fail("forgo: Literal takes exactly one argument")
+		}
+		return evalLiteral(arg(0))
+	}
+	return h
+}
+
 // evalQuote implements the Quote(func(){ ... }) builtin available inside
 // //fgo:macro bodies. It captures the function literal's body as an AST
 // template (without evaluating it), substitutes any Splice(x) call it finds
-// for the value of x in the current macro scope, and returns the
+// for the value of x, which arg evaluates, and returns the
 // result as a NodeVal. A single-statement expression template unwraps to
 // that expression, so the macro can be used in expression position.
-func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
+func (in *Interp) evalQuote(call *syntax.CallExpr, arg func(splice *syntax.CallExpr) Value) Value {
 	if len(call.ArgList) != 1 {
 		fail("forgo: Quote takes exactly one func literal argument")
 	}
@@ -27,7 +71,7 @@ func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
 		fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
 	}
 
-	body := in.subst(sc, lit.Body).(*syntax.BlockStmt)
+	body := in.subst(lit.Body, arg).(*syntax.BlockStmt)
 
 	if len(body.List) == 1 {
 		if es, ok := body.List[0].(*syntax.ExprStmt); ok {
@@ -42,12 +86,12 @@ func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
 // with the value of x in the macro: a copy of a syntax tree (a macro
 // parameter or something quoted), or a literal for a computed scalar. A
 // statement can be spliced where the template has Splice as a statement.
-func (in *Interp) subst(sc *scope, n syntax.Node) syntax.Node {
+func (in *Interp) subst(n syntax.Node, arg func(*syntax.CallExpr) Value) syntax.Node {
 	return copyTree(n, in.TemplatePos, func(n syntax.Node) syntax.Node {
 		switch n := n.(type) {
 		case *syntax.ExprStmt:
 			if call := spliceCall(n.X); call != nil {
-				tree := in.splice(sc, call)
+				tree := in.splice(call, arg(call))
 				x, ok := tree.(syntax.Expr)
 				if !ok {
 					return tree
@@ -58,7 +102,7 @@ func (in *Interp) subst(sc *scope, n syntax.Node) syntax.Node {
 			}
 		case *syntax.CallExpr:
 			if call := spliceCall(n); call != nil {
-				return in.splice(sc, call)
+				return in.splice(call, arg(call))
 			}
 		}
 		return nil
@@ -75,12 +119,9 @@ func spliceCall(e syntax.Expr) *syntax.CallExpr {
 	return nil
 }
 
-// splice returns the tree that call, a call of Splice, is replaced by.
-func (in *Interp) splice(sc *scope, call *syntax.CallExpr) syntax.Node {
-	if len(call.ArgList) != 1 {
-		fail("forgo: Splice takes exactly one argument")
-	}
-	v := in.evalExpr(sc, call.ArgList[0])
+// splice returns the tree that call, a call of Splice, is replaced by if
+// its argument is v.
+func (in *Interp) splice(call *syntax.CallExpr, v Value) syntax.Node {
 	if nv, ok := v.(NodeVal); ok {
 		return copyTree(nv.Node, nil, nil)
 	}
@@ -91,23 +132,12 @@ func (in *Interp) splice(sc *scope, call *syntax.CallExpr) syntax.Node {
 	return literalNode(pos, v)
 }
 
-// checkComptimeArg fails if v, an argument of comptime function fn, is
-// syntax: comptime functions take ordinary values.
-func checkComptimeArg(fn string, v Value) {
-	if _, ok := v.(NodeVal); ok {
-		fail("forgo: cannot pass unevaluated syntax to comptime function %s; use Literal(x) for the value of a literal macro argument", fn)
-	}
-}
-
 // evalLiteral implements the Literal(x) builtin available inside
 // //fgo:macro bodies: the value of the literal that x, a syntax tree,
 // consists of. A number may have a sign. Anything else is an error at x's
 // position.
-func (in *Interp) evalLiteral(sc *scope, call *syntax.CallExpr) Value {
-	if len(call.ArgList) != 1 {
-		fail("forgo: Literal takes exactly one argument")
-	}
-	nv, ok := in.evalExpr(sc, call.ArgList[0]).(NodeVal)
+func evalLiteral(x Value) Value {
+	nv, ok := x.(NodeVal)
 	if !ok {
 		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
 	}
@@ -115,7 +145,7 @@ func (in *Interp) evalLiteral(sc *scope, call *syntax.CallExpr) Value {
 	if v := literalOf(e); v != nil {
 		return v
 	}
-	panic(runtimeErr{Err: &PosError{Pos: syntax.StartPos(nv.Node), Msg: "argument must be a literal"}})
+	panic(fgoeval.Error{Err: &fgoeval.ArgError{Node: nv.Node, Msg: "argument must be a literal"}})
 }
 
 // literalOf returns the value of literal e, or nil if e is not one.
@@ -125,7 +155,7 @@ func literalOf(e syntax.Expr) constant.Value {
 		return literalOf(x.X)
 	case *syntax.BasicLit:
 		if x.Kind != syntax.ImagLit {
-			return literalValue(x)
+			return constant.MakeFromLiteral(x.Value, literals[x.Kind], 0)
 		}
 	case *syntax.Operation:
 		if x.Y != nil || x.Op != syntax.Sub && x.Op != syntax.Add {
@@ -135,7 +165,7 @@ func literalOf(e syntax.Expr) constant.Value {
 		if v == nil || v.Kind() != constant.Int && v.Kind() != constant.Float {
 			return nil
 		}
-		return constant.UnaryOp(tokenFor(x.Op), v, 0)
+		return constant.UnaryOp(operators[x.Op], v, 0)
 	}
 	return nil
 }
@@ -163,6 +193,12 @@ func literalNode(pos syntax.Pos, v Value) syntax.Expr {
 	op := &syntax.Operation{Op: syntax.Sub, X: lit}
 	op.SetPos(pos)
 	return op
+}
+
+// Replace returns a deep copy of n in which nodes for which replace returns
+// a node are replaced by it.
+func Replace(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {
+	return copyTree(n, nil, replace)
 }
 
 var nodeType = reflect.TypeFor[syntax.Node]()

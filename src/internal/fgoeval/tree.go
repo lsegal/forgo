@@ -1,0 +1,280 @@
+// Copyright 2026 The Forgo Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package fgoeval
+
+import (
+	"go/constant"
+	"go/token"
+)
+
+// This file declares the syntax trees Interp evaluates. They are what
+// cmd/compile/internal/forgo and internal/forgo translate the compiler's
+// and go/ast's trees to, so that both evaluate the same code the same way.
+
+// Src is embedded in every node. It holds the syntax tree node (of the
+// tree's own package) the node was translated from, for positions.
+type Src struct{ Node any }
+
+func (s Src) src() any { return s.Node }
+
+// An Expr is an expression or a type expression.
+type Expr interface{ src() any }
+
+type (
+	Name struct {
+		Src
+		Name string // may be a qualified name (see Library)
+
+		global string // see Interp.global
+	}
+
+	Lit struct {
+		Src
+		Val  constant.Value
+		Rune bool // a rune literal
+	}
+
+	// Unary is Op X. & takes an address, * dereferences a pointer or
+	// makes a pointer type, and ~ is a constraint's type term.
+	Unary struct {
+		Src
+		Op token.Token
+		X  Expr
+	}
+
+	Binary struct {
+		Src
+		Op   token.Token
+		X, Y Expr
+	}
+
+	Selector struct {
+		Src
+		X   Expr
+		Sel string
+
+		global   string // see Interp.global
+		resolved bool
+	}
+
+	// Index is an index expression or the instantiation of a generic
+	// function or type.
+	Index struct {
+		Src
+		X    Expr
+		Args []Expr
+	}
+
+	SliceExpr struct {
+		Src
+		X            Expr
+		Lo, Hi, Full Expr // nil if absent
+	}
+
+	Call struct {
+		Src
+		Fun  Expr
+		Args []Expr
+		Dots bool
+	}
+
+	Composite struct {
+		Src
+		Type  Expr // nil if elided
+		Elems []Elem
+	}
+
+	FuncLit struct {
+		Src
+		Type *FuncType
+		Body *Block
+	}
+
+	ArrayType struct {
+		Src
+		Slice bool
+		Len   Expr // nil for a slice or [...]T
+		Elem  Expr
+	}
+
+	MapType struct {
+		Src
+		Key, Elem Expr
+	}
+
+	StructType struct {
+		Src
+		Fields []Param // an embedded field has no name
+	}
+
+	InterfaceType struct {
+		Src
+		Methods []string
+		Embeds  []Expr
+	}
+
+	FuncType struct {
+		Src
+		Params   []Param
+		Results  []Param
+		Variadic bool // the last parameter's type is its element type
+	}
+
+	// Host is an expression the host package evaluates itself. arg
+	// evaluates one of Args.
+	Host struct {
+		Src
+		Args []Expr
+		Eval func(arg func(i int) Value) Value
+	}
+
+	// Bad is an expression or statement that cannot be evaluated. It is
+	// an error only if it is reached.
+	Bad struct {
+		Src
+		What string // such as "switch statements"
+	}
+)
+
+// Elem is an element of a composite literal.
+type Elem struct {
+	Key   Expr // nil if absent
+	Value Expr
+}
+
+// Param is a parameter, result, field or type parameter. Name is "" if it
+// has none.
+type Param struct {
+	Name string
+	Type Expr
+}
+
+// A Stmt is a statement.
+type Stmt interface{ src() any }
+
+type (
+	Block struct {
+		Src
+		List []Stmt
+	}
+
+	ExprStmt struct {
+		Src
+		X Expr
+	}
+
+	// Var declares variables (or constants, which are evaluated like
+	// variables).
+	Var struct {
+		Src
+		Names  []string
+		Type   Expr   // nil if absent
+		Values []Expr // nil for zero values
+	}
+
+	// Assign is Lhs = Rhs (Op ASSIGN), Lhs := Rhs (Op DEFINE), or
+	// Lhs Op= Rhs for a binary operator Op.
+	Assign struct {
+		Src
+		Op       token.Token
+		Lhs, Rhs []Expr
+	}
+
+	Return struct {
+		Src
+		Results []Expr
+	}
+
+	If struct {
+		Src
+		Init Stmt // or nil
+		Cond Expr
+		Then *Block
+		Else Stmt // or nil
+	}
+
+	For struct {
+		Src
+		Init, Post Stmt // or nil
+		Cond       Expr // or nil
+		Body       *Block
+	}
+
+	Range struct {
+		Src
+		Key, Value Expr // or nil
+		Def        bool
+		X          Expr
+		Body       *Block
+	}
+
+	// Branch is an unlabeled break or continue.
+	Branch struct {
+		Src
+		Tok token.Token
+	}
+)
+
+// TypeDecl is a type declaration. A local one is also a Stmt.
+type TypeDecl struct {
+	Src
+	Name    string
+	TParams []Param
+	Alias   bool
+	Type    Expr
+}
+
+// Func is a function or method declaration.
+type Func struct {
+	Src
+	Name     string
+	Recv     *Param // nil for a function
+	TParams  []Param
+	Type     *FuncType
+	Body     *Block // nil if none
+	Comptime bool   // may be evaluated
+}
+
+// splitRecv splits receiver type expression t into the name of its base type,
+// the names of the type parameters it declares, and whether it is a
+// pointer.
+func splitRecv(t Expr) (name string, tparams []string, ptr bool) {
+	if u, ok := t.(*Unary); ok && u.Op == token.MUL {
+		t, ptr = u.X, true
+	}
+	if ix, ok := t.(*Index); ok {
+		for _, a := range ix.Args {
+			p, _ := a.(*Name)
+			if p == nil {
+				p = &Name{Name: "_"}
+			}
+			tparams = append(tparams, p.Name)
+		}
+		t = ix.X
+	}
+	if n, ok := t.(*Name); ok {
+		name = n.Name
+	}
+	return name, tparams, ptr
+}
+
+// What Bad nodes stand for.
+const (
+	BadAssert = "type assertions"
+	BadChan   = "channel operations"
+	BadDefer  = "defer statements"
+	BadGo     = "go statements"
+	BadGoto   = "goto and fallthrough"
+	BadLabel  = "labeled statements, break and continue"
+	BadSelect = "select statements"
+	BadSwitch = "switch statements"
+	BadThrow  = "throw statements"
+	BadTry    = "? operators"
+	BadWith   = "with statements"
+	BadEnum   = "enum types"
+	BadExpr   = "expressions of this kind"
+	BadStmt   = "statements of this kind"
+	BadDecl   = "declarations of this kind"
+)

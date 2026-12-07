@@ -16,13 +16,57 @@ import (
 	"strconv"
 )
 
+// quote returns the expression evaluating call, a call of Quote in a macro.
+// Its arguments are those of the Splice calls in the template.
+func (in *Interp) quote(call *ast.CallExpr) fgoeval.Expr {
+	h := &fgoeval.Host{Src: at(call)}
+	splices := map[*ast.CallExpr]int{}
+	ast.Inspect(call, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok || spliceCall(c) == nil {
+			return true
+		}
+		if len(c.Args) == 1 {
+			splices[c] = len(h.Args)
+			h.Args = append(h.Args, in.expr(c.Args[0]))
+		}
+		return false
+	})
+	h.Eval = func(arg func(i int) Value) Value {
+		return in.evalQuote(call, func(c *ast.CallExpr) Value {
+			i, ok := splices[c]
+			if !ok {
+				fail("forgo: Splice takes exactly one argument")
+			}
+			return arg(i)
+		})
+	}
+	return h
+}
+
+// literal returns the expression evaluating call, a call of Literal in a
+// macro.
+func (in *Interp) literal(call *ast.CallExpr) fgoeval.Expr {
+	h := &fgoeval.Host{Src: at(call)}
+	for _, a := range call.Args {
+		h.Args = append(h.Args, in.expr(a))
+	}
+	h.Eval = func(arg func(i int) Value) Value {
+		if len(h.Args) != 1 {
+			fail("forgo: Literal takes exactly one argument")
+		}
+		return evalLiteral(arg(0))
+	}
+	return h
+}
+
 // evalQuote implements the Quote(func(){ ... }) builtin available inside
 // //fgo:macro bodies. It captures the function literal's body as an AST
 // template (without evaluating it), substitutes any Splice(x) call it finds
-// for the value of x in the current macro scope, and returns the
+// for the value of x, which arg evaluates, and returns the
 // result as a NodeVal. A single-statement expression template unwraps to
 // that expression, so the macro can be used in expression position.
-func (in *Interp) evalQuote(sc *scope, call *ast.CallExpr) Value {
+func (in *Interp) evalQuote(call *ast.CallExpr, arg func(splice *ast.CallExpr) Value) Value {
 	if len(call.Args) != 1 {
 		fail("forgo: Quote takes exactly one func literal argument")
 	}
@@ -31,7 +75,7 @@ func (in *Interp) evalQuote(sc *scope, call *ast.CallExpr) Value {
 		fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
 	}
 
-	body := in.subst(sc, lit.Body).(*ast.BlockStmt)
+	body := in.subst(lit.Body, arg).(*ast.BlockStmt)
 
 	if len(body.List) == 1 {
 		if es, ok := body.List[0].(*ast.ExprStmt); ok {
@@ -46,12 +90,12 @@ func (in *Interp) evalQuote(sc *scope, call *ast.CallExpr) Value {
 // with the value of x in the macro: a copy of a syntax tree (a macro
 // parameter or something quoted), or a literal for a computed scalar. A
 // statement can be spliced where the template has Splice as a statement.
-func (in *Interp) subst(sc *scope, n ast.Node) ast.Node {
+func (in *Interp) subst(n ast.Node, arg func(*ast.CallExpr) Value) ast.Node {
 	return copyTree(n, func(n ast.Node) ast.Node {
 		switch n := n.(type) {
 		case *ast.ExprStmt:
 			if call := spliceCall(n.X); call != nil {
-				tree := in.splice(sc, call)
+				tree := in.splice(call, arg(call))
 				x, ok := tree.(ast.Expr)
 				if !ok {
 					return tree
@@ -60,7 +104,7 @@ func (in *Interp) subst(sc *scope, n ast.Node) ast.Node {
 			}
 		case *ast.CallExpr:
 			if call := spliceCall(n); call != nil {
-				return in.splice(sc, call)
+				return in.splice(call, arg(call))
 			}
 		}
 		return nil
@@ -77,35 +121,21 @@ func spliceCall(e ast.Expr) *ast.CallExpr {
 	return nil
 }
 
-// splice returns the tree that call, a call of Splice, is replaced by.
-func (in *Interp) splice(sc *scope, call *ast.CallExpr) ast.Node {
-	if len(call.Args) != 1 {
-		fail("forgo: Splice takes exactly one argument")
-	}
-	v := in.eval(sc, call.Args[0])
+// splice returns the tree that call, a call of Splice, is replaced by if
+// its argument is v.
+func (in *Interp) splice(call *ast.CallExpr, v Value) ast.Node {
 	if nv, ok := v.(NodeVal); ok {
 		return copyTree(nv.Node, nil)
 	}
 	return literalNode(call.Pos(), v)
 }
 
-// checkComptimeArg fails if v, an argument of comptime function fn, is
-// syntax: comptime functions take ordinary values.
-func checkComptimeArg(fn string, v Value) {
-	if _, ok := v.(NodeVal); ok {
-		fail("forgo: cannot pass unevaluated syntax to comptime function %s; use Literal(x) for the value of a literal macro argument", fn)
-	}
-}
-
 // evalLiteral implements the Literal(x) builtin available inside
 // //fgo:macro bodies: the value of the literal that x, a syntax tree,
 // consists of. A number may have a sign. Anything else is an error at x's
 // position.
-func (in *Interp) evalLiteral(sc *scope, call *ast.CallExpr) Value {
-	if len(call.Args) != 1 {
-		fail("forgo: Literal takes exactly one argument")
-	}
-	nv, ok := in.eval(sc, call.Args[0]).(NodeVal)
+func evalLiteral(x Value) Value {
+	nv, ok := x.(NodeVal)
 	if !ok {
 		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
 	}
@@ -113,7 +143,7 @@ func (in *Interp) evalLiteral(sc *scope, call *ast.CallExpr) Value {
 	if v := literalOf(e); v != nil {
 		return v
 	}
-	panic(fgoeval.Error{Err: &PosError{Pos: nv.Node.Pos(), Msg: "argument must be a literal"}})
+	panic(fgoeval.Error{Err: &fgoeval.ArgError{Node: nv.Node, Msg: "argument must be a literal"}})
 }
 
 // literalOf returns the value of literal e, or nil if e is not one.
@@ -249,11 +279,10 @@ func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg fun
 		fileImports: map[*token.File][]*fileImport{},
 	}
 	ex.interp = &Interp{
-		Funcs:      map[string]*ast.FuncDecl{},
-		Fset:       fset,
-		BeforeCall: ex.beforeCall,
-		Import:     ex.imported,
-		Const:      ex.constant,
+		Fset:    fset,
+		Prepare: ex.prepare,
+		Import:  ex.imported,
+		Const:   ex.constant,
 	}
 	imports := make([][]*fileImport, len(files))
 	parsed := map[string]bool{}
@@ -267,12 +296,12 @@ func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg fun
 			if imp.pkg == nil || PackageLibraries == nil {
 				continue
 			}
-			macros, funcs, err := parseLibraries(fset, PackageLibraries(imp.pkg), parsed)
+			macros, lib, err := parseLibraries(fset, PackageLibraries(imp.pkg), parsed)
 			if err != nil {
 				return err
 			}
 			maps.Copy(ex.macros, macros)
-			maps.Copy(ex.interp.Funcs, funcs)
+			ex.interp.DeclareLibrary(lib)
 		}
 		ex.fileImports[fset.File(f.FileStart)] = imports[i]
 	}
@@ -283,24 +312,24 @@ func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg fun
 			switch d := d.(type) {
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
-					if vs, ok := spec.(*ast.ValueSpec); ok && d.Tok == token.CONST {
-						for _, n := range vs.Names {
-							ex.consts[n.Name] = true
+					switch spec := spec.(type) {
+					case *ast.TypeSpec:
+						ex.interp.DeclareType(spec)
+					case *ast.ValueSpec:
+						if d.Tok == token.CONST {
+							for _, n := range spec.Names {
+								ex.consts[n.Name] = true
+							}
 						}
 					}
 				}
 			case *ast.FuncDecl:
-				if d.Recv != nil {
-					break
-				}
-				if IsMacro(d) {
+				if d.Recv == nil && IsMacro(d) {
 					ex.macros[d.Name.Name] = d
 					macros[i] = append(macros[i], d)
 					continue
 				}
-				if IsComptime(d) {
-					ex.interp.Funcs[d.Name.Name] = d
-				}
+				ex.interp.DeclareFunc(d, IsComptime(d))
 			}
 			kept = append(kept, d)
 		}
@@ -322,7 +351,7 @@ func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg fun
 	for _, f := range files {
 		for _, d := range f.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
-				ex.pos = fd.Pos()
+				ex.fn = fd
 				ex.funcBody(fd)
 			}
 		}
@@ -383,7 +412,7 @@ type expander struct {
 	macros map[string]*ast.FuncDecl // by name, or qualified name for those of other packages
 	interp *Interp
 
-	pos token.Pos // of the function of this package being expanded
+	fn *ast.FuncDecl // the function of this package being expanded
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
@@ -419,9 +448,9 @@ func (ex *expander) funcBody(fd *ast.FuncDecl) {
 	ex.bodies[fd] = bodyExpanded
 }
 
-// beforeCall readies comptime function fd to be run by a macro: the macro
+// prepare readies comptime function fd to be run by a macro: the macro
 // calls in its own body must be expanded first.
-func (ex *expander) beforeCall(fd *ast.FuncDecl) {
+func (ex *expander) prepare(fd *ast.FuncDecl) {
 	if fd.Body == nil {
 		return
 	}
@@ -433,16 +462,17 @@ func (ex *expander) beforeCall(fd *ast.FuncDecl) {
 
 // constant implements Interp's Const. The values of constants are not known
 // yet, so using one is an error.
-func (ex *expander) constant(name string, local bool) (constant.Value, string, bool) {
+func (ex *expander) constant(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
 	if path, _, ok := fgoeval.SplitQualified(name); ok && path != "" || !ok && ex.consts[name] {
 		fgoeval.Fail("forgo: cannot use %s in a macro, or in a comptime function it calls: macros are expanded before constants are evaluated", name)
 	}
-	return nil, "", false
+	return nil, nil, false
 }
 
-// hasFunc reports whether macros can call the function with qualified name q.
+// hasFunc reports whether macros can use the function or type with qualified
+// name q.
 func (ex *expander) hasFunc(q string) bool {
-	if ex.interp.Funcs[q] != nil {
+	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) {
 		return true
 	}
 	path, name, _ := fgoeval.SplitQualified(q)
@@ -484,12 +514,12 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 	for i, a := range call.Args {
 		argNodes[i] = a
 	}
-	node, err := ex.interp.EvalMacro(fdecl, ex.pos, argNodes)
+	node, err := ex.interp.EvalMacro(fdecl, ex.fn, argNodes)
 	if err != nil {
 		pos := call.Pos()
-		var pe *PosError
-		if errors.As(err, &pe) {
-			pos = pe.Pos
+		var ae *fgoeval.ArgError
+		if errors.As(err, &ae) {
+			pos = ae.Node.(ast.Node).Pos()
 		}
 		ex.fail(pos, "macro %s: %v", fdecl.Name.Name, err)
 	}
