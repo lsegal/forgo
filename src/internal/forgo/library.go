@@ -46,6 +46,16 @@ func LibraryFuncs[P Package](fset *token.FileSet, pkgs []P) (map[string]*ast.Fun
 	return all, nil
 }
 
+// libraryFile is the file name that the source of libraries is parsed under.
+const libraryFile = "<library>"
+
+// InLibrary reports whether pos is in the source of another package's macro
+// or comptime function, rather than in a file of the package being checked.
+func InLibrary(fset *token.FileSet, pos token.Pos) bool {
+	f := fset.File(pos)
+	return f != nil && f.Name() == libraryFile
+}
+
 // parseLibraries parses the libraries in data, except those in parsed, which
 // it adds the others to. It returns their macros and comptime functions by
 // qualified name.
@@ -66,7 +76,7 @@ func parseLibraries(fset *token.FileSet, data string, parsed map[string]bool) (m
 		parsed[lib.Path] = true
 		// File names come from the line directives in Src, which are
 		// relative to the directory of the file unless it has none.
-		file, err := parser.ParseFile(fset, lib.Name+".go", lib.Src, parser.ParseComments|parser.SkipObjectResolution)
+		file, err := parser.ParseFile(fset, libraryFile, lib.Src, parser.ParseComments|parser.SkipObjectResolution)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parsing the macros of %s: %v", lib.Path, err)
 		}

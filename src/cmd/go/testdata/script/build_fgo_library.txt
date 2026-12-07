@@ -11,8 +11,8 @@ cd app
 go build -o app$GOEXE .
 exec ./app$GOEXE
 cmp stdout ../want1.txt
-go vet ./...
-go test ./...
+go vet . ./renamed
+go test . ./renamed
 exec ./app$GOEXE
 cmp stdout ../want1.txt
 
@@ -100,7 +100,7 @@ sum 2050
 config lib/3
 shadowed 8
 nested 63
-both 18 [7]
+both 18 <7>
 loop 6
 loop 4
 -- want4.txt --
@@ -155,9 +155,9 @@ const (
 func itoa(n int) string { return string(rune('0' + n)) }
 
 //fgo:comptime
-func Base(n int) int { return n + offset }
+func Base(n int) int { return n + offset + 1 }
 
-const offset = 41
+const offset = 40
 -- lib/go.mod --
 module example.com/lib
 
@@ -353,9 +353,9 @@ func (c *config) text() string { return c.name + strconv.Itoa(c.n) }
 func suffix(s string) string { return s }
 
 //fgo:comptime
-func helper(n int) int { return n * scale }
+func helper(n int) int { return 2 * n * scale }
 
-const scale = 2000
+const scale = 1000
 -- lib/comptime.go --
 package lib
 
@@ -370,9 +370,7 @@ import (
 //fgo:comptime
 func Offset(n int) int { return Base(n) }
 
-type Kind struct{ Label string }
-
-// Table returns a map made from constants.
+// Label uses a map with constants as keys.
 //
 //fgo:comptime
 func Label(n int) string {
