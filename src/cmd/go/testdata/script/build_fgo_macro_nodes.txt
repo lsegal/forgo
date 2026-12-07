@@ -346,7 +346,7 @@ func Record(v Node, names ...Node) Node {
 			return r
 		})),
 	)
-	return syn.Call(syn.Ident("next"), syn.Call(syn.Ident("twice"), v))
+	return syn.Call(syn.Ident("next"), syn.Call(Quote(func() { twice }), v))
 }
 
 func helper() base { return next() }
