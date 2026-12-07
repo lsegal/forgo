@@ -16,7 +16,7 @@ import (
 // for the NodeVal bound to x in the current macro scope, and returns the
 // result as a NodeVal. A single-statement expression template unwraps to
 // that expression, so the macro can be used in expression position.
-func (in *Interp) evalQuote(sc *scope, call *ast.CallExpr) Value {
+func (in *Interp) evalQuote(sc scope, call *ast.CallExpr) Value {
 	if len(call.Args) != 1 {
 		fail("forgo: Quote takes exactly one func literal argument")
 	}
@@ -39,7 +39,7 @@ func (in *Interp) evalQuote(sc *scope, call *ast.CallExpr) Value {
 // subst deep-clones n, replacing every Splice(x) call expression it finds
 // with the syntax tree bound to local variable x (which must hold a
 // NodeVal, i.e. be a macro parameter or a value derived from one).
-func (in *Interp) subst(sc *scope, n ast.Node) ast.Node {
+func (in *Interp) subst(sc scope, n ast.Node) ast.Node {
 	if n == nil {
 		return nil
 	}
@@ -158,7 +158,7 @@ func (in *Interp) subst(sc *scope, n ast.Node) ast.Node {
 	}
 }
 
-func (in *Interp) substList(sc *scope, list []ast.Expr) []ast.Expr {
+func (in *Interp) substList(sc scope, list []ast.Expr) []ast.Expr {
 	if list == nil {
 		return nil
 	}

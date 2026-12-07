@@ -24,15 +24,15 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 	if in, ok := forgoInterpByChecker[check]; ok {
 		return in
 	}
-	in := &forgo.Interp{Funcs: map[string]*syntax.FuncDecl{}}
+	in := &forgo.Interp{}
 	for _, file := range check.files {
 		for _, d := range file.DeclList {
-			fd, ok := d.(*syntax.FuncDecl)
-			if !ok || fd.Recv != nil {
-				continue
-			}
-			if fp, ok := fd.Pragma.(syntax.ForgoPragma); ok && fp.ForgoComptime() {
-				in.Funcs[fd.Name.Value] = fd
+			switch d := d.(type) {
+			case *syntax.FuncDecl:
+				fp, ok := d.Pragma.(syntax.ForgoPragma)
+				in.DeclareFunc(d, ok && fp.ForgoComptime())
+			case *syntax.TypeDecl:
+				in.DeclareType(d)
 			}
 		}
 	}
@@ -41,36 +41,16 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 }
 
 // forgoEvalConstCall tries to evaluate init as a compile-time expression:
-// a call to a //fgo:comptime function declared in this package (e.g.
-// `f(...)`), a call to one of forgo's native compile-time helpers (a
+// a call to a //fgo:comptime function or method declared in this package
+// (e.g. `f(...)` or `T{}.m(...)`), a call to one of forgo's native compile-time helpers (a
 // package-qualified call, e.g. `embed.ReadFile(...)`, optionally
 // generic-instantiated like `json.Unmarshal[Config](...)`), or a chain of
 // field selection/indexing on top of one of those (e.g.
 // `json.Unmarshal[Config](s).Name`). It reports whether it handled init at
 // all; x is only updated to a constant operand on success.
 func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
-	call := forgoRootCall(init)
-	if call == nil {
-		return false
-	}
 	in := forgoInterpreter(check)
-
-	fun := call.Fun
-	if ix, ok := fun.(*syntax.IndexExpr); ok {
-		fun = ix.X // generic instantiation, e.g. json.Unmarshal[Config]
-	}
-
-	switch f := fun.(type) {
-	case *syntax.Name:
-		if _, ok := in.Funcs[f.Value]; !ok {
-			return false
-		}
-	case *syntax.SelectorExpr:
-		pkg, ok := f.X.(*syntax.Name)
-		if !ok || !in.HasNative(pkg.Value, f.Sel.Value) {
-			return false
-		}
-	default:
+	if !forgoIsComptimeCall(in, init) {
 		return false
 	}
 
@@ -81,7 +61,13 @@ func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
 	}
 	v, err := in.EvalExprValue(init)
 	if err != nil {
-		check.errorf(init, InvalidConstInit, "compile-time evaluation failed: %s", err)
+		at := forgo.ErrorNode(err, init)
+		e := check.newError(InvalidConstInit)
+		e.addf(at, "compile-time evaluation failed: %s", err)
+		if at.Pos() != init.Pos() {
+			e.addf(init, "evaluating this constant initializer")
+		}
+		e.report()
 		x.mode_ = invalid
 		return true
 	}
@@ -108,23 +94,33 @@ func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
 // copies of functions) does not run the comptime calls again.
 var forgoConstCache = map[syntax.Expr]constant.Value{}
 
-// forgoRootCall walks down through chained field selection (.Field) and
-// indexing ([i] / ["key"]) to find the call expression underneath, e.g.
-// returning the CallExpr for `f(...).Field[0]`. It returns nil if init
-// isn't (a chain rooted at) a call at all, so forgoEvalConstCall can
-// quickly decline anything that couldn't possibly be a forgo comptime
-// expression and let normal type-checking report its own error.
-func forgoRootCall(e syntax.Expr) *syntax.CallExpr {
-	for {
-		switch x := e.(type) {
-		case *syntax.CallExpr:
-			return x
+// forgoIsComptimeCall reports whether e is a call to a comptime function or
+// method or a native compile-time helper, or a chain of field selections,
+// indexing and calls on top of one, e.g. `f(...).Field[0]`, so that
+// forgoEvalConstCall can decline anything else and let normal type-checking
+// report its own error.
+func forgoIsComptimeCall(in *forgo.Interp, e syntax.Expr) bool {
+	switch x := syntax.Unparen(e).(type) {
+	case *syntax.SelectorExpr:
+		return forgoIsComptimeCall(in, x.X)
+	case *syntax.IndexExpr:
+		return forgoIsComptimeCall(in, x.X)
+	case *syntax.CallExpr:
+		fun := syntax.Unparen(x.Fun)
+		if ix, ok := fun.(*syntax.IndexExpr); ok {
+			fun = ix.X // generic instantiation, e.g. json.Unmarshal[Config]
+		}
+		switch f := fun.(type) {
+		case *syntax.Name:
+			return in.Funcs[f.Value] != nil
 		case *syntax.SelectorExpr:
-			e = x.X
-		case *syntax.IndexExpr:
-			e = x.X
-		default:
-			return nil
+			if pkg, ok := f.X.(*syntax.Name); ok && in.HasNative(pkg.Value, f.Sel.Value) {
+				return true
+			}
+			return in.HasMethod(f.Sel.Value) || forgoIsComptimeCall(in, f.X)
+		case *syntax.CallExpr:
+			return forgoIsComptimeCall(in, f)
 		}
 	}
+	return false
 }
