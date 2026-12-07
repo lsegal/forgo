@@ -652,10 +652,10 @@ var depsRules = `
 	< comptime/ast;
 
 	# forgo: what the //fgo:comptime interpreters share.
-	encoding/json, go/constant, internal/types/errors, FMT
+	encoding/json, go/constant, go/scanner, internal/types/errors, FMT
 	< internal/fgoeval;
 
-	FMT, encoding/json, go/ast, go/constant, internal/fgoeval
+	FMT, encoding/json, go/ast, go/constant, go/parser, internal/fgoeval
 	< internal/forgo;
 
 	hash/maphash, container/heap, go/constant, go/parser, internal/buildcfg, internal/forgo, internal/goversion, internal/types/errors

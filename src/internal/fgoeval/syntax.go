@@ -31,6 +31,10 @@ type Syntax struct {
 	// not in the source.
 	Made bool
 
+	// Origin is set for a literal that is the text between the holes of
+	// another, so that errors in it are reported there.
+	Origin *Origin
+
 	Pos any // in the tree the node was converted from
 	End any // the position of the closing brace or colon, or nil
 	Src any // the node it was converted from, or nil

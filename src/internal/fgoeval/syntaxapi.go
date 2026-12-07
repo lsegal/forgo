@@ -357,6 +357,10 @@ type NodeHost interface {
 	// Move returns the position that is cols bytes after pos, or if lines
 	// is not 0, after the start of the line that many lines below.
 	Move(pos any, lines, cols int) any
+
+	// ParseExpr parses src, the expression in a hole of a string literal.
+	// Function at returns where a byte of it is, or the one after it.
+	ParseExpr(src string, at func(offset int) any) (*Syntax, *Diag)
 }
 
 // NodeMethod calls method m of comptime/ast's Node on v.
@@ -388,6 +392,8 @@ func NodeMethod(e *Expansion, h NodeHost, v NodeVal, m string, args []Value) Val
 			elems[i] = NodeVal{k}
 		}
 		return ArrayVal{Elems: elems}
+	case "Parts":
+		return nodeParts(e, h, n)
 	case "Name":
 		if n.Kind != KindIdent {
 			Fail("forgo: cannot call Name on %s", describe(n))

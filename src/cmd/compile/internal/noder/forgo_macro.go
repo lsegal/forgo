@@ -74,8 +74,13 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 			continue
 		}
 		syntax.Inspect(p.file, func(n syntax.Node) bool {
-			if n, ok := n.(*syntax.Name); ok {
+			switch n := n.(type) {
+			case *syntax.Name:
 				names.Use(n.Value)
+			case *syntax.BasicLit:
+				if n.Kind == syntax.StringLit {
+					names.UseHoles(n.Value)
+				}
 			}
 			return true
 		})

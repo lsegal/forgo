@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/parser"
+	"go/scanner"
 	"go/token"
 	"internal/fgoeval"
 	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -225,6 +228,35 @@ func (h nodeHost) Move(p any, lines, cols int) any {
 	return pos
 }
 
+func (nodeHost) ParseExpr(src string, at func(offset int) any) (*node, *fgoeval.Diag) {
+	fset := token.NewFileSet()
+	x, err := parser.ParseExprFrom(fset, "", src, parser.SkipObjectResolution)
+	if err != nil {
+		d := &fgoeval.Diag{Pos: at(0), Msg: "syntax error: " + err.Error()}
+		if list, ok := err.(scanner.ErrorList); ok {
+			d.Pos = at(min(list[0].Pos.Offset, len(src)))
+			d.Msg = "syntax error: " + strings.Replace(list[0].Msg, "'EOF'", "'}'", 1)
+		}
+		return nil, d
+	}
+	// Give it the positions of what it is in the literal.
+	file := fset.File(x.Pos())
+	posType := reflect.TypeFor[token.Pos]()
+	ast.Inspect(x, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		v := reflect.ValueOf(n).Elem()
+		for i := range v.NumField() {
+			if f := v.Field(i); f.Type() == posType && f.Int() != 0 {
+				f.SetInt(int64(posOf(at(file.Offset(token.Pos(f.Int()))))))
+			}
+		}
+		return true
+	})
+	return toNode(x), nil
+}
+
 func (nodeHost) FailAt(n *node, msg string) {
 	panic(fgoeval.Error{Err: &PosError{Pos: posOf(n.Start().Pos), Msg: msg}})
 }
@@ -283,8 +315,13 @@ func ExpandMacros(fset *token.FileSet, files []*ast.File) error {
 	}
 	for _, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {
-			if n, ok := n.(*ast.Ident); ok {
+			switch n := n.(type) {
+			case *ast.Ident:
 				names.Use(n.Name)
+			case *ast.BasicLit:
+				if n.Kind == token.STRING {
+					names.UseHoles(n.Value)
+				}
 			}
 			return true
 		})

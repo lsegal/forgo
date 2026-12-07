@@ -202,6 +202,15 @@ func (nodeHost) Move(p any, lines, cols int) any {
 	return syntax.MakePos(pos.Base(), pos.Line()+uint(lines), 1+uint(cols))
 }
 
+func (nodeHost) ParseExpr(src string, at func(offset int) any) (*node, *fgoeval.Diag) {
+	x, err := syntax.ForgoParseExpr(src, func(offset int) syntax.Pos { return posOf(at(offset)) })
+	if err != nil {
+		e := err.(syntax.Error)
+		return nil, &fgoeval.Diag{Pos: e.Pos, Msg: e.Msg}
+	}
+	return toNode{}.node(x), nil
+}
+
 func (nodeHost) FailAt(n *node, msg string) {
 	panic(runtimeErr{Err: &PosError{Pos: posOf(n.Start().Pos), Msg: msg}})
 }

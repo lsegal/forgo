@@ -111,16 +111,9 @@ func nodeError(e *Expansion, h NodeHost, n *Syntax, m string, args []Value) {
 		}
 		Fail("forgo: %s: %s is out of range for a string of %d bytes", m, what, size)
 	}
-	d.Pos = n.Pos
-	if !n.Made {
-		at := func(offset int64, isEnd bool) any {
-			line, col := textPosition(n.Text, literalOffset(n.Text, offset, isEnd))
-			return h.Move(n.Pos, line, col)
-		}
-		d.Pos = at(start, false)
-		if offsets == 2 {
-			d.End = at(end, true)
-		}
+	d.Pos = valuePosition(h, n, start, false)
+	if offsets == 2 && (!n.Made || n.Origin != nil) {
+		d.End = valuePosition(h, n, end, true)
 	}
 	e.report(d)
 }
