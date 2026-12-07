@@ -10,17 +10,31 @@ import (
 )
 
 // Interp evaluates //fgo:comptime and //fgo:macro functions. Its fields
-// look up the package's declarations.
+// look up the package's declarations, and those of other packages by
+// qualified name (see Library).
 type Interp struct {
 	Func   func(name string) *Func      // the function called name, or nil
 	Method func(typ, name string) *Func // the method of package-level type typ, or nil
 	Type   func(name string) *TypeDecl  // the package-level type, or nil
+
+	// Import returns the qualified name of pkg.name, or of dot-imported
+	// name if pkg is "", as written at node at of the host's tree. It
+	// returns "" if pkg is not an imported package, or name not imported.
+	Import func(at any, pkg, name string) string
+
+	// Const returns the value and type (nil if untyped) of the constant
+	// called name. If local is set name is part of the expression being
+	// folded, which may be in a function that declares constants;
+	// otherwise it is in a comptime function, and declared outside of it.
+	// It may be nil.
+	Const func(name string, local bool) (constant.Value, Expr, bool)
 
 	// Native is NativeCall for call, a node of the host's tree.
 	Native func(call any, pkg, fn string, args []Value) (Value, bool)
 
 	instances map[*TypeDecl][]*Type
 	funcs     map[*Func]*FuncVal
+	consts    map[string]operand
 	at        any // what is being evaluated, for errors
 	depth     int // of calls
 }
@@ -98,6 +112,7 @@ type scope struct {
 	parent *scope
 	list   []entry
 	frame  *frame
+	fold   bool // belongs to an expression being folded, not to a function
 }
 
 // A frame is a running call.
@@ -110,7 +125,7 @@ type frame struct {
 func newScope(parent *scope) *scope {
 	sc := &scope{parent: parent}
 	if parent != nil {
-		sc.frame = parent.frame
+		sc.frame, sc.fold = parent.frame, parent.fold
 	}
 	return sc
 }
@@ -183,9 +198,13 @@ func (in *Interp) catch(err *error) {
 // Eval evaluates e, an expression outside any function, to a constant, an
 // ObjectVal or an ArrayVal (see Plain).
 func (in *Interp) Eval(e Expr) (v Value, err error) {
+	// Evaluating a constant that e refers to can get here again.
+	defer func(at any, depth int) { in.at, in.depth = at, depth }(in.at, in.depth)
 	defer in.catch(&err)
 	in.depth = 0
-	x := in.eval(newScope(nil), e, nil)
+	sc := newScope(nil)
+	sc.fold = true
+	x := in.eval(sc, e, nil)
 	in.at = e.src()
 	return Plain(x.v), nil
 }

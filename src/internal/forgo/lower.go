@@ -240,7 +240,7 @@ func (in *Interp) expr(e ast.Expr) fgoeval.Expr {
 		return &fgoeval.Binary{Src: at(x), Op: x.Op, X: in.expr(x.X), Y: in.expr(x.Y)}
 
 	case *ast.SelectorExpr:
-		return &fgoeval.Selector{Src: at(x), X: in.expr(x.X), Sel: x.Sel.Name}
+		return &fgoeval.Selector{Src: at(x), X: in.expr(x.X), Sel: fgoeval.Unqualified(x.Sel.Name)}
 	case *ast.IndexExpr:
 		return &fgoeval.Index{Src: at(x), X: in.expr(x.X), Args: []fgoeval.Expr{in.expr(x.Index)}}
 	case *ast.IndexListExpr:

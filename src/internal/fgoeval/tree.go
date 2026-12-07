@@ -25,7 +25,9 @@ type Expr interface{ src() any }
 type (
 	Name struct {
 		Src
-		Name string
+		Name string // may be a qualified name (see Library)
+
+		global string // see Interp.global
 	}
 
 	Lit struct {
@@ -52,6 +54,9 @@ type (
 		Src
 		X   Expr
 		Sel string
+
+		global   string // see Interp.global
+		resolved bool
 	}
 
 	// Index is an index expression or the instantiation of a generic

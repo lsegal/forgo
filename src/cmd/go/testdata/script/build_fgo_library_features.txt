@@ -1,0 +1,303 @@
+# Macros and comptime functions from another module that use generics,
+# enums, ?, struct and slice constants, and comptime/embed and
+# comptime/json under other names.
+
+env GO111MODULE=on
+env GOPROXY=off
+env GOSUMDB=off
+env GOFLAGS=-mod=mod
+
+cd app
+go run .
+cmp stdout ../want.txt
+go vet . example.com/lib/...
+go run -gcflags=all='-N -l' .
+cmp stdout ../want.txt
+
+-- want.txt --
+4 <nil>
+0 empty
+K 2 q 1 z 8
+J 3 q 1 z 8
+circle 4
+create table users|create table users|sub x 3 9
+local 1
+local 2
+local 2
+local 3
+7 7 num num add 3 true
+8
+<nil>
+-- lib/go.mod --
+module example.com/lib
+go 1.27
+-- lib/schema.sql --
+create table users
+-- lib/lib.go --
+package lib
+
+import (
+	"comptime/embed"
+	js "comptime/json"
+	"errors"
+	"fmt"
+	. "strings"
+	"unsafe"
+
+	"example.com/lib/sub"
+)
+
+type pair[K comparable, V any] struct {
+	key K
+	val V
+}
+
+func mk[K comparable, V any](k K, v V) pair[K, V] { return pair[K, V]{k, v} }
+
+type shape enum {
+	circle(r int)
+	none
+}
+
+func parse(s string) (n int, err error) {
+	if s == "" {
+		return 0, errors.New("empty")
+	}
+	return len(s), nil
+}
+
+//fgo:macro
+func Parse(s Node) Node {
+	return Quote(func() {
+		parse(Splice(s))?
+	})
+}
+
+//fgo:macro
+func Pair(a, b Node) Node {
+	return Quote(func() {
+		p := mk(Splice(a), Splice(b))
+		q := pair[string, int]{key: "q", val: 1}
+		var m = map[string]pair[string, int]{"a": {key: "z", val: int(unsafe.Sizeof(p.val))}}
+		fmt.Println(ToUpper(p.key), p.val, q.key, q.val, m["a"].key, m["a"].val)
+	})
+}
+
+//fgo:macro
+func Shape(n Node) Node {
+	return Quote(func() {
+		switch s := shape.circle(Splice(n)).(type) {
+		case shape.circle:
+			fmt.Println("circle", s.r)
+		case shape.none:
+		}
+	})
+}
+
+//fgo:macro
+func Schema(v Node) Node {
+	return Quote(func() {
+		const s = embed.ReadFile("schema.sql")
+		const t = Table()
+		Splice(v) = TrimSpace(s) + "|" + TrimSpace(t) + "|" + sub.Name
+	})
+}
+
+//fgo:comptime
+func Table() string { return embed.ReadFile("schema.sql") }
+
+type Conf struct {
+	Name string
+	N    int
+}
+
+//fgo:comptime
+func Load(s string) Conf { return js.Unmarshal[Conf](s) }
+
+const tbl = squares(4)
+
+//fgo:comptime
+func squares(n int) []int {
+	s := make([]int, n)
+	for i := range n {
+		s[i] = i * i
+	}
+	return s
+}
+
+//fgo:comptime
+func Square(n int) int { return tbl[n] }
+
+//fgo:macro
+func local(x Node) Node {
+	return Quote(func() {
+		for i := range 2 {
+			v := i + Splice(x)
+			fmt.Println("local", v)
+		}
+	})
+}
+
+func Local() { local(1); local(2) }
+-- lib/parser.go --
+package lib
+
+import (
+	"fmt"
+
+	"example.com/lib/sub"
+)
+
+type kind uint8
+
+const (
+	num kind = iota + 1
+	add
+)
+
+// name is also the name of a package-level constant in package main.
+//
+//fgo:comptime
+func (k kind) name() string {
+	if k == add {
+		return "add"
+	}
+	return "num"
+}
+
+// notComptime does not prevent kind from being used at compile time.
+func (k kind) notComptime() string { return fmt.Sprint(uint8(k)) }
+
+type tree struct {
+	kind
+	n           int
+	left, right *tree
+}
+
+type Parser struct {
+	src string
+	sub.Cursor
+	nodes sub.List[*tree]
+}
+
+//fgo:comptime
+func NewParser(src string) *Parser {
+	p := &Parser{src: src}
+	p.sum(func() *tree { return p.new(&tree{kind: num, n: int(p.src[p.Next()] - '0')}) })
+	return p
+}
+
+//fgo:comptime
+func (p *Parser) new(t *tree) *tree {
+	p.nodes.Add(t)
+	return t
+}
+
+//fgo:comptime
+func (p *Parser) sum(operand func() *tree) {
+	t := operand()
+	for p.Pos < len(p.src) && p.src[p.Pos] == '+' {
+		p.Next()
+		t = p.new(&tree{kind: add, left: t, right: operand()})
+	}
+}
+
+//fgo:comptime
+func (t *tree) value() int {
+	if t.kind == add {
+		return t.left.value() + t.right.value()
+	}
+	return t.n
+}
+
+//fgo:comptime
+func (p *Parser) Value() int { return p.nodes.Last().value() }
+
+//fgo:comptime
+func (p *Parser) Kinds() string {
+	s := ""
+	for _, t := range p.nodes.Items {
+		s += t.name() + " "
+	}
+	return s
+}
+
+// Sum expands to a constant that a comptime method computes.
+//
+//fgo:macro
+func Sum(v, src Node) Node {
+	return Quote(func() {
+		const n = NewParser(Splice(src)).Value()
+		Splice(v) = n
+	})
+}
+-- lib/sub/sub.go --
+package sub
+
+const Name = "sub"
+
+type Cursor struct{ Pos int }
+
+//fgo:comptime
+func (c *Cursor) Next() int {
+	c.Pos++
+	return c.Pos - 1
+}
+
+type List[T any] struct{ Items []T }
+
+//fgo:comptime
+func (l *List[T]) Add(x T) { l.Items = append(l.Items, x) }
+
+//fgo:comptime
+func (l *List[T]) Last() T { return l.Items[len(l.Items)-1] }
+-- app/go.mod --
+module example.com/app
+go 1.27
+require example.com/lib v0.0.0
+replace example.com/lib => ../lib
+-- app/main.go --
+package main
+
+import (
+	"example.com/lib"
+	"fmt"
+)
+
+func f(s string) (n int, err error) {
+	n = lib.Parse(s) + 1
+	return n, nil
+}
+
+const conf = lib.Load(`{"Name":"x","N":3}`)
+const sq = lib.Square(3)
+
+const name, num = "unrelated", "unrelated"
+const value = lib.NewParser("1+2+4").Value()
+const kinds = describe("1+2")
+
+//fgo:comptime
+func describe(src string) string {
+	var p *lib.Parser = lib.NewParser(src)
+	return fmt.Sprintf("%s%d", p.Kinds(), p.Value())
+}
+
+func main() {
+	fmt.Println(f("abc"))
+	fmt.Println(f(""))
+	lib.Pair("k", 2)
+	{
+		lib.Pair("j", 3)
+	}
+	lib.Shape(4)
+	var str string
+	lib.Schema(str)
+	fmt.Println(str, conf.Name, conf.N, sq)
+	lib.Local()
+	src := "1+2"
+	fmt.Println(value, lib.NewParser("1+2+4").Value(), kinds, kinds == describe(src))
+	var total int
+	lib.Sum(total, "3+5")
+	fmt.Println(total)
+	defer func() { fmt.Println(recover()) }()
+}

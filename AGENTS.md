@@ -371,13 +371,14 @@ Constraints:
   slices, arrays, structs, maps with string keys, pointers, closures and
   function values, methods (each marked `//fgo:comptime` itself; embedding
   and interfaces work), generic functions and types, multiple results,
-  calls to other `//fgo:comptime` functions, and
+  package-level constants, calls to other `//fgo:comptime` functions (of
+  this or an imported package), and
   `fmt.Sprintf`/`strconv.Itoa`. A comptime function may return a slice
   (or struct or map): `const table = build(n)` puts the table in the
   binary's data, so prefer it over building lookup tables in `init()`.
   The result can't hold pointers or functions.
   **No `switch`, labeled `break`, type assertions, `defer`, goroutines or
-  package-level variables and constants** inside a comptime function body:
+  package-level variables** inside a comptime function body:
   use `if` chains and parameters, or compute the value at runtime (`var`,
   `init()`) instead.
 - Called at run time, a comptime function is nogc code (a `//fgo:nogc`
@@ -411,9 +412,12 @@ double(compute()) // expands, at compile time, to: compute() + compute()
 - Macro parameter/return types (`Node` above) are placeholders — macro
   signatures are never type-checked, only their expansion is. Don't try to
   give macro parameters real Go types.
-- Macro calls are matched by plain function name (no overloading/qualified
-  calls), expanded before type-checking, and only within function bodies
-  — not in a package-level `var`/`const` initializer.
+- Macros are called as `name(...)`, or as `pkg.Name(...)` if another
+  package exports them. Names in an exported macro's template resolve in the
+  macro's own file, including unexported declarations and its imports, so a
+  caller needs neither.
+- Macro calls are expanded before type-checking, and only within function
+  bodies — not in a package-level `var`/`const` initializer.
 
 ## Rule 4: mark allocation-heavy code `//fgo:nogc`
 
@@ -646,6 +650,24 @@ Users install a release via `install/install.sh` (Linux/macOS) or
 - `src/cmd/compile/internal/noder/forgo_pragma.go` — parses
   `//fgo:comptime`/`//fgo:macro`.
 - `src/cmd/compile/internal/noder/forgo_macro.go` — macro expansion pass.
+- Macros and comptime functions of other packages:
+  `src/internal/fgoeval/library.go` documents the format (`Library`) and
+  qualified names. `noder/forgo_library.go` writes the source of a package's
+  exported macros and comptime functions, and of the types comptime code
+  uses with their methods, with every name resolved, at the
+  end of the export data's public root (`internal/pkgbits/forgo.go` reads
+  it), and adds the declarations they refer to, exported or not, to the
+  export data. `noder/forgo_scope.go` is the syntactic name resolution it
+  and macro calls use. An expansion refers to another package's declarations
+  with names like `example.com/lib.helper`, which
+  `types2/forgo_qualified.go` and `go/types/forgo_qualified.go` look up.
+  Each expansion has its own position bases (`forgoExpansions`), which the
+  unified IR writer turns into the position of the call.
+  `internal/forgo/library.go` is the `go/ast` side: `go/internal/gcimporter`
+  attaches the data to the `*types.Package`, and
+  `ExpandMacrosImporting` and `go/types` read it from there. Tests:
+  `cmd/go/testdata/script/build_fgo_library*.txt` and
+  `internal/forgo/library_test.go`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
 - Comptime code is evaluated by `src/internal/fgoeval`, which both the

@@ -243,13 +243,19 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 			}
 			return v.typ
 		}
-		if d := in.typeDecl(x.Name); d != nil {
+		name := in.global(sc, x)
+		if d := in.typeDecl(name); d != nil {
 			return in.instance(d, nil)
 		}
-		if in.Func != nil && in.Func(x.Name) != nil {
+		if in.function(name) != nil {
 			return nil
 		}
-		return universe[x.Name]
+		return universe[predeclaredName(name)]
+
+	case *Selector: // pkg.T
+		if d := in.typeDecl(in.global(sc, x)); d != nil {
+			return in.instance(d, nil)
+		}
 
 	case *Unary:
 		if x.Op == token.MUL {
@@ -259,11 +265,7 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 		}
 
 	case *Index:
-		n, ok := x.X.(*Name)
-		if !ok || sc.lookup(n.Name) != nil {
-			return nil
-		}
-		d := in.typeDecl(n.Name)
+		d := in.typeDecl(in.global(sc, x.X))
 		if d == nil {
 			return nil
 		}
@@ -272,7 +274,7 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 			args[i] = in.resolve(sc, a)
 		}
 		if len(args) != len(d.TParams) {
-			in.fail(x, "wrong number of type arguments for %s", n.Name)
+			in.fail(x, "wrong number of type arguments for %s", d.Name)
 		}
 		return in.instance(d, args)
 
@@ -328,7 +330,7 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 func embeddedName(e Expr) string {
 	switch x := e.(type) {
 	case *Name:
-		return x.Name
+		return Unqualified(x.Name)
 	case *Unary:
 		return embeddedName(x.X)
 	case *Index:
@@ -356,11 +358,54 @@ func (in *Interp) signature(sc *scope, ft *FuncType) *Type {
 }
 
 func (in *Interp) typeDecl(name string) *TypeDecl {
-	if in.Type == nil {
+	if in.Type == nil || name == "" {
 		return nil
 	}
 	return in.Type(name)
 }
+
+func (in *Interp) function(name string) *Func {
+	if in.Func == nil || name == "" {
+		return nil
+	}
+	return in.Func(name)
+}
+
+// global returns the name of the package-level declaration or predeclared
+// identifier that e refers to: a qualified name if it is another package's.
+// It returns "" if e refers to something else.
+func (in *Interp) global(sc *scope, e Expr) string {
+	switch x := e.(type) {
+	case *Name:
+		if sc.lookup(x.Name) != nil {
+			return ""
+		}
+		if x.global == "" {
+			x.global = x.Name
+			if _, _, ok := SplitQualified(x.Name); !ok && x.src() != nil && in.Import != nil && in.function(x.Name) == nil && in.typeDecl(x.Name) == nil {
+				if q := in.Import(x.src(), "", x.Name); q != "" {
+					x.global = q
+				}
+			}
+		}
+		return x.global
+	case *Selector:
+		pkg, ok := x.X.(*Name)
+		if !ok || in.Import == nil || sc.lookup(pkg.Name) != nil {
+			return ""
+		}
+		if !x.resolved {
+			x.resolved = true
+			x.global = in.Import(x.src(), pkg.Name, x.Sel)
+		}
+		return x.global
+	}
+	return ""
+}
+
+// predeclaredName returns the name that predeclared identifier name has in
+// source (see Library).
+func predeclaredName(name string) string { return strings.TrimPrefix(name, ".") }
 
 // instance returns package-level type d, instantiated with args if it is
 // generic.

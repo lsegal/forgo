@@ -87,11 +87,32 @@ func (in *Interp) eval(sc *scope, e Expr, hint *Type) operand {
 	panic("unreachable")
 }
 
-// isPackage reports whether e is a name that can only be a package's.
-func (in *Interp) isPackage(sc *scope, e Expr) bool {
-	n, ok := e.(*Name)
-	return ok && sc.lookup(n.Name) == nil && in.typeDecl(n.Name) == nil && universe[n.Name] == nil &&
-		(in.Func == nil || in.Func(n.Name) == nil)
+// constant returns the constant called name, if there is one.
+func (in *Interp) constant(sc *scope, name string) (operand, bool) {
+	if in.Const == nil {
+		return operand{}, false
+	}
+	if x, ok := in.consts[name]; ok && !sc.fold {
+		return x, true
+	}
+	at := in.at
+	cv, typ, ok := in.Const(name, sc.fold)
+	in.at = at
+	if !ok {
+		return operand{}, false
+	}
+	x := operand{v: FromConstant(cv)}
+	if typ != nil {
+		x.t = in.resolve(newScope(nil), typ)
+		x.v = in.assignable(operand{v: x.v}, x.t)
+	}
+	if !sc.fold {
+		if in.consts == nil {
+			in.consts = map[string]operand{}
+		}
+		in.consts[name] = x
+	}
+	return x, true
 }
 
 // evalRef evaluates e and returns the variable it denotes, if any. With
@@ -106,16 +127,18 @@ func (in *Interp) evalRef(sc *scope, e Expr, lhs bool) (operand, *Value) {
 			}
 			return operand{v: *v.cell, t: v.typ}, v.cell
 		}
-		if in.Func != nil {
-			if fn := in.Func(x.Name); fn != nil {
-				return in.funcOperand(in.declared(fn)), nil
-			}
+		name := in.global(sc, x)
+		if fn := in.function(name); fn != nil {
+			return in.funcOperand(in.declared(fn)), nil
 		}
-		switch x.Name {
+		switch predeclared := predeclaredName(name); predeclared {
 		case "true", "false":
-			return operand{v: constant.MakeBool(x.Name == "true")}, nil
+			return operand{v: constant.MakeBool(predeclared == "true")}, nil
 		case "nil":
 			return operand{v: Nil{}}, nil
+		}
+		if c, ok := in.constant(sc, name); ok {
+			return c, nil
 		}
 		in.fail(x, "undefined: %s", x.Name)
 
@@ -276,8 +299,14 @@ func (in *Interp) walk(at Expr, x operand, cell *Value, path []int) (operand, *V
 }
 
 func (in *Interp) selector(sc *scope, x *Selector, lhs bool) (operand, *Value) {
-	if in.isPackage(sc, x.X) {
-		in.fail(x, "undefined at compile time: %s.%s", x.X.(*Name).Name, x.Sel)
+	if name := in.global(sc, x); name != "" { // pkg.Sel
+		if fn := in.function(name); fn != nil {
+			return in.funcOperand(in.declared(fn)), nil
+		}
+		if c, ok := in.constant(sc, name); ok {
+			return c, nil
+		}
+		in.fail(x, "%s.%s cannot be used at compile time", x.X.(*Name).Name, x.Sel)
 	}
 	if t := in.lookupType(sc, x.X); t != nil {
 		return in.methodExpr(x, t), nil
@@ -631,7 +660,7 @@ func (in *Interp) composite(sc *scope, x *Composite, hint *Type) operand {
 				i = -1
 				if n, ok := e.Key.(*Name); ok {
 					for j, f := range u.fields {
-						if f.name == n.Name {
+						if f.name == Unqualified(n.Name) {
 							i = j
 						}
 					}
@@ -719,8 +748,9 @@ func (in *Interp) opaqueLit(sc *scope, x *Composite) Value {
 		if !ok {
 			in.fail(x, "unsupported composite literal in comptime functions")
 		}
-		obj.Keys = append(obj.Keys, n.Name)
-		obj.Fields[n.Name] = Plain(in.eval(sc, e.Value, nil).v)
+		name := Unqualified(n.Name)
+		obj.Keys = append(obj.Keys, name)
+		obj.Fields[name] = Plain(in.eval(sc, e.Value, nil).v)
 	}
 	return obj
 }
@@ -735,12 +765,11 @@ func (in *Interp) evalCall(sc *scope, x *Call) []operand {
 	if ix, ok := fun.(*Index); ok {
 		fun, targs = ix.X, ix.Args
 	}
-	if sel, ok := fun.(*Selector); ok && in.isPackage(sc, sel.X) {
-		pkg := sel.X.(*Name).Name
-		if !HasNative(pkg, sel.Sel) {
-			in.fail(x, "%s.%s cannot be called at compile time", pkg, sel.Sel)
+	global := in.global(sc, fun)
+	if path, name, ok := SplitQualified(global); ok {
+		if pkg := NativePackage(path); pkg != "" && HasNative(pkg, name) {
+			return []operand{in.native(sc, x, pkg, name, targs)}
 		}
-		return []operand{in.native(sc, x, pkg, sel.Sel, targs)}
 	}
 	if t := in.lookupType(sc, x.Fun); t != nil {
 		if len(x.Args) != 1 {
@@ -750,11 +779,18 @@ func (in *Interp) evalCall(sc *scope, x *Call) []operand {
 		in.at = x.src()
 		return []operand{in.convert(x, v, t)}
 	}
-	if n, ok := x.Fun.(*Name); ok && sc.lookup(n.Name) == nil && (in.Func == nil || in.Func(n.Name) == nil) {
-		if v, ok := in.builtin(sc, n.Name, x); ok {
-			return []operand{v}
+	if global != "" && in.function(global) == nil {
+		name := global
+		switch fun := fun.(type) {
+		case *Name:
+			if v, ok := in.builtin(sc, predeclaredName(global), x); ok {
+				return []operand{v}
+			}
+			name = fun.Name
+		case *Selector:
+			name = fun.X.(*Name).Name + "." + fun.Sel
 		}
-		in.fail(x, "%s is not a //fgo:comptime function and cannot be called at compile time", n.Name)
+		in.fail(x, "%s is not a //fgo:comptime function and cannot be called at compile time", name)
 	}
 	f := in.eval(sc, x.Fun, nil)
 	in.at = x.src()
@@ -815,7 +851,7 @@ func (in *Interp) stringer(at Expr, x operand) *stringerArg {
 		if m == nil || m.fn == nil || m.ptr && in.kindOf(x.t) != pointerType {
 			continue
 		}
-		if len(m.fn.Type.Params) != 0 || len(m.fn.Type.Results) != 1 {
+		if m.fn.Comptime && (len(m.fn.Type.Params) != 0 || len(m.fn.Type.Results) != 1) {
 			continue
 		}
 		return &stringerArg{

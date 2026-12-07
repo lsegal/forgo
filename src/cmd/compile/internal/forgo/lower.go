@@ -255,7 +255,7 @@ func (in *Interp) expr(e syntax.Expr) fgoeval.Expr {
 		return &fgoeval.Binary{Src: at(x), Op: op, X: in.expr(x.X), Y: in.expr(x.Y)}
 
 	case *syntax.SelectorExpr:
-		return &fgoeval.Selector{Src: at(x), X: in.expr(x.X), Sel: x.Sel.Value}
+		return &fgoeval.Selector{Src: at(x), X: in.expr(x.X), Sel: fgoeval.Unqualified(x.Sel.Value)}
 	case *syntax.IndexExpr:
 		return &fgoeval.Index{Src: at(x), X: in.expr(x.X), Args: in.exprs(x.Index)}
 	case *syntax.SliceExpr:

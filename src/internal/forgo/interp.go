@@ -33,6 +33,7 @@ import (
 	"go/constant"
 	"go/token"
 	"internal/fgoeval"
+	"maps"
 	"path/filepath"
 	"strings"
 )
@@ -60,6 +61,8 @@ type NodeVal struct {
 type Interp struct {
 	// Funcs holds every //fgo:comptime/macro function declared in the
 	// package, by name, so comptime/macro bodies can call one another.
+	// Functions of other packages are there by qualified name (see
+	// fgoeval.Library).
 	Funcs map[string]*ast.FuncDecl
 
 	// Fset resolves positions to file names, so the "embed"
@@ -67,6 +70,15 @@ type Interp struct {
 	// file containing the call. If nil, paths are relative to the
 	// current directory.
 	Fset *token.FileSet
+
+	// Import returns the qualified name of pkg.name, or of dot-imported
+	// name if pkg is "", as written at pos. It returns "" if pkg is not an
+	// imported package, or name not imported. If it is nil, packages go by
+	// their usual names.
+	Import func(pos token.Pos, pkg, name string) string
+
+	// Const is fgoeval.Interp's.
+	Const func(name string, local bool) (constant.Value, fgoeval.Expr, bool)
 
 	methods map[methodKey]method
 	types   map[string]*ast.TypeSpec
@@ -107,6 +119,33 @@ func (in *Interp) DeclareType(d *ast.TypeSpec) {
 	}
 	in.types[d.Name.Name] = d
 }
+
+// DeclareLibrary adds the comptime functions of other packages.
+func (in *Interp) DeclareLibrary(lib *Library) {
+	if in.Funcs == nil {
+		in.Funcs = map[string]*ast.FuncDecl{}
+	}
+	maps.Copy(in.Funcs, lib.Funcs)
+	for _, d := range lib.Types {
+		in.DeclareType(d)
+	}
+	for _, fd := range lib.Methods {
+		in.DeclareFunc(fd, IsComptime(fd))
+	}
+}
+
+// A Library holds the comptime functions that other packages make
+// available, with the types they use and those types' methods. Functions
+// are by qualified name; the names of types are qualified names too.
+type Library struct {
+	Funcs   map[string]*ast.FuncDecl
+	Types   map[string]*ast.TypeSpec
+	Methods []*ast.FuncDecl
+}
+
+// HasType reports whether name is a type of the package, or the qualified
+// name of one that another package makes available.
+func (in *Interp) HasType(name string) bool { return in.types[name] != nil }
 
 // HasMethod reports whether a type of the package has a comptime method
 // called name.
@@ -150,6 +189,13 @@ func (in *Interp) interp() *fgoeval.Interp {
 				in.lowered[d] = t
 				return t
 			},
+			Import: func(at any, pkg, name string) string {
+				if in.Import != nil {
+					return in.Import(at.(ast.Node).Pos(), pkg, name)
+				}
+				return fgoeval.UsualImport(pkg, name)
+			},
+			Const: in.Const,
 			Native: func(call any, pkg, fn string, args []Value) (Value, bool) {
 				return in.nativeCall(call.(ast.Node), pkg, fn, args)
 			},

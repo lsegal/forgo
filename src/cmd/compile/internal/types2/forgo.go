@@ -13,6 +13,7 @@ import (
 	"cmd/compile/internal/forgo"
 	"cmd/compile/internal/syntax"
 	"go/constant"
+	"internal/fgoeval"
 	. "internal/types/errors"
 )
 
@@ -24,7 +25,8 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 	if in, ok := forgoInterpByChecker[check]; ok {
 		return in
 	}
-	in := &forgo.Interp{}
+	in := &forgo.Interp{Import: check.forgoImported, Const: check.forgoConst}
+	in.DeclareLibrary(&forgo.Imported)
 	for _, file := range check.files {
 		for _, d := range file.DeclList {
 			switch d := d.(type) {
@@ -49,10 +51,10 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 // `json.Unmarshal[Config](s).Name`). It reports whether it handled init at
 // all; x is only updated to a constant operand on success.
 func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
-	in := forgoInterpreter(check)
-	if !forgoIsComptimeCall(in, init) {
+	if !forgoIsComptimeCall(check, init) {
 		return false
 	}
+	in := forgoInterpreter(check)
 
 	if cv, ok := forgoConstCache[init]; ok {
 		x.mode_ = constant_
@@ -99,12 +101,12 @@ var forgoConstCache = map[syntax.Expr]constant.Value{}
 // indexing and calls on top of one, e.g. `f(...).Field[0]`, so that
 // forgoEvalConstCall can decline anything else and let normal type-checking
 // report its own error.
-func forgoIsComptimeCall(in *forgo.Interp, e syntax.Expr) bool {
+func forgoIsComptimeCall(check *Checker, e syntax.Expr) bool {
 	switch x := syntax.Unparen(e).(type) {
 	case *syntax.SelectorExpr:
-		return forgoIsComptimeCall(in, x.X)
+		return forgoIsComptimeCall(check, x.X)
 	case *syntax.IndexExpr:
-		return forgoIsComptimeCall(in, x.X)
+		return forgoIsComptimeCall(check, x.X)
 	case *syntax.CallExpr:
 		fun := syntax.Unparen(x.Fun)
 		if ix, ok := fun.(*syntax.IndexExpr); ok {
@@ -112,15 +114,33 @@ func forgoIsComptimeCall(in *forgo.Interp, e syntax.Expr) bool {
 		}
 		switch f := fun.(type) {
 		case *syntax.Name:
-			return in.Funcs[f.Value] != nil
+			return forgoIsComptimeFunc(check, check.lookup(f.Value))
 		case *syntax.SelectorExpr:
-			if pkg, ok := f.X.(*syntax.Name); ok && in.HasNative(pkg.Value, f.Sel.Value) {
-				return true
+			if pkg, ok := f.X.(*syntax.Name); ok {
+				if pname, ok := check.lookup(pkg.Value).(*PkgName); ok {
+					return forgoIsComptimeFunc(check, pname.imported.scope.Lookup(f.Sel.Value))
+				}
 			}
-			return in.HasMethod(f.Sel.Value) || forgoIsComptimeCall(in, f.X)
+			return forgoInterpreter(check).HasMethod(fgoeval.Unqualified(f.Sel.Value)) || forgoIsComptimeCall(check, f.X)
 		case *syntax.CallExpr:
-			return forgoIsComptimeCall(in, f)
+			return forgoIsComptimeCall(check, f)
 		}
 	}
 	return false
+}
+
+// forgoIsComptimeFunc reports whether obj is a comptime function or a native
+// compile-time helper, declared in a package.
+func forgoIsComptimeFunc(check *Checker, obj Object) bool {
+	// (check.expr has marked the imports used.)
+	fn, ok := obj.(*Func)
+	if !ok || fn.pkg == nil {
+		return false
+	}
+	in := forgoInterpreter(check)
+	if fn.pkg == check.pkg {
+		return in.Funcs[fn.name] != nil
+	}
+	pkg := fgoeval.NativePackage(fn.pkg.path)
+	return in.Funcs[fgoeval.Qualified(fn.pkg.path, fn.name)] != nil || pkg != "" && in.HasNative(pkg, fn.name)
 }
