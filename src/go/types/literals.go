@@ -12,6 +12,7 @@ package types
 import (
 	"go/ast"
 	"go/token"
+	"internal/fgoeval"
 	. "internal/types/errors"
 	"strings"
 )
@@ -167,6 +168,7 @@ func (check *Checker) compositeLit(x *operand, e *ast.CompositeLit, hint Type) {
 		// we mention the struct type only if it clarifies the error
 		// (e.g., a duplicate field error doesn't need the struct type).
 		fields := utyp.fields
+		litType := e.Type // forgo
 		if _, ok := e.Elts[0].(*ast.KeyValueExpr); ok {
 			// all elements must have keys
 			visited := make(trie[*Var])
@@ -184,10 +186,11 @@ func (check *Checker) compositeLit(x *operand, e *ast.CompositeLit, hint Type) {
 					check.errorf(kv, InvalidLitField, "invalid field name %s in struct literal", kv.Key)
 					continue
 				}
-				obj, index, indirect := lookupFieldOrMethod(utyp, false, check.pkg, key.Name, false)
+				name := fgoeval.Unqualified(key.Name) // forgo: qualified names
+				obj, index, indirect := lookupFieldOrMethod(utyp, false, check.forgoMemberPkg(utyp, key.Name), name, false)
 				if obj == nil {
-					alt, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, key.Name, true)
-					msg := check.lookupError(base, key.Name, alt, true)
+					alt, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, name, true)
+					msg := check.lookupError(base, name, alt, true)
 					check.error(kv.Key, MissingLitField, msg)
 					continue
 				}
@@ -230,7 +233,7 @@ func (check *Checker) compositeLit(x *operand, e *ast.CompositeLit, hint Type) {
 				}
 				// i < len(fields)
 				fld := fields[i]
-				if !fld.Exported() && fld.pkg != check.pkg {
+				if !check.forgoFieldAccess(fld, litType) { // forgo: was !fld.Exported() && fld.pkg != check.pkg
 					check.errorf(x, UnexportedLitField, "implicit assignment to unexported field %s in struct literal of type %s", fld.name, base)
 					continue
 				}

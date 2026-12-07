@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"reflect"
 )
 
 // An Expansion is a package with its macro calls expanded in a copy of its
@@ -49,20 +48,41 @@ type ExpandError struct {
 	Msg string
 }
 
+// HasMacros reports whether files declare macros.
+func HasMacros(files []*ast.File) bool {
+	for _, f := range files {
+		for _, d := range f.Decls {
+			if isMacroDecl(d) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isMacroDecl(d ast.Decl) bool {
+	fd, ok := d.(*ast.FuncDecl)
+	return ok && fd.Recv == nil && IsMacro(fd)
+}
+
 // ExpandCopy expands the macro calls in files the way [ExpandMacros] does,
 // but leaves files alone and keeps going after errors. It returns nil if
 // files declare no macros.
 func ExpandCopy(fset *token.FileSet, files []*ast.File) *Expansion {
-	x := &Expansion{Macros: map[string]*ast.FuncDecl{}}
-	kept := make([][]ast.Decl, len(files))
-	for i, f := range files {
-		kept[i] = removeMacros(f.Decls, x.Macros)
-	}
-	if len(x.Macros) == 0 {
+	if !HasMacros(files) {
 		return nil
 	}
+	x := &Expansion{Macros: map[string]*ast.FuncDecl{}}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			if isMacroDecl(d) {
+				fd := d.(*ast.FuncDecl)
+				x.Macros[fd.Name.Name] = fd
+			}
+		}
+	}
 
-	ex := newExpander(fset, x.Macros)
+	ex := newExpander(fset)
 	cp := &copyExpand{
 		x:       x,
 		source:  map[ast.Node]ast.Node{},
@@ -71,37 +91,45 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File) *Expansion {
 		seen:    map[ExpandError]bool{},
 	}
 	ex.cp = cp
-	for i, f := range files {
-		for j, d := range kept[i] {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil && cp.findCalls(ex, fd) {
-				kept[i][j] = cp.copy(fd, nil, token.NoPos).(*ast.FuncDecl)
-			}
-		}
-		// Not a copy of *f: f.Scope and f.Unresolved, like ast.Ident.Obj,
-		// may be set concurrently by gopls.
+	ex.interp.Copied = cp.copied
+
+	// Copy what the expander writes to: files, imports, which it marks as
+	// used, and functions with macro calls.
+	for _, f := range files {
 		nf := &ast.File{
 			Doc:       f.Doc,
 			Package:   f.Package,
 			Name:      f.Name,
-			Decls:     kept[i],
 			FileStart: f.FileStart,
 			FileEnd:   f.FileEnd,
-			Imports:   f.Imports,
 			Comments:  f.Comments,
 			GoVersion: f.GoVersion,
+		}
+		for _, d := range f.Decls {
+			switch fd, _ := d.(*ast.FuncDecl); {
+			case fd != nil && (isMacroDecl(d) || cp.findCalls(fd)):
+				d = ex.interp.copyTree(d, nil).(ast.Decl)
+			case fd == nil:
+				if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
+					gd = ex.interp.copyTree(gd, nil).(*ast.GenDecl)
+					for _, spec := range gd.Specs {
+						if spec, ok := spec.(*ast.ImportSpec); ok {
+							nf.Imports = append(nf.Imports, spec)
+						}
+					}
+					d = gd
+				}
+			}
+			nf.Decls = append(nf.Decls, d)
 		}
 		x.Copies = append(x.Copies, Copy{nf, f})
 		x.Files = append(x.Files, nf)
 	}
 	cp.copying = false
-	for _, f := range x.Files {
-		for _, d := range f.Decls {
-			// Only copied declarations have macro calls, and the others
-			// must not be written to.
-			if fd, ok := d.(*ast.FuncDecl); ok && cp.source[fd] != nil {
-				ex.block(fd.Body)
-			}
-		}
+
+	// Without libraries, which can fail to parse, there are no errors.
+	if err := ex.expand(x.Files, nil); err != nil {
+		panic(err)
 	}
 	return x
 }
@@ -109,6 +137,8 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File) *Expansion {
 // maxCopiedNodes limits the size of a macro call's expansion, which can grow
 // exponentially: forgopls must survive whatever is being typed.
 const maxCopiedNodes = 1 << 16
+
+var errTooLarge = errors.New("expansion is too large")
 
 // copyExpand is the part of an expander specific to ExpandCopy.
 type copyExpand struct {
@@ -121,11 +151,14 @@ type copyExpand struct {
 }
 
 // findCalls records the macro calls in fd and reports whether it has any.
-func (cp *copyExpand) findCalls(ex *expander, fd *ast.FuncDecl) bool {
+func (cp *copyExpand) findCalls(fd *ast.FuncDecl) bool {
+	if fd.Body == nil {
+		return false
+	}
 	n := len(cp.x.Calls)
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok {
-			if _, ok := ex.macroFor(call); ok {
+			if _, ok := macroFor(cp.x.Macros, call); ok {
 				cp.x.Calls = append(cp.x.Calls, call)
 			}
 		}
@@ -134,59 +167,60 @@ func (cp *copyExpand) findCalls(ex *expander, fd *ast.FuncDecl) bool {
 	return len(cp.x.Calls) > n
 }
 
-var errTooLarge = errors.New("expansion is too large")
+// owns reports whether fd is a copy, which the expander may write to.
+func (cp *copyExpand) owns(fd *ast.FuncDecl) bool { return cp.source[fd] != nil }
 
-// eval runs the macro and returns a copy of the node it produced that shares
-// nothing with the macro or the call's arguments. If that fails, it records
-// the error and returns an invalid call.
-func (cp *copyExpand) eval(ex *expander, fdecl *ast.FuncDecl, call *ast.CallExpr) (node ast.Node) {
+// copied implements Interp.Copied.
+func (cp *copyExpand) copied(node, orig ast.Node, template bool) {
+	if cp.copying {
+		cp.source[node] = orig
+		cp.x.Copies = append(cp.x.Copies, Copy{node, orig})
+		return
+	}
+	if cp.nodes++; cp.nodes > maxCopiedNodes {
+		panic(errTooLarge)
+	}
+	// An argument can have code from another macro's template in it.
+	if src, ok := cp.source[orig]; ok && !template {
+		cp.source[node] = src
+		cp.x.Copies = append(cp.x.Copies, Copy{node, src})
+	}
+}
+
+// start prepares for running the macro.
+func (cp *copyExpand) start(ex *expander, fdecl *ast.FuncDecl, call *ast.CallExpr) error {
 	if ex.depth == 0 {
 		cp.nodes = 0
 	}
-	defer func() {
-		// A macro can build a malformed tree, such as a statement spliced
-		// where an expression is needed, which panics.
-		if r := recover(); r != nil {
-			err, ok := r.(error)
-			if !ok || err != errTooLarge {
-				err = fmt.Errorf("produced invalid syntax")
-			}
-			node = cp.failed(call, err)
-		}
-	}()
-	if cp.failing[fdecl] {
-		return cp.failed(call, errMacroDepth)
+	ex.interp.TemplatePos = call.Pos()
+	switch {
+	case ex.depth >= maxMacroDepth:
+		cp.failing[fdecl] = true
+		return errMacroDepth
+	case cp.failing[fdecl]:
+		return errMacroDepth
+	case cp.nodes >= maxCopiedNodes:
+		return errTooLarge
 	}
-	if cp.nodes >= maxCopiedNodes {
-		return cp.failed(call, errTooLarge)
+	return nil
+}
+
+// recover is deferred while running a macro. Whatever goes wrong there must
+// not bring forgopls down.
+func (cp *copyExpand) recover(err *error) {
+	switch r := recover(); r {
+	case nil:
+	case errTooLarge:
+		*err = errTooLarge
+	default:
+		*err = errors.New("produced invalid syntax")
 	}
-	n, err := ex.runMacro(fdecl, call)
-	if err != nil {
-		if err == errMacroDepth {
-			cp.failing[fdecl] = true
-		}
-		return cp.failed(call, err)
-	}
-	if n == nil {
-		return cp.failed(call, errors.New("produced no syntax"))
-	}
-	args := map[ast.Node]bool{}
-	for _, a := range call.Args {
-		ast.Inspect(a, func(n ast.Node) bool {
-			if n != nil {
-				args[n] = true
-			}
-			return true
-		})
-	}
-	return cp.copy(n, args, call.Pos())
 }
 
 // failed records that call could not be expanded and returns the invalid
 // call to use instead.
-func (cp *copyExpand) failed(call *ast.CallExpr, err error) *ast.CallExpr {
-	name := call.Fun.(*ast.Ident).Name
-	e := ExpandError{call.Pos(), fmt.Sprintf("macro %s: %v", name, err)}
+func (cp *copyExpand) failed(call *ast.CallExpr, format string, args ...any) *ast.CallExpr {
+	e := ExpandError{call.Pos(), fmt.Sprintf(format, args...)}
 	if !cp.seen[e] {
 		cp.seen[e] = true
 		cp.x.Errors = append(cp.x.Errors, e)
@@ -205,73 +239,3 @@ func (cp *copyExpand) expanded(call *ast.CallExpr, e ast.Expr) {
 		cp.x.Results = append(cp.x.Results, Result{src, e})
 	}
 }
-
-// copy returns a deep copy of n. If args is nil, n is source syntax.
-// Otherwise n was produced by a macro called at pos with args, and only the
-// nodes in args and below them are source syntax. The others get position
-// pos.
-func (cp *copyExpand) copy(n ast.Node, args map[ast.Node]bool, pos token.Pos) ast.Node {
-	if args[n] {
-		args, pos = nil, token.NoPos
-	}
-	cp.nodes++
-	if !cp.copying && cp.nodes > maxCopiedNodes {
-		panic(errTooLarge)
-	}
-	old := reflect.ValueOf(n).Elem()
-	nn := reflect.New(old.Type())
-	for i := range old.NumField() {
-		t := old.Type().Field(i).Type
-		switch t {
-		case objectType, scopeType:
-			// Deprecated object resolution; go/types doesn't use it.
-			continue
-		case commentType:
-			nn.Elem().Field(i).Set(old.Field(i))
-			continue
-		}
-		nn.Elem().Field(i).Set(cp.copyValue(old.Field(i), args, pos))
-	}
-	res := nn.Interface().(ast.Node)
-	src, ok := cp.source[n]
-	if !ok && cp.copying {
-		src, ok = n, true
-	}
-	if ok {
-		cp.source[res] = src
-		cp.x.Copies = append(cp.x.Copies, Copy{res, src})
-	}
-	return res
-}
-
-func (cp *copyExpand) copyValue(v reflect.Value, args map[ast.Node]bool, pos token.Pos) reflect.Value {
-	switch v.Kind() {
-	case reflect.Pointer, reflect.Interface:
-		if v.IsNil() {
-			return v
-		}
-		if n, ok := v.Interface().(ast.Node); ok {
-			return reflect.ValueOf(cp.copy(n, args, pos))
-		}
-	case reflect.Slice:
-		if v.IsNil() {
-			return v
-		}
-		s := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
-		for i := range v.Len() {
-			s.Index(i).Set(cp.copyValue(v.Index(i), args, pos))
-		}
-		return s
-	}
-	if v.Type() == posType && pos.IsValid() && v.Int() != 0 {
-		return reflect.ValueOf(pos)
-	}
-	return v
-}
-
-var (
-	objectType  = reflect.TypeFor[*ast.Object]()
-	scopeType   = reflect.TypeFor[*ast.Scope]()
-	commentType = reflect.TypeFor[*ast.CommentGroup]()
-	posType     = reflect.TypeFor[token.Pos]()
-)

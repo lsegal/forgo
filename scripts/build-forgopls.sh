@@ -361,6 +361,11 @@ patch(
         "\t\t_ = check.Files(files) // 50us-15ms, depending on size of package\n",
         """\
 		info := pkg.typesInfo
+		if macrotypes.HasMacros(files) {
+			for _, cgf := range pkg.compiledGoFiles {
+				cgf.Resolve()
+			}
+		}
 		pkg.macros = macrotypes.Expand(pkg.fset, files)
 		if pkg.macros != nil {
 			files, info = pkg.macros.Files, pkg.macros.Info
@@ -427,6 +432,11 @@ patch(
         "\t\tchecker := types.NewChecker(cfg, orig.FileSet(), pkg, info)\n",
         """\
 		checkInfo := info
+		if macrotypes.HasMacros(files) {
+			for _, pgf := range orig.CompiledGoFiles() {
+				pgf.Resolve()
+			}
+		}
 		macros := macrotypes.Expand(orig.FileSet(), files)
 		if macros != nil {
 			files, checkInfo = macros.Files, macros.Info

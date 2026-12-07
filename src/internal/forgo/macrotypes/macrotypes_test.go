@@ -65,8 +65,6 @@ func notNode(x Node) Node {
 }
 
 func helper(n int) int { return n }
-
-var _ = strings.ToUpper
 `
 
 type checked struct {
@@ -86,7 +84,7 @@ func check(t *testing.T, src string) *checked {
 	testenv.MustHaveGoBuild(t) // for the importer
 	c := &checked{t: t, fset: token.NewFileSet(), info: newInfo()}
 	for i, s := range []string{"package p\n" + src, macros} {
-		f, err := parser.ParseFile(c.fset, []string{"src.go", "macros.go"}[i], s, parser.ParseComments|parser.SkipObjectResolution)
+		f, err := parser.ParseFile(c.fset, []string{"src.go", "macros.go"}[i], s, parser.ParseComments)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -285,10 +283,24 @@ func F(n int) int {
 }
 `)
 	c.wantErrors(
-		`5:7-5:13: macro inc: expands to a statement and has no value`,
+		`5:7-5:13: macro inc expands to statements, so it can't be used as an expression`,
 		`6:2-6:12: macro notNode: macro notNode did not return a quoted node`,
 		`7:7-7:17: macro forever: expansion is too large`,
 	)
+}
+
+// A variable that shadows a macro is called like any other.
+func TestShadowed(t *testing.T) {
+	c := check(t, `
+func F(n int) int {
+	inc := func(n int) int { return n }
+	return inc(n)
+}
+`)
+	c.wantErrors()
+	if def, use := c.info.Defs[c.ident(0, "inc", 0)], c.info.Uses[c.ident(0, "inc", 1)]; def == nil || def != use {
+		t.Errorf("inc resolves to %v, want %v", use, def)
+	}
 }
 
 // Macros are expanded everywhere in a function body.

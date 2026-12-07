@@ -37,9 +37,13 @@ type Package struct {
 	calls map[token.Pos]*ast.CallExpr // macro calls in the source by position
 }
 
+// HasMacros reports whether files declare macros, so that they need Expand.
+func HasMacros(files []*ast.File) bool { return forgo.HasMacros(files) }
+
 // Expand expands the macro calls in a copy of files, which are not modified.
 // It returns nil if files declare no macros: they can then be type checked
-// directly.
+// directly. As with ExpandMacrosImporting in internal/forgo, identifiers must
+// be resolved to objects for variables that shadow macros to be recognized.
 func Expand(fset *token.FileSet, files []*ast.File) *Package {
 	x := forgo.ExpandCopy(fset, files)
 	if x == nil {

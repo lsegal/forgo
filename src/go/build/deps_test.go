@@ -651,7 +651,7 @@ var depsRules = `
 	encoding/json, go/constant, FMT
 	< internal/fgoeval;
 
-	FMT, encoding/json, go/ast, go/constant, internal/fgoeval
+	FMT, encoding/json, go/ast, go/constant, go/parser, internal/fgoeval
 	< internal/forgo;
 
 	hash/maphash, container/heap, go/constant, go/parser, internal/buildcfg, internal/forgo, internal/goversion, internal/types/errors

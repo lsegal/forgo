@@ -151,7 +151,7 @@ func Value(n int) int { return inc(n) }
 		"5:6-5:11: undefined: other",
 		"6:2-6:14: cannot use recorded (variable of type string) as int value in argument to save (in expansion of macro record)",
 		`7:20-7:25: invalid operation: 1 + "a" (mismatched types untyped int and untyped string)`,
-		"10:32-10:38: macro inc: expands to a statement and has no value",
+		"10:32-10:38: macro inc expands to statements, so it can't be used as an expression",
 	)
 }
 
