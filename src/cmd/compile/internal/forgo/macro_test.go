@@ -6,6 +6,8 @@ package forgo
 
 import (
 	"errors"
+	"fmt"
+	"internal/fgoeval"
 	"strings"
 	"testing"
 
@@ -107,5 +109,38 @@ func m(x Node) Node { v := c(x); return Quote(func() { Splice(v) }) }`, `m(1)`, 
 	}
 	if line, col := pe.Pos.Line(), pe.Pos.Col(); line != 3 || col != 14 {
 		t.Errorf("error at %d:%d, want 3:14", line, col)
+	}
+}
+
+func TestMacroDiags(t *testing.T) {
+	// The calls are on line 6.
+	const decls = `
+func c(n ast.Node, offset int) { n.ErrorAt(offset, "at") }
+func m(x, i ast.Node) ast.Node { x.Error("whole"); c(x, i.IntValue()); x.ErrorRange(0, 1, "range"); return ast.None() }
+
+`
+	for _, test := range []struct {
+		call string
+		want string
+	}{
+		{"m(\"a\\tbc\", 2)", "6:11: whole 6:15: at 6:12: range"},
+		{"m(`a\nb\n cd`, 5)", "6:11: whole 8:2: at 6:12: range"},
+		{"m(`a\r\nb\r\n cd`, 5)", "6:11: whole 8:2: at 6:12: range"},
+		{"m((\"abc\"), 3)", "6:11: whole 6:16: at 6:13: range"},
+	} {
+		_, err := evalMacro(t, decls, test.call)
+		diags, ok := err.(fgoeval.Diags)
+		if !ok {
+			t.Errorf("%s: got error %v, want reported ones", test.call, err)
+			continue
+		}
+		var got []string
+		for _, d := range diags {
+			pos := d.Pos.(syntax.Pos)
+			got = append(got, fmt.Sprintf("%d:%d: %s", pos.Line(), pos.Col(), d.Msg))
+		}
+		if got := strings.Join(got, " "); got != test.want {
+			t.Errorf("%q: got errors %s, want %s", test.call, got, test.want)
+		}
 	}
 }
