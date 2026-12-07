@@ -181,7 +181,7 @@ type pragmas struct {
 	// forgo.go's pragma-text handling.
 	IsComptime bool
 	IsMacro    bool
-	IsTyped    bool // //fgo:macro typed
+	IsTyped    bool   // //fgo:macro typed
 	IsNogc     bool   // //fgo:nogc, see forgo_nogc.go
 	IsStrict   bool   // //fgo:nogc strict
 	GPU        string // //fgo:kernel, //fgo:vertex, //fgo:fragment directive text, see forgo_gpu.go

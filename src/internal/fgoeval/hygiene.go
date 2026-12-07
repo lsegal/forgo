@@ -39,7 +39,7 @@ func (ns *Names) fresh(name string) string {
 // An Expansion is the expansion of one macro call.
 type Expansion struct {
 	Names *Names
-	Types TypeHost // nil unless the macro is a typed one
+	Types TypeHost  // nil unless the macro is a typed one
 	decls []*Syntax // from ast.Declare
 }
 

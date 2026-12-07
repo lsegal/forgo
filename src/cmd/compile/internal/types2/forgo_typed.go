@@ -8,7 +8,6 @@ import (
 	"cmd/compile/internal/forgo"
 	"cmd/compile/internal/syntax"
 	"internal/fgoeval"
-	. "internal/types/errors"
 	"slices"
 )
 

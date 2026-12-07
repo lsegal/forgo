@@ -181,6 +181,10 @@ func (ex *forgoExpander) expandTypedCall(t *forgoTypedCall, call *syntax.CallExp
 		if ex.hasTyped(arg) != nil {
 			check(arg)
 			call.ArgList[i] = ex.Expanded(arg)
+			if ex.hasFailed(call.ArgList[i]) {
+				t.state = forgoBodyExpanded
+				return nil
+			}
 		}
 	}
 
@@ -221,6 +225,21 @@ func (ex *forgoExpander) hasTyped(n syntax.Node) (found *syntax.CallExpr) {
 		return found == nil
 	})
 	return found
+}
+
+// hasFailed reports whether n has typed macro calls that could not be
+// expanded.
+func (ex *forgoExpander) hasFailed(n syntax.Node) bool {
+	failed := false
+	syntax.Inspect(n, func(n syntax.Node) bool {
+		if call, ok := n.(*syntax.CallExpr); ok {
+			if t := ex.typed[call]; t != nil && t.state == forgoBodyExpanded {
+				failed = true
+			}
+		}
+		return !failed
+	})
+	return failed
 }
 
 // Expanded implements forgo.TypedMacros.

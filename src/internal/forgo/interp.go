@@ -93,7 +93,11 @@ func IsComptime(fd *ast.FuncDecl) bool { return hasDirective(fd, "//fgo:comptime
 
 // IsMacro reports whether fd is a function declaration carrying the
 // //fgo:macro directive.
-func IsMacro(fd *ast.FuncDecl) bool { return hasDirective(fd, "//fgo:macro") }
+func IsMacro(fd *ast.FuncDecl) bool { return hasDirective(fd, "//fgo:macro") || IsTypedMacro(fd) }
+
+// IsTypedMacro reports whether fd is a function declaration carrying the
+// //fgo:macro typed directive.
+func IsTypedMacro(fd *ast.FuncDecl) bool { return hasDirective(fd, "//fgo:macro typed") }
 
 func hasDirective(fd *ast.FuncDecl, directive string) bool {
 	if fd.Doc == nil {

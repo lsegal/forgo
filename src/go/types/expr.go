@@ -1124,6 +1124,12 @@ func (check *Checker) exprInternal(T *target, x *operand, e ast.Expr, hint Type)
 		x.typ_ = T
 
 	case *ast.CallExpr:
+		if expansion, ok := check.forgoTypedExpr(e); ok { // forgo
+			if expansion == nil {
+				goto Error
+			}
+			return check.rawExpr(T, x, expansion, hint, true)
+		}
 		return check.callExpr(x, e)
 
 	case *ast.StarExpr:

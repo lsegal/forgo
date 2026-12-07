@@ -238,7 +238,22 @@ func (nodeHost) FailAt(n *node, msg string) {
 // the compiler does before type checking. files must have been parsed with
 // comments, so the directives are visible. Macros can call the package's
 // //fgo:comptime functions. It mutates files in place.
-func ExpandMacros(fset *token.FileSet, files []*ast.File) (err error) {
+//
+// It fails if there are calls of //fgo:macro typed functions; see
+// ExpandTypedMacros.
+func ExpandMacros(fset *token.FileSet, files []*ast.File) error {
+	return expandMacros(nil, "", fset, files)
+}
+
+// ExpandTypedMacros is like ExpandMacros, but expands calls of typed macros
+// too. For that it needs the package's path, and conf, the *types.Config the
+// package is going to be type-checked with. The program must have package
+// go/types in it.
+func ExpandTypedMacros(conf any, path string, fset *token.FileSet, files []*ast.File) error {
+	return expandMacros(conf, path, fset, files)
+}
+
+func expandMacros(conf any, pkgPath string, fset *token.FileSet, files []*ast.File) (err error) {
 	macros := map[string]*ast.FuncDecl{}
 	comptime := map[string]*ast.FuncDecl{}
 	macrosIn := map[*ast.File][]*ast.FuncDecl{}
@@ -282,6 +297,7 @@ func ExpandMacros(fset *token.FileSet, files []*ast.File) (err error) {
 		bodies: map[*ast.FuncDecl]bodyState{},
 		files:  map[*ast.FuncDecl]*ast.File{},
 		added:  map[*ast.File][]ast.Decl{},
+		typed:  map[*ast.CallExpr]*typedCall{},
 	}
 	names := new(fgoeval.Names)
 	ex.interp = &Interp{
@@ -309,6 +325,9 @@ func ExpandMacros(fset *token.FileSet, files []*ast.File) (err error) {
 		for _, d := range f.Decls {
 			ex.decl(d)
 		}
+	}
+	if err := ex.expandTyped(conf, pkgPath, files); err != nil {
+		return err
 	}
 	for _, f := range files {
 		f.Decls = append(f.Decls, ex.added[f]...)
@@ -375,6 +394,14 @@ type expander struct {
 	file     *ast.File                // being expanded
 	declared []ast.Decl               // by the macro call just evaluated
 	added    map[*ast.File][]ast.Decl // by macro calls in each file
+
+	// See typed.go.
+	typed       map[*ast.CallExpr]*typedCall
+	finishing   bool          // replacing typed macro calls that have been expanded
+	typedDecls  []ast.Decl    // added by the typed macro call being expanded
+	typedFailed bool          // a typed macro call could not be expanded
+	typedCall0  *ast.CallExpr // the first of those
+	typedErr    error         // why, unless it is the type checker that reports it
 }
 
 // bodyState tells how far the macro calls in a function's body are
@@ -442,6 +469,7 @@ func (ex *expander) beforeCall(fd *ast.FuncDecl) {
 		return
 	}
 	ex.funcBody(fd)
+	ex.BeforeCall(fd)
 	if ex.bodies[fd] == bodyExpanding {
 		fgoeval.Fail("forgo: cannot call %s while expanding a macro call in its own body", fd.Name.Name)
 	}
@@ -459,6 +487,9 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 	}
 	ex.declared = nil
 	node, err := ex.interp.EvalMacro(fdecl, argNodes)
+	if errors.Is(err, fgoeval.ErrReported) {
+		panic(expandError{err})
+	}
 	if err != nil {
 		pos := call.Pos()
 		var pe *PosError
@@ -469,6 +500,7 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 	}
 	decls := ex.declared
 	ex.added[ex.file] = append(ex.added[ex.file], decls...)
+	ex.typedDecls = append(ex.typedDecls, decls...)
 	ex.depth++
 	for _, d := range decls {
 		ex.decl(d)
@@ -479,7 +511,11 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 
 // fail stops the expansion with an error at pos.
 func (ex *expander) fail(pos token.Pos, format string, args ...any) {
-	panic(expandError{fmt.Errorf("%v: %s", ex.fset.Position(pos), fmt.Sprintf(format, args...))})
+	panic(expandError{ex.errorAt(pos, format, args...)})
+}
+
+func (ex *expander) errorAt(pos token.Pos, format string, args ...any) error {
+	return fmt.Errorf("%v: %s", ex.fset.Position(pos), fmt.Sprintf(format, args...))
 }
 
 // An expandError is a positioned error ending the expansion. It is not an
@@ -522,6 +558,13 @@ func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
 
 	case *ast.ExprStmt:
 		if call, ok := x.X.(*ast.CallExpr); ok {
+			if t := ex.typedCallOf(call); t != nil {
+				if !ex.finishing || t.state != bodyExpanded {
+					return []ast.Stmt{x}
+				}
+				t.stmts = ex.stmts(t.stmts)
+				return t.stmts
+			}
 			if fdecl, ok := ex.macroFor(call); ok {
 				node := ex.evalMacroCall(fdecl, call)
 				ex.depth++
@@ -701,6 +744,11 @@ func (ex *expander) exprs(list []ast.Expr) {
 	}
 }
 
+// notExpr fails because call, a call of macro, is not an expression.
+func (ex *expander) notExpr(call *ast.CallExpr, macro *ast.FuncDecl) {
+	ex.fail(call.Pos(), "macro %s expands to statements, so it can't be used as an expression", macro.Name.Name)
+}
+
 func (ex *expander) macroFor(call *ast.CallExpr) (*ast.FuncDecl, bool) {
 	name, ok := call.Fun.(*ast.Ident)
 	if !ok {
@@ -816,6 +864,13 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 		return x
 
 	case *ast.CallExpr:
+		if t := ex.typedCallOf(x); t != nil {
+			if !ex.finishing || t.expr == nil {
+				return x
+			}
+			t.expr = ex.expr(t.expr)
+			return t.expr
+		}
 		if fdecl, ok := ex.macroFor(x); ok {
 			node := ex.evalMacroCall(fdecl, x)
 			if expr, ok := node.(ast.Expr); ok {
@@ -823,7 +878,7 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 				defer func() { ex.depth-- }()
 				return ex.expr(expr)
 			}
-			ex.fail(x.Pos(), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Name)
+			ex.notExpr(x, fdecl)
 		}
 		ex.exprs(x.Args)
 		x.Fun = ex.expr(x.Fun)
