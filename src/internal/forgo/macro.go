@@ -9,9 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"internal/fgoeval"
-	"path"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -48,7 +49,7 @@ func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (result ast.N
 		in.Names = new(fgoeval.Names)
 	}
 	outer := in.expansion // if a comptime function the macro calls is being expanded
-	expansion.Names = in.Names
+	expansion.Names, expansion.Pkg, expansion.Macro = in.Names, in.MacroPkg, in.Macro
 	in.expansion = expansion
 	defer func() { in.expansion = outer }()
 
@@ -56,7 +57,7 @@ func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (result ast.N
 	for i, n := range argNodes {
 		vargs[i] = NodeVal{Syntax: toNode(n)}
 	}
-	v, err := in.call(fn, vargs)
+	v, err := in.call(fn, vargs, true)
 	if err := expansion.Err(err); err != nil {
 		return nil, err
 	}
@@ -107,12 +108,12 @@ func (in *Interp) evalQuote(sc *scope, call *ast.CallExpr) Value {
 // evalNodeCall evaluates a call of a function of comptime/ast, or of a
 // method of a Node, reporting whether call was one.
 func (in *Interp) evalNodeCall(sc *scope, call *ast.CallExpr) (Value, bool) {
+	if name := in.astName(sc, call.Fun); name != "" {
+		return fgoeval.NodeCall(in.expansion, call.Pos(), name, in.nodeArgs(sc, call)), true
+	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
 		return nil, false
-	}
-	if isAST(sc, sel.X) {
-		return fgoeval.NodeCall(in.expansion, call.Pos(), sel.Sel.Name, in.nodeArgs(sc, call)), true
 	}
 	if x, ok := sel.X.(*ast.Ident); ok {
 		if _, isVar := sc.get(x.Name); !isVar {
@@ -126,14 +127,38 @@ func (in *Interp) evalNodeCall(sc *scope, call *ast.CallExpr) (Value, bool) {
 	return fgoeval.NodeMethod(in.expansion, nodeHost{in.Fset}, nv, sel.Sel.Name, in.nodeArgs(sc, call)), true
 }
 
-// isAST reports whether x is the name of package comptime/ast.
-func isAST(sc *scope, x ast.Expr) bool {
-	n, ok := x.(*ast.Ident)
-	if !ok || n.Name != "ast" {
-		return false
+// astName returns the name of the function, type or constant of package
+// comptime/ast that e refers to, or "".
+func (in *Interp) astName(sc *scope, e ast.Expr) string {
+	if sel, ok := e.(*ast.SelectorExpr); ok && in.Import == nil {
+		// Without imports the package goes by its name.
+		if x, ok := sel.X.(*ast.Ident); ok && x.Name == "ast" {
+			if _, isVar := sc.get("ast"); !isVar {
+				return sel.Sel.Name
+			}
+		}
 	}
-	_, isVar := sc.get("ast")
-	return !isVar
+	path, name, _ := fgoeval.SplitQualified(in.imported(sc, e))
+	if path != fgoeval.NodePackage {
+		return ""
+	}
+	return name
+}
+
+// isNodeType reports whether type expression t is comptime/ast's Node, or a
+// slice of them.
+func (in *Interp) isNodeType(t ast.Expr) bool {
+	switch t := t.(type) {
+	case *ast.ArrayType:
+		return t.Len == nil && in.isNodeType(t.Elt)
+	case *ast.Ellipsis:
+		return in.isNodeType(t.Elt)
+	case *ast.Ident:
+		if t.Name == "Node" {
+			return true
+		}
+	}
+	return in.astName(newScope(nil), t) == "Node"
 }
 
 func (in *Interp) nodeArgs(sc *scope, call *ast.CallExpr) []Value {
@@ -166,7 +191,7 @@ func (in *Interp) checkComptimeArg(fn *ast.FuncDecl, i int, v Value) {
 	for j, f := range fn.Type.Params.List {
 		i -= max(len(f.Names), 1)
 		if i < 0 || j == len(fn.Type.Params.List)-1 {
-			if fgoeval.IsNodeType(toNode(f.Type)) {
+			if in.isNodeType(f.Type) {
 				return
 			}
 			break
@@ -229,32 +254,94 @@ func (nodeHost) FailAt(n *node, msg string) {
 	panic(fgoeval.Error{Err: &PosError{Pos: posOf(n.Start().Pos), Msg: msg}})
 }
 
-// ExpandMacros removes every //fgo:macro function declaration from files
-// (macros are never type-checked as ordinary functions) and rewrites every
-// call to one elsewhere in the package into the AST it expands to, the way
-// the compiler does before type checking. files must have been parsed with
-// comments, so the directives are visible. Macros can call the package's
-// //fgo:comptime functions. It mutates files in place.
+// ExpandMacros is like ExpandMacrosImporting for packages that don't call
+// macros of other packages.
+func ExpandMacros(fset *token.FileSet, files []*ast.File) error {
+	return ExpandMacrosImporting(fset, files, nil)
+}
+
+// ExpandMacrosImporting removes every //fgo:macro function declaration from
+// files (macros are never type-checked as ordinary functions) and rewrites
+// every call to one, or to one exported by an imported package, into the AST
+// it expands to, the way the compiler does before type checking. files must
+// have been parsed with comments, so the directives are visible, and without
+// parser.SkipObjectResolution, which is how variables that shadow macros and
+// imports are told from them. It mutates files in place.
+//
+// importPkg returns the package with the given import path (a
+// *types.Package), or nil. The type checker will import the same ones, so
+// it should remember them.
 //
 // If macro calls cannot be expanded, the error is a MacroErrors. The files
 // can still be type checked then, to report what else is wrong with them. Bad
 // expressions are in the place of those calls, and the type errors that
 // MacroErrors.MayCause reports should be ignored.
-func ExpandMacros(fset *token.FileSet, files []*ast.File) error {
-	macros := map[string]*ast.FuncDecl{}
-	comptime := map[string]*ast.FuncDecl{}
-	macrosIn := map[*ast.File][]*ast.FuncDecl{}
-	for _, f := range files {
+func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg func(path string) Package) error {
+	ex := &expander{
+		fset:     fset,
+		macros:   map[string]*ast.FuncDecl{},
+		shadowed: map[string]bool{},
+		bodies:   map[*ast.FuncDecl]bodyState{},
+		consts:   map[string]bool{},
+		files:    map[*ast.FuncDecl]*ast.File{},
+		added:    map[*ast.File][]ast.Decl{},
+
+		fileImports: map[*token.File][]*fileImport{},
+	}
+	ex.interp = &Interp{
+		Funcs:      map[string]*ast.FuncDecl{},
+		Fset:       fset,
+		BeforeCall: ex.beforeCall,
+		Import:     ex.imported,
+		Const:      ex.constant,
+		Names:      new(fgoeval.Names),
+		Declare:    func(d ast.Decl) { ex.declared = append(ex.declared, d) },
+	}
+	imports := make([][]*fileImport, len(files))
+	parsed := map[string]bool{}
+	for i, f := range files {
+		for _, spec := range f.Imports {
+			imp := newFileImport(spec, importPkg)
+			if imp == nil {
+				continue
+			}
+			imports[i] = append(imports[i], imp)
+			if imp.pkg == nil || PackageLibraries == nil {
+				continue
+			}
+			macros, funcs, err := parseLibraries(fset, PackageLibraries(imp.pkg), parsed)
+			if err != nil {
+				return err
+			}
+			maps.Copy(ex.macros, macros)
+			maps.Copy(ex.interp.Funcs, funcs)
+		}
+		ex.fileImports[fset.File(f.FileStart)] = imports[i]
+	}
+	macros := make([][]ast.Node, len(files))
+	for i, f := range files {
 		kept := f.Decls[:0]
 		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil {
-				if IsMacro(fd) {
-					macros[fd.Name.Name] = fd
-					macrosIn[f] = append(macrosIn[f], fd)
+			switch d := d.(type) {
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					if vs, ok := spec.(*ast.ValueSpec); ok && d.Tok == token.CONST {
+						for _, n := range vs.Names {
+							ex.consts[n.Name] = true
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv != nil {
+					break
+				}
+				if IsMacro(d) {
+					ex.macros[d.Name.Name] = d
+					macros[i] = append(macros[i], d)
 					continue
 				}
-				if IsComptime(fd) {
-					comptime[fd.Name.Name] = fd
+				if IsComptime(d) {
+					ex.interp.Funcs[d.Name.Name] = d
 				}
 			}
 			kept = append(kept, d)
@@ -262,29 +349,22 @@ func ExpandMacros(fset *token.FileSet, files []*ast.File) error {
 		f.Decls = kept
 	}
 
-	if len(macros) == 0 {
+	if len(ex.macros) == 0 {
 		return nil
 	}
 
-	ex := &expander{
-		fset:   fset,
-		macros: macros,
-		bodies: map[*ast.FuncDecl]bodyState{},
-		files:  map[*ast.FuncDecl]*ast.File{},
-		added:  map[*ast.File][]ast.Decl{},
-	}
-	names := new(fgoeval.Names)
-	ex.interp = &Interp{
-		Funcs:      comptime,
-		Fset:       fset,
-		BeforeCall: ex.beforeCall,
-		Names:      names,
-		Declare:    func(d ast.Decl) { ex.declared = append(ex.declared, d) },
+	for i, f := range files {
+		for _, d := range f.Decls {
+			ex.resolve(d, imports[i], false)
+		}
+		for _, d := range macros[i] {
+			ex.resolve(d, imports[i], true)
+		}
 	}
 	for _, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {
 			if n, ok := n.(*ast.Ident); ok {
-				names.Use(n.Name)
+				ex.interp.Names.Use(n.Name)
 			}
 			return true
 		})
@@ -302,11 +382,6 @@ func ExpandMacros(fset *token.FileSet, files []*ast.File) error {
 	}
 	for _, f := range files {
 		f.Decls = append(f.Decls, ex.added[f]...)
-	}
-	for _, f := range files {
-		if len(macrosIn[f]) > 0 {
-			keepMacroImports(f, macrosIn[f])
-		}
 	}
 	if len(ex.errs) > 0 {
 		slices.SortStableFunc(ex.errs, func(x, y *MacroError) int { return cmp.Compare(x.Pos, y.Pos) })
@@ -345,44 +420,49 @@ func (errs MacroErrors) MayCause(code int) bool {
 	return len(errs) > 0 && fgoeval.MayFollow(typeerrors.Code(code))
 }
 
-// keepMacroImports makes the imports of file that only its macros, which
-// are gone by now, refer to blank ones, so that the type checker does not
-// report them as unused.
-func keepMacroImports(file *ast.File, macros []*ast.FuncDecl) {
-	inMacros := map[string]bool{}
-	for _, fd := range macros {
-		qualifiers(fd, inMacros)
-	}
-	inFile := map[string]bool{}
-	for _, d := range file.Decls {
-		qualifiers(d, inFile)
-	}
-	for _, imp := range file.Imports {
-		pkgPath, err := strconv.Unquote(imp.Path.Value)
-		if err != nil {
-			continue
-		}
-		name := path.Base(pkgPath)
-		if imp.Name != nil {
-			name = imp.Name.Name
-		}
-		if inMacros[name] && !inFile[name] && !(pkgPath == "errors" && inFile["throw"]) {
-			imp.Name = &ast.Ident{NamePos: imp.Path.Pos(), Name: "_"}
-		}
-	}
-}
-
-// qualifiers adds to names every x in a selector x.f in n, and "throw" if
-// n has a throw statement, which can use "errors".
-func qualifiers(n ast.Node, names map[string]bool) {
+// resolve gives the calls of other packages' macros in n their qualified
+// names, and marks the imports that are used by them, or by n if it is a
+// macro itself.
+func (ex *expander) resolve(n ast.Node, imports []*fileImport, macro bool) {
 	ast.Inspect(n, func(n ast.Node) bool {
 		switch n := n.(type) {
-		case *ast.SelectorExpr:
-			if x, ok := n.X.(*ast.Ident); ok {
-				names[x.Name] = true
+		case *ast.Ident:
+			if n.Obj != nil && fgoeval.IsPredeclared(n.Name) {
+				ex.shadowed[n.Name] = true
 			}
-		case *ast.ThrowStmt:
-			names["throw"] = true
+			if macro && n.Obj == nil {
+				for _, imp := range imports {
+					if imp.name == "." || imp.name == n.Name {
+						imp.markUsed()
+					}
+				}
+			}
+		case *ast.CallExpr:
+			var pkg, name *ast.Ident
+			switch fun := ast.Unparen(n.Fun).(type) {
+			case *ast.Ident:
+				if fun.Obj != nil || ex.macros[fun.Name] != nil {
+					return true
+				}
+				pkg, name = &ast.Ident{Name: "."}, fun
+			case *ast.SelectorExpr:
+				x, ok := fun.X.(*ast.Ident)
+				if !ok || x.Obj != nil {
+					return true
+				}
+				pkg, name = x, fun.Sel
+			default:
+				return true
+			}
+			for _, imp := range imports {
+				if imp.pkg == nil || imp.name != pkg.Name || !name.IsExported() {
+					continue
+				}
+				if key := fgoeval.Qualified(imp.pkg.Path(), name.Name); ex.macros[key] != nil {
+					imp.markUsed()
+					n.Fun = &ast.Ident{NamePos: n.Fun.Pos(), Name: key}
+				}
+			}
 		}
 		return true
 	})
@@ -390,13 +470,21 @@ func qualifiers(n ast.Node, names map[string]bool) {
 
 type expander struct {
 	fset   *token.FileSet
-	macros map[string]*ast.FuncDecl
+	macros map[string]*ast.FuncDecl // by name, or qualified name for those of other packages
 	interp *Interp
+
+	// shadowed has the predeclared identifiers that the package declares
+	// something else as, anywhere.
+	shadowed map[string]bool
+
 	bodies map[*ast.FuncDecl]bodyState
+	consts map[string]bool // the package's constants
 	errs   MacroErrors
 
 	depth   int  // of macro calls expanding into macro calls
 	aborted bool // expansion never ended; stop
+
+	fileImports map[*token.File][]*fileImport
 
 	files    map[*ast.FuncDecl]*ast.File
 	file     *ast.File                // being expanded
@@ -474,6 +562,39 @@ func (ex *expander) beforeCall(fd *ast.FuncDecl) {
 	}
 }
 
+// constant implements Interp's Const. The values of constants are not known
+// yet, so using one is an error.
+func (ex *expander) constant(name string, local bool) (constant.Value, string, bool) {
+	if path, _, ok := fgoeval.SplitQualified(name); ok && path != "" || !ok && ex.consts[name] {
+		fgoeval.Fail("forgo: cannot use %s in a macro, or in a comptime function it calls: macros are expanded before constants are evaluated", name)
+	}
+	return nil, "", false
+}
+
+// hasFunc reports whether macros can call the function with qualified name q.
+func (ex *expander) hasFunc(q string) bool {
+	if ex.interp.Funcs[q] != nil {
+		return true
+	}
+	path, name, _ := fgoeval.SplitQualified(q)
+	return fgoeval.HasNative(fgoeval.NativePackage(path), name) || path == fgoeval.NodePackage && fgoeval.HasNode(name)
+}
+
+// imported implements Interp's Import.
+func (ex *expander) imported(pos token.Pos, pkg, name string) string {
+	for _, imp := range ex.fileImports[ex.fset.File(pos)] {
+		path, _ := strconv.Unquote(imp.spec.Path.Value)
+		if imp.pkg != nil {
+			path = imp.pkg.Path()
+		}
+		q := fgoeval.Qualified(path, name)
+		if pkg != "" && imp.name == pkg || pkg == "" && imp.name == "." && ast.IsExported(name) && ex.hasFunc(q) {
+			return q
+		}
+	}
+	return ""
+}
+
 // evalMacroCall runs the macro and returns the (not yet further-expanded)
 // node it produced. If that fails, it records why and returns a bad
 // expression.
@@ -489,6 +610,20 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 	argNodes := make([]ast.Node, len(call.Args))
 	for i, a := range call.Args {
 		argNodes[i] = a
+	}
+	path, _, _ := fgoeval.SplitQualified(ast.Unparen(call.Fun).(*ast.Ident).Name)
+	defer func(pkg string, macro func(string) string) {
+		ex.interp.MacroPkg, ex.interp.Macro = pkg, macro
+	}(ex.interp.MacroPkg, ex.interp.Macro)
+	ex.interp.MacroPkg = path
+	ex.interp.Macro = func(name string) string {
+		if path != "" {
+			name = fgoeval.Qualified(path, name)
+		}
+		if ex.macros[name] != nil {
+			return name
+		}
+		return ""
 	}
 	ex.declared = nil
 	node, err := ex.interp.EvalMacro(fdecl, argNodes)
@@ -515,6 +650,10 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 		return bad(call)
 	}
 	decls := ex.declared
+	ex.unqualify(node)
+	for _, d := range decls {
+		ex.unqualify(d)
+	}
 	ex.added[ex.file] = append(ex.added[ex.file], decls...)
 	ex.depth++
 	for _, d := range decls {
@@ -533,6 +672,19 @@ func (ex *expander) fail(pos token.Pos, format string, args ...any) {
 // type checker does not report another error for it.
 func bad(call ast.Node) *ast.BadExpr {
 	return &ast.BadExpr{From: call.Pos(), To: call.End()}
+}
+
+// unqualify makes the library's predeclared identifiers in n ordinary names
+// again, unless they mean something else here.
+func (ex *expander) unqualify(n ast.Node) {
+	ast.Inspect(n, func(n ast.Node) bool {
+		if n, ok := n.(*ast.Ident); ok {
+			if path, name, ok := fgoeval.SplitQualified(n.Name); ok && path == "" && !ex.shadowed[name] {
+				n.Name = name
+			}
+		}
+		return true
+	})
 }
 
 func (ex *expander) block(b *ast.BlockStmt) {
@@ -580,7 +732,11 @@ func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
 		return []ast.Stmt{x}
 
 	case *ast.LabeledStmt:
-		x.Stmt = ex.oneStmt(x.Stmt)
+		if out := ex.stmt(x.Stmt); len(out) == 1 {
+			x.Stmt = out[0]
+		} else {
+			x.Stmt = &ast.BlockStmt{Lbrace: x.Stmt.Pos(), List: out, Rbrace: x.Stmt.End()}
+		}
 		return []ast.Stmt{x}
 
 	case *ast.SendStmt:
@@ -607,8 +763,13 @@ func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
 
 	case *ast.PostfixIfStmt:
 		x.Cond = ex.expr(x.Cond)
-		x.Stmt = ex.oneStmt(x.Stmt)
-		return []ast.Stmt{x}
+		if out := ex.stmt(x.Stmt); len(out) == 1 {
+			x.Stmt = out[0]
+			return []ast.Stmt{x}
+		} else {
+			body := &ast.BlockStmt{Lbrace: x.Pos(), List: out, Rbrace: x.End()}
+			return []ast.Stmt{&ast.IfStmt{If: x.Pos(), Cond: x.Cond, Body: body}}
+		}
 
 	case *ast.SwitchStmt:
 		x.Init = ex.simpleStmt(x.Init)
@@ -674,8 +835,7 @@ func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
 	}
 }
 
-// clauses expands the macro calls in the clauses of a switch or select
-// statement.
+// clauses expands macros in the clauses of a switch or select statement.
 func (ex *expander) clauses(body *ast.BlockStmt) {
 	for _, c := range body.List {
 		switch c := c.(type) {
@@ -689,7 +849,7 @@ func (ex *expander) clauses(body *ast.BlockStmt) {
 	}
 }
 
-// callStmt expands the macro calls in the call of a go or defer statement.
+// callStmt expands macros in the call of a go or defer statement.
 func (ex *expander) callStmt(call *ast.CallExpr) *ast.CallExpr {
 	var b *ast.BadExpr
 	switch x := ast.Unparen(ex.expr(call)).(type) {
@@ -702,16 +862,6 @@ func (ex *expander) callStmt(call *ast.CallExpr) *ast.CallExpr {
 		b = bad(call)
 	}
 	return &ast.CallExpr{Fun: b, Lparen: b.To, Rparen: b.To}
-}
-
-// oneStmt expands s where only one statement can be.
-func (ex *expander) oneStmt(s ast.Stmt) ast.Stmt {
-	pos, end := s.Pos(), s.End()
-	out := ex.stmt(s)
-	if len(out) == 1 {
-		return out[0]
-	}
-	return &ast.BlockStmt{Lbrace: pos, List: out, Rbrace: end}
 }
 
 // expandProduced recursively expands a freshly produced macro-expansion
@@ -757,7 +907,7 @@ func (ex *expander) exprs(list []ast.Expr) {
 
 func (ex *expander) macroFor(call *ast.CallExpr) (*ast.FuncDecl, bool) {
 	name, ok := call.Fun.(*ast.Ident)
-	if !ok {
+	if !ok || name.Obj != nil && name.Obj.Kind != ast.Fun {
 		return nil, false
 	}
 	fdecl, ok := ex.macros[name.Name]
@@ -774,6 +924,24 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 		return x
 
 	case *ast.UnaryExpr:
+		x.X = ex.expr(x.X)
+		return x
+
+	case *ast.BinaryExpr:
+		x.X = ex.expr(x.X)
+		x.Y = ex.expr(x.Y)
+		return x
+
+	case *ast.SelectorExpr:
+		x.X = ex.expr(x.X)
+		return x
+
+	case *ast.IndexExpr:
+		x.X = ex.expr(x.X)
+		x.Index = ex.expr(x.Index)
+		return x
+
+	case *ast.TryExpr:
 		x.X = ex.expr(x.X)
 		return x
 
@@ -849,24 +1017,6 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 		for _, v := range x.Variants {
 			ex.fields(v.Params)
 		}
-		return x
-
-	case *ast.BinaryExpr:
-		x.X = ex.expr(x.X)
-		x.Y = ex.expr(x.Y)
-		return x
-
-	case *ast.SelectorExpr:
-		x.X = ex.expr(x.X)
-		return x
-
-	case *ast.IndexExpr:
-		x.X = ex.expr(x.X)
-		x.Index = ex.expr(x.Index)
-		return x
-
-	case *ast.TryExpr:
-		x.X = ex.expr(x.X)
 		return x
 
 	case *ast.CallExpr:

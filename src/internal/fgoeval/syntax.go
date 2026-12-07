@@ -281,7 +281,8 @@ func (n *Syntax) LiteralValue() constant.Value {
 func LiteralSyntax(pos any, v Value) *Syntax {
 	text, kind, neg := LiteralText(v)
 	if kind == token.IDENT {
-		return &Syntax{Kind: KindIdent, Text: text, Fresh: true, Pos: pos} // true or false
+		// true or false, whatever the package declares those as.
+		return &Syntax{Kind: KindIdent, Text: Qualified("", text), Pos: pos}
 	}
 	n := &Syntax{Kind: KindLiteral, Text: text, Lit: kind, Made: true, Pos: pos}
 	if neg {
@@ -331,7 +332,7 @@ func Template(body *Syntax, splice func(arg *Syntax) Value) NodeVal {
 			n.Kids[i] = subst(k)
 		}
 		if n.Kind == KindIdent {
-			n.Fresh = true
+			n.Fresh, n.Src = true, nil // what it refers to is not known yet
 		}
 		if n.Kind == KindExprStmt {
 			return AsStmt(n.Kids[0]) // Splice of a statement

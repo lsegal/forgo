@@ -23,7 +23,7 @@ import (
 func expandAll(t *testing.T, src string) (string, error) {
 	t.Helper()
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "dir/p.go", "package p\n"+src, parser.ParseComments)
+	f, err := parser.ParseFile(fset, "dir/p.go", `package p; import "comptime/ast"`+"\n"+src, parser.ParseComments)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func expandAll(t *testing.T, src string) (string, error) {
 		return "", err
 	}
 	var out []string
-	for _, d := range f.Decls {
+	for _, d := range f.Decls[1:] {
 		var buf bytes.Buffer
 		if err := format.Node(&buf, token.NewFileSet(), d); err != nil {
 			t.Fatal(err)

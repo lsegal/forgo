@@ -293,6 +293,10 @@ func (check *Checker) collectObjects() {
 					check.recordImplicit(s, pkgName)
 				}
 
+				if s.ForgoUsed { // forgo: by a macro
+					check.usedPkgNames[pkgName] = true
+				}
+
 				if imp.fake {
 					// match 1.17 cmd/compile (not prescribed by spec)
 					check.usedPkgNames[pkgName] = true
