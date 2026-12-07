@@ -119,6 +119,7 @@ type forgoExpander struct {
 	m      posMap
 	macros map[string]*syntax.FuncDecl // by qualified name
 	interp *forgo.Interp
+	depth  int // nesting of macro calls produced by other macro calls
 
 	fn *syntax.FuncDecl // the function of this package being expanded
 
@@ -126,10 +127,8 @@ type forgoExpander struct {
 	// something else as, anywhere.
 	shadowed map[string]bool
 
-	bodies  map[*syntax.FuncDecl]forgoBodyState
-	consts  map[string]bool // the package's constants
-	depth   int             // of macro calls expanding into macro calls
-	aborted bool            // an expansion does not end; stop
+	bodies map[*syntax.FuncDecl]forgoBodyState
+	consts map[string]bool // the package's constants
 }
 
 // forgoBodyState tells how far the macro calls in a function's body are
@@ -284,13 +283,9 @@ func (ex *forgoExpander) errorf(pos syntax.Pos, format string, args ...any) {
 // evalMacroCall runs the macro and returns the (not yet further-expanded)
 // node it produced, or nil if it failed.
 func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.CallExpr) syntax.Node {
-	if ex.aborted {
-		return nil
-	}
-	if ex.depth > fgoeval.MaxMacroDepth {
-		ex.aborted = true
-		ex.errorf(syntax.StartPos(call), "macro %s: expansion does not end", fdecl.Name.Value)
-		return nil
+	if ex.depth >= fgoeval.MaxMacroDepth {
+		ex.errorf(forgoCallPos(syntax.StartPos(call)), "macro %s: %v", fdecl.Name.Value, fgoeval.ErrMacroDepth)
+		base.ErrorExit() // the expansion may be exponentially large
 	}
 	argNodes := make([]syntax.Node, len(call.ArgList))
 	for i, a := range call.ArgList {
@@ -374,8 +369,6 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 				if node == nil {
 					return nil
 				}
-				ex.depth++
-				defer func() { ex.depth-- }()
 				return ex.expandProduced(node)
 			}
 		}
@@ -495,6 +488,8 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 // node (which may itself contain further macro calls) and flattens it into
 // a statement list.
 func (ex *forgoExpander) expandProduced(n syntax.Node) []syntax.Stmt {
+	ex.depth++
+	defer func() { ex.depth-- }()
 	switch x := n.(type) {
 	case *syntax.BlockStmt:
 		ex.block(x)

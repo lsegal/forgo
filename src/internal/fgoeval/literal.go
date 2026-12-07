@@ -5,6 +5,7 @@
 package fgoeval
 
 import (
+	"errors"
 	"go/constant"
 	"go/token"
 	"math"
@@ -25,9 +26,11 @@ type ArgError struct {
 
 func (e *ArgError) Error() string { return e.Msg }
 
-// MaxMacroDepth bounds how deeply macro calls may expand into further
-// macro calls, so that a macro that never stops is an error.
+// MaxMacroDepth limits how deeply macro expansions may nest, so that a
+// macro expanding to a call to itself is an error, ErrMacroDepth.
 const MaxMacroDepth = 1000
+
+var ErrMacroDepth = errors.New("expansion nested too deeply (does the macro expand to itself?)")
 
 // LiteralText returns the source text of v, a value a macro splices into
 // its expansion. Its kind is token.INT, FLOAT or STRING for a basic

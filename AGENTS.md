@@ -433,8 +433,8 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   package exports them. Names in an exported macro's template resolve in the
   macro's own file, including unexported declarations and its imports, so a
   caller needs neither.
-- Macro calls are expanded before type-checking, and only within function
-  bodies — not in a package-level `var`/`const` initializer.
+- Macro calls are expanded before type-checking, anywhere within function
+  bodies but not in a package-level `var`/`const` initializer.
 
 ## Rule 4: mark allocation-heavy code `//fgo:nogc`
 
@@ -718,8 +718,22 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   import. `types2/forgo.go` caches folded values by initializer node
   (`forgoConstCache`), since the noder type checks a package twice when it
   has nogc roots.
+- Macro expansion has two passes that must expand the same calls:
+  `noder/forgo_macro.go` and `src/internal/forgo/macro.go`.
+  `examples/macros` has a call in every position they cover; keep it
+  building, and free of diagnostics in forgopls.
+- forgopls type checks an expanded copy of each package that declares
+  macros (`forgo.ExpandCopy` in `src/internal/forgo/copy.go`), so that
+  gopls keeps working on the source trees.
+  `src/internal/forgo/macrotypes` transfers the types and objects back to
+  the source nodes and errors to the call or argument.
+  Analyzers run on the expanded files. `scripts/build-forgopls.sh` copies
+  these packages into gopls and patches it to call them. New macro
+  abilities belong in `internal/forgo`'s expander, which forgopls and
+  `go vet` both use.
 - After changing `go/types`, `internal/forgo` or `internal/fgoeval`,
-  rebuild forgopls with `scripts/build-forgopls.sh`.
+  rebuild forgopls with `scripts/build-forgopls.sh`, and test it with
+  `cd forgopls && FORGOPLS=$GOROOT/bin/forgopls forgo test ./...`.
 - `src/cmd/compile/internal/syntax/{tokens,scanner,parser,nodes}.go` — the
   `?` token/operator and `//fgo:` pragma parsing.
 - `src/cmd/vendor/golang.org/x/tools` — `go vet`/`go fix` walk the

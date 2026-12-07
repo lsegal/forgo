@@ -90,6 +90,14 @@ type Interp struct {
 	// Const is fgoeval.Interp's.
 	Const func(name string, local bool) (constant.Value, fgoeval.Expr, bool)
 
+	// TemplatePos is the position for the code that comes from a macro's
+	// templates. If invalid, it has the positions of the templates.
+	TemplatePos token.Pos
+
+	// Copied, if set, is called for each node of a template, or else of a
+	// spliced tree, that expanding a macro copies.
+	Copied func(node, orig ast.Node, template bool)
+
 	inputs fgoeval.Inputs // used if PackageInputs is nil
 
 	methods map[methodKey]method
@@ -264,6 +272,10 @@ func (in *Interp) EvalMacro(fn *ast.FuncDecl, at ast.Node, argNodes []ast.Node) 
 		if r := recover(); r != nil {
 			if _, ok := r.(expandError); ok {
 				panic(r) // from Prepare, already positioned
+			}
+			if r == errTooLarge {
+				node, err = nil, errTooLarge
+				return
 			}
 			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
 		}
