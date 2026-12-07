@@ -10,7 +10,8 @@ import "cmd/compile/internal/syntax"
 // names that are declared inside them from the ones that come from the
 // package, its imports or the universe. Macro calls are resolved with it,
 // and so are the functions a package makes available to importing packages
-// (see forgo_library.go).
+// (see forgo_library.go). internal/forgo/names.go is a port to go/ast; keep
+// the two in sync.
 //
 // The hooks may be nil. They are not called for labels, for the names of
 // declared fields and methods, or for anything declared in the function.

@@ -10,6 +10,7 @@ import (
 	"go/ast"
 	"go/token"
 	"internal/fgoeval"
+	"maps"
 )
 
 // An Expansion is a package with its macro calls expanded in a copy of its
@@ -24,11 +25,14 @@ type Expansion struct {
 	// of the macro call in the source.
 	Files []*ast.File
 
-	Macros  map[string]*ast.FuncDecl // macros by name, removed from Files
-	Copies  []Copy                   // copies of source nodes in Files, in expansion order
-	Calls   []*ast.CallExpr          // macro calls in the source
-	Results []Result                 // what macro calls used as expressions expanded to
-	Errors  []ExpandError            // macro calls that could not be expanded
+	// Macros are the package's macros by name, which are not in Files, and
+	// those of other packages by qualified name.
+	Macros map[string]*ast.FuncDecl
+
+	Copies  []Copy          // copies of source nodes in Files, in expansion order
+	Calls   []*ast.CallExpr // macro calls in the source
+	Results []Result        // what macro calls used as expressions expanded to
+	Errors  []ExpandError   // macro calls that could not be expanded
 }
 
 // A Copy relates a node in an expanded file to the source node it is a copy
@@ -49,8 +53,9 @@ type ExpandError struct {
 	Msg string
 }
 
-// HasMacros reports whether files declare macros.
-func HasMacros(files []*ast.File) bool {
+// HasMacros reports whether files declare macros, or import packages that
+// make macros available. importPkg is as for [ExpandMacrosImporting].
+func HasMacros(files []*ast.File, importPkg func(path string) Package) bool {
 	for _, f := range files {
 		for _, d := range f.Decls {
 			if isMacroDecl(d) {
@@ -58,7 +63,9 @@ func HasMacros(files []*ast.File) bool {
 			}
 		}
 	}
-	return false
+	ex := newExpander(token.NewFileSet())
+	ex.imports(files, importPkg)
+	return len(ex.macros) > 0
 }
 
 func isMacroDecl(d ast.Decl) bool {
@@ -66,14 +73,16 @@ func isMacroDecl(d ast.Decl) bool {
 	return ok && fd.Recv == nil && IsMacro(fd)
 }
 
-// ExpandCopy expands the macro calls in files the way [ExpandMacros] does,
-// but leaves files alone and keeps going after errors. It returns nil if
-// files declare no macros.
-func ExpandCopy(fset *token.FileSet, files []*ast.File) *Expansion {
-	if !HasMacros(files) {
-		return nil
+// ExpandCopy expands the macro calls in files the way
+// [ExpandMacrosImporting] does, but leaves files alone and keeps going after
+// errors. It returns nil if there are no macros files could call.
+func ExpandCopy(fset *token.FileSet, files []*ast.File, importPkg func(path string) Package) *Expansion {
+	ex := newExpander(fset)
+	imports, err := ex.imports(files, importPkg)
+	if err != nil {
+		return nil // can't happen: forgopls only has libraries that parse
 	}
-	x := &Expansion{Macros: map[string]*ast.FuncDecl{}}
+	x := &Expansion{Macros: maps.Clone(ex.macros)}
 	for _, f := range files {
 		for _, d := range f.Decls {
 			if isMacroDecl(d) {
@@ -83,7 +92,10 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File) *Expansion {
 		}
 	}
 
-	ex := newExpander(fset)
+	if len(x.Macros) == 0 {
+		return nil
+	}
+
 	cp := &copyExpand{
 		x:       x,
 		source:  map[ast.Node]ast.Node{},
@@ -97,7 +109,7 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File) *Expansion {
 
 	// Copy what the expander writes to: files, imports, which it marks as
 	// used, and declarations with macro calls.
-	for _, f := range files {
+	for i, f := range files {
 		nf := &ast.File{
 			Doc:       f.Doc,
 			Package:   f.Package,
@@ -116,7 +128,7 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File) *Expansion {
 					}
 				}
 				d = gd
-			} else if isMacroDecl(d) || cp.findCalls(d) {
+			} else if isMacroDecl(d) || cp.findCalls(ex, d, imports[i]) {
 				d = ex.interp.copyTree(d).(ast.Decl)
 			}
 			nf.Decls = append(nf.Decls, d)
@@ -126,9 +138,8 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File) *Expansion {
 	}
 	cp.copying = false
 
-	// Without libraries, which can fail to parse, there are no errors.
-	if err := ex.expand(x.Files, nil); err != nil {
-		panic(err)
+	if err := ex.expand(x.Files, importPkg); err != nil {
+		panic(err) // can't happen: the libraries are parsed already
 	}
 	return x
 }
@@ -150,11 +161,16 @@ type copyExpand struct {
 }
 
 // findCalls records the macro calls in d and reports whether it has any.
-func (cp *copyExpand) findCalls(d ast.Decl) bool {
+func (cp *copyExpand) findCalls(ex *expander, d ast.Decl, imports []*fileImport) bool {
 	n := len(cp.x.Calls)
 	ast.Inspect(d, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok {
-			if _, ok := macroFor(cp.x.Macros, call); ok {
+			_, ok := macroFor(cp.x.Macros, call)
+			if !ok {
+				imp, _ := ex.libraryMacro(call, imports)
+				ok = imp != nil
+			}
+			if ok {
 				cp.x.Calls = append(cp.x.Calls, call)
 			}
 		}
@@ -163,8 +179,8 @@ func (cp *copyExpand) findCalls(d ast.Decl) bool {
 	return len(cp.x.Calls) > n
 }
 
-// owns reports whether d is a copy, which the expander may write to.
-func (cp *copyExpand) owns(d ast.Decl) bool { return cp.source[d] != nil }
+// owns reports whether n is a copy, which the expander may write to.
+func (cp *copyExpand) owns(n ast.Node) bool { return cp.source[n] != nil }
 
 // copied implements Interp.Copied.
 func (cp *copyExpand) copied(node, orig ast.Node, template bool) {

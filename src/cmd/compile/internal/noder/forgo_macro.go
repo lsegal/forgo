@@ -145,7 +145,8 @@ type forgoExpander struct {
 	interp *forgo.Interp
 	depth  int // nesting of macro calls produced by other macro calls
 
-	at syntax.Node // the declaration of this package being expanded
+	outermost syntax.Pos  // start of the macro call in the source being expanded
+	at        syntax.Node // the declaration of this package being expanded
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
@@ -263,13 +264,13 @@ func (ex *forgoExpander) funcBody(fd *syntax.FuncDecl) {
 		return
 	}
 	ex.bodies[fd] = forgoBodyExpanding
-	depth, file := ex.depth, ex.file
+	depth, outermost, file := ex.depth, ex.outermost, ex.file
 	if f := ex.files[fd]; f != nil {
 		// Not one that a macro added, whose own expansion may not end.
 		ex.depth, ex.file = 0, f
 	}
 	ex.block(fd.Body)
-	ex.depth, ex.file = depth, file
+	ex.depth, ex.outermost, ex.file = depth, outermost, file
 	ex.bodies[fd] = forgoBodyExpanded
 }
 
@@ -359,8 +360,11 @@ func (ex *forgoExpander) errorf(pos syntax.Pos, format string, args ...any) {
 // evalMacroCall runs the macro and returns the (not yet further-expanded)
 // node it produced, or nil if it failed.
 func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.CallExpr) syntax.Node {
+	if ex.depth == 0 {
+		ex.outermost = syntax.StartPos(call)
+	}
 	if ex.depth >= fgoeval.MaxMacroDepth {
-		ex.errorf(forgoCallPos(syntax.StartPos(call)), "macro %s: %v", fdecl.Name.Value, fgoeval.ErrMacroDepth)
+		ex.errorf(ex.outermost, "macro %s: %v", fdecl.Name.Value, fgoeval.ErrMacroDepth)
 		base.ErrorExit() // the expansion may be exponentially large
 	}
 	argNodes := make([]syntax.Node, len(call.ArgList))
@@ -376,7 +380,7 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		if b == nil {
 			b = pos.Base().ForgoCopy()
 			bases[pos.Base()] = b
-			forgoExpansions[b] = syntax.StartPos(call)
+			forgoExpansions[b] = call.Pos()
 		}
 		return syntax.MakePos(b, pos.Line(), pos.Col())
 	}

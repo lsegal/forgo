@@ -31,7 +31,7 @@ instead of just tolerating or choking on them.
   `go/parser`/`go/types`, and doesn't have the `golang.org/x/tools` patches
   described in [build-forgopls.sh](../../scripts/build-forgopls.sh)),
   `//fgo:comptime` constants and `//fgo:macro` calls (forgopls folds and
-  expands them, as the compiler does, except those of other packages).
+  expands them, as the compiler does, including those of other packages).
 - `forgo.buildOnSave` (default `true`) — build a `.fgo` file's package with
   `forgo build` when it's saved or opened, and show the errors only the
   compiler finds (`//fgo:nogc`, `with`, comptime evaluation) as `forgo build`
