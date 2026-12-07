@@ -3,13 +3,13 @@
 // license that can be found in the LICENSE file.
 
 // Package fgoeval holds what forgo's //fgo:comptime interpreters share,
-// independent of the syntax trees they walk: the values they compute,
-// Go's semantics for operations on them, the natively evaluated library
+// independent of the syntax trees they start from: the evaluation itself
+// (Interp, over the trees in tree.go), the natively evaluated library
 // calls (fmt.Sprintf, strconv.Itoa, comptime/embed, comptime/json), and
 // the conversion of a result to a go/constant.Value. The compiler's
-// interpreter (cmd/compile/internal/forgo) walks its syntax package's
-// trees; go/types walks go/ast's, so that tools built on it (forgopls)
-// fold the same constants.
+// interpreter (cmd/compile/internal/forgo) translates its syntax package's
+// trees; go/types' (internal/forgo) translates go/ast's, so that tools
+// built on it (forgopls) fold the same constants.
 package fgoeval
 
 import (
@@ -24,9 +24,9 @@ import (
 )
 
 // Value is a go/constant.Value (scalar comptime evaluation), an ObjectVal
-// or ArrayVal (composite comptime evaluation, e.g. a struct/map or
-// slice/array literal, or the result of json.Unmarshal), or a NodeVal
-// (macro evaluation).
+// or ArrayVal (a composite whose type is not known, such as the result of
+// a native call), a NodeVal (macro evaluation), or one of the values
+// interp.go describes. A slice of known type is an ArrayVal too.
 type Value interface{}
 
 // ObjectVal is a struct- or map[string]T-shaped composite value: a struct
@@ -57,7 +57,6 @@ func Fail(format string, a ...any) {
 // type t ("" for untyped constants): integer division truncates, shifts
 // shift, and integer results wrap around to t's size.
 func BinaryOp(x constant.Value, op token.Token, y constant.Value, t string) constant.Value {
-	checkKinds(x, op, y)
 	switch op {
 	case token.SHL, token.SHR:
 		n, ok := constant.Uint64Val(constant.ToInt(y))
@@ -79,28 +78,6 @@ func BinaryOp(x constant.Value, op token.Token, y constant.Value, t string) cons
 		}
 	}
 	return Convert(constant.BinaryOp(x, op, y), t)
-}
-
-// Compare reports whether x op y holds.
-func Compare(x constant.Value, op token.Token, y constant.Value) bool {
-	checkKinds(x, op, y)
-	return constant.Compare(x, op, y)
-}
-
-// checkKinds fails if x and y cannot be the operands of one operation.
-// Macro bodies are not type-checked, and go/constant does not reject
-// mismatched operands.
-func checkKinds(x constant.Value, op token.Token, y constant.Value) {
-	class := func(v constant.Value) constant.Kind {
-		if k := v.Kind(); k != constant.Float && k != constant.Complex {
-			return k
-		}
-		return constant.Int
-	}
-	cx, cy := class(x), class(y)
-	if cx != cy && cx != constant.Unknown && cy != constant.Unknown {
-		Fail("forgo: mismatched operands in comptime evaluation: %s %s %s", x, op, y)
-	}
 }
 
 // basicInts gives the size in bits and signedness of each integer type.
@@ -216,6 +193,10 @@ func (in *Inputs) NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 		format := ScalarString(args[0], "fmt.Sprintf")
 		rest := make([]any, len(args)-1)
 		for i, a := range args[1:] {
+			if f, ok := a.(fmt.Formatter); ok {
+				rest[i] = f
+				continue
+			}
 			rest[i] = Native(Scalar(a, "fmt.Sprintf"))
 		}
 		return constant.MakeString(fmt.Sprintf(format, rest...)), true
@@ -550,10 +531,10 @@ func fromJSON(x any) Value {
 // value, failing with a message naming ctx (the argument, operand, or
 // variable it came from) otherwise.
 func Scalar(v Value, ctx string) constant.Value {
-	cv, ok := v.(constant.Value)
-	if _, isTree := v.(SyntaxTree); isTree {
+	if _, ok := v.(NodeVal); ok {
 		Fail("forgo: %s is unevaluated syntax, not a value; use Literal(x) for the value of a literal macro argument", ctx)
 	}
+	cv, ok := v.(constant.Value)
 	if !ok {
 		Fail("forgo: %s must be a scalar (int/float/string/bool) value in comptime evaluation, not a struct/slice/map", ctx)
 	}

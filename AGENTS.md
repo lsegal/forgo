@@ -368,14 +368,18 @@ Constraints:
 - The comptime interpreter supports a subset of Go: basic-type locals with
   Go's integer semantics (wraparound, truncating division, shifts,
   conversions), `if`, `for` (including `range`), `break`/`continue`,
-  slices (`make`, `append`, `len`, indexing, slicing), struct and map
-  literals, package-level constants, calls to other `//fgo:comptime`
-  functions (of this or an imported package), and
+  slices, arrays, structs, maps with string keys, pointers, closures and
+  function values, methods (each marked `//fgo:comptime` itself; embedding
+  and interfaces work), generic functions and types, multiple results,
+  package-level constants, calls to other `//fgo:comptime` functions (of
+  this or an imported package), and
   `fmt.Sprintf`/`strconv.Itoa`. A comptime function may return a slice
   (or struct or map): `const table = build(n)` puts the table in the
   binary's data, so prefer it over building lookup tables in `init()`.
-  **No closures, generics, pointers or method calls** inside a comptime
-  function body — if you need those, compute the value at runtime (`var`,
+  The result can't hold pointers or functions.
+  **No `switch`, labeled `break`, type assertions, `defer`, goroutines or
+  package-level variables** inside a comptime function body:
+  use `if` chains and parameters, or compute the value at runtime (`var`,
   `init()`) instead.
 - Called at run time, a comptime function is nogc code (a `//fgo:nogc`
   root, see Rule 4).
@@ -673,22 +677,25 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `//fgo:comptime`/`//fgo:macro`.
 - `src/cmd/compile/internal/noder/forgo_macro.go` — macro expansion pass.
   `internal/forgo/macro.go` mirrors it. Both run before anything is type
-  checked or lowered, so `EvalMacro` turns the interpreter's panics on
-  ill-typed code into errors, the interpreters handle postfix `if`
-  themselves, and a comptime function's own macro calls are expanded before
-  a macro runs it (`BeforeCall`). Constants have no values yet, so using
-  one there is an error. Literals are spelled by `fgoeval.LiteralText`.
+  checked, so `EvalMacro` turns panics on ill-typed code into errors, and
+  before anything is lowered, so a comptime function's own macro calls are
+  expanded before a macro first uses it (`Interp.Prepare`). Constants have
+  no values yet, so using one there is an error. `Quote`, with the arguments
+  of the `Splice` calls in it, and `Literal` are `fgoeval.Host` expressions;
+  `fgoeval.LiteralText` spells the literals computed values become.
 - Macros work on `fgoeval.Syntax` trees, which both sides share.
   `cmd/compile/internal/forgo/node.go` and `internal/forgo/node.go` convert
   each side's trees to them and back: a new syntax node needs a case in both,
   in both directions, and in both expanders. `fgoeval/syntaxapi.go`
   implements `src/comptime/ast` (whose own functions only panic) from a table
-  of constructors; `fgoeval/hygiene.go` renames what a macro declares and
+  of constructors, which `fgoeval/syntaxinterp.go` makes available to the
+  code being evaluated; `fgoeval/hygiene.go` renames what a macro declares and
   must follow the scoping rules of any new statement.
 - Macros and comptime functions of other packages:
   `src/internal/fgoeval/library.go` documents the format (`Library`) and
   qualified names. `noder/forgo_library.go` writes the source of a package's
-  exported macros and comptime functions, with every name resolved, at the
+  exported macros and comptime functions, and of the types comptime code
+  uses with their methods, with every name resolved, at the
   end of the export data's public root (`internal/pkgbits/forgo.go` reads
   it), and adds the declarations they refer to, exported or not, to the
   export data. `noder/forgo_scope.go` is the syntactic name resolution it
@@ -704,17 +711,23 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `internal/forgo/library_test.go`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
-- Comptime has two interpreters that must stay in step: the compiler's
-  (`src/cmd/compile/internal/forgo/interp.go`, walking `syntax` trees) and
-  `src/internal/forgo/` (walking `go/ast`, for `go/types`, `go vet` and
-  forgopls, plus the macro expansion pass; std can't import `cmd/`).
-  `src/go/types/forgo.go` is the `go/types` copy of `types2/forgo.go`.
-  Everything but the tree walking is shared in `src/internal/fgoeval`
-  (values, `BinaryOp`/`Convert` for Go's integer semantics, the native
-  fmt/strconv/embed/json calls, `ToConstant`), which is listed in
-  `cmd/dist/buildtool.go`'s bootstrap packages. Each interpreter tracks
-  variables' basic types from their declarations (`typeOf`). Tests:
-  `cmd/compile/internal/forgo/interp_test.go`, `internal/forgo`, and
+- Comptime code is evaluated by `src/internal/fgoeval`, which both the
+  compiler and `go/types` use: `interp.go` (values, statements, calls),
+  `expr.go`, `types.go` (types and type inference; bodies are not type
+  checked yet when they run, so it works types out from declarations) and
+  `fgoeval.go` (`BinaryOp`/`Convert` for Go's integer semantics, the native
+  fmt/strconv/embed/json calls, `ToConstant`). It is listed in
+  `cmd/dist/buildtool.go`'s bootstrap packages. It evaluates its own trees
+  (`tree.go`), which `src/cmd/compile/internal/forgo/lower.go` makes from
+  `syntax` trees and `src/internal/forgo/lower.go` from `go/ast` (for
+  `go/types`, `go vet` and forgopls, plus the macro expansion pass; std
+  can't import `cmd/`). Those two must stay in step: new syntax needs a
+  case in both, and what neither supports becomes a `Bad` node, an error at
+  its position if it is reached. `src/go/types/forgo.go` is the `go/types`
+  copy of `types2/forgo.go`. Tests: `internal/fgoeval/testdata/comptime.txt`
+  holds cases that `TestComptimeCases` runs in both packages and
+  `TestComptimeRun` (`cmd/compile/internal/forgo`) compares with the same
+  code at run time; also `cmd/compile/internal/forgo/interp_test.go` and
   `go/types/forgo_test.go`. Composite constants fold through field
   selection, indexing and `len` in both checkers (`go/types`' generated
   files come from `go test -run=Generate -write=all go/types`).

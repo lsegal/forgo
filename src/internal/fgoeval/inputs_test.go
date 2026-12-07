@@ -160,6 +160,47 @@ func TestInputsCall(t *testing.T) {
 	}
 }
 
+// TestInputsCallComposite checks that calls returning structs, arrays and
+// maps are kept, unless the result holds pointers.
+func TestInputsCallComposite(t *testing.T) {
+	dir := t.TempDir()
+	in := &Inputs{Dir: dir}
+	one := constant.MakeInt64(1)
+	shared := new(Value)
+	for _, test := range []struct {
+		name string
+		v    func() Value
+		set  func(v Value)
+		runs int
+	}{
+		{"struct", func() Value { return &StructVal{Fields: []Value{one, &FixedVal{[]Value{one}}}} },
+			func(v Value) { v.(*StructVal).Fields[1].(*FixedVal).Elems[0] = nil }, 1},
+		{"map", func() Value {
+			m := &MapVal{Elems: map[string]*Value{}}
+			m.set("a", one)
+			return m
+		}, func(v Value) { v.(*MapVal).set("a", nil) }, 1},
+		{"pointer", func() Value { return &StructVal{Fields: []Value{Pointer{shared}}} },
+			func(Value) {}, 3},
+	} {
+		runs := 0
+		for range 3 {
+			v, _ := in.Call(test.name, "", nil, func() (Value, error) {
+				runs++
+				in.NativeCall("", "embed", "Exists", []Value{str("x")})
+				return test.v(), nil
+			})
+			if want := test.v(); !reflect.DeepEqual(v, want) {
+				t.Errorf("%s: got %v, want %v", test.name, v, want)
+			}
+			test.set(v)
+		}
+		if runs != test.runs {
+			t.Errorf("%s: ran %d times, want %d", test.name, runs, test.runs)
+		}
+	}
+}
+
 func BenchmarkLoad(b *testing.B) {
 	dir := b.TempDir()
 	files := map[string]string{}

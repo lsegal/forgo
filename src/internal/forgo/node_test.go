@@ -280,6 +280,52 @@ var F = m(1,
 	}
 }
 
+// Comptime code can keep nodes in variables, structs and closures.
+func TestNodeValues(t *testing.T) {
+	got, err := expandAll(t, `
+type builder struct {
+	stmts []ast.Node
+	last  ast.Node
+}
+
+//fgo:comptime
+func (b *builder) add(list ...ast.Node) {
+	b.stmts = append(b.stmts, list...)
+	b.last = list[len(list)-1]
+}
+
+//fgo:comptime
+func each(list []ast.Node, f func(ast.Node) ast.Node) []ast.Node {
+	out := make([]ast.Node, len(list))
+	for i, n := range list {
+		out[i] = f(n)
+	}
+	return out
+}
+
+//fgo:macro
+func m(list ...Node) Node {
+	b := &builder{}
+	empty := b.last.Kind()
+	f, calls := ast.Ident("f"), 0
+	b.add(each(list, func(n ast.Node) ast.Node {
+		calls++
+		return ast.Call(f, n, ast.Lit(calls))
+	})...)
+	b.add(ast.Return(b.last, ast.Lit(empty)))
+	return ast.Block(b.stmts...)
+}
+
+func F() { m(x, y) }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `func F() { f(x, 1) f(y, 2) return f(y, 2), "None" }`; !strings.Contains(got, want) {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
 func TestNodeErrors(t *testing.T) {
 	for _, test := range []struct{ expr, want string }{
 		{`ast.Nosuch()`, "undefined: ast.Nosuch"},
