@@ -7,18 +7,18 @@ env GOPROXY=off
 # -trimpath: the paths in the binary don't matter, and checkouts of the same
 # source in different directories share a cache but not their inputs.
 cd $WORK/gopath/src/a
-go build -trimpath -o ../a$GOEXE .
+go build -trimpath -o ../proga$GOEXE .
 cd ../b
-go build -trimpath -o ../b$GOEXE .
+go build -trimpath -o ../progb$GOEXE .
 cd ..
-exec ./a$GOEXE
+exec ./proga$GOEXE
 stdout '^dir a$'
-exec ./b$GOEXE
+exec ./progb$GOEXE
 stdout '^dir b$'
 cd a
-go build -trimpath -o ../a$GOEXE .
+go build -trimpath -o ../proga$GOEXE .
 ! stderr .
-exec ../a$GOEXE
+exec ../proga$GOEXE
 stdout '^dir a$'
 
 # Coverage and cgo compile rewritten copies of the source files.
