@@ -27,6 +27,10 @@
 # them in gopls' analyzer list — see the "forgo's own gopls analyzers"
 # section below.
 #
+# Finally, it makes gopls type check an expanded copy of every package that
+# declares //fgo:macro functions, and transfer the types to the source: see
+# the "//fgo:macro" section below. forgopls/macros_test.go tests the result.
+#
 # Usage:
 #   GOROOT=/path/to/forgo GOTOOLCHAIN=local scripts/build-forgopls.sh [gopls version] [output path]
 #
@@ -263,6 +267,196 @@ open(path, "w", encoding="utf-8", newline="").write(s)
 PYEOF
 	echo "patched $ANALYSIS_FILE to register errtry/comptimeconst/postfixif"
 fi
+
+# //fgo:macro: gopls type checks an expanded copy of a package's files, then
+# src/internal/forgo/macrotypes transfers the types, objects and errors to the
+# source files, which every editing feature keeps using. Analyzers run on the
+# expanded files, as in go vet. gopls can't import the standard library's
+# internal packages, so copy them into it.
+FORGO_PKGS="$PATCHED_GOPLS/internal/forgo"
+mkdir -p "$FORGO_PKGS"
+cp -R "$REPO_ROOT/src/internal/fgoeval" "$FORGO_PKGS/fgoeval"
+cp -R "$REPO_ROOT/src/internal/forgo" "$FORGO_PKGS/forgo"
+cat >"$PATCHED_GOPLS/internal/cache/macros.go" <<'GOEOF'
+package cache
+
+import (
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/gopls/internal/forgo/forgo/macrotypes"
+	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/settings"
+)
+
+// adjustMacroDiagnostic makes d, which a found in files with macro calls
+// expanded, apply to the source. It reports whether d is worth showing: a
+// hint about a macro's own code is of no use to its callers.
+func adjustMacroDiagnostic(macros *macrotypes.Package, a *analysis.Analyzer, d *analysis.Diagnostic) bool {
+	var inMacro bool
+	d.Pos, d.End, inMacro = macros.Range(d.Pos, d.Pos, max(d.Pos, d.End))
+	if inMacro {
+		for _, sa := range settings.AllAnalyzers {
+			if sa.Analyzer() == a && sa.Severity() > protocol.SeverityWarning {
+				return false
+			}
+		}
+	}
+	for i := range d.Related {
+		r := &d.Related[i]
+		r.Pos, r.End, _ = macros.Range(r.Pos, r.Pos, max(r.Pos, r.End))
+	}
+	// Edits computed from the expansion can't be applied to a macro call.
+	for _, fix := range d.SuggestedFixes {
+		for _, edit := range fix.TextEdits {
+			if macros.Overlaps(edit.Pos, edit.End) {
+				d.SuggestedFixes = nil
+				return true
+			}
+		}
+	}
+	return true
+}
+GOEOF
+"$PYTHON" - "$PATCHED_GOPLS" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+
+for dir, _, names in os.walk(os.path.join(root, "internal", "forgo")):
+    for name in names:
+        path = os.path.join(dir, name)
+        if name.endswith("_test.go"):
+            os.remove(path)
+            continue
+        s = open(path, encoding="utf-8", newline="").read()
+        for pkg in ("fgoeval", "forgo"):
+            s = s.replace('"internal/%s"' % pkg, '"golang.org/x/tools/gopls/internal/forgo/%s"' % pkg)
+        open(path, "w", encoding="utf-8", newline="").write(s)
+
+def patch(file, *edits):
+    path = os.path.join(root, *file.split("/"))
+    s = open(path, encoding="utf-8", newline="").read()
+    for old, new in edits:
+        assert old in s, "%r not found; gopls/%s layout may have changed" % (old, file)
+        s = s.replace(old, new, 1)
+    open(path, "w", encoding="utf-8", newline="").write(s)
+
+protocol = '\t"golang.org/x/tools/gopls/internal/protocol"\n'
+add_import = (protocol, '\t"golang.org/x/tools/gopls/internal/forgo/forgo/macrotypes"\n' + protocol)
+
+patch(
+    "internal/cache/package.go",
+    add_import,
+    (
+        "\ttypesInfo       *types.Info\n",
+        "\ttypesInfo       *types.Info\n"
+        "\tmacros          *macrotypes.Package // forgo: expanded files; nil if the package declares no macros\n",
+    ),
+)
+
+patch(
+    "internal/cache/check.go",
+    add_import,
+    # checkPackage
+    ("\t\tcheck := types.NewChecker(cfg, pkg.fset, pkg.types, pkg.typesInfo)\n", ""),
+    (
+        "\t\t_ = check.Files(files) // 50us-15ms, depending on size of package\n",
+        """\
+		info := pkg.typesInfo
+		if macrotypes.HasMacros(files) {
+			for _, cgf := range pkg.compiledGoFiles {
+				cgf.Resolve()
+			}
+		}
+		pkg.macros = macrotypes.Expand(pkg.fset, files)
+		if pkg.macros != nil {
+			files, info = pkg.macros.Files, pkg.macros.Info
+		}
+		_ = types.NewChecker(cfg, pkg.fset, pkg.types, info).Files(files)
+		if pkg.macros != nil {
+			pkg.typeErrors = pkg.macros.Finish(cfg, pkg.types, pkg.typesInfo, pkg.typeErrors)
+		}
+""",
+    ),
+    # typeErrorsToDiagnostics
+    (
+        "\t\t\tif !start.IsValid() {\n",
+        """\
+			if pkg.macros != nil {
+				start, end, _ = pkg.macros.Range(e.Pos, start, end)
+			}
+			if !start.IsValid() {
+""",
+    ),
+)
+
+# Analyzers see the expanded files.
+lookup = "\t// The fact decoder needs a means to look up a Package by path.\n"
+patch(
+    "internal/cache/analysis.go",
+    (
+        lookup,
+        """\
+	if ppkg.pkg.macros != nil {
+		files = ppkg.pkg.macros.Files
+	}
+
+"""
+        + lookup,
+    ),
+    (
+        "\tpass := &analysis.Pass{\n",
+        """\
+	info, macros := apkg.pkg.TypesInfo(), apkg.pkg.pkg.macros
+	if macros != nil {
+		info = macros.Info
+	}
+	pass := &analysis.Pass{
+""",
+    ),
+    ("\t\tTypesInfo:    apkg.pkg.TypesInfo(),\n", "\t\tTypesInfo:    info,\n"),
+    (
+        "\t\tReport: func(d analysis.Diagnostic) {\n",
+        """\
+		Report: func(d analysis.Diagnostic) {
+			if macros != nil && !adjustMacroDiagnostic(macros, analyzer, &d) {
+				return
+			}
+""",
+    ),
+)
+
+# The change signature refactorings type check rewritten files again.
+patch(
+    "internal/golang/change_signature.go",
+    add_import,
+    (
+        "\t\tchecker := types.NewChecker(cfg, orig.FileSet(), pkg, info)\n",
+        """\
+		checkInfo := info
+		if macrotypes.HasMacros(files) {
+			for _, pgf := range orig.CompiledGoFiles() {
+				pgf.Resolve()
+			}
+		}
+		macros := macrotypes.Expand(orig.FileSet(), files)
+		if macros != nil {
+			files, checkInfo = macros.Files, macros.Info
+		}
+		checker := types.NewChecker(cfg, orig.FileSet(), pkg, checkInfo)
+""",
+    ),
+    (
+        'fmt.Errorf("type checking rewritten package: %v", err)\n\t\t}\n',
+        """\
+fmt.Errorf("type checking rewritten package: %v", err)
+		}
+		if macros != nil {
+			macros.Finish(cfg, pkg, info, nil)
+		}
+""",
+    ),
+)
+PYEOF
+echo "patched gopls to expand //fgo:macro calls"
 
 "$FORGO" mod edit -replace "golang.org/x/tools/gopls@${GOPLS_VERSION}=${PATCHED_GOPLS}"
 

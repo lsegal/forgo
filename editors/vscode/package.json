@@ -43,7 +43,7 @@
 				"forgo.languageServerPath": {
 					"type": "string",
 					"default": "forgopls",
-					"description": "Path to the forgopls binary used for forgo language features. forgopls is gopls built with the forgo toolchain, so it understands ? (type-checks it like Rust's postfix ? operator); //fgo:comptime and //fgo:macro are still compiler-only and will show as false-positive diagnostics. Falls back to a plain 'gopls' on PATH if forgopls isn't found, with reduced accuracy on ?."
+					"description": "Path to the forgopls binary used for forgo language features. forgopls is gopls built with the forgo toolchain, so it understands ? (type-checks it like Rust's postfix ? operator), folds //fgo:comptime constants and expands //fgo:macro calls. Falls back to a plain 'gopls' on PATH if forgopls isn't found, which misreports all of these."
 				},
 				"forgo.enableLanguageServer": {
 					"type": "boolean",

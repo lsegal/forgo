@@ -5,6 +5,7 @@
 package forgo
 
 import (
+	"errors"
 	"go/ast"
 	"go/token"
 	"internal/fgoeval"
@@ -42,7 +43,7 @@ func (in *Interp) evalQuote(sc scope, call *ast.CallExpr) Value {
 // with a copy of the syntax tree bound to local variable x (which must hold
 // a NodeVal, i.e. be a macro parameter or a value derived from one).
 func (in *Interp) subst(sc scope, n ast.Node) ast.Node {
-	return copyTree(n, func(n ast.Node) ast.Node {
+	return in.copyTree(n, func(n ast.Node) ast.Node {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return nil
@@ -65,17 +66,20 @@ func (in *Interp) subst(sc scope, n ast.Node) ast.Node {
 		if !ok {
 			fail("forgo: Splice(%s): %s is not a quoted node", argName.Name, argName.Name)
 		}
-		return copyTree(nv.Node, nil)
+		return in.copyTree(nv.Node, nil)
 	})
 }
 
-var nodeType = reflect.TypeFor[ast.Node]()
+var (
+	nodeType = reflect.TypeFor[ast.Node]()
+	posType  = reflect.TypeFor[token.Pos]()
+)
 
 // copyTree deep copies syntax tree n. If replace is set n is a template:
 // nodes for which replace returns a node are replaced by it, and what the
 // parser resolved identifiers to is dropped, since they are resolved where
-// the template is used.
-func copyTree(n ast.Node, replace func(ast.Node) ast.Node) ast.Node {
+// the template is used. The copies of a template are at in.TemplatePos.
+func (in *Interp) copyTree(n ast.Node, replace func(ast.Node) ast.Node) ast.Node {
 	var cp func(v reflect.Value) reflect.Value
 	cp = func(v reflect.Value) reflect.Value {
 		switch v.Kind() {
@@ -98,6 +102,9 @@ func copyTree(n ast.Node, replace func(ast.Node) ast.Node) ast.Node {
 			if id, ok := c.Interface().(*ast.Ident); ok && replace != nil {
 				id.Obj = nil
 			}
+			if in.Copied != nil {
+				in.Copied(c.Interface().(ast.Node), v.Interface().(ast.Node), replace != nil)
+			}
 			return c
 		case reflect.Interface:
 			if v.IsNil() {
@@ -119,6 +126,9 @@ func copyTree(n ast.Node, replace func(ast.Node) ast.Node) ast.Node {
 				c.Index(i).Set(cp(v.Index(i)))
 			}
 			return c
+		}
+		if v.Type() == posType && v.Int() != 0 && replace != nil && in.TemplatePos.IsValid() {
+			return reflect.ValueOf(in.TemplatePos)
 		}
 		return v
 	}
@@ -153,12 +163,19 @@ func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg fun
 		}
 	}()
 
-	ex := &expander{
+	return newExpander(fset).expand(files, importPkg)
+}
+
+func newExpander(fset *token.FileSet) *expander {
+	return &expander{
 		fset:     fset,
 		macros:   map[string]*ast.FuncDecl{},
 		shadowed: map[string]bool{},
 		interp:   &Interp{Funcs: map[string]*ast.FuncDecl{}, Fset: fset},
 	}
+}
+
+func (ex *expander) expand(files []*ast.File, importPkg func(path string) Package) error {
 	imports := make([][]*fileImport, len(files))
 	parsed := map[string]bool{}
 	for i, f := range files {
@@ -171,7 +188,7 @@ func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg fun
 			if imp.pkg == nil || PackageLibraries == nil {
 				continue
 			}
-			macros, _, err := parseLibraries(fset, PackageLibraries(imp.pkg), parsed)
+			macros, _, err := parseLibraries(ex.fset, PackageLibraries(imp.pkg), parsed)
 			if err != nil {
 				return err
 			}
@@ -206,7 +223,7 @@ func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg fun
 	}
 	for _, f := range files {
 		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil && (ex.cp == nil || ex.cp.owns(fd)) {
 				ex.block(fd.Body)
 			}
 		}
@@ -262,10 +279,19 @@ func (ex *expander) resolve(n ast.Node, imports []*fileImport, macro bool) {
 	})
 }
 
+// maxMacroDepth limits how deeply macro expansions may nest, so that a
+// macro expanding to a call to itself is an error. The compiler's expander
+// (cmd/compile/internal/noder/forgo_macro.go) has the same limit.
+const maxMacroDepth = 1000
+
+var errMacroDepth = errors.New("expansion nested too deeply (does the macro expand to itself?)")
+
 type expander struct {
 	fset   *token.FileSet
 	macros map[string]*ast.FuncDecl // by name, or qualified name for those of other packages
 	interp *Interp
+	depth  int         // nesting of macro calls produced by other macro calls
+	cp     *copyExpand // if set, expand for ExpandCopy
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
@@ -275,11 +301,10 @@ type expander struct {
 // evalMacroCall runs the macro and returns the (not yet further-expanded)
 // node it produced.
 func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.Node {
-	argNodes := make([]ast.Node, len(call.Args))
-	for i, a := range call.Args {
-		argNodes[i] = a
+	node, err := ex.runMacro(fdecl, call)
+	if err != nil && ex.cp != nil {
+		return ex.cp.failed(call, "macro %s: %v", fdecl.Name.Name, err)
 	}
-	node, err := ex.interp.EvalMacro(fdecl, argNodes)
 	if err != nil {
 		fail("%v: macro %s: %v", ex.fset.Position(call.Pos()), fdecl.Name.Name, err)
 	}
@@ -296,8 +321,36 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 	return node
 }
 
+func (ex *expander) runMacro(fdecl *ast.FuncDecl, call *ast.CallExpr) (_ ast.Node, err error) {
+	if ex.cp != nil {
+		if err := ex.cp.start(ex, fdecl, call); err != nil {
+			return nil, err
+		}
+		defer ex.cp.recover(&err)
+	}
+	if ex.depth >= maxMacroDepth {
+		return nil, errMacroDepth
+	}
+	argNodes := make([]ast.Node, len(call.Args))
+	for i, a := range call.Args {
+		argNodes[i] = a
+	}
+	return ex.interp.EvalMacro(fdecl, argNodes)
+}
+
+// misused reports a call of a macro whose expansion does not fit where the
+// call is. It returns what to use instead of the call.
+func (ex *expander) misused(call *ast.CallExpr, format string, args ...any) *ast.CallExpr {
+	if ex.cp == nil {
+		fail("%v: "+format, append([]any{ex.fset.Position(call.Pos())}, args...)...)
+	}
+	return ex.cp.failed(call, format, args...)
+}
+
 func (ex *expander) block(b *ast.BlockStmt) {
-	b.List = ex.stmts(b.List)
+	if b != nil { // it can be in source that doesn't parse
+		b.List = ex.stmts(b.List)
+	}
 }
 
 func (ex *expander) stmts(list []ast.Stmt) []ast.Stmt {
@@ -451,6 +504,9 @@ func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
 
 // clauses expands macros in the clauses of a switch or select statement.
 func (ex *expander) clauses(body *ast.BlockStmt) {
+	if body == nil {
+		return
+	}
 	for _, c := range body.List {
 		switch c := c.(type) {
 		case *ast.CaseClause:
@@ -467,7 +523,7 @@ func (ex *expander) clauses(body *ast.BlockStmt) {
 func (ex *expander) callStmt(call *ast.CallExpr) *ast.CallExpr {
 	c, ok := ast.Unparen(ex.expr(call)).(*ast.CallExpr)
 	if !ok {
-		fail("%v: macro call in go or defer statement does not expand to a call", ex.fset.Position(call.Pos()))
+		return ex.misused(call, "macro call in go or defer statement does not expand to a call")
 	}
 	return c
 }
@@ -476,6 +532,8 @@ func (ex *expander) callStmt(call *ast.CallExpr) *ast.CallExpr {
 // node (which may itself contain further macro calls) and flattens it into
 // a statement list.
 func (ex *expander) expandProduced(n ast.Node) []ast.Stmt {
+	ex.depth++
+	defer func() { ex.depth-- }()
 	switch x := n.(type) {
 	case *ast.BlockStmt:
 		ex.block(x)
@@ -494,6 +552,11 @@ func (ex *expander) simpleStmt(s ast.Stmt) ast.Stmt {
 	if out := ex.stmt(s); len(out) == 1 {
 		return out[0]
 	}
+	if es, ok := s.(*ast.ExprStmt); ok && ex.cp != nil {
+		if call, ok := es.X.(*ast.CallExpr); ok {
+			return &ast.ExprStmt{X: ex.misused(call, "macro call does not expand to a single statement")}
+		}
+	}
 	return s
 }
 
@@ -511,11 +574,15 @@ func (ex *expander) exprs(list []ast.Expr) {
 }
 
 func (ex *expander) macroFor(call *ast.CallExpr) (*ast.FuncDecl, bool) {
+	return macroFor(ex.macros, call)
+}
+
+func macroFor(macros map[string]*ast.FuncDecl, call *ast.CallExpr) (*ast.FuncDecl, bool) {
 	name, ok := call.Fun.(*ast.Ident)
 	if !ok || name.Obj != nil && name.Obj.Kind != ast.Fun {
 		return nil, false
 	}
-	fdecl, ok := ex.macros[name.Name]
+	fdecl, ok := macros[name.Name]
 	return fdecl, ok
 }
 
@@ -582,9 +649,15 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 		if fdecl, ok := ex.macroFor(x); ok {
 			node := ex.evalMacroCall(fdecl, x)
 			if expr, ok := node.(ast.Expr); ok {
-				return ex.expr(expr)
+				ex.depth++
+				expr = ex.expr(expr)
+				ex.depth--
+				if ex.cp != nil {
+					ex.cp.expanded(x, expr)
+				}
+				return expr
 			}
-			fail("%v: macro %s expands to statements, so it can't be used as an expression", ex.fset.Position(x.Pos()), fdecl.Name.Name)
+			return ex.misused(x, "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Name)
 		}
 		ex.exprs(x.Args)
 		x.Fun = ex.expr(x.Fun)

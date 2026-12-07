@@ -671,6 +671,10 @@ var depsRules = `
 	hash/maphash, container/heap, go/constant, go/parser, internal/buildcfg, internal/forgo, internal/goversion, internal/types/errors, internal/fgoeval
 	< go/types;
 
+	# forgo: go/types for source with //fgo:macro calls, for forgopls.
+	go/types
+	< internal/forgo/macrotypes;
+
 	encoding/binary, go/types
 	< go/types/exportdata;
 
