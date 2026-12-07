@@ -10,13 +10,13 @@ package runtime
 
 import "unsafe"
 
-func forgoRestoreHandlers()    {}
-func forgoClosePoller()        {}
-func forgoJoinThreads()        {}
-func forgoWakeSignalReceiver() {}
-func forgoThreadExitOS(mp *m)  {}
-func forgoM0Exit()             {}
-func forgoTLSKey() uintptr     { return 0 }
+func forgoRestoreHandlers() uintptr { return 0 }
+func forgoClosePoller()             {}
+func forgoJoinThreads()             {}
+func forgoWakeSignalReceiver()      {}
+func forgoThreadExitOS(mp *m)       {}
+func forgoM0Exit()                  {}
+func forgoTLSKey() uintptr          { return 0 }
 
 //go:nosplit
 //go:nowritebarrierrec
