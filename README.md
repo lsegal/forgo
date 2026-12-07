@@ -938,7 +938,7 @@ var proof [schema.Port % 16]byte // usable as an array length, like any const
 compose with everything an ordinary scalar `const` already does: sizing an
 array, seeding another `const`, a `case` label, and so on.
 
-**Current limits**, both bounded and enforced with a real compiler
+**Current limits**, all bounded and enforced with a real compiler
 diagnostic rather than a crash:
 
 - A struct-, array-, or slice-shaped composite const (including nested
@@ -953,6 +953,11 @@ diagnostic rather than a crash:
   a plain value at an arbitrary reference site is unsupported; using one
   where it isn't supported reports a specific compile error rather than
   crashing.
+- A constant can't hold a value in an interface, at any depth, since Go has
+  no constants of interface type: `json.Unmarshal[map[string]any](s)["port"]`
+  as a `const` initializer is an error. Use a concrete type
+  (`json.Unmarshal[map[string]int](s)["port"]`). An interface field that is
+  nil, or that the JSON doesn't have, is fine.
 
 ### `//fgo:nogc` — reference counted memory, no GC
 

@@ -1,0 +1,95 @@
+# forgo: a const whose compile-time value is in an interface is an error at
+# the initializer, in the compiler and in vet, not a crash.
+
+[short] skip
+
+! go build ./elem
+stderr '^elem[/\\]main\.fgo:5:14: compile-time value has interface type any, which a constant can''t have \(use a concrete type such as int instead\)$'
+! stderr 'internal compiler error'
+! go vet ./elem
+stderr 'main\.fgo:5:14: compile-time value has interface type any'
+! stderr panic
+
+! go build ./field
+stderr '^field[/\\]main\.fgo:7:14: compile-time value has interface type any'
+! stderr 'internal compiler error'
+! go vet ./field
+stderr 'main\.fgo:7:14: compile-time value has interface type any'
+! stderr panic
+
+! go build ./slice
+stderr '^slice[/\\]main\.fgo:5:11: \[0\] in compile-time value has interface type any'
+! stderr 'internal compiler error'
+! go vet ./slice
+stderr 'main\.fgo:5:11: \[0\] in compile-time value has interface type any'
+! stderr panic
+
+# So is one of a type parameter's type.
+! go build ./typeparam
+stderr '^typeparam[/\\]main\.fgo:7:12: compile-time value has type parameter type T, which a constant can''t have$'
+! go vet ./typeparam
+stderr 'main\.fgo:7:12: compile-time value has type parameter type T'
+
+# Concrete types and nil interfaces work.
+go run ./ok
+stderr '^8080 3 true$'
+go vet ./ok
+
+-- go.mod --
+module m
+
+go 1.27
+-- elem/main.fgo --
+package main
+
+import "comptime/json"
+
+const port = json.Unmarshal[map[string]any](`{"port":8080}`)["port"]
+
+func main() { println(port) }
+-- field/main.fgo --
+package main
+
+import "comptime/json"
+
+type C struct{ Port any }
+
+const port = json.Unmarshal[C](`{"Port":8080}`).Port
+
+func main() { println(port) }
+-- slice/main.fgo --
+package main
+
+import "comptime/json"
+
+const n = json.Unmarshal[[]any]("[1,2.5]")
+
+func main() { println(n[0]) }
+-- typeparam/main.fgo --
+package main
+
+//fgo:comptime
+func three[T int | float64]() T { return 3 }
+
+func f[T int | float64]() T {
+	const x = three[T]()
+	return x
+}
+
+func main() { println(f[int]()) }
+-- ok/main.fgo --
+package main
+
+import "comptime/json"
+
+type C struct {
+	Port any
+	N    int
+}
+
+const (
+	port = json.Unmarshal[map[string]int](`{"port":8080}`)["port"]
+	c    = json.Unmarshal[C](`{"N":3}`)
+)
+
+func main() { println(port, c.N, c.Port == nil) }

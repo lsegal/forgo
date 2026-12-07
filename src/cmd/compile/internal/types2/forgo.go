@@ -15,6 +15,7 @@ import (
 	"go/constant"
 	"internal/fgoeval"
 	. "internal/types/errors"
+	"strconv"
 )
 
 var forgoInterpByChecker = map[*Checker]*forgo.Interp{}
@@ -84,10 +85,92 @@ func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
 		x.mode_ = invalid
 		return true
 	}
+	if forgoReportInterfaceConst(check, init, x.typ(), cv) {
+		x.mode_ = invalid
+		return true
+	}
 
 	forgoConstCache[init] = cv
 	x.mode_ = constant_
 	x.val = cv
+	return true
+}
+
+// forgoInterfaceValue looks for a part of val, a compile-time value of type
+// typ, that is held in an interface (or has a type parameter's type). Go has
+// no constants of such types, and val doesn't record the dynamic type that
+// the interface would need. It returns the path from val to the first such
+// part (such as ".Ports[0]", or "" for val itself), its type and its value,
+// or a nil type if there is none. Nil interfaces are not part of val: the
+// interpreter leaves nil fields out, and rejects other nils.
+func forgoInterfaceValue(typ Type, val constant.Value) (path string, t Type, v constant.Value) {
+	var elem Type
+	switch u := typ.Underlying().(type) {
+	case *Interface: // also a type parameter's
+		return "", typ, val
+	case *Struct:
+		for _, f := range u.fields {
+			if fv, ok := constant.CompositeField(val, f.name); ok {
+				if path, t, v := forgoInterfaceValue(f.typ, fv); t != nil {
+					return "." + f.name + path, t, v
+				}
+			}
+		}
+		return "", nil, nil
+	case *Map:
+		for _, key := range constant.CompositeKeys(val) {
+			kv, _ := constant.CompositeField(val, key)
+			if path, t, v := forgoInterfaceValue(u.elem, kv); t != nil {
+				return "[" + strconv.Quote(key) + "]" + path, t, v
+			}
+		}
+		return "", nil, nil
+	case *Array:
+		elem = u.elem
+	case *Slice:
+		elem = u.elem
+	default:
+		return "", nil, nil
+	}
+	for i, ev := range constant.CompositeElems(val) {
+		if path, t, v := forgoInterfaceValue(elem, ev); t != nil {
+			return "[" + strconv.Itoa(i) + "]" + path, t, v
+		}
+	}
+	return "", nil, nil
+}
+
+// forgoReportInterfaceConst reports an error at init, a const initializer of
+// type typ that evaluated to val, if val can't be a constant because of a
+// value in an interface. It reports whether it did.
+func forgoReportInterfaceConst(check *Checker, init syntax.Expr, typ Type, val constant.Value) bool {
+	path, t, v := forgoInterfaceValue(typ, val)
+	if t == nil {
+		return false
+	}
+	what := "compile-time value"
+	if path != "" {
+		what = path + " in compile-time value"
+	}
+	if isTypeParam(t) {
+		check.errorf(init, InvalidConstInit, "%s has type parameter type %s, which a constant can't have", what, t)
+		return true
+	}
+	hint := "a concrete type"
+	switch v.Kind() {
+	case constant.Bool:
+		hint += " such as bool"
+	case constant.String:
+		hint += " such as string"
+	case constant.Int, constant.Float:
+		// JSON numbers are Float values even if they are integers.
+		if constant.ToInt(v).Kind() == constant.Int {
+			hint += " such as int"
+		} else {
+			hint += " such as float64"
+		}
+	}
+	check.errorf(init, InvalidConstInit, "%s has interface type %s, which a constant can't have (use %s instead)", what, t, hint)
 	return true
 }
 
