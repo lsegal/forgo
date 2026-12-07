@@ -173,6 +173,7 @@ type (
 	BasicLit struct {
 		Value string
 		Kind  LitKind
+		Made  bool // forgo: a macro made the literal; its text is not in the source
 		Bad   bool // true means the literal Value has syntax errors
 		expr
 	}

@@ -13,6 +13,7 @@ import (
 	"cmd/compile/internal/forgo"
 	"cmd/compile/internal/syntax"
 	"go/constant"
+	"internal/fgoeval"
 	. "internal/types/errors"
 )
 
@@ -81,7 +82,9 @@ func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
 	}
 	v, err := in.EvalExprValue(init)
 	if err != nil {
-		check.errorf(init, InvalidConstInit, "compile-time evaluation failed: %s", err)
+		if err != fgoeval.ErrReported {
+			check.errorf(init, InvalidConstInit, "compile-time evaluation failed: %s", err)
+		}
 		x.mode_ = invalid
 		return true
 	}

@@ -349,11 +349,20 @@ type NodeHost interface {
 
 	// FailAt fails with an error at n.
 	FailAt(n *Syntax, msg string)
+
+	// End returns where the source text of n ends, or nil if that is not
+	// known.
+	End(n *Syntax) any
+
+	// Move returns the position that is cols bytes after pos, or if lines
+	// is not 0, after the start of the line that many lines below.
+	Move(pos any, lines, cols int) any
 }
 
-// NodeMethod calls method m of comptime/ast's Node on n.
-func NodeMethod(h NodeHost, v NodeVal, m string, args []Value) Value {
-	if len(args) != 0 {
+// NodeMethod calls method m of comptime/ast's Node on v.
+func NodeMethod(e *Expansion, h NodeHost, v NodeVal, m string, args []Value) Value {
+	isError := m == "Error" || m == "ErrorAt" || m == "ErrorRange"
+	if len(args) != 0 && !isError {
 		Fail("forgo: ast.Node's method %s takes no arguments", m)
 	}
 	n := v.Syntax
@@ -365,6 +374,10 @@ func NodeMethod(h NodeHost, v NodeVal, m string, args []Value) Value {
 			return ArrayVal{}
 		}
 		Fail("forgo: cannot call %s on None", m)
+	}
+	if isError {
+		nodeError(e, h, n, m, args)
+		return nil
 	}
 	switch m {
 	case "Kind":

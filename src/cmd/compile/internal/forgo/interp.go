@@ -584,6 +584,9 @@ func (in *Interp) evalBool(sc *scope, e syntax.Expr) bool {
 
 func (in *Interp) evalExpr(sc *scope, e syntax.Expr) Value {
 	switch x := e.(type) {
+	case *syntax.BadExpr:
+		panic(runtimeErr{Err: fgoeval.ErrReported}) // a macro call
+
 	case *syntax.ParenExpr:
 		return in.evalExpr(sc, x.X)
 

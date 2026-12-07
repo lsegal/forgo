@@ -7,6 +7,7 @@ package noder
 import (
 	"fmt"
 	"internal/buildcfg"
+	"internal/fgoeval"
 	"internal/types/errors"
 	"regexp"
 	"sort"
@@ -82,6 +83,9 @@ recheck:
 	}
 	conf.Error = func(err error) {
 		terr := err.(types2.Error)
+		if forgoMacroFailed && fgoeval.MayFollow(terr.Code) {
+			return // forgo: likely due to a missing expansion
+		}
 		msg := terr.Msg
 		if versionErrorRx.MatchString(msg) {
 			fileBase := terr.Pos.FileBase()

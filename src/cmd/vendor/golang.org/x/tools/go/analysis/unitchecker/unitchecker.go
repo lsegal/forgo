@@ -30,6 +30,7 @@ import (
 	"archive/zip"
 	"encoding/gob"
 	"encoding/json"
+	"errors" // forgo
 	"flag"
 	"fmt"
 	"go/ast"
@@ -53,6 +54,7 @@ import (
 	"golang.org/x/tools/go/analysis/internal/analysisflags"
 	"golang.org/x/tools/internal/analysis/driverutil"
 	"golang.org/x/tools/internal/facts"
+	"golang.org/x/tools/internal/typesinternal" // forgo
 )
 
 // A Config describes a compilation unit to be analyzed.
@@ -340,11 +342,14 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 	}
 	// forgo: expand //fgo:macro calls before type checking, as the
 	// compiler does. go/types folds //fgo:comptime constants itself.
+	var macroErrs forgo.MacroErrors
 	if err := forgo.ExpandMacros(fset, files); err != nil {
 		if cfg.SucceedOnTypecheckFailure {
-			err = nil
+			return nil, nil
 		}
-		return nil, err
+		if !errors.As(err, &macroErrs) {
+			return nil, err
+		}
 	}
 	tc := &types.Config{
 		Importer:  makeTypesImporter(cfg, fset),
@@ -362,7 +367,34 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 		FileVersions: make(map[*ast.File]string),
 	}
 
+	// forgo: if macro calls could not be expanded, report each error in
+	// them, along with the type errors that those did not cause, as the
+	// compiler does.
+	var errs []types.Error
+	if len(macroErrs) > 0 {
+		for _, e := range macroErrs {
+			errs = append(errs, types.Error{Fset: fset, Pos: e.Pos, Msg: e.Msg})
+		}
+		tc.Error = func(err error) {
+			terr, ok := err.(types.Error)
+			if !ok || strings.HasPrefix(terr.Msg, "\t") {
+				return // a tab starts further details of the last error
+			}
+			if code, _, _, ok := typesinternal.ErrorCodeStartEnd(terr); !ok || !macroErrs.MayCause(int(code)) {
+				errs = append(errs, terr)
+			}
+		}
+	}
+
 	pkg, err := tc.Check(cfg.ImportPath, fset, files, info)
+	if len(errs) > 0 {
+		sort.SliceStable(errs, func(i, j int) bool { return errs[i].Pos < errs[j].Pos })
+		msgs := make([]string, len(errs))
+		for i, e := range errs {
+			msgs[i] = e.Error()
+		}
+		return nil, errors.New(strings.Join(msgs, "\n"))
+	}
 	if err != nil {
 		if cfg.SucceedOnTypecheckFailure {
 			// Silently succeed; let the compiler

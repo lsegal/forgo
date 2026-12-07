@@ -27,6 +27,10 @@ type Syntax struct {
 	// name; see Expansion.Finish.
 	Fresh bool
 
+	// Made marks a literal that a macro made out of a value, whose text is
+	// not in the source.
+	Made bool
+
 	Pos any // in the tree the node was converted from
 	End any // the position of the closing brace or colon, or nil
 	Src any // the node it was converted from, or nil
@@ -279,7 +283,7 @@ func LiteralSyntax(pos any, v Value) *Syntax {
 	if kind == token.IDENT {
 		return &Syntax{Kind: KindIdent, Text: text, Fresh: true, Pos: pos} // true or false
 	}
-	n := &Syntax{Kind: KindLiteral, Text: text, Lit: kind, Pos: pos}
+	n := &Syntax{Kind: KindLiteral, Text: text, Lit: kind, Made: true, Pos: pos}
 	if neg {
 		n = &Syntax{Kind: KindUnary, Text: "-", Kids: []*Syntax{n}, Pos: pos}
 	}

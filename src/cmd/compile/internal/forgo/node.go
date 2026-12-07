@@ -152,7 +152,7 @@ func (c toNode) node(n syntax.Node) *node {
 		return c.new(x, fgoeval.KindIdent, x.Value)
 	case *syntax.BasicLit:
 		n := c.new(x, fgoeval.KindLiteral, x.Value)
-		n.Lit = litKinds[x.Kind]
+		n.Lit, n.Made = litKinds[x.Kind], x.Made
 		return n
 	case *syntax.CompositeLit:
 		n := c.new(x, fgoeval.KindComposite, "", append([]*node{c.expr(x.Type)}, c.each(x.ElemList)...)...)
@@ -359,7 +359,7 @@ func fromExpr(n *node) syntax.Expr {
 		return fromName(n)
 	case fgoeval.KindLiteral:
 		d := from(n, new(syntax.BasicLit))
-		d.Value = n.Text
+		d.Value, d.Made = n.Text, n.Made
 		for k, tok := range litKinds {
 			if tok == n.Lit {
 				d.Kind = k

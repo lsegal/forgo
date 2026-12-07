@@ -17,8 +17,10 @@ type NodeVal = fgoeval.NodeVal
 // EvalMacro runs a //fgo:macro function, binding its parameters to the
 // unevaluated argument syntax trees, and returns the syntax tree the macro
 // expands to. It calls in.Declare with the package-level declarations the
-// macro adds. None of it shares nodes with the arguments or the macro.
+// macro adds. None of it shares nodes with the arguments or the macro. If the
+// macro reports errors, err is a fgoeval.Diags.
 func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (result syntax.Node, err error) {
+	expansion := new(fgoeval.Expansion)
 	// Nothing has type-checked the macro, or the comptime functions it
 	// calls, so evaluating them can apply an operation to values it is not
 	// defined for. That is the program's error, not the compiler's.
@@ -30,13 +32,15 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (result
 			} else {
 				err = fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
 			}
+			err = expansion.Err(err)
 		}
 	}()
 	if in.Names == nil {
 		in.Names = new(fgoeval.Names)
 	}
 	outer := in.expansion // if a comptime function the macro calls is being expanded
-	in.expansion = &fgoeval.Expansion{Names: in.Names}
+	expansion.Names = in.Names
+	in.expansion = expansion
 	defer func() { in.expansion = outer }()
 
 	vargs := make([]Value, len(argNodes))
@@ -44,14 +48,14 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (result
 		vargs[i] = NodeVal{Syntax: toNode{}.node(n)}
 	}
 	v, err := in.call(fn, vargs)
-	if err != nil {
+	if err := expansion.Err(err); err != nil {
 		return nil, err
 	}
 	nv, ok := v.(NodeVal)
 	if !ok || nv.Syntax == nil {
 		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Value)
 	}
-	n, declNodes := in.expansion.Finish(nv.Syntax)
+	n, declNodes := expansion.Finish(nv.Syntax)
 	var decls []syntax.Decl
 	for _, d := range declNodes {
 		decls = append(decls, fromDecls(d)...)
@@ -114,7 +118,7 @@ func (in *Interp) evalNodeCall(sc *scope, call *syntax.CallExpr) (Value, bool) {
 	if !ok {
 		return nil, false
 	}
-	return fgoeval.NodeMethod(nodeHost{}, nv, sel.Sel.Value, in.nodeArgs(sc, call)), true
+	return fgoeval.NodeMethod(in.expansion, nodeHost{}, nv, sel.Sel.Value, in.nodeArgs(sc, call)), true
 }
 
 // isAST reports whether x is the name of package comptime/ast.
@@ -174,7 +178,7 @@ func (in *Interp) evalLiteral(sc *scope, call *syntax.CallExpr) Value {
 	if !ok || nv.Syntax == nil {
 		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
 	}
-	return fgoeval.NodeMethod(nodeHost{}, nv, "Value", nil)
+	return fgoeval.NodeMethod(in.expansion, nodeHost{}, nv, "Value", nil)
 }
 
 // nodeHost implements fgoeval.NodeHost.
@@ -186,6 +190,16 @@ func (nodeHost) Position(p any) (file string, line, col int) {
 		file = filepath.Base(pos.RelFilename())
 	}
 	return file, int(pos.RelLine()), int(pos.RelCol())
+}
+
+func (nodeHost) End(n *node) any { return nil } // compile errors don't have it
+
+func (nodeHost) Move(p any, lines, cols int) any {
+	pos := posOf(p)
+	if lines == 0 {
+		return syntax.MakePos(pos.Base(), pos.Line(), pos.Col()+uint(cols))
+	}
+	return syntax.MakePos(pos.Base(), pos.Line()+uint(lines), 1+uint(cols))
 }
 
 func (nodeHost) FailAt(n *node, msg string) {
