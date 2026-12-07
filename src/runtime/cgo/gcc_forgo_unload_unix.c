@@ -219,9 +219,10 @@ x_cgo_forgo_m0_exit(void *unused __attribute__((unused)))
 // sees the redirected entry.
 //
 // A thread can still be in the stub's own code, before it is counted or
-// after, so the stub is not unmapped while another Go runtime in the
-// process sends its threads signals. It is kept on the list of spares of
-// the stub below it, where the next runtime to load finds it.
+// after, or be about to run its first instruction, so the stub is not
+// unmapped while another Go runtime in the process sends its threads
+// signals. It is kept on the list of spares of the stub below it, where the
+// next runtime to load finds it.
 
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
 
@@ -372,18 +373,18 @@ forgo_sigstub_table(uintptr h)
 	return t;
 }
 
-// forgo_sigstub_installed returns the table of the stub that is the
-// process's handler for SIGURG, the signal every Go runtime installs a
-// handler for and sends to its own threads, or NULL when it is not a stub.
-static struct forgo_sigstub_table*
-forgo_sigstub_installed(void)
+// forgo_sigurg_handler returns the process's handler for SIGURG, the signal
+// every Go runtime installs a handler for and sends to its own threads, or 0
+// when it has none.
+static uintptr
+forgo_sigurg_handler(void)
 {
 	struct sigaction sa;
 
 	if (sigaction(SIGURG, NULL, &sa) != 0 || sa.sa_handler == SIG_DFL || sa.sa_handler == SIG_IGN) {
-		return NULL;
+		return 0;
 	}
-	return forgo_sigstub_table((uintptr)sa.sa_handler);
+	return (uintptr)sa.sa_handler;
 }
 
 // forgo_sigstub_unmap unmaps the stub of table t and the spares kept there.
@@ -409,14 +410,21 @@ forgo_sigstub_release(uintptr base)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
 	struct forgo_sigstub_table *t, *below;
+	uintptr h;
 
 	if (base == 0) {
 		return;
 	}
 	t = (struct forgo_sigstub_table*)(base + pg);
-	below = forgo_sigstub_installed();
-	if (below == NULL) {
+	h = forgo_sigurg_handler();
+	if (h == 0) {
 		forgo_sigstub_unmap(t);
+		return;
+	}
+	below = forgo_sigstub_table(h);
+	if (below == NULL) {
+		// The handler of a Go program, say, which has no place for
+		// spares. Leave the stub mapped.
 		return;
 	}
 	t->next = below->spare;
@@ -437,7 +445,7 @@ x_cgo_forgo_sigstub_init(void *arg)
 	unsigned char *p;
 	struct forgo_sigstub_table *t, *below;
 
-	below = forgo_sigstub_installed();
+	below = forgo_sigstub_table(forgo_sigurg_handler());
 	if (below != NULL && below->spare != 0) {
 		t = (struct forgo_sigstub_table*)below->spare;
 		below->spare = t->next;
