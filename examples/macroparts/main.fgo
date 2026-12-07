@@ -53,7 +53,7 @@ func main() {
 		WHERE name = ${strings.TrimSpace(name)}
 		  AND age >= ${ages["min"] + 1}`)
 	fmt.Println(q.Text)
-	fmt.Printf("%q\n", q.Args)
+	fmt.Printf("%v\n", q.Args)
 
 	// To everything else, ${ is just text.
 	fmt.Println("echo ${HOME}")

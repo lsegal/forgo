@@ -7,7 +7,7 @@ go vet ./good
 # Errors in holes are reported where they are in the literal.
 ! go build -gcflags=-e ./syntax
 stderr -count=7 '\.fgo:'
-stderr '^syntax[/\\]syntax\.fgo:9:12: syntax error: unexpected name b, expected }$'
+stderr '^syntax[/\\]syntax\.fgo:9:13: syntax error: unexpected name b, expected }$'
 stderr '^syntax[/\\]syntax\.fgo:10:6: syntax error: unexpected }, expected expression$'
 stderr '^syntax[/\\]syntax\.fgo:11:17: syntax error: unexpected }, expected expression$'
 stderr '^syntax[/\\]syntax\.fgo:13:4: syntax error: \$\{ without a closing }$'
@@ -17,7 +17,7 @@ stderr '^syntax[/\\]syntax\.fgo:17:15: macro join: argument must be a string lit
 
 ! go vet ./syntax
 stderr -count=7 '\.fgo:'
-stderr 'syntax[/\\]syntax\.fgo:9:12: syntax error: '
+stderr 'syntax[/\\]syntax\.fgo:9:13: syntax error: '
 stderr 'syntax[/\\]syntax\.fgo:10:6: syntax error: '
 stderr 'syntax[/\\]syntax\.fgo:11:17: syntax error: '
 stderr 'syntax[/\\]syntax\.fgo:13:4: syntax error: \$\{ without a closing }$'
@@ -172,7 +172,7 @@ func g(a, b int) {
 	  ${f(a`)
 	join(`${
 		"a}`)
-	join("\"\x41é${a b}")
+	join("\"\x41\u00e9${a b}")
 	_ = 1 + join(a)
 }
 
@@ -188,7 +188,7 @@ func join(text ast.Node) ast.Node { return ast.Call(ast.Ident("f"), text.Parts()
 func g(n int) {
 	join(`a ${n}
 		${multi}`)
-	join("\"\x41é\n${escaped}")
+	join("\"\x41\u00e9\n${escaped}")
 	join(`text ${n} ${n + "a"}`)
 }
 
