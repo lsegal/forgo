@@ -315,6 +315,17 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           forgo test -count=1 -run 'TestForgo' go/types
 
+      # Files read through comptime/embed are tracked build inputs: changing
+      # one rebuilds the package, in the compiler and in vet.
+      - name: Comptime input tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          forgo test -count=1 -v -run 'TestScript/(build|vet)_fgo_comptime' cmd/go
+
       # cgo on files that use forgo syntax alongside import "C". teststdio
       # builds its programs with `forgo run`, which doesn't vet them.
       - name: cgo forgo-syntax tests (Linux/macOS)

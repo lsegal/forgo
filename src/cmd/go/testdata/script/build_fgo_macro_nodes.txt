@@ -18,6 +18,11 @@ go run ./user
 cmp stdout user/want
 go vet ./user
 
+# A comptime function that declares something from a file does so each time.
+go run ./schema
+stdout '^x y$'
+go vet ./schema
+
 # The output only depends on the source.
 go build -a -trimpath -o a.exe ./record
 go build -a -trimpath -o b.exe ./record
@@ -402,6 +407,31 @@ func main() {
 6 3
 0 3
 4
+-- schema/fields.txt --
+name
+-- schema/main.go --
+package main
+
+import (
+	"comptime/ast"
+	"comptime/embed"
+	"fmt"
+)
+
+//fgo:comptime
+func declare(file string) int {
+	text := embed.ReadFile(file)
+	ast.Declare(ast.TypeDecl(ast.Ident("row"), ast.StructType(ast.Field(ast.Ident(text[:len(text)-1]), ast.Ident("string")))))
+	return 0
+}
+
+//fgo:macro
+func row(v Node) Node {
+	declare("fields.txt")
+	return Quote(func() { row{name: Splice(v)} })
+}
+
+func main() { fmt.Println(row("x").name, row("y").name) }
 -- badtype/main.go --
 package main
 

@@ -30,7 +30,8 @@ import (
 type forgoTypedCall struct {
 	macro *syntax.FuncDecl
 	file  *syntax.File
-	depth int // see forgoExpander.depth
+	pos   syntax.Pos // see forgoExpander.pos
+	depth int        // see forgoExpander.depth
 	state forgoBodyState
 	expr  syntax.Expr   // what it expands to
 	stmts []syntax.Stmt // what it expands to if it is a statement
@@ -46,7 +47,7 @@ func (ex *forgoExpander) typedCall(call *syntax.CallExpr) *forgoTypedCall {
 			return nil
 		}
 		ex.exprs(call.ArgList)
-		t = &forgoTypedCall{macro: macro, file: ex.file, depth: ex.depth}
+		t = &forgoTypedCall{macro: macro, file: ex.file, pos: ex.pos, depth: ex.depth}
 		ex.typed[call] = t
 	}
 	return t
@@ -189,10 +190,10 @@ func (ex *forgoExpander) expandTypedCall(t *forgoTypedCall, call *syntax.CallExp
 	}
 
 	// The checker may get here while another macro asks it something.
-	defer func(file *syntax.File, depth int, declared, added []syntax.Decl, types forgo.TypeHost) {
-		ex.file, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types = file, depth, declared, added, types
-	}(ex.file, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types)
-	ex.file, ex.depth, ex.typedDecls = t.file, t.depth, nil
+	defer func(file *syntax.File, pos syntax.Pos, depth int, declared, added []syntax.Decl, types forgo.TypeHost) {
+		ex.file, ex.pos, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types = file, pos, depth, declared, added, types
+	}(ex.file, ex.pos, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types)
+	ex.file, ex.pos, ex.depth, ex.typedDecls = t.file, t.pos, t.depth, nil
 
 	errs := base.Errors()
 	ex.interp.Types = host

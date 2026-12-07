@@ -22,8 +22,9 @@ type NodeVal = fgoeval.NodeVal
 // EvalMacro runs a //fgo:macro function, binding its parameters to the
 // unevaluated argument syntax trees, and returns the syntax tree the macro
 // expands to. It calls in.Declare with the package-level declarations the
-// macro adds. None of it shares nodes with the arguments or the macro.
-func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (result ast.Node, err error) {
+// macro adds. None of it shares nodes with the arguments or the macro. pos is
+// in the file that the macro reads files for.
+func (in *Interp) EvalMacro(fn *ast.FuncDecl, pos token.Pos, argNodes []ast.Node) (result ast.Node, err error) {
 	// Nothing has type-checked the macro, or the comptime functions it
 	// calls, so evaluating them can apply an operation to values it is not
 	// defined for. That is the program's error, not the compiler's.
@@ -40,13 +41,17 @@ func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (result ast.N
 			}
 		}
 	}()
+	if !in.evaluating {
+		in.evaluating, in.dir = true, in.fileDir(pos)
+		defer func() { in.evaluating = false }()
+	}
 	if in.Names == nil {
 		in.Names = new(fgoeval.Names)
 	}
 	outer := in.expansion // if a comptime function the macro calls is being expanded
 	in.expansion = &fgoeval.Expansion{Names: in.Names, Pkg: in.MacroPkg, Macro: in.Macro}
 	if in.Types != nil {
-		in.expansion.Types = typeHost{in.Types}
+		in.expansion.Types = typeHost{in.Types, in}
 	}
 	defer func() { in.expansion = outer }()
 
@@ -106,6 +111,9 @@ func (in *Interp) evalQuote(sc *scope, call *ast.CallExpr) Value {
 // method of a Node, reporting whether call was one.
 func (in *Interp) evalNodeCall(sc *scope, call *ast.CallExpr) (Value, bool) {
 	if name := in.astName(sc, call.Fun); name != "" {
+		if name == "Declare" {
+			in.fileInputs().Effect()
+		}
 		return fgoeval.NodeCall(in.expansion, call.Pos(), name, in.nodeArgs(sc, call)), true
 	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)
@@ -235,11 +243,22 @@ type TypeHost interface {
 	Declared(name string) bool
 }
 
-// typeHost implements fgoeval.TypeHost.
-type typeHost struct{ TypeHost }
+// typeHost implements fgoeval.TypeHost. The answers depend on where the macro
+// is called, so each is an Effect: comptime functions that ask are not only
+// run once.
+type typeHost struct {
+	TypeHost
+	in *Interp
+}
 
 func (h typeHost) Operand(n *node, probe bool) fgoeval.Operand {
+	h.in.fileInputs().Effect()
 	return h.TypeHost.Operand(fromExpr(n), probe)
+}
+
+func (h typeHost) Declared(name string) bool {
+	h.in.fileInputs().Effect()
+	return h.TypeHost.Declared(name)
 }
 
 // nodeHost implements fgoeval.NodeHost.
@@ -403,6 +422,7 @@ func expandMacros(conf any, pkgPath string, fset *token.FileSet, files []*ast.Fi
 	for _, f := range files {
 		ex.file = f
 		for _, d := range f.Decls {
+			ex.pos = d.Pos()
 			ex.decl(d)
 		}
 	}
@@ -467,6 +487,8 @@ type expander struct {
 	fset   *token.FileSet
 	macros map[string]*ast.FuncDecl // by name, or qualified name for those of other packages
 	interp *Interp
+
+	pos token.Pos // of the function of this package being expanded
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
@@ -635,7 +657,7 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 		return ""
 	}
 	ex.declared = nil
-	node, err := ex.interp.EvalMacro(fdecl, argNodes)
+	node, err := ex.interp.EvalMacro(fdecl, ex.pos, argNodes)
 	if errors.Is(err, fgoeval.ErrReported) {
 		panic(expandError{err})
 	}

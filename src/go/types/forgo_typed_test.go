@@ -28,7 +28,7 @@ var (
 func expandTyped(t *testing.T, src string) (*Package, string, error) {
 	t.Helper()
 	fset := forgoTypedFset
-	src = "package p\nimport (\"comptime/ast\"; \"strconv\"; \"time\")\nvar _ time.Time\nvar _ = strconv.Itoa\n" + src
+	src = "package p\nimport (\"comptime/ast\"; \"comptime/embed\"; \"strconv\"; \"time\")\nvar _ time.Time\nvar _, _ = strconv.Itoa, embed.Exists\n" + src
 	f, err := parser.ParseFile(fset, "p.fgo", src, parser.ParseComments)
 	if err != nil {
 		t.Fatal(err)
@@ -218,6 +218,33 @@ func zero(x ast.Node) ast.Node { return Quote(func() { *new(Splice(x.Type().Defa
 		if test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
 			t.Errorf("%s:\ngot error %v, want %q; expansion:\n%s", test.src, err, test.want, out)
 		}
+	}
+}
+
+// A comptime function that asks about types is run for each macro call, even
+// if it also reads a file, whose results are otherwise remembered.
+func TestForgoTypedNotRemembered(t *testing.T) {
+	pkg, _, err := expandTyped(t, `
+//fgo:comptime
+func typeOf(name string) string {
+	if embed.Exists("nosuchfile") {
+		return ""
+	}
+	return ast.Lookup(name).Type().String()
+}
+
+//fgo:macro typed
+func lookup() ast.Node { return ast.Lit(typeOf("x")) }
+
+var x int
+const a = lookup()
+func f() { var x string; _ = x; const b = lookup(); var _ [len(b)]int = [6]int{} }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pkg.Scope().Lookup("a").(*Const).Val().ExactString(); got != `"int"` {
+		t.Errorf("a = %s", got)
 	}
 }
 

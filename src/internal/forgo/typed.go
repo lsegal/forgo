@@ -26,7 +26,8 @@ var CheckTyped func(conf any, path string, fset *token.FileSet, files []*ast.Fil
 type typedCall struct {
 	macro *ast.FuncDecl
 	file  *ast.File
-	depth int // see expander.depth
+	pos   token.Pos // see expander.pos
+	depth int       // see expander.depth
 	state bodyState
 	expr  ast.Expr   // what it expands to
 	stmts []ast.Stmt // what it expands to if it is a statement
@@ -42,7 +43,7 @@ func (ex *expander) typedCallOf(call *ast.CallExpr) *typedCall {
 			return nil
 		}
 		ex.exprs(call.Args)
-		t = &typedCall{macro: macro, file: ex.file, depth: ex.depth}
+		t = &typedCall{macro: macro, file: ex.file, pos: ex.pos, depth: ex.depth}
 		ex.typed[call] = t
 	}
 	return t
@@ -173,10 +174,10 @@ func (ex *expander) expandTypedCall(t *typedCall, call *ast.CallExpr, host TypeH
 	}
 
 	// The checker may get here while another macro asks it something.
-	defer func(file *ast.File, depth int, declared, decls []ast.Decl, types TypeHost) {
-		ex.file, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types = file, depth, declared, decls, types
-	}(ex.file, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types)
-	ex.file, ex.depth, ex.typedDecls = t.file, t.depth, nil
+	defer func(file *ast.File, pos token.Pos, depth int, declared, decls []ast.Decl, types TypeHost) {
+		ex.file, ex.pos, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types = file, pos, depth, declared, decls, types
+	}(ex.file, ex.pos, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types)
+	ex.file, ex.pos, ex.depth, ex.typedDecls = t.file, t.pos, t.depth, nil
 
 	defer func() {
 		// Don't let an error end the type checking.

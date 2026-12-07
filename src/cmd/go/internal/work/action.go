@@ -107,6 +107,7 @@ type Action struct {
 	built            string         // the actual created package or executable
 	cachedExecutable string         // the cached executable, if CacheExecutable was set
 	actionID         cache.ActionID // cache ID of action input
+	sourceID         cache.ActionID // Mode=="build": actionID before adding comptime inputs (forgo)
 	buildID          string         // build ID of action output
 
 	VetxOnly   bool       // Mode=="vet": only being called to supply info about dependencies
@@ -621,7 +622,7 @@ func (c cgoCompileActor) Act(b *Builder, ctx context.Context, a *Action) error {
 	a.nonGoOverlay = pr.nonGoOverlay
 	buildAction := a.triggers[0].triggers[0] // cgo compile -> cgo collect -> build
 
-	a.actionID = cache.Subkey(buildAction.actionID, "cgo compile "+c.file) // buildAction's action id was computed by the check cache action.
+	a.actionID = cache.Subkey(buildAction.sourceID, "cgo compile "+c.file) // buildAction's source id was computed by the check cache action.
 	return c.compileFunc(a, a.Objdir, a.Target, c.getFlagsFunc(pr), c.file)
 }
 
