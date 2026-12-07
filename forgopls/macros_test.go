@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -173,6 +174,8 @@ type server struct {
 	in    io.Writer
 	msgs  chan message
 	id    int
+
+	version int // edits made
 }
 
 type message struct {
@@ -205,7 +208,17 @@ type diagnostic struct {
 	Message string `json:"message"`
 }
 
+// start starts forgopls for a module with the given files, all open.
 func start(t *testing.T, files map[string]string) *server {
+	t.Helper()
+	all := maps.Clone(files)
+	all["go.mod"] = "module example.com/p\n\ngo 1.25\n"
+	return startIn(t, ".", t.TempDir(), all, slices.Collect(maps.Keys(files))...)
+}
+
+// startIn writes files and starts forgopls in directory root, with the given
+// files open and its cache in cache.
+func startIn(t *testing.T, root, cache string, files map[string]string, open ...string) *server {
 	t.Helper()
 	bin := os.Getenv("FORGOPLS")
 	if bin == "" {
@@ -216,19 +229,16 @@ func start(t *testing.T, files map[string]string) *server {
 		t.Fatal(err)
 	}
 	s := &server{t: t, dir: dir, files: files, msgs: make(chan message, 100)}
-	write := func(name, content string) {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o666); err != nil {
+	for name, content := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o777); err != nil {
 			t.Fatal(err)
 		}
-	}
-	write("go.mod", "module example.com/p\n\ngo 1.25\n")
-	for name, content := range files {
-		write(name, content)
+		s.write(name, content)
 	}
 
 	cmd := exec.Command(bin, "serve")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOPLSCACHE="+t.TempDir(), "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod", "GOWORK=off")
+	cmd.Dir = filepath.Join(dir, root)
+	cmd.Env = append(os.Environ(), "GOPLSCACHE="+cache, "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod", "GOWORK=off")
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -254,20 +264,55 @@ func start(t *testing.T, files map[string]string) *server {
 
 	s.call("initialize", map[string]any{
 		"processId": os.Getpid(),
-		"rootUri":   s.uri(""),
+		"rootUri":   s.uri(root),
 		"capabilities": map[string]any{
 			"window":       map[string]any{"workDoneProgress": true},
 			"textDocument": map[string]any{"hover": map[string]any{"contentFormat": []string{"plaintext"}}},
 		},
-		"workspaceFolders": []any{map[string]any{"uri": s.uri(""), "name": "p"}},
+		"workspaceFolders": []any{map[string]any{"uri": s.uri(root), "name": "p"}},
 	})
 	s.notify("initialized", map[string]any{})
-	for name, content := range files {
+	for _, name := range open {
 		s.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
-			"uri": s.uri(name), "languageId": "go", "version": 1, "text": content,
+			"uri": s.uri(name), "languageId": "go", "version": 1, "text": files[name],
 		}})
 	}
 	return s
+}
+
+func (s *server) write(name, content string) {
+	s.t.Helper()
+	if err := os.WriteFile(filepath.Join(s.dir, name), []byte(content), 0o666); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// replace replaces old by new in the file, which must not be open.
+func (s *server) replace(name, old, new string) {
+	s.t.Helper()
+	s.write(name, s.replaced(name, old, new))
+	s.notify("workspace/didChangeWatchedFiles", map[string]any{
+		"changes": []any{map[string]any{"uri": s.uri(name), "type": 2}},
+	})
+}
+
+// edit replaces old by new in the file, which must be open.
+func (s *server) edit(name, old, new string) {
+	s.t.Helper()
+	s.version++
+	s.notify("textDocument/didChange", map[string]any{
+		"textDocument":   map[string]any{"uri": s.uri(name), "version": s.version + 1},
+		"contentChanges": []any{map[string]any{"text": s.replaced(name, old, new)}},
+	})
+}
+
+func (s *server) replaced(name, old, new string) string {
+	s.t.Helper()
+	if !strings.Contains(s.files[name], old) {
+		s.t.Fatalf("%s does not contain %q", name, old)
+	}
+	s.files[name] = strings.Replace(s.files[name], old, new, 1)
+	return s.files[name]
 }
 
 func (s *server) uri(name string) string {

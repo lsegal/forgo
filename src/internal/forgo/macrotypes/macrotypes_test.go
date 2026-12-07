@@ -77,13 +77,18 @@ type checked struct {
 	errs  []string // "line:col-line:col: message"
 }
 
-// check type checks macros and a second file with src, and verifies that
-// doing so leaves the source alone.
+// check type checks macros and a file with src, and verifies that doing so
+// leaves the source alone.
 func check(t *testing.T, src string) *checked {
 	t.Helper()
 	testenv.MustHaveGoBuild(t) // for the importer
-	c := &checked{t: t, fset: token.NewFileSet(), info: newInfo()}
-	for i, s := range []string{"package p\n" + src, macros} {
+	return checkFiles(t, token.NewFileSet(), importer.Default(), "package p\n"+src, macros)
+}
+
+func checkFiles(t *testing.T, fset *token.FileSet, imp types.Importer, srcs ...string) *checked {
+	t.Helper()
+	c := &checked{t: t, fset: fset, info: newInfo()}
+	for i, s := range srcs {
 		f, err := parser.ParseFile(c.fset, []string{"src.go", "macros.go"}[i], s, parser.ParseComments)
 		if err != nil {
 			t.Fatal(err)
@@ -99,13 +104,13 @@ func check(t *testing.T, src string) *checked {
 	}
 	before := print()
 
-	c.m = Expand(c.fset, c.files)
+	c.m = Expand(c.fset, c.files, imp)
 	if c.m == nil {
 		t.Fatal("Expand found no macros")
 	}
 	var errs []types.Error
 	conf := &types.Config{
-		Importer: importer.Default(),
+		Importer: imp,
 		Error:    func(err error) { errs = append(errs, err.(types.Error)) },
 	}
 	c.pkg = types.NewPackage("p", "p")
@@ -153,7 +158,7 @@ func TestNoMacros(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if Expand(fset, []*ast.File{f}) != nil {
+	if Expand(fset, []*ast.File{f}, importer.Default()) != nil {
 		t.Error("Expand did not return nil for a package without macros")
 	}
 }

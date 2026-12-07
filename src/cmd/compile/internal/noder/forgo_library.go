@@ -22,7 +22,9 @@ import (
 
 // This file passes //fgo:macro and //fgo:comptime functions between
 // packages: see fgoeval.Library for what is passed. It all happens before
-// type checking, since that is when macros are expanded.
+// type checking, since that is when macros are expanded. For packages that
+// tools type check from source, internal/forgo/export.go does the same as
+// forgoExportLibrary; keep the two in sync.
 
 // A forgoImport is an import declaration of a file being compiled.
 type forgoImport struct {
