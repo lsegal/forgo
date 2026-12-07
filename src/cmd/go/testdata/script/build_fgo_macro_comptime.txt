@@ -27,7 +27,7 @@ stderr 'badlib\.fgo:7:2: macro Const: forgo: cannot use m/lib\.limit in a macro'
 ! go build ./bad
 stderr 'bad\.fgo:20:11: macro value: argument must be a literal'
 stderr 'bad\.fgo:21:2: macro missing: forgo: embed\.ReadFile\("missing\.txt"\)'
-stderr 'bad\.fgo:17:\d+: macro forever: expansion does not end'
+stderr 'bad\.fgo:22:2: macro forever: expansion nested too deeply'
 ! stderr 'internal compiler error'
 ! stderr 'undefined'
 ! go vet ./bad

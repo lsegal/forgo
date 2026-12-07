@@ -46,6 +46,9 @@ type Expansion struct {
 	Pkg   string
 	Macro func(name string) string
 
+	// MaxNodes is MaxMacroNodes if it is 0.
+	MaxNodes int
+
 	decls []*Syntax // from ast.Declare
 }
 
@@ -59,10 +62,14 @@ type Expansion struct {
 // in that package. All other identifiers are the caller's and keep their
 // names.
 func (e *Expansion) Finish(result *Syntax) (*Syntax, []*Syntax) {
-	result = result.copy()
+	nodes := e.MaxNodes
+	if nodes == 0 {
+		nodes = MaxMacroNodes
+	}
+	result = copySyntax(result, &nodes)
 	var decls []*Syntax
 	for _, d := range e.decls {
-		decls = append(decls, d.copy())
+		decls = append(decls, copySyntax(d, &nodes))
 	}
 
 	r := &renamer{e: e, names: e.Names, scope: &hygieneScope{}}
@@ -97,6 +104,23 @@ func (e *Expansion) Finish(result *Syntax) (*Syntax, []*Syntax) {
 		}
 	})
 	return result, decls
+}
+
+// copySyntax returns a deep copy of n, in which no node is shared. It fails if
+// that takes more than nodes, which it subtracts them from.
+func copySyntax(n *Syntax, nodes *int) *Syntax {
+	if n == nil {
+		return nil
+	}
+	if *nodes--; *nodes < 0 {
+		panic(Error{Err: ErrMacroSize})
+	}
+	c := *n
+	c.Kids = make([]*Syntax, len(n.Kids))
+	for i, k := range n.Kids {
+		c.Kids[i] = copySyntax(k, nodes)
+	}
+	return &c
 }
 
 // declsIn returns the declarations in d, a declaration or a group of them.

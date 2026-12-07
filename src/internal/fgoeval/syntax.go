@@ -27,6 +27,9 @@ type Syntax struct {
 	// name; see Expansion.Finish.
 	Fresh bool
 
+	// Template marks a node of a template of the macro.
+	Template bool
+
 	Pos any // in the tree the node was converted from
 	End any // the position of the closing brace or colon, or nil
 	Src any // the node it was converted from, or nil
@@ -284,19 +287,6 @@ func LiteralSyntax(pos any, v Value) *Syntax {
 	return n
 }
 
-// copy returns a deep copy of n, in which no node is shared.
-func (n *Syntax) copy() *Syntax {
-	if n == nil {
-		return nil
-	}
-	c := *n
-	c.Kids = make([]*Syntax, len(n.Kids))
-	for i, k := range n.Kids {
-		c.Kids[i] = k.copy()
-	}
-	return &c
-}
-
 // Template returns the value of Quote for a template: body is the syntax of
 // the function literal's body. Every identifier in it is the macro's.
 // splice returns the value of x for a call Splice(x) in it, given that call. A template that is a single statement is that statement,
@@ -317,6 +307,7 @@ func Template(body *Syntax, splice func(call *Syntax) Value) NodeVal {
 			}
 			return LiteralSyntax(n.Pos, v)
 		}
+		n.Template = true
 		for i, k := range n.Kids {
 			n.Kids[i] = subst(k)
 		}

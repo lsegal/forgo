@@ -213,7 +213,7 @@ L:
 	}
 	want := print(body)
 	n := toNode(body)
-	if got := print(fromStmt(n)); got != want {
+	if got := print(fromNode{new(Interp)}.stmt(n)); got != want {
 		t.Errorf("round trip:\n got %s\nwant %s", got, want)
 	}
 
@@ -234,7 +234,7 @@ L:
 		}
 	}
 	check(n)
-	if got := print(fromStmt(n)); got != want {
+	if got := print(fromNode{new(Interp)}.stmt(n)); got != want {
 		t.Errorf("rebuilt:\n got %s\nwant %s", got, want)
 	}
 }
