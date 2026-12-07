@@ -579,16 +579,22 @@ static void run_unload_below(void) {
 }
 
 static volatile sig_atomic_t urg_entered, urg_left;
+static __thread int urg_sent;
 
 static void host_urg(int sig, siginfo_t* info, void* ctx) {
 	struct timespec ts = {0, 200 * 1000 * 1000};
 
+	if (!urg_sent) {
+		// The library preempting one of its own threads.
+		return;
+	}
 	urg_entered++;
 	nanosleep(&ts, NULL);
 	urg_left++;
 }
 
 static void urg_thread(long id) {
+	urg_sent = 1;
 	pthread_kill(pthread_self(), SIGURG);
 }
 
