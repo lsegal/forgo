@@ -48,8 +48,9 @@ syntax highlighting for `?`, `//fgo:comptime`, and `//fgo:macro`, plus a
 language client backed by **forgopls** — a build of
 [gopls](https://pkg.go.dev/golang.org/x/tools/gopls) that understands `?`
 well enough to type-check it correctly, and folds `//fgo:comptime`
-constants the way the compiler does. `//fgo:macro` is still
-compiler-only: macro calls show as false-positive diagnostics.
+constants and expands `//fgo:macro` calls the way the compiler does. A
+macro call has the type of its expansion, and an error inside an expansion
+is reported at the call, or at the argument it comes from.
 The extension also builds a package when you save one of its files, to
 show the errors only the compiler finds (`//fgo:nogc`, `with`, comptime
 evaluation), since forgopls only type-checks.
@@ -184,10 +185,14 @@ double(compute()) // expands to: compute() + compute()
 
 Macro call recognition is purely syntactic (unqualified function-name
 match), and expansion happens once per call site, recursively into the
-result. Macros are expanded within function bodies; using a macro directly
+result. Macros are expanded everywhere within function bodies, including
+function literals and `switch` and `select` clauses; using a macro directly
 in a package-level `var`/`const` initializer isn't supported in v1. Macros
 have no hygiene/renaming and only cover the AST node kinds needed for
-straightforward expression/statement templates.
+straightforward expression/statement templates. A macro that expands to a
+call to itself is an error.
+
+See [examples/macros](examples/macros/main.fgo) for a runnable version.
 
 ### `?` — Rust-style error propagation
 
