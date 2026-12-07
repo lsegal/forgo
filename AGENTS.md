@@ -722,8 +722,8 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `noder/forgo_macro.go` and `src/internal/forgo/macro.go`.
   `examples/macros` has a call in every position they cover; keep it
   building, and free of diagnostics in forgopls.
-- forgopls type checks an expanded copy of each package that declares
-  macros (`forgo.ExpandCopy` in `src/internal/forgo/copy.go`), so that
+- forgopls type checks an expanded copy of each package that declares or
+  imports macros (`forgo.ExpandCopy` in `src/internal/forgo/copy.go`), so that
   gopls keeps working on the source trees.
   `src/internal/forgo/macrotypes` transfers the types and objects back to
   the source nodes and errors to the call or argument.
@@ -731,6 +731,14 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   these packages into gopls and patches it to call them. New macro
   abilities belong in `internal/forgo`'s expander, which forgopls and
   `go vet` both use.
+- forgopls type checks dependencies from source, so it can't read macros and
+  comptime functions from the compiler's export data.
+  `src/internal/forgo/{export,names}.go` is a `go/ast` port of
+  `noder/forgo_library.go` and `forgo_scope.go` that returns the same
+  `Library` values; change them together. `TestLibraries` in `macrotypes`
+  compares the two, so add new syntax to its `everything` package. gopls keeps the result with its own export data, and its cache
+  keys cover everything that a package with such functions depends on
+  (`libraryDeps` in the script). `forgopls/library_test.go` tests this.
 - After changing `go/types`, `internal/forgo` or `internal/fgoeval`,
   rebuild forgopls with `scripts/build-forgopls.sh`, and test it with
   `cd forgopls && FORGOPLS=$GOROOT/bin/forgopls forgo test ./...`.

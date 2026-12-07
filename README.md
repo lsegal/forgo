@@ -50,8 +50,9 @@ language client backed by **forgopls** — a build of
 well enough to type-check it correctly, and folds `//fgo:comptime`
 constants and expands `//fgo:macro` calls the way the compiler does. A
 macro call has the type of its expansion, and an error inside an expansion
-is reported at the call, or at the argument it comes from. It doesn't expand
-macros or fold comptime functions of other packages yet.
+is reported at the call, or at the argument it comes from. That includes
+macros and comptime functions of other packages, and editing one updates the
+packages that use it.
 The extension also builds a package when you save one of its files, to
 show the errors only the compiler finds (`//fgo:nogc`, `with`, comptime
 evaluation), since forgopls only type-checks.

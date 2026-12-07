@@ -290,6 +290,7 @@ func newExpander(fset *token.FileSet) *expander {
 		fset:     fset,
 		macros:   map[string]*ast.FuncDecl{},
 		shadowed: map[string]bool{},
+		parsed:   map[string]bool{},
 		bodies:   map[*ast.FuncDecl]bodyState{},
 		consts:   map[string]bool{},
 
@@ -304,9 +305,10 @@ func newExpander(fset *token.FileSet) *expander {
 	return ex
 }
 
-func (ex *expander) expand(files []*ast.File, importPkg func(path string) Package) error {
+// imports returns the imports of each of files, after adding the macros they
+// make available to ex.macros.
+func (ex *expander) imports(files []*ast.File, importPkg func(path string) Package) ([][]*fileImport, error) {
 	imports := make([][]*fileImport, len(files))
-	parsed := map[string]bool{}
 	for i, f := range files {
 		for _, spec := range f.Imports {
 			imp := newFileImport(spec, importPkg)
@@ -317,14 +319,22 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 			if imp.pkg == nil || PackageLibraries == nil {
 				continue
 			}
-			macros, lib, err := parseLibraries(ex.fset, PackageLibraries(imp.pkg), parsed)
+			macros, lib, err := parseLibraries(ex.fset, PackageLibraries(imp.pkg), ex.parsed)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			maps.Copy(ex.macros, macros)
 			ex.interp.DeclareLibrary(lib)
 		}
 		ex.fileImports[ex.fset.File(f.FileStart)] = imports[i]
+	}
+	return imports, nil
+}
+
+func (ex *expander) expand(files []*ast.File, importPkg func(path string) Package) error {
+	imports, err := ex.imports(files, importPkg)
+	if err != nil {
+		return err
 	}
 	macros := make([][]ast.Node, len(files))
 	for i, f := range files {
@@ -384,6 +394,7 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 // names, and marks the imports that are used by them, or by n if it is a
 // macro itself.
 func (ex *expander) resolve(n ast.Node, imports []*fileImport, macro bool) {
+	writable := ex.cp == nil || ex.cp.owns(n)
 	ast.Inspect(n, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.Ident:
@@ -398,39 +409,50 @@ func (ex *expander) resolve(n ast.Node, imports []*fileImport, macro bool) {
 				}
 			}
 		case *ast.CallExpr:
-			var pkg, name *ast.Ident
-			switch fun := ast.Unparen(n.Fun).(type) {
-			case *ast.Ident:
-				if fun.Obj != nil || ex.macros[fun.Name] != nil {
-					return true
-				}
-				pkg, name = &ast.Ident{Name: "."}, fun
-			case *ast.SelectorExpr:
-				x, ok := fun.X.(*ast.Ident)
-				if !ok || x.Obj != nil {
-					return true
-				}
-				pkg, name = x, fun.Sel
-			default:
-				return true
-			}
-			for _, imp := range imports {
-				if imp.pkg == nil || imp.name != pkg.Name || !name.IsExported() {
-					continue
-				}
-				if key := fgoeval.Qualified(imp.pkg.Path(), name.Name); ex.macros[key] != nil {
-					imp.markUsed()
-					n.Fun = &ast.Ident{NamePos: n.Fun.Pos(), Name: key}
-				}
+			if imp, key := ex.libraryMacro(n, imports); imp != nil && writable {
+				imp.markUsed()
+				n.Fun = &ast.Ident{NamePos: n.Fun.Pos(), Name: key}
 			}
 		}
 		return true
 	})
 }
 
+// libraryMacro returns the qualified name of the macro of another package
+// that call is a call of, and the import it comes from, or nil.
+func (ex *expander) libraryMacro(call *ast.CallExpr, imports []*fileImport) (*fileImport, string) {
+	pkg := "."
+	var name *ast.Ident
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.Ident:
+		if fun.Obj != nil || ex.macros[fun.Name] != nil {
+			return nil, ""
+		}
+		name = fun
+	case *ast.SelectorExpr:
+		x, ok := fun.X.(*ast.Ident)
+		if !ok || x.Obj != nil {
+			return nil, ""
+		}
+		pkg, name = x.Name, fun.Sel
+	default:
+		return nil, ""
+	}
+	for _, imp := range imports {
+		if imp.pkg == nil || imp.name != pkg || !name.IsExported() {
+			continue
+		}
+		if key := fgoeval.Qualified(imp.pkg.Path(), name.Name); ex.macros[key] != nil {
+			return imp, key
+		}
+	}
+	return nil, ""
+}
+
 type expander struct {
 	fset   *token.FileSet
 	macros map[string]*ast.FuncDecl // by name, or qualified name for those of other packages
+	parsed map[string]bool          // libraries in macros, by path
 	interp *Interp
 	depth  int         // nesting of macro calls produced by other macro calls
 	cp     *copyExpand // if set, expand for ExpandCopy
@@ -463,7 +485,7 @@ func (ex *expander) funcBody(fd *ast.FuncDecl) {
 		return
 	}
 	if ex.cp != nil {
-		if !ex.cp.owns(fd) {
+		if !ex.cp.owns(fd) && !InLibrary(ex.fset, fd.Pos()) {
 			return // shared with the source: it has no macro calls
 		}
 		defer func(outer int) { ex.cp.nodes = outer }(ex.cp.nodes)
