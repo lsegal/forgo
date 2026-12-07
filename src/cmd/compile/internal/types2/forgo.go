@@ -13,7 +13,9 @@ import (
 	"cmd/compile/internal/forgo"
 	"cmd/compile/internal/syntax"
 	"go/constant"
+	"internal/fgoeval"
 	. "internal/types/errors"
+	"maps"
 )
 
 var forgoInterpByChecker = map[*Checker]*forgo.Interp{}
@@ -24,7 +26,11 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 	if in, ok := forgoInterpByChecker[check]; ok {
 		return in
 	}
-	in := &forgo.Interp{Funcs: map[string]*syntax.FuncDecl{}}
+	in := &forgo.Interp{
+		Funcs:  maps.Clone(forgo.LibraryFuncs),
+		Import: check.forgoImported,
+		Const:  check.forgoConst,
+	}
 	for _, file := range check.files {
 		for _, d := range file.DeclList {
 			fd, ok := d.(*syntax.FuncDecl)
@@ -53,25 +59,41 @@ func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
 	if call == nil {
 		return false
 	}
-	in := forgoInterpreter(check)
-
 	fun := call.Fun
 	if ix, ok := fun.(*syntax.IndexExpr); ok {
 		fun = ix.X // generic instantiation, e.g. json.Unmarshal[Config]
 	}
 
+	// The function must be declared in a package, not a local variable.
+	// (check.expr has marked the imports used.)
+	var obj Object
 	switch f := fun.(type) {
 	case *syntax.Name:
-		if _, ok := in.Funcs[f.Value]; !ok {
-			return false
-		}
+		obj = check.lookup(f.Value)
 	case *syntax.SelectorExpr:
 		pkg, ok := f.X.(*syntax.Name)
-		if !ok || !in.HasNative(pkg.Value, f.Sel.Value) {
+		if !ok {
 			return false
 		}
-	default:
+		pname, ok := check.lookup(pkg.Value).(*PkgName)
+		if !ok {
+			return false
+		}
+		obj = pname.imported.scope.Lookup(f.Sel.Value)
+	}
+	fn, ok := obj.(*Func)
+	if !ok || fn.pkg == nil {
 		return false
+	}
+	in := forgoInterpreter(check)
+	if fn.pkg == check.pkg {
+		if _, ok := in.Funcs[fn.name]; !ok {
+			return false
+		}
+	} else if _, ok := in.Funcs[fgoeval.Qualified(fn.pkg.path, fn.name)]; !ok {
+		if pkg := fgoeval.NativePackage(fn.pkg.path); pkg == "" || !in.HasNative(pkg, fn.name) {
+			return false
+		}
 	}
 
 	if cv, ok := forgoConstCache[init]; ok {
