@@ -6,6 +6,17 @@ stdout '^number 42\nword "abc" of 3\nhello, world\nzero\n$'
 go vet ./ok
 ! stderr .
 
+# An exported macro runs its package's unexported comptime functions, those
+# of packages it imports and the native helpers, whatever its caller imports
+# or declares.
+go run ./uselib
+stdout '^4 2 "q:a,b" true\n9\n$'
+go vet ./uselib
+! stderr .
+! go build ./badlib
+stderr 'badlib\.fgo:6:12: macro Split: argument must be a literal'
+stderr 'badlib\.fgo:7:2: macro Const: forgo: cannot use m/lib\.limit in a macro'
+
 # A failing macro is an ordinary compile error, at the argument that is not
 # a literal or at the call, and every failure is reported.
 ! go build ./bad
@@ -98,6 +109,88 @@ func sign(n Node) Node {
 	return Quote(func() {
 		"nonzero"
 	})
+}
+-- lib/parse/parse.fgo --
+package parse
+
+//fgo:comptime
+func Count(s string, sep byte) int {
+	n := 1
+	for i := 0; i < len(s); i++ {
+		n++ if s[i] == sep
+	}
+	return n
+}
+-- lib/lib.fgo --
+package lib
+
+import (
+	"fmt"
+	"strconv"
+
+	p "m/lib/parse"
+)
+
+const limit = 10
+
+//fgo:comptime
+func label(s string) string { return fmt.Sprintf("q:%s", s) }
+
+//fgo:comptime
+func square(n int) int { return product(n, n) }
+
+//fgo:macro
+func product(x, y Node) Node { return Quote(func() { Splice(x) * Splice(y) }) }
+
+//fgo:macro
+func Split(s Node) Node {
+	n := p.Count(Literal(s), ',')
+	return Quote(func() {
+		show(Splice(square(n)), Splice(strconv.Itoa(n)), Splice(label(Literal(s))), Splice(n == 2))
+	})
+}
+
+//fgo:macro
+func Square(n Node) Node { return Quote(func() { Splice(square(Literal(n))) }) }
+
+//fgo:macro
+func Const() Node {
+	if limit > 1 {
+		return Quote(func() { show(0, "", "", true) })
+	}
+	return Quote(func() { show(1, "", "", true) })
+}
+
+func show(n int, count, label string, two bool) {
+	fmt.Printf("%d %s %q %t\n", n, count, label, two)
+}
+-- uselib/main.fgo --
+package main
+
+import "m/lib"
+
+func label(s string) int { return 0 }
+
+func main() {
+	true := false
+	_ = true
+	lib.Split("a,b")
+	println2(lib.Square(3))
+}
+-- uselib/print.fgo --
+package main
+
+import "fmt"
+
+func println2(n int) { fmt.Println(n) }
+-- badlib/badlib.fgo --
+package badlib
+
+import "m/lib"
+
+func F(s string) {
+	lib.Split(s)
+	lib.Const()
 }
 -- bad/bad.fgo --
 package bad

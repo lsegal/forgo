@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"go/token"
 	"go/types"
+	"internal/forgo"
 	"internal/pkgbits"
 	"slices"
 	"strings"
@@ -85,6 +86,9 @@ func readUnifiedPackage(fset *token.FileSet, ctxt *types.Context, imports map[st
 	}
 
 	r.Sync(pkgbits.SyncEOF)
+	if r.Data.Len() > 0 { // forgo: see pkgbits.PkgDecoder.ForgoLibraries
+		forgo.SetPackageLibraries(pkg, r.String())
+	}
 
 	for _, fn := range pr.laterFns {
 		fn()

@@ -10,6 +10,7 @@ import (
 	"go/ast"
 	"go/constant"
 	"go/token"
+	"internal/forgo"
 	. "internal/types/errors"
 	"slices"
 	"strconv"
@@ -306,6 +307,10 @@ func (check *Checker) collectObjects() {
 					check.recordDef(d.spec.Name, pkgName)
 				} else {
 					check.recordImplicit(d.spec, pkgName)
+				}
+
+				if forgo.ImportUsed(d.spec) { // forgo: by a macro
+					check.usedPkgNames[pkgName] = true
 				}
 
 				if imp.fake {
