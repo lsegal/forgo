@@ -716,7 +716,7 @@ Users install a release via `install/install.sh` (Linux/macOS) or
 - `fgoeval/diag.go` implements the errors macros report. `EvalMacro` returns
   them as `fgoeval.Diags`. Both expanders replace a macro call that fails with
   a bad expression, which nothing reports another error for
-  (`fgoeval.ErrReported` if a comptime function runs into it), and the package
+  (lowered to `fgoeval.BadMacro`, which fails with `fgoeval.ErrReported`), and the package
   is still type checked. `fgoeval.MayFollow` has the codes of type errors that
   are left out then, by `noder/irgen.go` and vet's `unitchecker`.
   `internal/forgo.MacroErrors` has the positions, with ends, for editors.
