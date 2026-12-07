@@ -60,6 +60,7 @@ type PragmaHandler func(pos Pos, blank bool, text string, current Pragma) Pragma
 type ForgoPragma interface {
 	ForgoComptime() bool
 	ForgoMacro() bool
+	ForgoTypedMacro() bool
 }
 
 // Parse parses a single Go source file from src and returns the corresponding

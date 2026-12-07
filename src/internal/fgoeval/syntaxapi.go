@@ -106,7 +106,7 @@ var nodeOps = map[string][]string{
 // HasNodeFunc reports whether comptime/ast has a function called name.
 func HasNodeFunc(name string) bool {
 	switch name {
-	case "Ident", "CallerIdent", "Lit", "None", "Declare":
+	case "Ident", "CallerIdent", "Lit", "None", "Declare", "Lookup":
 		return true
 	}
 	_, ok := nodeFuncs[name]
@@ -144,6 +144,9 @@ func NodeCall(e *Expansion, pos any, fn string, args []Value) Value {
 			Fail("forgo: ast.%s: %q is not an identifier", fn, name)
 		}
 		return NodeVal{&Syntax{Kind: KindIdent, Text: name, Fresh: fn == "Ident", Pos: pos}}
+	case "Lookup":
+		nargs(1)
+		return e.lookup(pos, ScalarString(args[0], "ast.Lookup"))
 	case "Lit":
 		nargs(1)
 		return NodeVal{LiteralSyntax(pos, Scalar(args[0], "ast.Lit"))}
@@ -274,6 +277,8 @@ func nodeArg(fn string, v Value) *Syntax {
 	switch v := v.(type) {
 	case NodeVal:
 		return v.Syntax
+	case TypeVal:
+		Fail("forgo: ast.%s: a Type is not a node; use its Node method", fn)
 	case constant.Value:
 		if v.Kind() == constant.Unknown {
 			return nil // the zero value of a variable of type Node

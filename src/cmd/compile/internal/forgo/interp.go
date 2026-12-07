@@ -100,6 +100,10 @@ type Interp struct {
 	// comes from a macro's own source.
 	TemplatePos func(syntax.Pos) syntax.Pos
 
+	// Types answers the questions of the typed macro being evaluated. It
+	// is nil for other macros.
+	Types TypeHost
+
 	expansion *fgoeval.Expansion // of the macro call being evaluated, or nil
 }
 

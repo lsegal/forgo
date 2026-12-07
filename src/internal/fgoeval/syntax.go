@@ -321,6 +321,9 @@ func Template(body *Syntax, splice func(arg *Syntax) Value) NodeVal {
 				}
 				return nv.Syntax
 			}
+			if t, ok := v.(TypeVal); ok {
+				return t.TypeSyntax(n.Pos)
+			}
 			return LiteralSyntax(n.Pos, v)
 		}
 		for i, k := range n.Kids {

@@ -283,6 +283,16 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 		// Consequently, generic types cannot be parenthesized.
 		return check.declaredType(e.X, def)
 
+	case *syntax.CallExpr:
+		if expansion, ok := check.forgoTypedExpr(e); ok { // forgo
+			if expansion == nil {
+				return Typ[Invalid]
+			}
+			return check.typInternal(expansion, def)
+		}
+		check.errorf(e0, NotAType, "%s is not a type", e0)
+		check.use(e0)
+
 	case *syntax.ArrayType:
 		typ := new(Array)
 		if e.Len != nil {

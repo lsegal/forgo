@@ -60,6 +60,7 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		bodies: map[*syntax.FuncDecl]forgoBodyState{},
 		files:  map[*syntax.FuncDecl]*syntax.File{},
 		added:  map[*syntax.File][]syntax.Decl{},
+		typed:  map[*syntax.CallExpr]*forgoTypedCall{},
 	}
 	names := new(fgoeval.Names)
 	ex.interp = &forgo.Interp{
@@ -92,6 +93,9 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		for _, d := range p.file.DeclList {
 			ex.decl(d)
 		}
+	}
+	if base.Errors() == 0 {
+		ex.expandTyped(noders)
 	}
 	if base.Errors() > 0 {
 		base.ErrorExit()
@@ -193,6 +197,13 @@ type forgoExpander struct {
 	file     *syntax.File                   // being expanded
 	declared []syntax.Decl                  // by the macro call just evaluated
 	added    map[*syntax.File][]syntax.Decl // by macro calls in each file
+
+	// See forgo_typed.go.
+	typed       map[*syntax.CallExpr]*forgoTypedCall
+	finishing   bool          // replacing typed macro calls that have been expanded
+	typedDecls  []syntax.Decl // added by the typed macro call being expanded
+	typedFailed bool          // a typed macro call could not be expanded
+	typedPos    syntax.Pos    // the first of those
 }
 
 // forgoBodyState tells how far the macro calls in a function's body are
@@ -264,6 +275,7 @@ func (ex *forgoExpander) beforeCall(fd *syntax.FuncDecl) {
 		return
 	}
 	ex.funcBody(fd)
+	ex.BeforeCall(fd)
 	if ex.bodies[fd] == forgoBodyExpanding {
 		fgoeval.Fail("forgo: cannot call %s while expanding a macro call in its own body", fd.Name.Value)
 	}
@@ -302,6 +314,9 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 	ex.declared = nil
 	node, err := ex.interp.EvalMacro(fdecl, argNodes)
 	ex.interp.TemplatePos = templatePos
+	if errors.Is(err, fgoeval.ErrReported) {
+		return nil
+	}
 	if err != nil {
 		pos := syntax.StartPos(call)
 		var pe *forgo.PosError
@@ -313,6 +328,7 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 	}
 	decls := ex.declared
 	ex.added[ex.file] = append(ex.added[ex.file], decls...)
+	ex.typedDecls = append(ex.typedDecls, decls...)
 	ex.depth++
 	for _, d := range decls {
 		ex.decl(d)
@@ -358,6 +374,13 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 
 	case *syntax.ExprStmt:
 		if call, ok := x.X.(*syntax.CallExpr); ok {
+			if t := ex.typedCall(call); t != nil {
+				if !ex.finishing || t.state != forgoBodyExpanded {
+					return []syntax.Stmt{x}
+				}
+				t.stmts = ex.stmts(t.stmts)
+				return t.stmts
+			}
 			if fdecl, ok := ex.macroFor(call); ok {
 				node := ex.evalMacroCall(fdecl, call)
 				if node == nil {
@@ -518,6 +541,11 @@ func (ex *forgoExpander) exprs(list []syntax.Expr) {
 	}
 }
 
+// notExpr reports that call, a call of macro, is not an expression.
+func (ex *forgoExpander) notExpr(call *syntax.CallExpr, macro *syntax.FuncDecl) {
+	ex.errorf(syntax.StartPos(call), "macro %s expands to statements, so it can't be used as an expression", macro.Name.Value)
+}
+
 func (ex *forgoExpander) macroFor(call *syntax.CallExpr) (*syntax.FuncDecl, bool) {
 	name, ok := call.Fun.(*syntax.Name)
 	if !ok {
@@ -627,6 +655,13 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 		return x
 
 	case *syntax.CallExpr:
+		if t := ex.typedCall(x); t != nil {
+			if !ex.finishing || t.expr == nil {
+				return x
+			}
+			t.expr = ex.expr(t.expr)
+			return t.expr
+		}
 		if fdecl, ok := ex.macroFor(x); ok {
 			node := ex.evalMacroCall(fdecl, x)
 			if node == nil {
@@ -637,7 +672,7 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 				defer func() { ex.depth-- }()
 				return ex.expr(expr)
 			}
-			ex.errorf(syntax.StartPos(x), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Value)
+			ex.notExpr(x, fdecl)
 			return x
 		}
 		ex.exprs(x.ArgList)

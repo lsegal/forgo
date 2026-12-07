@@ -37,6 +37,9 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (result
 	}
 	outer := in.expansion // if a comptime function the macro calls is being expanded
 	in.expansion = &fgoeval.Expansion{Names: in.Names}
+	if in.Types != nil {
+		in.expansion.Types = typeHost{in.Types}
+	}
 	defer func() { in.expansion = outer }()
 
 	vargs := make([]Value, len(argNodes))
@@ -99,22 +102,33 @@ func (in *Interp) evalNodeCall(sc *scope, call *syntax.CallExpr) (Value, bool) {
 		return nil, false
 	}
 	if isAST(sc, sel.X) {
-		pos := call.Pos()
-		if in.TemplatePos != nil {
-			pos = in.TemplatePos(pos)
-		}
-		return fgoeval.NodeCall(in.expansion, pos, sel.Sel.Value, in.nodeArgs(sc, call)), true
+		return fgoeval.NodeCall(in.expansion, in.templatePos(call.Pos()), sel.Sel.Value, in.nodeArgs(sc, call)), true
 	}
 	if x, ok := sel.X.(*syntax.Name); ok {
 		if _, isVar := sc.get(x.Value); !isVar {
 			return nil, false // a package
 		}
 	}
-	nv, ok := in.evalExpr(sc, sel.X).(NodeVal)
+	v := in.evalExpr(sc, sel.X)
+	if t, ok := v.(fgoeval.TypeVal); ok {
+		return in.typeMethod(call.Pos(), t, sel.Sel.Value, in.nodeArgs(sc, call)), true
+	}
+	nv, ok := v.(NodeVal)
 	if !ok {
 		return nil, false
 	}
-	return fgoeval.NodeMethod(nodeHost{}, nv, sel.Sel.Value, in.nodeArgs(sc, call)), true
+	args := in.nodeArgs(sc, call)
+	if v, ok := in.expansion.TypedMethod(nv, sel.Sel.Value, args); ok {
+		return v, true
+	}
+	return fgoeval.NodeMethod(nodeHost{}, nv, sel.Sel.Value, args), true
+}
+
+func (in *Interp) templatePos(pos syntax.Pos) syntax.Pos {
+	if in.TemplatePos != nil {
+		pos = in.TemplatePos(pos)
+	}
+	return pos
 }
 
 // isAST reports whether x is the name of package comptime/ast.
@@ -175,6 +189,28 @@ func (in *Interp) evalLiteral(sc *scope, call *syntax.CallExpr) Value {
 		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
 	}
 	return fgoeval.NodeMethod(nodeHost{}, nv, "Value", nil)
+}
+
+// typeMethod calls method m of a comptime/ast Type on t.
+func (in *Interp) typeMethod(pos syntax.Pos, t fgoeval.TypeVal, m string, args []Value) Value {
+	if m == "Node" && len(args) == 0 {
+		return NodeVal{Syntax: t.TypeSyntax(in.templatePos(pos))}
+	}
+	return t.TypeMethod(m, args)
+}
+
+// A TypeHost is the type checker in which a typed macro is called. See
+// fgoeval.TypeHost.
+type TypeHost interface {
+	Operand(e syntax.Expr, probe bool) fgoeval.Operand
+	Declared(name string) bool
+}
+
+// typeHost implements fgoeval.TypeHost.
+type typeHost struct{ TypeHost }
+
+func (h typeHost) Operand(n *node, probe bool) fgoeval.Operand {
+	return h.TypeHost.Operand(fromExpr(n), probe)
 }
 
 // nodeHost implements fgoeval.NodeHost.
