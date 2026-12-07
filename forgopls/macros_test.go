@@ -170,7 +170,7 @@ func check(text ast.Node) ast.Node {
 `, "use.fgo": "package p\n\nvar A = check(\"a\\tb word\")\n\nvar B = check(`a\nb\nword and more`)\n"})
 	s.wantDiagnostics("macros.fgo")
 	s.wantDiagnostics("use.fgo",
-		"3:20-3:24: bad word",
+		"3:21-3:25: bad word",
 		"7:1-7:5: bad word",
 	)
 }
