@@ -23,7 +23,9 @@
 // ExpandMacros). Inside a macro body, Quote(func(){ ... }) captures the
 // enclosed statement/expression as an AST template without evaluating it,
 // and Splice(x) marks a point in that template where the AST bound to local
-// variable x should be substituted.
+// variable x should be substituted. Macro bodies can use everything
+// comptime functions can, and call them: Literal(x) is the value of a
+// literal argument, and Splice of a computed value substitutes a literal.
 package forgo
 
 import (
@@ -50,11 +52,28 @@ type NodeVal struct {
 	Node ast.Node
 }
 
+// IsSyntaxTree implements fgoeval.SyntaxTree.
+func (NodeVal) IsSyntaxTree() {}
+
+// A PosError is an evaluation error with a better position than that of
+// the call being evaluated.
+type PosError struct {
+	Pos token.Pos
+	Msg string
+}
+
+func (e *PosError) Error() string { return e.Msg }
+
 // Interp evaluates //fgo:comptime and //fgo:macro function bodies.
 type Interp struct {
-	// Funcs holds every //fgo:comptime/macro function declared in the
-	// package, by name, so comptime/macro bodies can call one another.
+	// Funcs holds every //fgo:comptime function declared in the package,
+	// by name, so comptime and macro bodies can call them.
 	Funcs map[string]*ast.FuncDecl
+
+	// BeforeCall, if not nil, is called with each function in Funcs
+	// before it runs. Macro expansion uses it to expand the macro calls
+	// in the function's own body first. It may fail with fgoeval.Fail.
+	BeforeCall func(*ast.FuncDecl)
 
 	// Fset resolves positions to file names, so the "embed"
 	// (comptime/embed) helpers can read files relative to the source
@@ -144,7 +163,18 @@ var fail = fgoeval.Fail
 // EvalMacro runs a //fgo:macro function, binding its parameters to the
 // unevaluated argument syntax trees, and returns the syntax tree the macro
 // expands to.
-func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (ast.Node, error) {
+func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (node ast.Node, err error) {
+	// Nothing has type-checked the macro, or the comptime functions it
+	// calls, so evaluating them can apply an operation to values it is not
+	// defined for. That is the program's error, not the compiler's.
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(expandError); ok {
+				panic(r) // from BeforeCall, already positioned
+			}
+			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
+		}
+	}()
 	vargs := make([]Value, len(argNodes))
 	for i, n := range argNodes {
 		vargs[i] = NodeVal{Node: n}
@@ -285,6 +315,10 @@ func (in *Interp) stmt(sc *scope, s ast.Stmt) {
 			in.block(child, x.Body)
 		} else if x.Else != nil {
 			in.stmt(child, x.Else)
+		}
+	case *ast.PostfixIfStmt:
+		if in.evalBool(sc, x.Cond) {
+			in.block(sc, &ast.BlockStmt{List: []ast.Stmt{x.Stmt}})
 		}
 	case *ast.ForStmt:
 		child := newScope(sc)
@@ -746,16 +780,23 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 		}
 	}
 	fn, ok := in.Funcs[name.Name]
+	if name.Name == "Literal" && !ok {
+		return in.evalLiteral(sc, call)
+	}
 	if !ok {
 		fail("forgo: %s is not a //fgo:comptime function and cannot be called at compile time", name.Name)
 	}
 	args := make([]Value, len(call.Args))
 	for i, a := range call.Args {
 		args[i] = in.eval(sc, a)
+		in.checkComptimeArg(name.Name, args[i])
+	}
+	if in.BeforeCall != nil {
+		in.BeforeCall(fn)
 	}
 	v, err := in.call(fn, args)
 	if err != nil {
-		fail("%s", err.Error())
+		panic(fgoeval.Error{Err: err})
 	}
 	return v
 }

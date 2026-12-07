@@ -535,6 +535,9 @@ func fromJSON(x any) Value {
 // variable it came from) otherwise.
 func Scalar(v Value, ctx string) constant.Value {
 	cv, ok := v.(constant.Value)
+	if _, isTree := v.(SyntaxTree); isTree {
+		Fail("forgo: %s is unevaluated syntax, not a value; use Literal(x) for the value of a literal macro argument", ctx)
+	}
 	if !ok {
 		Fail("forgo: %s must be a scalar (int/float/string/bool) value in comptime evaluation, not a struct/slice/map", ctx)
 	}
