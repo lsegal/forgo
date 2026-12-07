@@ -48,8 +48,10 @@ syntax highlighting for `?`, `//fgo:comptime`, and `//fgo:macro`, plus a
 language client backed by **forgopls** — a build of
 [gopls](https://pkg.go.dev/golang.org/x/tools/gopls) that understands `?`
 well enough to type-check it correctly, and folds `//fgo:comptime`
-constants the way the compiler does. `//fgo:macro` is still
-compiler-only: macro calls show as false-positive diagnostics.
+constants and expands `//fgo:macro` calls the way the compiler does. A
+macro call has the type of its expansion, and an error inside an expansion
+is reported at the call, or at the argument it comes from. It doesn't expand
+macros or fold comptime functions of other packages yet.
 The extension also builds a package when you save one of its files, to
 show the errors only the compiler finds (`//fgo:nogc`, `with`, comptime
 evaluation), since forgopls only type-checks.
@@ -256,7 +258,11 @@ package, unless a variable shadows either. Expansion happens once per call
 site, recursively into the result. Macros are expanded within function
 bodies; using a macro directly in a package-level `var`/`const` initializer
 isn't supported in v1. Variables that a statement macro's template declares
-are declared in the calling function, with no hygiene/renaming.
+are declared in the calling function, with no hygiene/renaming. A macro that
+expands to a call to itself is an error.
+
+See [examples/macros](examples/macros/main.fgo) for a runnable version with a
+macro call everywhere one can be.
 
 ### Macros and comptime functions from other packages
 

@@ -85,10 +85,16 @@ func forgoCallPos(pos syntax.Pos) syntax.Pos {
 	}
 }
 
+// forgoMaxMacroDepth limits how deeply macro expansions may nest, so that a
+// macro expanding to a call to itself is an error. internal/forgo has the
+// same limit.
+const forgoMaxMacroDepth = 1000
+
 type forgoExpander struct {
 	m      posMap
 	macros map[string]*syntax.FuncDecl // by qualified name
 	interp *forgo.Interp
+	depth  int // nesting of macro calls produced by other macro calls
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
@@ -177,6 +183,10 @@ func (ex *forgoExpander) resolve(file *syntax.File, macros []*syntax.FuncDecl, i
 // evalMacroCall runs the macro and returns the (not yet further-expanded)
 // node it produced, or nil if it failed.
 func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.CallExpr) syntax.Node {
+	if ex.depth >= forgoMaxMacroDepth {
+		base.ErrorfAt(ex.m.makeXPos(forgoCallPos(call.Pos())), 0, "macro %s: expansion nested too deeply (does the macro expand to itself?)", fdecl.Name.Value)
+		base.ErrorExit() // the expansion may be exponentially large
+	}
 	argNodes := make([]syntax.Node, len(call.ArgList))
 	for i, a := range call.ArgList {
 		argNodes[i] = a
@@ -370,6 +380,8 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 // node (which may itself contain further macro calls) and flattens it into
 // a statement list.
 func (ex *forgoExpander) expandProduced(n syntax.Node) []syntax.Stmt {
+	ex.depth++
+	defer func() { ex.depth-- }()
 	switch x := n.(type) {
 	case *syntax.BlockStmt:
 		ex.block(x)
@@ -473,6 +485,8 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 		if fdecl, ok := ex.macroFor(x); ok {
 			node := ex.evalMacroCall(fdecl, x)
 			if expr, ok := node.(syntax.Expr); ok {
+				ex.depth++
+				defer func() { ex.depth-- }()
 				return ex.expr(expr)
 			}
 			if node != nil {

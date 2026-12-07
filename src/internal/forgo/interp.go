@@ -80,6 +80,14 @@ type Interp struct {
 	// Const is fgoeval.Interp's.
 	Const func(name string, local bool) (constant.Value, fgoeval.Expr, bool)
 
+	// TemplatePos is the position for the code that comes from a macro's
+	// templates. If invalid, it has the positions of the templates.
+	TemplatePos token.Pos
+
+	// Copied, if set, is called for each node of a template, or else of a
+	// spliced tree, that expanding a macro copies.
+	Copied func(node, orig ast.Node, template bool)
+
 	inputs fgoeval.Inputs // used if PackageInputs is nil
 
 	methods map[methodKey]method

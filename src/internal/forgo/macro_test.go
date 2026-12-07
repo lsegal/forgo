@@ -80,3 +80,26 @@ func F() { bad(1) }
 		t.Errorf("got error %v, want a macro evaluation error", err)
 	}
 }
+
+func TestExpandMacrosRecursive(t *testing.T) {
+	const src = `package p
+
+//fgo:macro
+func forever(x Node) Node {
+	return Quote(func() {
+		forever(Splice(x))
+	})
+}
+
+func F() { forever(1) }
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ExpandMacros(fset, []*ast.File{f})
+	if err == nil || !strings.Contains(err.Error(), "macro forever: expansion nested too deeply") {
+		t.Errorf("got error %v, want one about nesting", err)
+	}
+}

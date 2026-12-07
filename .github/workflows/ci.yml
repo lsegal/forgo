@@ -323,6 +323,26 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/bin:$PATH"
           forgo test -count=1 -v -run 'TestScript/(build|vet)_fgo_comptime' cmd/go
 
+      # Types for source with macro calls, then forgopls itself: the built
+      # binary must understand macro calls. Linux only, since building
+      # and testing it takes a while and nothing in it is platform-specific.
+      - name: forgopls tests (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          forgo test internal/forgo/macrotypes
+          scripts/build-forgopls.sh v0.23.0 "$RUNNER_TEMP/forgopls"
+          # The analyzers' tests run "go" from PATH.
+          mkdir -p "$RUNNER_TEMP/forgopls-go"
+          ln -s "$GOROOT/bin/forgo" "$RUNNER_TEMP/forgopls-go/go"
+          export PATH="$RUNNER_TEMP/forgopls-go:$PATH"
+          cd forgopls
+          FORGOPLS="$RUNNER_TEMP/forgopls" forgo test -count=1 -v ./...
+
       # cgo on files that use forgo syntax alongside import "C". teststdio
       # builds its programs with `forgo run`, which doesn't vet them.
       - name: cgo forgo-syntax tests (Linux/macOS)
