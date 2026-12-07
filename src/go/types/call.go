@@ -10,6 +10,7 @@ import (
 	"go/ast"
 	"go/constant"
 	"go/token"
+	"internal/fgoeval"
 	. "internal/types/errors"
 	"strings"
 )
@@ -697,7 +698,7 @@ func (check *Checker) selector(x *operand, e *ast.SelectorExpr, wantType bool) {
 		indirect bool
 	)
 
-	sel := e.Sel.Name
+	sel := fgoeval.Unqualified(e.Sel.Name) // forgo: qualified names
 	// If the identifier refers to a package, handle everything here
 	// so we don't need a "package" mode for operands: package names
 	// can only appear in qualified identifiers which are mapped to
@@ -833,7 +834,7 @@ func (check *Checker) selector(x *operand, e *ast.SelectorExpr, wantType bool) {
 		goto Error
 	}
 
-	obj, index, indirect = lookupFieldOrMethod(x.typ(), x.mode() == variable, check.forgoLookupPkg(x.typ(), sel), sel, false) // forgo: enum positional fields
+	obj, index, indirect = lookupFieldOrMethod(x.typ(), x.mode() == variable, check.forgoLookupPkg(x.typ(), e.Sel.Name), sel, false) // forgo: enum positional fields
 	if obj == nil {
 		// Don't report another error if the underlying type was invalid (go.dev/issue/49541).
 		if !isValid(x.typ().Underlying()) {

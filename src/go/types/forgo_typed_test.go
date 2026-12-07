@@ -28,14 +28,14 @@ var (
 func expandTyped(t *testing.T, src string) (*Package, string, error) {
 	t.Helper()
 	fset := forgoTypedFset
-	src = "package p\nimport (\"comptime/ast\"; \"time\")\nvar _ time.Time\n" + src
-	f, err := parser.ParseFile(fset, "p.fgo", src, parser.ParseComments|parser.SkipObjectResolution)
+	src = "package p\nimport (\"comptime/ast\"; \"strconv\"; \"time\")\nvar _ time.Time\nvar _ = strconv.Itoa\n" + src
+	f, err := parser.ParseFile(fset, "p.fgo", src, parser.ParseComments)
 	if err != nil {
 		t.Fatal(err)
 	}
 	conf := &Config{Importer: forgoTypedImporter}
 	files := []*ast.File{f}
-	if err := forgo.ExpandTypedMacros(conf, "p", fset, files); err != nil {
+	if err := forgo.ExpandTypedMacros(conf, "p", fset, files, nil); err != nil {
 		return nil, "", err
 	}
 	pkg, err := conf.Check("p", fset, files, nil)
@@ -198,7 +198,8 @@ func TestForgoTypedErrors(t *testing.T) {
 	for _, test := range []struct{ src, want string }{
 		{`var a = str(b); var b = str(a)`, "initialization cycle"},
 		{`type T struct { f [len(str(T{}))]int }`, "invalid recursive type"},
-		{`func f() { var string int; _ = string; _ = zero("a" + "b") }`, "cannot refer to type string here: string is not in scope, or means something else"},
+		{`func f() { var string int; _ = string; _ = zero("a" + "b") }`, ""}, // still the predeclared type
+		{`func f() { type T int; x := T(1); { type T bool; _ = zero(x); _ = T(true) } }`, "cannot refer to type T here: T is not in scope, or means something else"},
 		{`func f() { _ = str(nope) }`, "undefined: nope"},
 		{`var _ = str(time)`, "time (a package) has no type"},
 		{`//fgo:comptime

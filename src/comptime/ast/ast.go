@@ -31,8 +31,7 @@
 //
 // The package only works while the compiler (or vet or forgopls) expands a
 // macro, in the macro itself and in the //fgo:comptime functions it calls.
-// Anywhere else its functions panic. Macro bodies must refer to the package
-// as ast.
+// Anywhere else its functions panic.
 //
 // # Names
 //
@@ -42,7 +41,10 @@
 // each expansion. Identifiers with the same name in the same expansion
 // refer to it wherever it is in scope, whichever template or function they
 // are from. If the macro declares nothing by that name, the identifier means
-// what it means where the macro is called.
+// what it means where the macro is called. For a macro of another package,
+// that is only so for identifiers from [Ident]: those in templates, and
+// predeclared ones, mean what they do in the macro's own file. To refer to a
+// declaration of that package, use a template: Quote(func() { name }).
 //
 // Identifiers in the call's arguments, and those from [CallerIdent], are the
 // caller's: they keep their name and only refer to the caller's
@@ -319,9 +321,9 @@ func (t Type) Kind() string { panic(notInMacro) }
 // their names, such as "[]example.com/shop.Item".
 func (t Type) String() string { panic(notInMacro) }
 
-// Node returns an expression that denotes t where the macro is called. It is
-// an error if there is none, such as if t is from a package that the file
-// does not import.
+// Node returns an expression that denotes t where the macro is called, even
+// if the file does not import t's package. It is an error if there is none,
+// such as if t is declared in a function and something else has its name.
 func (t Type) Node() Node { panic(notInMacro) }
 
 // Name returns the name of t if it is a basic type, a defined type or a type

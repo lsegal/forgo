@@ -21,6 +21,7 @@ type Package struct {
 	fake      bool   // scope lookup errors are silently dropped if package is fake (internal use only)
 	cgo       bool   // uses of this package will be rewritten into uses of declarations from _cgo_gotypes.go
 	goVersion string // minimum Go version required for package (by Config.GoVersion, typically from go.mod)
+	forgoLibs string // forgo: macros and comptime functions for importers; go/types only (see internal/forgo.PackageLibraries)
 }
 
 // NewPackage returns a new Package for the given package path and name.

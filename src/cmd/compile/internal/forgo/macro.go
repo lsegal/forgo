@@ -36,7 +36,7 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (result
 		in.Names = new(fgoeval.Names)
 	}
 	outer := in.expansion // if a comptime function the macro calls is being expanded
-	in.expansion = &fgoeval.Expansion{Names: in.Names}
+	in.expansion = &fgoeval.Expansion{Names: in.Names, Pkg: in.MacroPkg, Macro: in.Macro}
 	if in.Types != nil {
 		in.expansion.Types = typeHost{in.Types}
 	}
@@ -46,7 +46,7 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (result
 	for i, n := range argNodes {
 		vargs[i] = NodeVal{Syntax: toNode{}.node(n)}
 	}
-	v, err := in.call(fn, vargs)
+	v, err := in.call(fn, vargs, true)
 	if err != nil {
 		return nil, err
 	}
@@ -97,12 +97,12 @@ func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
 // evalNodeCall evaluates a call of a function of comptime/ast, or of a
 // method of a Node, reporting whether call was one.
 func (in *Interp) evalNodeCall(sc *scope, call *syntax.CallExpr) (Value, bool) {
+	if name := in.astName(sc, call.Fun); name != "" {
+		return fgoeval.NodeCall(in.expansion, in.templatePos(syntax.StartPos(call)), name, in.nodeArgs(sc, call)), true
+	}
 	sel, ok := call.Fun.(*syntax.SelectorExpr)
 	if !ok {
 		return nil, false
-	}
-	if isAST(sc, sel.X) {
-		return fgoeval.NodeCall(in.expansion, in.templatePos(syntax.StartPos(call)), sel.Sel.Value, in.nodeArgs(sc, call)), true
 	}
 	if x, ok := sel.X.(*syntax.Name); ok {
 		if _, isVar := sc.get(x.Value); !isVar {
@@ -131,14 +131,38 @@ func (in *Interp) templatePos(pos syntax.Pos) syntax.Pos {
 	return pos
 }
 
-// isAST reports whether x is the name of package comptime/ast.
-func isAST(sc *scope, x syntax.Expr) bool {
-	n, ok := x.(*syntax.Name)
-	if !ok || n.Value != "ast" {
-		return false
+// astName returns the name of the function, type or constant of package
+// comptime/ast that e refers to, or "".
+func (in *Interp) astName(sc *scope, e syntax.Expr) string {
+	if sel, ok := e.(*syntax.SelectorExpr); ok && in.Import == nil {
+		// Without imports the package goes by its name.
+		if x, ok := sel.X.(*syntax.Name); ok && x.Value == "ast" {
+			if _, isVar := sc.get("ast"); !isVar {
+				return sel.Sel.Value
+			}
+		}
 	}
-	_, isVar := sc.get("ast")
-	return !isVar
+	path, name, _ := fgoeval.SplitQualified(in.imported(sc, e))
+	if path != fgoeval.NodePackage {
+		return ""
+	}
+	return name
+}
+
+// isNodeType reports whether type expression t is comptime/ast's Node, or a
+// slice of them.
+func (in *Interp) isNodeType(t syntax.Expr) bool {
+	switch t := t.(type) {
+	case *syntax.SliceType:
+		return in.isNodeType(t.Elem)
+	case *syntax.DotsType:
+		return in.isNodeType(t.Elem)
+	case *syntax.Name:
+		if t.Value == "Node" {
+			return true
+		}
+	}
+	return in.astName(newScope(nil), t) == "Node"
 }
 
 func (in *Interp) nodeArgs(sc *scope, call *syntax.CallExpr) []Value {
@@ -169,7 +193,7 @@ func (in *Interp) checkComptimeArg(fn *syntax.FuncDecl, i int, v Value) {
 		return
 	}
 	if params := fn.Type.ParamList; len(params) > 0 {
-		if t := params[min(i, len(params)-1)].Type; fgoeval.IsNodeType(toNode{}.node(t)) {
+		if t := params[min(i, len(params)-1)].Type; in.isNodeType(t) {
 			return
 		}
 	}

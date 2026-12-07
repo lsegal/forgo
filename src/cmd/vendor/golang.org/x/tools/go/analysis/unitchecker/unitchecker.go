@@ -338,14 +338,21 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 		}
 		files = append(files, f)
 	}
+	imp := makeTypesImporter(cfg, fset) // forgo: for macros too
+	importPkg := func(path string) forgo.Package {
+		if pkg, err := imp.Import(path); err == nil {
+			return pkg
+		}
+		return nil // type checking reports it
+	}
 	tc := &types.Config{
-		Importer:  makeTypesImporter(cfg, fset),
+		Importer:  imp,                                        // forgo
 		Sizes:     types.SizesFor("gc", build.Default.GOARCH), // TODO(adonovan): use cfg.Compiler
 		GoVersion: cfg.GoVersion,
 	}
 	// forgo: expand //fgo:macro calls before type checking, as the
 	// compiler does. go/types folds //fgo:comptime constants itself.
-	if err := forgo.ExpandTypedMacros(tc, cfg.ImportPath, fset, files); err != nil {
+	if err := forgo.ExpandTypedMacros(tc, cfg.ImportPath, fset, files, importPkg); err != nil {
 		if cfg.SucceedOnTypecheckFailure {
 			err = nil
 		}
@@ -478,6 +485,11 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 				TypeErrors:   nil, // unitchecker doesn't RunDespiteErrors
 				ResultOf:     inputs,
 				Report: func(d analysis.Diagnostic) {
+					// forgo: the templates of other packages' macros
+					// are not this package's code.
+					if d.Pos.IsValid() && forgo.InLibrary(fset, d.Pos) {
+						return
+					}
 					// Unitchecker doesn't apply fixes, but it does report them in the JSON output.
 					if err := driverutil.ValidateFixes(fset, a, d.SuggestedFixes); err != nil {
 						// Since we have diagnostics, the exit code will be nonzero,

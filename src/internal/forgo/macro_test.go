@@ -108,6 +108,8 @@ func expand(t *testing.T, src string) (string, *ast.File, error) {
 
 func TestMacroComptime(t *testing.T) {
 	const decls = `
+import "strconv"
+
 //fgo:comptime
 func isNumber(s string) bool {
 	return false if s == ""
@@ -200,6 +202,8 @@ func TestMacroComptimeErrors(t *testing.T) {
 			"p.go:3:28: macro m: forgo: cannot call c while expanding a macro call in its own body"},
 		{"//fgo:macro\nfunc m(x Node) Node { v := []int{1}; return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
 			"p.go:4:12: macro m: forgo: cannot splice this value"},
+		{"const k = 2\n//fgo:comptime\nfunc c(n int) int { return n * k }\n//fgo:macro\nfunc m(x Node) Node { v := c(Literal(x)); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
+			"p.go:7:12: macro m: forgo: cannot use k in a macro"},
 	} {
 		_, _, err := expand(t, test.src)
 		if err == nil || !strings.Contains(err.Error(), test.want) {
@@ -233,10 +237,10 @@ func F() (err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, blank := range []bool{false, false, true, false} {
+	for i, used := range []bool{true, true, true, false} {
 		imp := f.Imports[i]
-		if got := imp.Name != nil && imp.Name.Name == "_"; got != blank {
-			t.Errorf("import %s made blank: %v, want %v", imp.Path.Value, got, blank)
+		if got := ImportUsed(imp); got != used {
+			t.Errorf("import %s used by macros: %v, want %v", imp.Path.Value, got, used)
 		}
 	}
 }

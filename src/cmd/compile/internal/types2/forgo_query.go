@@ -350,23 +350,29 @@ func (w *forgoTypeWriter) object(obj Object) *fgoeval.Syntax {
 	if w.lookup(name) == obj {
 		return w.ident(name)
 	}
-	if pkg := obj.Pkg(); pkg != nil && pkg != w.t.check.pkg {
-		if !obj.Exported() {
-			w.fail(name + " is not exported by its package")
-		}
+	check, pkg := w.t.check, obj.Pkg()
+	if pkg != nil && pkg != check.pkg && obj.Exported() {
 		for s := w.t.scope; s != nil; s = s.parent {
-			if s.parent != w.t.check.pkg.scope {
+			if s.parent != check.pkg.scope {
 				continue
 			}
 			// s is the file's scope.
-			names := s.Names() // sorted
-			for _, n := range names {
+			for _, n := range s.Names() { // sorted
 				if p, ok := s.Lookup(n).(*PkgName); ok && p.imported == pkg && w.lookup(n) == p {
 					return w.new(fgoeval.KindSelector, "", w.ident(n), w.ident(name))
 				}
 			}
 		}
-		w.fail("package " + pkg.path + " is not imported")
+	}
+
+	// Package-level and predeclared types have a name that does not depend
+	// on the scope.
+	path := ""
+	if pkg != nil {
+		path = pkg.path
+	}
+	if q := fgoeval.Qualified(path, name); check.lookup(q) == obj {
+		return w.ident(q)
 	}
 	w.fail(name + " is not in scope, or means something else")
 	panic("unreachable")

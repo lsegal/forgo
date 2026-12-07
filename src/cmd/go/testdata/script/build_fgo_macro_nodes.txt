@@ -13,23 +13,28 @@ go run ./kinds
 cmp stdout kinds/want
 go vet ./kinds
 
+# Other packages can export such macros.
+go run ./user
+cmp stdout user/want
+go vet ./user
+
 # The output only depends on the source.
 go build -a -trimpath -o a.exe ./record
 go build -a -trimpath -o b.exe ./record
 cmp -q a.exe b.exe
 
 # Errors are where the mistake is, in the compiler and in vet.
-! go build ./badtype
+! go build -o $devnull ./badtype
 stderr 'badtype[/\\]main.go:7:43: undefined: nosuch'
-! go build ./badnode
+! go build -o $devnull ./badnode
 stderr 'badnode[/\\]main.go:11:6: macro m: forgo: ast.Binary: cannot use a node of kind Return as expression'
 stderr 'badnode[/\\]main.go:12:4: macro s: argument must be a string literal'
 stderr 'badnode[/\\]main.go:13:6: macro stmt expands to statements, so it can''t be used as an expression'
 ! go vet ./badnode
 stderr 'badnode[/\\]main.go:11:6: macro m: forgo: ast.Binary: cannot use a node of kind Return as expression'
-! go build ./badbranch
+! go build -o $devnull ./badbranch
 stderr 'badbranch[/\\]main.go:6:41: break is not in a loop, switch, or select'
-! go build ./private
+! go build -o $devnull ./private
 stderr 'undefined: hidden'
 
 -- go.mod --
@@ -298,6 +303,105 @@ deferred
 1
 postfix
 0 thrown 3
+-- lib/lib.go --
+package lib
+
+import (
+	syn "comptime/ast"
+	"fmt"
+	"strings"
+)
+
+var count, total = 0, "lib"
+
+type base struct{ id int }
+
+func (b base) show(s string) string { return fmt.Sprint(b.id, s) }
+
+func next() base { count++; return base{id: count} }
+
+//fgo:comptime
+func fieldsOf(names []syn.Node) []syn.Node {
+	fields := []syn.Node{syn.Field(syn.Ident("b"), syn.Ident("any"))}
+	for _, n := range names {
+		fields = append(fields, syn.Field(syn.Ident(n.StringValue()), syn.Ident("string")))
+	}
+	return fields
+}
+
+// Record declares a type with unexported fields in the caller's package, and
+// a function that uses this package's unexported declarations.
+//
+//fgo:macro
+func Record(v Node, names ...Node) Node {
+	if len(names) == 0 || names[0].Kind() != syn.KindLiteral {
+		return syn.Lit(0)
+	}
+	syn.Declare(
+		syn.TypeDecl(syn.Ident("row"), syn.StructType(fieldsOf(names)...)),
+		syn.FuncDecl(syn.Ident("next"), syn.FuncType([]syn.Node{syn.Field(syn.Ident("s"), syn.Ident("string"))}, []syn.Node{syn.Field(syn.None(), syn.Ident("row"))}), Quote(func() {
+			var r row
+			r.b = helper().show(s)
+			r.name = strings.ToUpper(s)
+			return r
+		})),
+	)
+	return syn.Call(syn.Ident("next"), syn.Call(syn.Ident("twice"), v))
+}
+
+func helper() base { return next() }
+
+//fgo:macro
+func twice(x Node) Node { return Quote(func() { Splice(x) + Splice(x) }) }
+
+// Sum uses a name in one template that another declares, although the
+// package declares it too.
+//
+//fgo:macro
+func Sum(xs ...Node) Node {
+	stmts := []syn.Node{Quote(func() { total := 0 })}
+	for _, x := range xs {
+		stmts = append(stmts, Quote(func() { total += Splice(x) }))
+	}
+	stmts = append(stmts, Quote(func() { println0(total, len(total0)) }))
+	return syn.Block(stmts...)
+}
+
+func println0(args ...any) { fmt.Println(args...) }
+
+const total0 = "abc"
+-- user/main.go --
+package main
+
+import (
+	"example.com/m/lib"
+	"fmt"
+)
+
+type row int
+
+func next() row { return 5 }
+
+func len() string { return "mine" }
+
+type string0 = string
+
+var r = lib.Record("a", "name")
+
+func main() {
+	type string int
+	total := 4
+	s := lib.Record("b", "name", "Other")
+	fmt.Println(r, s.b, s.name, s.Other == "", next(), len(), string(1))
+	lib.Sum(total, 2)
+	lib.Sum()
+	fmt.Println(total)
+}
+-- user/want --
+{1aa AA} 2bb BB true 5 mine 1
+6 3
+0 3
+4
 -- badtype/main.go --
 package main
 
@@ -312,7 +416,7 @@ func m(x ast.Node) ast.Node {
 func main() { m(println()) }
 -- badnode/main.go --
 package main
-
+import "comptime/ast"
 //fgo:macro
 func m(x Node) Node { return ast.Binary("+", x, ast.Return(x)) }
 //fgo:macro

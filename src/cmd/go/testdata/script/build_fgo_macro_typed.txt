@@ -7,6 +7,12 @@ go run .
 cmp stdout want
 go vet .
 
+# Typed macros can be exported. The caller need not import the packages of
+# the types they write.
+go run ./uselib
+stdout '^secret 7\nthing\nother int\nhidden.Thing \[\]string\n$'
+go vet ./uselib
+
 # Dependencies between expansions that can't be resolved are errors, and so
 # are invalid arguments. Vet finds the same.
 ! go build -o $devnull ./errs/cyclevar
@@ -266,6 +272,73 @@ func run() (err error) {
 }
 
 func main() { fmt.Println(run()) }
+-- hidden/hidden.go --
+package hidden
+
+type Thing struct{ N int }
+
+func (Thing) Name() string { return "thing" }
+-- show/show.go --
+package show
+
+import (
+	"comptime/ast"
+	"fmt"
+
+	"example.com/typed/hidden"
+)
+
+type secret int
+
+func Secret() secret      { return 7 }
+func Thing() hidden.Thing { return hidden.Thing{N: 1} }
+
+type namer interface{ Name() string }
+
+func describe(s secret) string { return fmt.Sprint("secret ", int(s)) }
+
+//fgo:macro typed
+func Show(x ast.Node) ast.Node {
+	if x.Type().Identical(Quote(func() { secret }).Type()) {
+		return Quote(func() { describe(Splice(x)) })
+	}
+	return Quote(func() { other(Splice(x)) })
+}
+
+//fgo:macro typed
+func other(x ast.Node) ast.Node {
+	if x.Type().Implements(Quote(func() { namer }).Type()) {
+		return Quote(func() { Splice(x).Name() })
+	}
+	return ast.Lit("other " + x.Type().Default().Name())
+}
+
+//fgo:macro typed
+func Zero(x ast.Node) ast.Node {
+	t := x.Type()
+	return Quote(func() { *new(Splice(t)) })
+}
+-- uselib/main.fgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/typed/show"
+)
+
+func main() {
+	s := show.Secret()
+	fmt.Println(show.Show(s))
+	t := show.Thing()
+	z := show.Zero(t)
+	z = t
+	fmt.Println(show.Show(z))
+	fmt.Println(show.Show(1))
+	string := []string{}
+	_ = string
+	fmt.Printf("%T %T\n", show.Zero(t), show.Zero(string))
+}
 -- errs/badkind/main.fgo --
 package main
 

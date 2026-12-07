@@ -12,11 +12,12 @@
 // //fgo:comptime directives are read from function doc comments, so the
 // files must have been parsed with parser.ParseComments. //fgo:macro calls
 // are not handled here: like the compiler, callers expand them before type
-// checking (see internal/forgo.ExpandMacros).
+// checking (see internal/forgo.ExpandMacrosImporting).
 package types
 
 import (
 	"go/ast"
+	"internal/fgoeval"
 	"internal/forgo"
 	. "internal/types/errors"
 	"sync"
@@ -30,7 +31,17 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 	if in, ok := forgoInterpByChecker.Load(check); ok {
 		return in.(*forgo.Interp)
 	}
-	in := &forgo.Interp{Funcs: map[string]*ast.FuncDecl{}, Fset: check.fset}
+	funcs, err := forgo.LibraryFuncs(check.fset, check.pkg.imports)
+	if err != nil {
+		check.errorf(atPos(nopos), InvalidConstInit, "%s", err)
+		funcs = map[string]*ast.FuncDecl{}
+	}
+	in := &forgo.Interp{
+		Funcs:  funcs,
+		Fset:   check.fset,
+		Import: check.forgoImported,
+		Const:  check.forgoConst,
+	}
 	if m := check.conf.forgoMacros; m != nil {
 		in.BeforeCall = m.BeforeCall
 	}
@@ -71,8 +82,6 @@ func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
 	if call == nil {
 		return false
 	}
-	in := forgoInterpreter(check)
-
 	fun := ast.Unparen(call.Fun)
 	switch ix := fun.(type) {
 	case *ast.IndexExpr:
@@ -81,18 +90,36 @@ func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
 		fun = ix.X
 	}
 
+	// The function must be declared in a package, not a local variable.
+	// (check.expr has marked the imports used.)
+	var obj Object
 	switch f := fun.(type) {
 	case *ast.Ident:
-		if _, ok := in.Funcs[f.Name]; !ok {
-			return false
-		}
+		obj = check.lookup(f.Name)
 	case *ast.SelectorExpr:
 		pkg, ok := f.X.(*ast.Ident)
-		if !ok || !in.HasNative(pkg.Name, f.Sel.Name) {
+		if !ok {
 			return false
 		}
-	default:
+		pname, ok := check.lookup(pkg.Name).(*PkgName)
+		if !ok {
+			return false
+		}
+		obj = pname.imported.scope.Lookup(f.Sel.Name)
+	}
+	fn, ok := obj.(*Func)
+	if !ok || fn.pkg == nil {
 		return false
+	}
+	in := forgoInterpreter(check)
+	if fn.pkg == check.pkg {
+		if _, ok := in.Funcs[fn.name]; !ok {
+			return false
+		}
+	} else if _, ok := in.Funcs[fgoeval.Qualified(fn.pkg.path, fn.name)]; !ok {
+		if pkg := fgoeval.NativePackage(fn.pkg.path); pkg == "" || !in.HasNative(pkg, fn.name) {
+			return false
+		}
 	}
 
 	v, err := in.EvalExprValue(init)
