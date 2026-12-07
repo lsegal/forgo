@@ -14,6 +14,7 @@ import (
 	"cmd/compile/internal/dwarfgen"
 	"cmd/compile/internal/escape"
 	"cmd/compile/internal/fgorc"
+	"cmd/compile/internal/forgo"
 	"cmd/compile/internal/inline"
 	"cmd/compile/internal/inline/interleaved"
 	"cmd/compile/internal/ir"
@@ -35,6 +36,7 @@ import (
 	"cmd/internal/objabi"
 	"cmd/internal/src"
 	"cmd/internal/telemetry/counter"
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"internal/buildcfg"
@@ -216,7 +218,19 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	ssagen.InitTables()
 
 	// Parse and typecheck input.
+	// forgo: report what comptime evaluation reads.
+	forgo.Inputs.Dir = base.Flag.ComptimeDir
+	if base.Flag.ComptimeInputs != "" {
+		forgo.Inputs.Hash = func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+	}
+
 	noder.LoadPackage(flag.Args())
+
+	if base.Flag.ComptimeInputs != "" {
+		if err := forgo.Inputs.WriteList(base.Flag.ComptimeInputs); err != nil {
+			base.Fatalf("writing -comptimeinputs: %v", err)
+		}
+	}
 	fgorc.Check(typecheck.Target)
 
 	// As a convenience to users (toolchain maintainers, in particular),

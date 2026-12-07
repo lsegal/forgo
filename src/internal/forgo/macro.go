@@ -322,6 +322,7 @@ func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg fun
 	for _, f := range files {
 		for _, d := range f.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+				ex.pos = fd.Pos()
 				ex.funcBody(fd)
 			}
 		}
@@ -381,6 +382,8 @@ type expander struct {
 	fset   *token.FileSet
 	macros map[string]*ast.FuncDecl // by name, or qualified name for those of other packages
 	interp *Interp
+
+	pos token.Pos // of the function of this package being expanded
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
@@ -481,7 +484,7 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 	for i, a := range call.Args {
 		argNodes[i] = a
 	}
-	node, err := ex.interp.EvalMacro(fdecl, argNodes)
+	node, err := ex.interp.EvalMacro(fdecl, ex.pos, argNodes)
 	if err != nil {
 		pos := call.Pos()
 		var pe *PosError

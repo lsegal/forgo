@@ -61,13 +61,27 @@ var (
 // compile-time helpers (see fgoeval.HasNative).
 func (in *Interp) HasNative(pkg, fn string) bool { return fgoeval.HasNative(pkg, fn) }
 
-// nativeCall evaluates one of those helpers called at pos.
-func (in *Interp) nativeCall(pos syntax.Pos, pkg, fn string, args []Value) (Value, bool) {
-	dir := ""
+// Inputs is what comptime evaluation in the package being compiled has read
+// from the file system. The compiler compiles one package per process, so
+// its interpreters share it.
+var Inputs fgoeval.Inputs
+
+// fileDir returns the directory of the file containing pos.
+func fileDir(pos syntax.Pos) string {
 	if base := pos.Base(); base != nil && base.Filename() != "" {
-		dir = filepath.Dir(base.Filename())
+		return filepath.Dir(base.Filename())
 	}
-	return fgoeval.NativeCall(dir, pkg, fn, args)
+	return ""
+}
+
+// dirFor returns the directory relative paths are relative to in a call at
+// pos if Inputs.Dir is not set: that of the file containing the expression
+// being evaluated, not of the function it calls.
+func (in *Interp) dirFor(pos syntax.Pos) string {
+	if in.evaluating {
+		return in.dir
+	}
+	return fileDir(pos)
 }
 
 // NodeVal wraps a syntax tree produced or manipulated by a macro.
@@ -115,6 +129,9 @@ type Interp struct {
 	// function that declares constants; otherwise it is in a comptime
 	// function, and declared outside of it.
 	Const func(name string, local bool) (constant.Value, string, bool)
+
+	evaluating bool   // in EvalExprValue or EvalMacro
+	dir        string // directory of the file containing its expression or macro call
 }
 
 // LibraryFuncs holds the //fgo:comptime functions that imported packages
@@ -253,8 +270,8 @@ type continueSignal struct{}
 
 // EvalMacro runs a //fgo:macro function, binding its parameters to the
 // unevaluated argument syntax trees, and returns the syntax tree the macro
-// expands to.
-func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (node syntax.Node, err error) {
+// expands to. pos is in the file that the macro reads files for.
+func (in *Interp) EvalMacro(fn *syntax.FuncDecl, pos syntax.Pos, argNodes []syntax.Node) (node syntax.Node, err error) {
 	// Nothing has type-checked the macro, or the comptime functions it
 	// calls, so evaluating them can apply an operation to values it is not
 	// defined for. That is the program's error, not the compiler's.
@@ -263,6 +280,10 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (node s
 			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
 		}
 	}()
+	if !in.evaluating {
+		in.evaluating, in.dir = true, fileDir(pos)
+		defer func() { in.evaluating = false }()
+	}
 	vargs := make([]Value, len(argNodes))
 	for i, n := range argNodes {
 		vargs[i] = NodeVal{Node: n}
@@ -296,6 +317,10 @@ func (in *Interp) EvalExprValue(e syntax.Expr) (result Value, err error) {
 			panic(r)
 		}
 	}()
+	if !in.evaluating {
+		in.evaluating, in.dir = true, fileDir(e.Pos())
+		defer func() { in.evaluating = false }()
+	}
 	sc := newScope(nil)
 	sc.fold = true
 	return in.evalExpr(sc, e), nil
@@ -1235,7 +1260,7 @@ func (in *Interp) evalCall(sc *scope, call *syntax.CallExpr) Value {
 		if in.BeforeCall != nil {
 			in.BeforeCall(fn)
 		}
-		v, err := in.call(fn, args, false)
+		v, err := Inputs.Call(fn, in.dirFor(call.Pos()), args, func() (Value, error) { return in.call(fn, args, false) })
 		if err != nil {
 			panic(runtimeErr{Err: err})
 		}
@@ -1260,5 +1285,5 @@ func (in *Interp) evalStdlibCall(sc *scope, pos syntax.Pos, pkg, fn string, argL
 	for i, a := range argList {
 		args[i] = in.evalExpr(sc, a)
 	}
-	return in.nativeCall(pos, pkg, fn, args)
+	return Inputs.NativeCall(in.dirFor(pos), pkg, fn, args)
 }

@@ -79,7 +79,7 @@ type Interp struct {
 
 	// Fset resolves positions to file names, so the "embed"
 	// (comptime/embed) helpers can read files relative to the source
-	// file containing the call. If nil, paths are relative to the
+	// file containing the expression being evaluated. If nil, paths are relative to the
 	// current directory.
 	Fset *token.FileSet
 
@@ -94,6 +94,40 @@ type Interp struct {
 	// function that declares constants; otherwise it is in a comptime
 	// function, and declared outside of it.
 	Const func(name string, local bool) (constant.Value, string, bool)
+
+	inputs     fgoeval.Inputs // used if PackageInputs is nil
+	evaluating bool           // in EvalExprValue or EvalMacro
+	dir        string         // directory of the file containing its expression or macro call
+}
+
+// PackageInputs, if not nil, is shared by all interpreters, for a program
+// that checks a single package and needs to know what comptime evaluation
+// read, as cmd/vet does.
+var PackageInputs *fgoeval.Inputs
+
+func (in *Interp) fileInputs() *fgoeval.Inputs {
+	if PackageInputs != nil {
+		return PackageInputs
+	}
+	return &in.inputs
+}
+
+// fileDir returns the directory of the file containing pos.
+func (in *Interp) fileDir(pos token.Pos) string {
+	if in.Fset == nil {
+		return ""
+	}
+	return filepath.Dir(in.Fset.Position(pos).Filename)
+}
+
+// dirFor returns the directory relative paths are relative to in a call at
+// pos if there is no Inputs.Dir: that of the file containing the expression
+// being evaluated, not of the function it calls.
+func (in *Interp) dirFor(pos token.Pos) string {
+	if in.evaluating {
+		return in.dir
+	}
+	return in.fileDir(pos)
 }
 
 // imported returns the qualified name that e, a name or a selector
@@ -258,8 +292,8 @@ var fail = fgoeval.Fail
 
 // EvalMacro runs a //fgo:macro function, binding its parameters to the
 // unevaluated argument syntax trees, and returns the syntax tree the macro
-// expands to.
-func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (node ast.Node, err error) {
+// expands to. pos is in the file that the macro reads files for.
+func (in *Interp) EvalMacro(fn *ast.FuncDecl, pos token.Pos, argNodes []ast.Node) (node ast.Node, err error) {
 	// Nothing has type-checked the macro, or the comptime functions it
 	// calls, so evaluating them can apply an operation to values it is not
 	// defined for. That is the program's error, not the compiler's.
@@ -271,6 +305,10 @@ func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (node ast.Nod
 			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
 		}
 	}()
+	if !in.evaluating {
+		in.evaluating, in.dir = true, in.fileDir(pos)
+		defer func() { in.evaluating = false }()
+	}
 	vargs := make([]Value, len(argNodes))
 	for i, n := range argNodes {
 		vargs[i] = NodeVal{Node: n}
@@ -302,6 +340,10 @@ func (in *Interp) EvalExprValue(e ast.Expr) (result Value, err error) {
 			panic(r)
 		}
 	}()
+	if !in.evaluating {
+		in.evaluating, in.dir = true, in.fileDir(e.Pos())
+		defer func() { in.evaluating = false }()
+	}
 	sc := newScope(nil)
 	sc.fold = true
 	return in.eval(sc, e), nil
@@ -870,11 +912,7 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 		for i, a := range call.Args {
 			args[i] = in.eval(sc, a)
 		}
-		dir := ""
-		if in.Fset != nil {
-			dir = filepath.Dir(in.Fset.Position(call.Pos()).Filename)
-		}
-		v, _ := fgoeval.NativeCall(dir, natPkg, natFn, args)
+		v, _ := in.fileInputs().NativeCall(in.dirFor(call.Pos()), natPkg, natFn, args)
 		return v
 	}
 	if at, ok := fun.(*ast.ArrayType); ok && at.Len == nil && len(call.Args) == 1 {
@@ -915,7 +953,7 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 	if in.BeforeCall != nil {
 		in.BeforeCall(fn)
 	}
-	v, err := in.call(fn, args, false)
+	v, err := in.fileInputs().Call(fn, in.dirFor(call.Pos()), args, func() (Value, error) { return in.call(fn, args, false) })
 	if err != nil {
 		panic(fgoeval.Error{Err: err})
 	}

@@ -89,6 +89,7 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 	for _, p := range noders {
 		for _, d := range p.file.DeclList {
 			if fd, ok := d.(*syntax.FuncDecl); ok && fd.Body != nil {
+				ex.pos = fd.Pos()
 				ex.funcBody(fd)
 			}
 		}
@@ -118,6 +119,8 @@ type forgoExpander struct {
 	m      posMap
 	macros map[string]*syntax.FuncDecl // by qualified name
 	interp *forgo.Interp
+
+	pos syntax.Pos // of the function of this package being expanded
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
@@ -305,7 +308,7 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		}
 		return syntax.MakePos(b, pos.Line(), pos.Col())
 	}
-	node, err := ex.interp.EvalMacro(fdecl, argNodes)
+	node, err := ex.interp.EvalMacro(fdecl, ex.pos, argNodes)
 	if err != nil {
 		pos := syntax.StartPos(call)
 		var pe *forgo.PosError
