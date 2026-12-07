@@ -66,6 +66,7 @@ type (
 		Pragma       Pragma
 		LocalPkgName *Name     // including "."; nil means no rename present
 		Path         *BasicLit // Path.Bad || Path.Kind == StringLit; nil means no path
+		ForgoUsed    bool      // forgo: used by a macro, so never reported as unused
 		decl
 	}
 

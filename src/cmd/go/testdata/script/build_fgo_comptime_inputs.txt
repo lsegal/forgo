@@ -127,6 +127,18 @@ cp one.txt lib/data.txt
 go test ./uselib
 stdout '^ok'
 
+# A library reading its caller's files makes them inputs of the caller, which
+# need not import comptime/embed, and not of the library.
+go build -v ./usereader
+go run ./usereader
+stdout '^caller one$'
+cp two.txt usereader/data.txt
+go build -v ./usereader
+stderr '^m/usereader$'
+! stderr '^m/reader$'
+go run ./usereader
+stdout '^caller two$'
+
 # go vet evaluates the same constants, with or without a build.
 go vet ./vetted
 cp verb.txt vetted/format.txt
@@ -242,6 +254,26 @@ func Test(t *testing.T) {
 		t.Fatalf("data = %q", lib.Data)
 	}
 }
+-- reader/reader.fgo --
+package reader
+
+import "comptime/embed"
+
+//fgo:comptime
+func Read(name string) string { return embed.ReadFile(name) }
+-- usereader/data.txt --
+one
+-- usereader/main.go --
+package main
+
+import (
+	"fmt"
+	"m/reader"
+)
+
+const data = reader.Read("data.txt")
+
+func main() { fmt.Print("caller ", data) }
 -- vetted/format.txt --
 %s
 -- vetted/vetted.fgo --
