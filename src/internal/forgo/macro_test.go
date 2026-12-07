@@ -152,6 +152,51 @@ func stmts(c, x Node) Node {
 	return Quote(func() { Splice(s); use(Splice(x)) })
 }
 
+// The types in a macro's signature are placeholders, even if they exist.
+type Node interface{ eval() int }
+
+type num int
+
+//fgo:comptime
+func (n num) eval() int { return int(n) }
+
+type sum struct{ l, r Node }
+
+//fgo:comptime
+func (s *sum) eval() int { return s.l.eval() + s.r.eval() }
+
+type parser struct {
+	text string
+	pos  int
+}
+
+//fgo:comptime
+func (p *parser) num() Node {
+	n := 0
+	for p.pos < len(p.text) && p.text[p.pos] != '+' {
+		n = twice(n)*5 + int(p.text[p.pos]-'0')
+		p.pos++
+	}
+	return num(n)
+}
+
+//fgo:comptime
+func (p *parser) sum() Node {
+	x := p.num()
+	for p.pos < len(p.text) {
+		p.pos++
+		x = &sum{x, p.num()}
+	}
+	return x
+}
+
+//fgo:macro
+func calc(s Node) Node {
+	p := &parser{text: Literal(s)}
+	wrap := func(n int) Node { return Quote(func() { result(Splice(n)) }) }
+	return wrap(p.sum().eval())
+}
+
 // The macro call in late's body must be expanded before useLate runs it.
 //
 //fgo:macro
@@ -170,6 +215,7 @@ func useLate(n Node) Node { return Quote(func() { Splice(late(Literal(n))) }) }
 		{`stmts(0, x)`, `x++ use(x)`},
 		{`stmts(1, x)`, `x-- use(x)`},
 		{`useLate(4)`, `8`},
+		{`calc("12+30+1")`, `result(43)`},
 	} {
 		src := decls + "func F() { " + test.body + " }\n" + `
 //fgo:macro
@@ -194,9 +240,9 @@ func TestMacroComptimeErrors(t *testing.T) {
 		{"//fgo:macro\nfunc m(x Node) Node { return Quote(func() { m(Splice(x)) }) }\nfunc F() { m(1) }",
 			"macro m: expansion does not end"},
 		{"//fgo:macro\nfunc m(x Node) Node { v := Literal(x) + 1; return Quote(func() { Splice(v) }) }\nfunc F() { m(\"a\") }",
-			`p.go:4:12: macro m: forgo: mismatched operands in comptime evaluation: "a" + 1`},
+			`p.go:4:12: macro m: forgo: mismatched operands in comptime evaluation`},
 		{"//fgo:macro\nfunc m(x Node) Node { v := !Literal(x); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
-			"p.go:4:12: macro m: forgo: invalid operation"},
+			"p.go:4:12: macro m: forgo: unsupported unary operator"},
 		{"//fgo:comptime\nfunc c(n int) int { return n }\n//fgo:macro\nfunc m(x Node) Node { v := c(x); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
 			"p.go:6:12: macro m: forgo: cannot pass unevaluated syntax to comptime function c"},
 		{"//fgo:comptime\nfunc c(n int) int { return m(1) }\n//fgo:macro\nfunc m(x Node) Node { v := c(Literal(x)); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",

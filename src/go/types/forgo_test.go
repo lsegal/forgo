@@ -377,3 +377,84 @@ func f(s Shape) {
 		}
 	}
 }
+
+// TestForgoComptimeMethods checks that comptime methods, including generic
+// ones, fold in const initializers.
+func TestForgoComptimeMethods(t *testing.T) {
+	const src = `
+package p
+
+type stack[T any] struct{ items []T }
+
+//fgo:comptime
+func (s *stack[T]) push(x T) *stack[T] { s.items = append(s.items, x); return s }
+
+//fgo:comptime
+func (s *stack[T]) reduce(f func(a, b T) T) T {
+	r := s.items[0]
+	for _, x := range s.items[1:] {
+		r = f(r, x)
+	}
+	return r
+}
+
+//fgo:comptime
+func sum[T int | string](xs ...T) T {
+	s := &stack[T]{}
+	for _, x := range xs {
+		s.push(x)
+	}
+	return s.reduce(func(a, b T) T { return a + b })
+}
+
+//fgo:comptime
+func start() *stack[int] { return new(stack[int]) }
+
+const (
+	six   = sum(1, 2, 3)
+	abc   = sum[string]("a", "b", "c")
+	items = start().push(4).push(5).items
+	two   = len(items)
+)
+
+var a [six]byte
+`
+	pkg := mustTypecheck(src, nil, nil)
+	for name, want := range map[string]string{"six": "6", "abc": `"abc"`, "two": "2"} {
+		if got := pkg.Scope().Lookup(name).(*Const).Val().ExactString(); got != want {
+			t.Errorf("%s = %s, want %s", name, got, want)
+		}
+	}
+}
+
+// TestForgoComptimeErrorPos checks that a failing compile-time evaluation
+// is reported where it fails, along with the initializer.
+func TestForgoComptimeErrorPos(t *testing.T) {
+	const src = `package p
+
+//fgo:comptime
+func f(n int) int {
+	n++
+	switch n {
+	}
+	return n
+}
+
+const x = f(5)
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	conf := Config{Error: func(err error) { got = append(got, err.Error()) }}
+	conf.Check("p", fset, []*ast.File{f}, nil)
+	want := []string{
+		"p.go:6:2: compile-time evaluation failed: forgo: switch statements are not supported in comptime functions",
+		"p.go:11:11: \tevaluating this constant initializer",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got errors:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

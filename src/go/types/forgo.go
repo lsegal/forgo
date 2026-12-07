@@ -16,6 +16,7 @@
 package types
 
 import (
+	"errors"
 	"go/ast"
 	"internal/fgoeval"
 	"internal/forgo"
@@ -31,25 +32,23 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 	if in, ok := forgoInterpByChecker.Load(check); ok {
 		return in.(*forgo.Interp)
 	}
-	funcs, err := forgo.LibraryFuncs(check.fset, check.pkg.imports)
-	if err != nil {
+	in := &forgo.Interp{Fset: check.fset, Import: check.forgoImported, Const: check.forgoConst}
+	if lib, err := forgo.ImportedLibrary(check.fset, check.pkg.imports); err != nil {
 		check.errorf(atPos(nopos), InvalidConstInit, "%s", err)
-		funcs = map[string]*ast.FuncDecl{}
-	}
-	in := &forgo.Interp{
-		Funcs:  funcs,
-		Fset:   check.fset,
-		Import: check.forgoImported,
-		Const:  check.forgoConst,
+	} else {
+		in.DeclareLibrary(lib)
 	}
 	for _, file := range check.files {
 		for _, d := range file.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Recv != nil {
-				continue
-			}
-			if forgo.IsComptime(fd) {
-				in.Funcs[fd.Name.Name] = fd
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				in.DeclareFunc(d, forgo.IsComptime(d))
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok {
+						in.DeclareType(ts)
+					}
+				}
 			}
 		}
 	}
@@ -64,63 +63,32 @@ func forgoForgetChecker(check *Checker) {
 }
 
 // forgoEvalConstCall tries to evaluate init as a compile-time expression:
-// a call to a //fgo:comptime function declared in this package (e.g.
-// `f(...)`), a call to one of forgo's native compile-time helpers (a
+// a call to a //fgo:comptime function or method declared in this package
+// (e.g. `f(...)` or `T{}.m(...)`), a call to one of forgo's native compile-time helpers (a
 // package-qualified call, e.g. `embed.ReadFile(...)`, optionally
 // generic-instantiated like `json.Unmarshal[Config](...)`), or a chain of
 // field selection/indexing on top of one of those (e.g.
 // `json.Unmarshal[Config](s).Name`). It reports whether it handled init at
 // all; x is only updated to a constant operand on success.
 func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
-	call := forgoRootCall(init)
-	if call == nil {
-		return false
-	}
-	fun := ast.Unparen(call.Fun)
-	switch ix := fun.(type) {
-	case *ast.IndexExpr:
-		fun = ix.X // generic instantiation, e.g. json.Unmarshal[Config]
-	case *ast.IndexListExpr:
-		fun = ix.X
-	}
-
-	// The function must be declared in a package, not a local variable.
-	// (check.expr has marked the imports used.)
-	var obj Object
-	switch f := fun.(type) {
-	case *ast.Ident:
-		obj = check.lookup(f.Name)
-	case *ast.SelectorExpr:
-		pkg, ok := f.X.(*ast.Ident)
-		if !ok {
-			return false
-		}
-		pname, ok := check.lookup(pkg.Name).(*PkgName)
-		if !ok {
-			return false
-		}
-		obj = pname.imported.scope.Lookup(f.Sel.Name)
-	}
-	fn, ok := obj.(*Func)
-	if !ok || fn.pkg == nil {
+	if !forgoIsComptimeCall(check, init) {
 		return false
 	}
 	in := forgoInterpreter(check)
-	if fn.pkg == check.pkg {
-		if _, ok := in.Funcs[fn.name]; !ok {
-			return false
-		}
-	} else if _, ok := in.Funcs[fgoeval.Qualified(fn.pkg.path, fn.name)]; !ok {
-		if pkg := fgoeval.NativePackage(fn.pkg.path); pkg == "" || !in.HasNative(pkg, fn.name) {
-			return false
-		}
-	}
 
 	v, err := in.EvalExprValue(init)
 	if err != nil {
-		if err != fgoeval.ErrReported {
-			check.errorf(init, InvalidConstInit, "compile-time evaluation failed: %s", err)
+		if errors.Is(err, fgoeval.ErrReported) {
+			x.mode_ = invalid
+			return true
 		}
+		at := forgo.ErrorNode(err, init)
+		e := check.newError(InvalidConstInit)
+		e.addf(at, "compile-time evaluation failed: %s", err)
+		if at.Pos() != init.Pos() {
+			e.addf(init, "evaluating this constant initializer")
+		}
+		e.report()
 		x.mode_ = invalid
 		return true
 	}
@@ -141,27 +109,56 @@ func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
 	return true
 }
 
-// forgoRootCall walks down through chained field selection (.Field) and
-// indexing ([i] / ["key"]) to find the call expression underneath, e.g.
-// returning the CallExpr for `f(...).Field[0]`. It returns nil if init
-// isn't (a chain rooted at) a call at all, so forgoEvalConstCall can
-// quickly decline anything that couldn't possibly be a forgo comptime
-// expression and let normal type-checking report its own error.
-func forgoRootCall(e ast.Expr) *ast.CallExpr {
-	for {
-		switch x := e.(type) {
-		case *ast.CallExpr:
-			return x
-		case *ast.SelectorExpr:
-			e = x.X
+// forgoIsComptimeCall reports whether e is a call to a comptime function or
+// method or a native compile-time helper, or a chain of field selections,
+// indexing and calls on top of one, e.g. `f(...).Field[0]`, so that
+// forgoEvalConstCall can decline anything else and let normal type-checking
+// report its own error.
+func forgoIsComptimeCall(check *Checker, e ast.Expr) bool {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.SelectorExpr:
+		return forgoIsComptimeCall(check, x.X)
+	case *ast.IndexExpr:
+		return forgoIsComptimeCall(check, x.X)
+	case *ast.CallExpr:
+		fun := ast.Unparen(x.Fun)
+		switch ix := fun.(type) {
 		case *ast.IndexExpr:
-			e = x.X
-		case *ast.ParenExpr:
-			e = x.X
-		default:
-			return nil
+			fun = ix.X // generic instantiation, e.g. json.Unmarshal[Config]
+		case *ast.IndexListExpr:
+			fun = ix.X
+		}
+		switch f := fun.(type) {
+		case *ast.Ident:
+			return forgoIsComptimeFunc(check, check.lookup(f.Name))
+		case *ast.SelectorExpr:
+			if pkg, ok := f.X.(*ast.Ident); ok {
+				if pname, ok := check.lookup(pkg.Name).(*PkgName); ok {
+					return forgoIsComptimeFunc(check, pname.imported.scope.Lookup(f.Sel.Name))
+				}
+			}
+			return forgoInterpreter(check).HasMethod(fgoeval.Unqualified(f.Sel.Name)) || forgoIsComptimeCall(check, f.X)
+		case *ast.CallExpr:
+			return forgoIsComptimeCall(check, f)
 		}
 	}
+	return false
+}
+
+// forgoIsComptimeFunc reports whether obj is a comptime function or a native
+// compile-time helper, declared in a package.
+func forgoIsComptimeFunc(check *Checker, obj Object) bool {
+	// (check.expr has marked the imports used.)
+	fn, ok := obj.(*Func)
+	if !ok || fn.pkg == nil {
+		return false
+	}
+	in := forgoInterpreter(check)
+	if fn.pkg == check.pkg {
+		return in.Funcs[fn.name] != nil
+	}
+	pkg := fgoeval.NativePackage(fn.pkg.path)
+	return in.Funcs[fgoeval.Qualified(fn.pkg.path, fn.name)] != nil || pkg != "" && in.HasNative(pkg, fn.name)
 }
 
 // forgoUseErrorsImport marks the "errors" import of the file containing s,

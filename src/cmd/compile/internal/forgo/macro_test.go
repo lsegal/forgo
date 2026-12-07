@@ -41,7 +41,7 @@ func evalMacro(t *testing.T, decls, call string) (string, error) {
 			}
 		}
 	}
-	n, err := in.EvalMacro(macro, f.Pos(), args)
+	n, err := in.EvalMacro(macro, macro, args)
 	if err != nil {
 		return "", err
 	}
@@ -91,8 +91,8 @@ func m(x Node) Node { return Quote(func() { f(Splice(x), Splice(quoted("a"))) })
 
 func TestMacroComptimeErrors(t *testing.T) {
 	for _, test := range []struct{ decls, call, want string }{
-		{`func m(x Node) Node { v := Literal(x) + 1; return Quote(func() { Splice(v) }) }`, `m("a")`, `mismatched operands in comptime evaluation: "a" + 1`},
-		{`func m(x Node) Node { v := !Literal(x); return Quote(func() { Splice(v) }) }`, `m(1)`, "invalid operation"},
+		{`func m(x Node) Node { v := Literal(x) + 1; return Quote(func() { Splice(v) }) }`, `m("a")`, "mismatched operands in comptime evaluation"},
+		{`func m(x Node) Node { v := !Literal(x); return Quote(func() { Splice(v) }) }`, `m(1)`, "unsupported unary operator"},
 		{`func c(n int) int { return n }
 func m(x Node) Node { v := c(x); return Quote(func() { Splice(v) }) }`, `m(1)`, "cannot pass unevaluated syntax to comptime function c"},
 		{`func m(x Node) Node { v := []int{1}; return Quote(func() { Splice(v) }) }`, `m(1)`, "cannot splice this value"},
@@ -106,11 +106,12 @@ func m(x Node) Node { v := c(x); return Quote(func() { Splice(v) }) }`, `m(1)`, 
 
 	// A non-literal is reported where it is, not at the call.
 	_, err := evalMacro(t, `func m(x, y Node) Node { v := Literal(y); return Quote(func() { Splice(v) }) }`, `m(1, a+b)`)
-	var pe *PosError
-	if !errors.As(err, &pe) {
-		t.Fatalf("got error %v, want a PosError", err)
+	var ae *fgoeval.ArgError
+	if !errors.As(err, &ae) {
+		t.Fatalf("got error %v, want an ArgError", err)
 	}
-	if line, col := pe.Pos.Line(), pe.Pos.Col(); line != 3 || col != 14 {
+	pos := syntax.StartPos(ae.Node.(syntax.Node))
+	if line, col := pos.Line(), pos.Col(); line != 3 || col != 14 {
 		t.Errorf("error at %d:%d, want 3:14", line, col)
 	}
 }

@@ -141,6 +141,15 @@ import (
 
 const limit = 10
 
+// A type, with methods, that only code a macro runs uses.
+type counter struct{ n int }
+
+//fgo:comptime
+func (c *counter) add(n int) { c.n = sumOf(c.n, n) }
+
+//fgo:macro
+func sumOf(x, y Node) Node { return Quote(func() { Splice(x) + Splice(y) }) }
+
 //fgo:comptime
 func label(s string) string { return fmt.Sprintf("q:%s", s) }
 
@@ -152,7 +161,9 @@ func product(x, y Node) Node { return Quote(func() { Splice(x) * Splice(y) }) }
 
 //fgo:macro
 func Split(s Node) Node {
-	n := p.Count(Literal(s), ',')
+	c := &counter{}
+	c.add(p.Count(Literal(s), ','))
+	n := c.n
 	return Quote(func() {
 		show(Splice(square(n)), Splice(strconv.Itoa(n)), Splice(label(Literal(s))), Splice(n == 2))
 	})

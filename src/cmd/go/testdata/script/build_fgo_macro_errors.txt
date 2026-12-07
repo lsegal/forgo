@@ -4,7 +4,7 @@
 # package is still checked.
 
 ! go build -gcflags=-e ./bad
-stderr -count=21 '\.fgo:'
+stderr -count=23 '\.fgo:'
 stderr '^bad[/\\]bad\.fgo:8:4: bad word: third$'
 stderr '^bad[/\\]bad\.fgo:12:29: bad word: escaped$'
 stderr '^bad[/\\]bad\.fgo:13:18: syntax error: one$'
@@ -26,9 +26,11 @@ stderr '^bad[/\\]bad\.fgo:45:16: bad word: length$'
 stderr '^bad[/\\]bad\.fgo:47:20: bad word: type$'
 stderr '^bad[/\\]bad\.fgo:50:42: bad word: comptime$'
 stderr '^bad[/\\]bad\.fgo:56:16: bad word: outer$'
+stderr '^bad[/\\]bad\.fgo:59:19: bad word: same$'
+stderr '^bad[/\\]bad\.fgo:59:35: bad word: same$'
 
 ! go vet ./bad
-stderr -count=21 '\.fgo:'
+stderr -count=23 '\.fgo:'
 stderr 'bad[/\\]bad\.fgo:8:4: bad word: third$'
 stderr 'bad[/\\]bad\.fgo:12:29: bad word: escaped$'
 stderr 'bad[/\\]bad\.fgo:13:18: syntax error: one$'
@@ -50,6 +52,8 @@ stderr 'bad[/\\]bad\.fgo:45:16: bad word: length$'
 stderr 'bad[/\\]bad\.fgo:47:20: bad word: type$'
 stderr 'bad[/\\]bad\.fgo:50:42: bad word: comptime$'
 stderr 'bad[/\\]bad\.fgo:56:16: bad word: outer$'
+stderr 'bad[/\\]bad\.fgo:59:19: bad word: same$'
+stderr 'bad[/\\]bad\.fgo:59:35: bad word: same$'
 
 # Mistakes in how errors are reported are errors at the call. A literal that a
 # macro made has no offsets in the source, so errors in it are where that is.
@@ -188,6 +192,9 @@ const Size = size(1)
 var _ = useSize()
 
 var _ = outer("!outer")
+
+// Comptime calls are only run once, unless they report errors.
+var _, _ = check("!same"), check("!same")
 -- lib/lib.fgo --
 package lib
 

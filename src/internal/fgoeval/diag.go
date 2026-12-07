@@ -97,7 +97,7 @@ func nodeError(e *Expansion, h NodeHost, n *Syntax, m string, args []Value) {
 	}
 	v := n.LiteralValue()
 	if v == nil || v.Kind() != constant.String {
-		h.FailAt(n, "argument must be a string literal")
+		failAt(n, "argument must be a string literal")
 	}
 	start := ScalarInt(args[0], m)
 	end := start
