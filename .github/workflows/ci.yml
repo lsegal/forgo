@@ -320,6 +320,10 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/bin:$PATH"
           forgo test internal/forgo/...
           scripts/build-forgopls.sh v0.23.0 "$RUNNER_TEMP/forgopls"
+          # The analyzers' tests run "go" from PATH.
+          mkdir -p "$RUNNER_TEMP/forgopls-go"
+          ln -s "$GOROOT/bin/forgo" "$RUNNER_TEMP/forgopls-go/go"
+          export PATH="$RUNNER_TEMP/forgopls-go:$PATH"
           cd forgopls
           FORGOPLS="$RUNNER_TEMP/forgopls" forgo test -count=1 -v ./...
 
