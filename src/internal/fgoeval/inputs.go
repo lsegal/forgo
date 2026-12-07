@@ -308,8 +308,28 @@ func clone(v Value) Value {
 			c.Fields[k] = clone(e)
 		}
 		return c
+	case *StructVal:
+		return &StructVal{v.typ, cloneList(v.Fields)}
+	case *FixedVal:
+		return &FixedVal{cloneList(v.Elems)}
+	case *MapVal:
+		c := &MapVal{Elems: make(map[string]*Value, len(v.Elems))}
+		for _, k := range v.Keys {
+			c.set(k, clone(*v.Elems[k]))
+		}
+		return c
+	case Iface:
+		return Iface{v.typ, clone(v.V)}
 	}
 	return v
+}
+
+func cloneList(list []Value) []Value {
+	c := make([]Value, len(list))
+	for i, v := range list {
+		c[i] = clone(v)
+	}
+	return c
 }
 
 // isTree reports whether clone can copy v faithfully: it consists of
@@ -317,10 +337,11 @@ func clone(v Value) Value {
 func isTree(v Value) bool {
 	elems := map[*Value]bool{}
 	objects := map[uintptr]bool{}
+	maps := map[*MapVal]bool{}
 	var walk func(v Value) bool
 	walk = func(v Value) bool {
 		switch v := v.(type) {
-		case nil, constant.Value:
+		case nil, constant.Value, Nil, Unset:
 			return true
 		case ArrayVal:
 			all := v.Elems[:cap(v.Elems)]
@@ -346,6 +367,23 @@ func isTree(v Value) bool {
 				}
 			}
 			return true
+		case *StructVal:
+			return walk(ArrayVal{v.Fields})
+		case *FixedVal:
+			return walk(ArrayVal{v.Elems})
+		case *MapVal:
+			if maps[v] {
+				return false
+			}
+			maps[v] = true
+			for _, e := range v.Elems {
+				if !walk(*e) {
+					return false
+				}
+			}
+			return true
+		case Iface:
+			return walk(v.V)
 		}
 		return false
 	}
