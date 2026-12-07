@@ -64,6 +64,16 @@ stderr 'misuse[/\\]misuse\.fgo:19:13: macro at: argument must be a string litera
 stderr 'misuse[/\\]misuse\.fgo:20:10: macro empty: forgo: Error: the message must not be empty$'
 stderr 'misuse[/\\]misuse\.fgo:15:62: in a made literal$'
 
+# Library macros report errors in their caller's literals.
+! go build ./uselib
+stderr 'uselib[/\\]uselib\.fgo:7:3: bad word: third$'
+stderr 'uselib[/\\]uselib\.fgo:7:14: bad word: last$'
+stderr -count=2 '\.fgo:'
+! go vet ./uselib
+stderr 'uselib[/\\]uselib\.fgo:7:3: bad word: third$'
+stderr 'uselib[/\\]uselib\.fgo:7:14: bad word: last$'
+stderr -count=2 '\.fgo:'
+
 -- go.mod --
 module m
 
@@ -178,6 +188,43 @@ const Size = size(1)
 var _ = useSize()
 
 var _ = outer("!outer")
+-- lib/lib.fgo --
+package lib
+
+import (
+	"comptime/ast"
+	"fmt"
+)
+
+// find reports the words in text that start with "!".
+//
+//fgo:comptime
+func find(text ast.Node, what string) {
+	s := text.StringValue()
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == ' ' || s[i] == '\n' || s[i] == '\t' {
+			if start < i && s[start] == '!' {
+				text.ErrorRange(start, i, fmt.Sprintf("%s: %s", what, s[start+1:i]))
+			}
+			start = i + 1
+		}
+	}
+}
+
+//fgo:macro
+func Check(text ast.Node) ast.Node {
+	find(text, "bad word")
+	return text
+}
+-- uselib/uselib.fgo --
+package uselib
+
+import "m/lib"
+
+var X = lib.Check(`first
+ second
+  !third and !last`)
 -- misuse/misuse.fgo --
 package misuse
 

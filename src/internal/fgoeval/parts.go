@@ -37,6 +37,10 @@ func nodeParts(e *Expansion, h NodeHost, n *Syntax) Value {
 	}
 	val := constant.StringVal(v)
 	pos := valuePositions(h, n)
+	source := n
+	for source.Origin != nil {
+		source = source.Origin.lit
+	}
 
 	var parts []Value
 	failed := false
@@ -89,7 +93,7 @@ func nodeParts(e *Expansion, h NodeHost, n *Syntax) Value {
 			failed = true
 			break // what follows may be in the hole or not
 		}
-		hole, err := h.ParseExpr(val[start:start+size], func(offset int) any { return pos(start + offset) })
+		hole, err := h.ParseExpr(source, val[start:start+size], func(offset int) any { return pos(start + offset) })
 		if err != nil {
 			e.report(*err)
 			failed = true
@@ -204,13 +208,20 @@ func valuePosition(h NodeHost, n *Syntax, offset int64, isEnd bool) any {
 	return h.Move(n.Pos, line, col)
 }
 
+// HasHoles reports whether a string literal can have holes, given its source
+// text.
+func HasHoles(text string) bool {
+	val, err := strconv.Unquote(text)
+	return err == nil && strings.Contains(val, "${")
+}
+
 // UseHoles records the identifiers that are in the holes of a string
 // literal, if it has any, given its source text.
 func (ns *Names) UseHoles(text string) {
-	val, err := strconv.Unquote(text)
-	if err != nil || !strings.Contains(val, "${") {
+	if !HasHoles(text) {
 		return
 	}
+	val, _ := strconv.Unquote(text)
 	// A literal can be in a hole of another, so look at all there is.
 	for _, word := range strings.FieldsFunc(val, func(r rune) bool { return !token.IsIdentifier("_" + string(r)) }) {
 		ns.Use(word)

@@ -4,6 +4,12 @@ go run ./good
 cmp stdout want.txt
 go vet ./good
 
+# A library's macros can take literals apart, and holes can call them. One
+# package is only imported for a macro call in a hole.
+go run ./app
+cmp stdout app.txt
+go vet ./app
+
 # Errors in holes are reported where they are in the literal.
 ! go build -gcflags=-e ./syntax
 stderr -count=7 '\.fgo:'
@@ -66,9 +72,53 @@ eval 3
 ["" ""] [func]
 ["" ""] [NESTED]
 ["" ""] [9]
+["" ""] [-1]
+["" ""] [2]
 echo ${HOME} ${not valid go
 echo ${HOME} ${not valid go
 ${x}
+-- app.txt --
+[a  b 14 c]
+[ -7 ]
+[ 7 ]
+[ 16 ]
+-- lib/lib.fgo --
+package lib
+
+import "comptime/ast"
+
+func list(args ...any) []any { return args }
+
+//fgo:macro
+func Split(text ast.Node) ast.Node { return ast.Call(ast.Ident("list"), text.Parts()...) }
+-- twice/twice.fgo --
+package twice
+
+//fgo:macro
+func Twice(x Node) Node { return Quote(func() { Splice(x) + Splice(x) }) }
+-- app/app.fgo --
+package main
+
+import (
+	"fmt"
+	"m/lib"
+	"m/twice"
+)
+
+func main() {
+	list := 7 // not the library's
+	fmt.Println(lib.Split(`a ${""} b ${twice.Twice(list)} c`))
+	{
+		type T struct{ Twice func(int) int }
+		twice := T{func(n int) int { return -n }}
+		fmt.Println(lib.Split(`${twice.Twice(list)}`))
+	}
+	fmt.Println(lib.Split(`${func(twice struct{ Twice func(int) int }) int {
+		return twice.Twice(list)
+	}(struct{ Twice func(int) int }{func(n int) int { return n }})}`))
+	// A literal in a hole can have holes too.
+	fmt.Println(lib.Split(`${lib.Split("${twice.Twice(8)}")[1]}`))
+}
 -- good/macros.fgo --
 package main
 
@@ -149,6 +199,10 @@ func main() {
 	show(`${strings.ToUpper("nested")}`) // an import only used in a hole
 	x = 9
 	local(`${x}`)
+	if double := func(n int) int { return -n }; true {
+		show(`${double(1)}`) // not the macro
+	}
+	show(`${double(1)}`)
 
 	// Elsewhere, literals with ${ are what they always were.
 	fmt.Println(`echo ${HOME} ${not valid go`)

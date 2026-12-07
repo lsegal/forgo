@@ -103,6 +103,15 @@ var nodeOps = map[string][]string{
 	KindRange:    {"=", ":="},
 }
 
+// NodePackage is the path of the package this file implements.
+const NodePackage = "comptime/ast"
+
+// HasNode reports whether comptime/ast has a function or constant called name.
+func HasNode(name string) bool {
+	_, isConst := NodeConst(name)
+	return isConst || slices.Contains(NodeFuncs(), name)
+}
+
 // NodeFuncs returns the names of comptime/ast's functions, in order.
 func NodeFuncs() []string {
 	names := []string{"Ident", "CallerIdent", "Lit", "None", "Declare"}
@@ -358,9 +367,9 @@ type NodeHost interface {
 	// is not 0, after the start of the line that many lines below.
 	Move(pos any, lines, cols int) any
 
-	// ParseExpr parses src, the expression in a hole of a string literal.
+	// ParseExpr parses src, the expression in a hole of string literal lit.
 	// Function at returns where a byte of it is, or the one after it.
-	ParseExpr(src string, at func(offset int) any) (*Syntax, *Diag)
+	ParseExpr(lit *Syntax, src string, at func(offset int) any) (*Syntax, *Diag)
 }
 
 // NodeMethod calls method m of comptime/ast's Node on v.
@@ -432,21 +441,4 @@ func opText(n *Syntax) string {
 		return ""
 	}
 	return n.Text
-}
-
-// IsNodeType reports whether a parameter of comptime function takes nodes:
-// its type is Node or ast.Node, or a slice of them, given its syntax.
-func IsNodeType(t *Syntax) bool {
-	if t == nil {
-		return false
-	}
-	switch t.Kind {
-	case KindSliceType, KindVariadic:
-		return IsNodeType(t.Kids[0])
-	case KindIdent:
-		return t.Text == "Node"
-	case KindSelector:
-		return t.Kids[0].Kind == KindIdent && t.Kids[0].Text == "ast" && t.Kids[1].Text == "Node"
-	}
-	return false
 }

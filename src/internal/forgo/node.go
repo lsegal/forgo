@@ -415,7 +415,11 @@ func fromIdent(n *node) *ast.Ident {
 	if n == nil {
 		return nil
 	}
-	return &ast.Ident{NamePos: posOf(fgoeval.AsIdent(n).Pos), Name: n.Text}
+	d := &ast.Ident{NamePos: posOf(fgoeval.AsIdent(n).Pos), Name: n.Text}
+	if src, ok := n.Src.(*ast.Ident); ok {
+		d.Obj = src.Obj // tells variables from macros and imports
+	}
+	return d
 }
 
 func fromIdents(n *node) []*ast.Ident {

@@ -136,3 +136,56 @@ func TestPartsPositions(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalNames(t *testing.T) {
+	const src = `package p
+
+var global int
+
+func (r R) F(a int) (b int) {
+	before := 1
+	var v1, v2 = 1, 2
+	{ inner := 1 }
+	if i := 1; i > 0 {
+		for k, v := range m {
+			switch s := 1; t := x.(type) {
+			case int:
+				select {
+				case c := <-ch:
+					func(p int) {
+						with w := open() {
+							type T struct{}
+							for n := 0; ; {
+								later := "${here}"
+							}
+							after := 1
+						}
+					}(1)
+				}
+			}
+		}
+	}
+}
+`
+	f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var path []ast.Node
+	var got []string
+	ast.Inspect(f.Decls[1], func(n ast.Node) bool {
+		if n == nil {
+			path = path[:len(path)-1]
+			return false
+		}
+		path = append(path, n)
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Value == `"${here}"` {
+			got = localNames(path)
+		}
+		return true
+	})
+	const want = "r a b before v1 v2 i k v s t c p w T n"
+	if got := strings.Join(got, " "); got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}

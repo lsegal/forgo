@@ -60,6 +60,8 @@ func (e *PosError) Error() string { return e.Msg }
 type Interp struct {
 	// Funcs holds every //fgo:comptime function declared in the package,
 	// by name, so comptime and macro bodies can call them.
+	// Functions of other packages are there by qualified name (see
+	// fgoeval.Library).
 	Funcs map[string]*ast.FuncDecl
 
 	// BeforeCall, if not nil, is called with each function in Funcs
@@ -73,6 +75,23 @@ type Interp struct {
 	// current directory.
 	Fset *token.FileSet
 
+	// Import returns the qualified name of pkg.name, or of dot-imported
+	// name if pkg is "", as written at pos. It returns "" if pkg is not an
+	// imported package, or name not imported.
+	Import func(pos token.Pos, pkg, name string) string
+
+	// Const returns the value and basic type ("" if it has none) of the
+	// constant called name, which may be a qualified name. If local is set
+	// name is part of the expression being folded, which may be in a
+	// function that declares constants; otherwise it is in a comptime
+	// function, and declared outside of it.
+	Const func(name string, local bool) (constant.Value, string, bool)
+
+	// HoleScope returns the names that are declared in the function around
+	// the string literal at lit, and a function that gives the macro calls
+	// in an expression in a hole of it their qualified names. It may be nil.
+	HoleScope func(lit token.Pos) (locals []string, resolve func(ast.Expr))
+
 	// Declare adds a declaration a macro makes to the package.
 	Declare func(ast.Decl)
 
@@ -80,7 +99,79 @@ type Interp struct {
 	// it is nil.
 	Names *fgoeval.Names
 
+	// MacroPkg is the path of the package that the macro EvalMacro runs is
+	// from, or "" if that is the package being compiled. Macro returns the
+	// name to call that package's macro called name by, or "" if it has no
+	// such macro. It may be nil.
+	MacroPkg string
+	Macro    func(name string) string
+
 	expansion *fgoeval.Expansion // of the macro call being evaluated, or nil
+}
+
+// imported returns the qualified name that e, a name or a selector
+// expression, stands for, or "" if it is not a reference to another package.
+func (in *Interp) imported(sc *scope, e ast.Expr) string {
+	var pkg, name string
+	switch e := e.(type) {
+	case *ast.Ident:
+		if _, _, ok := fgoeval.SplitQualified(e.Name); ok {
+			return e.Name
+		}
+		name = e.Name
+	case *ast.SelectorExpr:
+		x, ok := e.X.(*ast.Ident)
+		if !ok {
+			return ""
+		}
+		pkg, name = x.Name, e.Sel.Name
+	default:
+		return ""
+	}
+	local := pkg
+	if pkg == "" {
+		local = name
+	}
+	if _, ok := sc.get(local); ok || in.Import == nil {
+		return ""
+	}
+	return in.Import(e.Pos(), pkg, name)
+}
+
+// constant returns the value of package-level constant e, if it is one.
+func (in *Interp) constant(sc *scope, e ast.Expr) (v Value, typ string, ok bool) {
+	if v, ok := fgoeval.NodeConst(in.astName(sc, e)); ok {
+		return v, "", true
+	}
+	if in.Const == nil {
+		return nil, "", false
+	}
+	name := in.imported(sc, e)
+	if name == "" {
+		n, ok := e.(*ast.Ident)
+		if !ok {
+			return nil, "", false
+		}
+		if _, ok := sc.get(n.Name); ok {
+			return nil, "", false
+		}
+		name = n.Name
+	}
+	cv, typ, ok := in.Const(name, sc.folding())
+	if !ok {
+		return nil, "", false
+	}
+	return fgoeval.FromConstant(cv), typ, true
+}
+
+// callee returns the comptime function that fun refers to, or nil.
+func (in *Interp) callee(sc *scope, fun ast.Expr) *ast.FuncDecl {
+	if n, ok := fun.(*ast.Ident); ok {
+		if fn, ok := in.Funcs[n.Name]; ok {
+			return fn
+		}
+	}
+	return in.Funcs[in.imported(sc, fun)]
 }
 
 // IsComptime reports whether fd is a function declaration carrying the
@@ -107,6 +198,26 @@ type scope struct {
 	parent *scope
 	vars   map[string]Value
 	types  map[string]string
+	fold   bool // the scope of an expression being folded
+	macro  bool // the scope of a macro
+}
+
+// inMacro reports whether s belongs to a macro, where Quote and Literal
+// are builtins.
+func (s *scope) inMacro() bool {
+	for s.parent != nil {
+		s = s.parent
+	}
+	return s.macro
+}
+
+// folding reports whether s belongs to an expression being folded rather
+// than to a function.
+func (s *scope) folding() bool {
+	for s.parent != nil {
+		s = s.parent
+	}
+	return s.fold
 }
 
 func newScope(parent *scope) *scope {
@@ -177,7 +288,9 @@ func (in *Interp) EvalExprValue(e ast.Expr) (result Value, err error) {
 			panic(r)
 		}
 	}()
-	return in.eval(newScope(nil), e), nil
+	sc := newScope(nil)
+	sc.fold = true
+	return in.eval(sc, e), nil
 }
 
 // HasNative reports whether pkg.fn is one of forgo's natively evaluated
@@ -188,7 +301,7 @@ func (in *Interp) HasNative(pkg, fn string) bool { return fgoeval.HasNative(pkg,
 func ToConstant(v Value) (constant.Value, bool) { return fgoeval.ToConstant(v) }
 
 // call runs fn with args, returning its result.
-func (in *Interp) call(fn *ast.FuncDecl, args []Value) (val Value, err error) {
+func (in *Interp) call(fn *ast.FuncDecl, args []Value, macro bool) (val Value, err error) {
 	if fn.Body == nil {
 		return nil, fmt.Errorf("%s has no body", fn.Name.Name)
 	}
@@ -210,6 +323,7 @@ func (in *Interp) call(fn *ast.FuncDecl, args []Value) (val Value, err error) {
 		}
 	}()
 	sc := newScope(nil)
+	sc.macro = macro
 	i := 0
 	for _, f := range fn.Type.Params.List {
 		if d, ok := f.Type.(*ast.Ellipsis); ok && len(f.Names) == 1 {
@@ -551,13 +665,16 @@ func (in *Interp) eval(sc *scope, e ast.Expr) Value {
 	case *ast.ParenExpr:
 		return in.eval(sc, x.X)
 	case *ast.Ident:
-		switch x.Name {
+		switch strings.TrimPrefix(x.Name, ".") { // see fgoeval.Library
 		case "true":
 			return constant.MakeBool(true)
 		case "false":
 			return constant.MakeBool(false)
 		}
 		if v, ok := sc.get(x.Name); ok {
+			return v
+		}
+		if v, _, ok := in.constant(sc, x); ok {
 			return v
 		}
 		fail("forgo: undefined: %s", x.Name)
@@ -598,10 +715,8 @@ func (in *Interp) eval(sc *scope, e ast.Expr) Value {
 	case *ast.CompositeLit:
 		return in.compositeLit(sc, x)
 	case *ast.SelectorExpr:
-		if isAST(sc, x.X) {
-			if v, ok := fgoeval.NodeConst(x.Sel.Name); ok {
-				return v
-			}
+		if v, _, ok := in.constant(sc, x); ok {
+			return v
 		}
 		obj, ok := in.eval(sc, x.X).(fgoeval.ObjectVal)
 		if !ok {
@@ -668,9 +783,10 @@ func (in *Interp) compositeLit(sc *scope, lit *ast.CompositeLit) Value {
 	for _, e := range lit.Elts {
 		kv := e.(*ast.KeyValueExpr)
 		var key string
-		if n, ok := kv.Key.(*ast.Ident); ok {
+		_, isMap := lit.Type.(*ast.MapType)
+		if n, ok := kv.Key.(*ast.Ident); ok && !isMap {
 			if _, bound := sc.get(n.Name); !bound {
-				key = n.Name
+				key = fgoeval.Unqualified(n.Name)
 			}
 		}
 		if key == "" {
@@ -724,8 +840,13 @@ func (in *Interp) slice(sc *scope, x *ast.SliceExpr) Value {
 }
 
 func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
-	if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "Quote" {
-		return in.evalQuote(sc, call)
+	if name, ok := call.Fun.(*ast.Ident); ok && sc.inMacro() {
+		switch name.Name {
+		case "Quote":
+			return in.evalQuote(sc, call)
+		case "Literal":
+			return in.evalLiteral(sc, call)
+		}
 	}
 	if v, ok := in.evalNodeCall(sc, call); ok {
 		return v
@@ -737,19 +858,26 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 	case *ast.IndexListExpr:
 		fun = ix.X
 	}
-	if sel, ok := fun.(*ast.SelectorExpr); ok {
-		if pkg, ok := sel.X.(*ast.Ident); ok && fgoeval.HasNative(pkg.Name, sel.Sel.Name) {
-			args := make([]Value, len(call.Args))
-			for i, a := range call.Args {
-				args[i] = in.eval(sc, a)
-			}
-			dir := ""
-			if in.Fset != nil {
-				dir = filepath.Dir(in.Fset.Position(call.Pos()).Filename)
-			}
-			v, _ := fgoeval.NativeCall(dir, pkg.Name, sel.Sel.Name, args)
-			return v
+	var natPkg, natFn string
+	if q := in.imported(sc, fun); q != "" {
+		natPkg, natFn, _ = fgoeval.SplitQualified(q)
+		natPkg = fgoeval.NativePackage(natPkg)
+	} else if sel, ok := fun.(*ast.SelectorExpr); ok && in.Import == nil {
+		if pkg, ok := sel.X.(*ast.Ident); ok {
+			natPkg, natFn = pkg.Name, sel.Sel.Name
 		}
+	}
+	if fgoeval.HasNative(natPkg, natFn) {
+		args := make([]Value, len(call.Args))
+		for i, a := range call.Args {
+			args[i] = in.eval(sc, a)
+		}
+		dir := ""
+		if in.Fset != nil {
+			dir = filepath.Dir(in.Fset.Position(call.Pos()).Filename)
+		}
+		v, _ := fgoeval.NativeCall(dir, natPkg, natFn, args)
+		return v
 	}
 	if at, ok := fun.(*ast.ArrayType); ok && at.Len == nil && len(call.Args) == 1 {
 		// []byte(s)
@@ -762,21 +890,24 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 			return fgoeval.ArrayVal{Elems: elems}
 		}
 	}
-	name, ok := fun.(*ast.Ident)
-	if !ok {
-		fail("forgo: unsupported function call in comptime function")
-	}
-	if _, shadowed := sc.get(name.Name); !shadowed {
-		if v, ok := in.builtin(sc, name.Name, call); ok {
-			return v
+	if name, ok := fun.(*ast.Ident); ok {
+		if _, shadowed := sc.get(name.Name); !shadowed {
+			if v, ok := in.builtin(sc, strings.TrimPrefix(name.Name, "."), call); ok {
+				return v
+			}
 		}
 	}
-	fn, ok := in.Funcs[name.Name]
-	if name.Name == "Literal" && !ok {
-		return in.evalLiteral(sc, call)
-	}
-	if !ok {
-		fail("forgo: %s is not a //fgo:comptime function and cannot be called at compile time", name.Name)
+	fn := in.callee(sc, fun)
+	if fn == nil {
+		switch f := fun.(type) {
+		case *ast.Ident:
+			fail("forgo: %s is not a //fgo:comptime function and cannot be called at compile time", f.Name)
+		case *ast.SelectorExpr:
+			if x, ok := f.X.(*ast.Ident); ok {
+				fail("forgo: %s.%s is not a //fgo:comptime function and cannot be called at compile time", x.Name, f.Sel.Name)
+			}
+		}
+		fail("forgo: unsupported function call in comptime function")
 	}
 	args := make([]Value, len(call.Args))
 	for i, a := range call.Args {
@@ -786,7 +917,7 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 	if in.BeforeCall != nil {
 		in.BeforeCall(fn)
 	}
-	v, err := in.call(fn, args)
+	v, err := in.call(fn, args, false)
 	if err != nil {
 		panic(fgoeval.Error{Err: err})
 	}
@@ -883,7 +1014,13 @@ func (in *Interp) typeOf(sc *scope, e ast.Expr) string {
 	case *ast.ParenExpr:
 		return in.typeOf(sc, x.X)
 	case *ast.Ident:
+		if _, t, ok := in.constant(sc, x); ok {
+			return t
+		}
 		return sc.typeOf(x.Name)
+	case *ast.SelectorExpr:
+		_, t, _ := in.constant(sc, x)
+		return t
 	case *ast.UnaryExpr:
 		if x.Op == token.NOT {
 			return "bool"
@@ -914,16 +1051,17 @@ func (in *Interp) typeOf(sc *scope, e ast.Expr) string {
 		return in.typeOf(sc, x.X)
 	case *ast.CallExpr:
 		if n, ok := ast.Unparen(x.Fun).(*ast.Ident); ok {
-			if fgoeval.IsBasicType(n.Name) {
-				return n.Name
+			name := strings.TrimPrefix(n.Name, ".")
+			if fgoeval.IsBasicType(name) {
+				return name
 			}
-			switch n.Name {
+			switch name {
 			case "len", "cap":
 				return "int"
 			}
-			if fn, ok := in.Funcs[n.Name]; ok && fn.Type.Results != nil && len(fn.Type.Results.List) == 1 {
-				return typeName(fn.Type.Results.List[0].Type)
-			}
+		}
+		if fn := in.callee(sc, ast.Unparen(x.Fun)); fn != nil && fn.Type.Results != nil && len(fn.Type.Results.List) == 1 {
+			return typeName(fn.Type.Results.List[0].Type)
 		}
 	}
 	return ""

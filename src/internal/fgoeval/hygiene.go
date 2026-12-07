@@ -39,6 +39,13 @@ func (ns *Names) fresh(name string) string {
 // An Expansion is the expansion of one macro call.
 type Expansion struct {
 	Names *Names
+
+	// Pkg is the path of the macro's package, or "" if the macro is called
+	// in its own package. Macro returns the name to call the macro called
+	// name in the macro's package by, or "" if it has none. It may be nil.
+	Pkg   string
+	Macro func(name string) string
+
 	decls []*Syntax // from ast.Declare
 	diags Diags     // from Node.Error and the like
 }
@@ -49,8 +56,9 @@ type Expansion struct {
 // What the macro declares gets new names. An identifier the macro
 // introduced (a Fresh one) refers to the macro's declaration in scope, if
 // any, whichever template or function it is from, and otherwise to what the
-// name means where the macro is called. All other identifiers are the
-// caller's and keep their names.
+// name means where the macro is called, or, in a template of another package,
+// in that package. All other identifiers are the caller's and keep their
+// names.
 func (e *Expansion) Finish(result *Syntax) (*Syntax, []*Syntax) {
 	result = result.copy()
 	var decls []*Syntax
@@ -58,7 +66,7 @@ func (e *Expansion) Finish(result *Syntax) (*Syntax, []*Syntax) {
 		decls = append(decls, d.copy())
 	}
 
-	r := &renamer{names: e.Names, scope: &hygieneScope{}}
+	r := &renamer{e: e, names: e.Names, scope: &hygieneScope{}}
 	for _, group := range decls {
 		for _, d := range declsIn(group) {
 			switch d.Kind {
@@ -111,8 +119,18 @@ type hygieneName struct {
 	typ  *Syntax // of a type declaration
 }
 
-func (s *hygieneScope) lookup(name string) *hygieneName {
-	for ; s != nil; s = s.parent {
+// lookup returns the macro's declaration that its identifier called name
+// refers to, or nil.
+func (r *renamer) lookup(name string) *hygieneName {
+	// Names in another package's templates are qualified already if the
+	// template itself does not declare them (see Library).
+	if path, n, ok := SplitQualified(name); ok {
+		if path != "" && path != r.e.Pkg {
+			return nil
+		}
+		name = n
+	}
+	for s := r.scope; s != nil; s = s.parent {
 		if n := s.names[name]; n != nil {
 			return n
 		}
@@ -122,6 +140,7 @@ func (s *hygieneScope) lookup(name string) *hygieneName {
 
 // A renamer renames what a macro declares, following Go's scoping rules.
 type renamer struct {
+	e      *Expansion
 	names  *Names
 	scope  *hygieneScope
 	labels map[string]string // in the function
@@ -295,8 +314,10 @@ func (r *renamer) node(n *Syntax) {
 	switch n.Kind {
 	case KindIdent:
 		if n.Fresh {
-			if d := r.scope.lookup(n.Text); d != nil {
+			if d := r.lookup(n.Text); d != nil {
 				n.Text = d.name
+			} else if r.e.Pkg != "" && IsPredeclared(n.Text) {
+				n.Text = Qualified("", n.Text) // from ast.Ident
 			}
 			n.Fresh = false
 		} else {
@@ -305,6 +326,14 @@ func (r *renamer) node(n *Syntax) {
 
 	case KindSelector:
 		r.node(n.Kids[0])
+
+	case KindCall:
+		if f := n.Kids[0]; f.Kind == KindIdent && f.Fresh && r.e.Macro != nil && r.lookup(f.Text) == nil {
+			if name := r.e.Macro(f.Text); name != "" {
+				f.Text, f.Fresh = name, false
+			}
+		}
+		r.list(n.Kids)
 
 	case KindComposite:
 		r.node(n.Kids[0])
