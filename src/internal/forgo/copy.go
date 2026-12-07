@@ -106,16 +106,16 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File) *Expansion {
 	return x
 }
 
-// maxCopiedNodes limits the size of a package's expansion, which can grow
+// maxCopiedNodes limits the size of a macro call's expansion, which can grow
 // exponentially: forgopls must survive whatever is being typed.
-const maxCopiedNodes = 1 << 21
+const maxCopiedNodes = 1 << 16
 
 // copyExpand is the part of an expander specific to ExpandCopy.
 type copyExpand struct {
 	x       *Expansion
 	source  map[ast.Node]ast.Node  // copy -> source node
 	copying bool                   // copying the source, before expanding anything
-	nodes   int                    // nodes copied
+	nodes   int                    // nodes copied for the current call in the source
 	failing map[*ast.FuncDecl]bool // macros found to nest too deeply
 	seen    map[ExpandError]bool
 }
@@ -140,6 +140,9 @@ var errTooLarge = errors.New("expansion is too large")
 // nothing with the macro or the call's arguments. If that fails, it records
 // the error and returns an invalid call.
 func (cp *copyExpand) eval(ex *expander, fdecl *ast.FuncDecl, call *ast.CallExpr) (node ast.Node) {
+	if ex.depth == 0 {
+		cp.nodes = 0
+	}
 	defer func() {
 		// A macro can build a malformed tree, such as a statement spliced
 		// where an expression is needed, which panics.
@@ -212,7 +215,7 @@ func (cp *copyExpand) copy(n ast.Node, args map[ast.Node]bool, pos token.Pos) as
 		args, pos = nil, token.NoPos
 	}
 	cp.nodes++
-	if cp.nodes > maxCopiedNodes {
+	if !cp.copying && cp.nodes > maxCopiedNodes {
 		panic(errTooLarge)
 	}
 	old := reflect.ValueOf(n).Elem()

@@ -65,6 +65,8 @@ func notNode(x Node) Node {
 }
 
 func helper(n int) int { return n }
+
+var _ = strings.ToUpper
 `
 
 type checked struct {
@@ -215,8 +217,8 @@ func F(s string, n int) (string, int) {
 	if got, want := c.info.Uses[c.ident(1, "helper", 0)], c.pkg.Scope().Lookup("helper"); got != want {
 		t.Errorf("helper in a template resolves to %v, want %v", got, want)
 	}
-	if n := len(c.pkg.Imports()); n != 0 && n != 1 {
-		t.Errorf("package has %d imports", n)
+	if n := len(c.pkg.Imports()); n != 1 {
+		t.Errorf("package has %d imports, want 1", n)
 	}
 
 	// No expanded or copied node is left in the source's information.
@@ -253,7 +255,7 @@ func F(n int) int {
 `)
 	c.wantErrors(
 		`4:6-4:6: undefined: undefined1`,
-		`5:20-5:20: cannot convert "a" (untyped string constant) to type int`,
+		`5:16-5:16: invalid operation: n + "a" (mismatched types int and untyped string)`,
 		`5:41-5:41: undefined: undefined2`,
 	)
 }
@@ -265,18 +267,11 @@ func F(b bool, s string) {
 	declare(s)
 }
 `)
-	if len(c.errs) == 0 {
-		t.Fatal("no errors")
-	}
-	for _, e := range c.errs {
-		// Either at the call, or at the argument.
-		if !strings.HasPrefix(e, "4:") && !strings.HasPrefix(e, "5:") {
-			t.Errorf("error outside the calls: %s", e)
-		}
-	}
-	if want := "4:6-4:15: invalid operation: operator + not defined on b (variable of type bool) (in expansion of macro double)"; !slices.Contains(c.errs, want) && !strings.HasPrefix(c.errs[0], "4:13-4:13: invalid operation: operator +") {
-		t.Errorf("got errors:\n%s\nwant:\n%s", strings.Join(c.errs, "\n"), want)
-	}
+	c.wantErrors(
+		`4:13-4:13: invalid operation: operator + not defined on b (variable of type bool)`,
+		`5:2-5:12: cannot use tmp (variable of type string) as int value in argument to helper (in expansion of macro declare)`,
+		`5:2-5:12: cannot use helper(tmp) (value of type int) as string value in assignment (in expansion of macro declare)`,
+	)
 }
 
 func TestFailedExpansion(t *testing.T) {
@@ -330,7 +325,7 @@ func F(ch chan int, n int) (_ int, err error) {
 	_ = []int{double(n), double(1): double(n)}[double(0):double(1)]
 	inc(n) if double(n) > 2
 	throw errors.New(double("a")) if n > 3
-	with c := closer{double(n)} {
+	with c := (closer{double(n)}) {
 		inc(c.n)
 	}
 label:
