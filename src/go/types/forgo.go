@@ -17,6 +17,7 @@ package types
 
 import (
 	"go/ast"
+	"internal/fgoeval"
 	"internal/forgo"
 	. "internal/types/errors"
 	"sync"
@@ -91,7 +92,9 @@ func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
 
 	v, err := in.EvalExprValue(init)
 	if err != nil {
-		check.errorf(init, InvalidConstInit, "compile-time evaluation failed: %s", err)
+		if err != fgoeval.ErrReported {
+			check.errorf(init, InvalidConstInit, "compile-time evaluation failed: %s", err)
+		}
 		x.mode_ = invalid
 		return true
 	}

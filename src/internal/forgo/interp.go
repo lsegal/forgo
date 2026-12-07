@@ -546,6 +546,8 @@ func (in *Interp) evalBool(sc *scope, e ast.Expr) bool {
 
 func (in *Interp) eval(sc *scope, e ast.Expr) Value {
 	switch x := e.(type) {
+	case *ast.BadExpr:
+		panic(fgoeval.Error{Err: fgoeval.ErrReported}) // a macro call
 	case *ast.ParenExpr:
 		return in.eval(sc, x.X)
 	case *ast.Ident:

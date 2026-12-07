@@ -55,6 +55,27 @@
 // in parentheses. Embedding a type that the macro declares makes a field with
 // the type's new name.
 //
+// # Errors
+//
+// A macro reports what is wrong with its arguments with [Node.Error],
+// [Node.ErrorAt] and [Node.ErrorRange]. This one takes a string of words, and
+// points at each one that is too long:
+//
+//	//fgo:macro
+//	func words(text ast.Node) ast.Node {
+//		s := text.StringValue()
+//		start := 0
+//		for i := 0; i <= len(s); i++ {
+//			if i == len(s) || s[i] == ' ' || s[i] == '\n' {
+//				if i-start > 8 {
+//					text.ErrorRange(start, i, "word is too long: "+s[start:i])
+//				}
+//				start = i + 1
+//			}
+//		}
+//		return text
+//	}
+//
 // # Kinds and children
 //
 // [Node.Children] returns the parts of a node in a fixed order. An optional
@@ -227,6 +248,21 @@ func (n Node) Line() int { panic(notInMacro) }
 
 // Column returns the column that n starts at, in bytes. The first is 1.
 func (n Node) Column() int { panic(notInMacro) }
+
+// Error makes the macro call fail with the error msg, which is reported where
+// n is. The macro goes on, so that it can report more errors. What it returns
+// and declares is ignored then, and it can return [None].
+func (n Node) Error(msg string) { panic(notInMacro) }
+
+// ErrorAt is like [Node.Error] for an error at a byte offset into the value
+// of n, a string literal. The error is reported at the line and column of the
+// source that the byte comes from, also if there are newlines or escape
+// sequences before it. The offset can be the length of the value.
+func (n Node) ErrorAt(offset int, msg string) { panic(notInMacro) }
+
+// ErrorRange is like [Node.ErrorAt] for an error about the bytes from start up
+// to end. Compile errors only have the start. Editors can show the range.
+func (n Node) ErrorRange(start, end int, msg string) { panic(notInMacro) }
 
 const notInMacro = "comptime/ast: only works while a macro expands"
 

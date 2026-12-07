@@ -5,6 +5,7 @@
 package forgo
 
 import (
+	"fmt"
 	"go/ast"
 	"go/format"
 	"go/parser"
@@ -238,5 +239,50 @@ func F() (err error) {
 		if got := imp.Name != nil && imp.Name.Name == "_"; got != blank {
 			t.Errorf("import %s made blank: %v, want %v", imp.Path.Value, got, blank)
 		}
+	}
+}
+
+func TestMacroErrors(t *testing.T) {
+	const decls = `
+//fgo:comptime
+func c(n ast.Node, offset int) { n.ErrorAt(offset, "at") }
+//fgo:macro
+func m(x, i ast.Node) ast.Node { x.Error("whole"); c(x, i.IntValue()); x.ErrorRange(0, 1, "range"); return ast.None() }
+
+`
+	// The calls are on line 8. Errors are sorted by position.
+	for _, test := range []struct{ call, want string }{
+		{"m(\"a\\tbc\", 2)", "8:11-8:18: whole 8:12-8:13: range 8:15: at"},
+		{"m(`a\nb\n cd`, 5)", "8:11-10:5: whole 8:12-8:13: range 10:2: at"},
+		{"m(`a\r\nb\r\n cd`, 5)", "8:11-10:5: whole 8:12-8:13: range 10:2: at"},
+		{"m((\"abc\"), 3)", "8:11-8:18: whole 8:13-8:14: range 8:16: at"},
+		{"m(\"a\", 0) + m(\"b\", 9)", "8:11-8:14: whole 8:12-8:13: range 8:12: at 8:23-8:26: whole"},
+	} {
+		_, f, err := expand(t, decls+"var _ = "+test.call+"\nfunc F() {}")
+		errs, ok := err.(MacroErrors)
+		if !ok {
+			t.Errorf("%q: got error %v, want MacroErrors", test.call, err)
+			continue
+		}
+		var got []string
+		for _, e := range errs {
+			pos := e.Fset.Position(e.Pos)
+			s := fmt.Sprintf("%d:%d", pos.Line, pos.Column)
+			if e.End.IsValid() {
+				end := e.Fset.Position(e.End)
+				s += fmt.Sprintf("-%d:%d", end.Line, end.Column)
+			}
+			got = append(got, s+": "+e.Msg)
+		}
+		if got := strings.Join(got, " "); got != test.want {
+			t.Errorf("%q: got errors %s, want %s", test.call, got, test.want)
+		}
+		// The call is gone, so that type checking does not fail on it.
+		ast.Inspect(f, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "m" {
+				t.Errorf("%q: the call is still there", test.call)
+			}
+			return true
+		})
 	}
 }

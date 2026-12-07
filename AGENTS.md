@@ -415,6 +415,10 @@ double(compute()) // expands, at compile time, to: compute() + compute()
 - Macro parameter/return types (`Node` above) are placeholders — macro
   signatures are never type-checked, only their expansion is. Don't try to
   give macro parameters real Go types.
+- Report mistakes in arguments with `n.Error(msg)`, and those inside a string
+  literal with `n.ErrorAt(offset, msg)` or `n.ErrorRange(start, end, msg)`
+  (byte offsets into its value), so that the compile error is at the exact
+  line and column. Report every mistake, then return anything.
 - Macro calls are matched by plain function name (no overloading/qualified
   calls), expanded before type-checking, and only within function bodies
   — not in a package-level `var`/`const` initializer.
@@ -656,6 +660,13 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   themselves, and a comptime function's own macro calls are expanded before
   a macro runs it (`BeforeCall`). Imports only macro bodies use become
   blank ones. Literals are spelled by `fgoeval.LiteralText`.
+- `fgoeval/diag.go` implements the errors macros report. `EvalMacro` returns
+  them as `fgoeval.Diags`. Both expanders replace a macro call that fails with
+  a bad expression, which nothing reports another error for
+  (`fgoeval.ErrReported` if a comptime function runs into it), and the package
+  is still type checked. `fgoeval.MayFollow` has the codes of type errors that
+  are left out then, by `noder/irgen.go` and vet's `unitchecker`.
+  `internal/forgo.MacroErrors` has the positions, with ends, for editors.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
 - Comptime has two interpreters that must stay in step: the compiler's

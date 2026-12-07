@@ -8,6 +8,7 @@ import (
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/forgo"
 	"cmd/compile/internal/syntax"
+	"cmd/internal/src"
 	"errors"
 	"internal/fgoeval"
 	"path"
@@ -93,20 +94,20 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 			ex.decl(d)
 		}
 	}
-	if base.Errors() > 0 {
-		base.ErrorExit()
-	}
 	for _, p := range noders {
 		if p.file == nil {
 			continue
 		}
 		p.file.DeclList = append(p.file.DeclList, ex.added[p.file]...)
+		if forgoMacroFailed {
+			continue // labels can be missing
+		}
 		syntax.ForgoCheckBranches(p.file, func(err error) {
 			e := err.(syntax.Error)
 			ex.errorf(e.Pos, "%s", e.Msg)
 		})
 	}
-	if base.Errors() > 0 {
+	if base.Errors() > 0 && !forgoMacroFailed {
 		base.ErrorExit()
 	}
 	for _, p := range noders {
@@ -180,6 +181,11 @@ func forgoCallPos(pos syntax.Pos) syntax.Pos {
 		pos = call
 	}
 }
+
+// forgoMacroFailed is set if a macro call could not be expanded. The package
+// is still type checked, to report what else is wrong with it, but errors
+// that the missing expansion may have caused are not reported.
+var forgoMacroFailed bool
 
 type forgoExpander struct {
 	m       posMap
@@ -273,16 +279,45 @@ func (ex *forgoExpander) errorf(pos syntax.Pos, format string, args ...any) {
 	base.ErrorfAt(ex.m.makeXPos(pos), 0, format, args...)
 }
 
+// failed reports that the macro call at pos cannot be expanded.
+func (ex *forgoExpander) failed(pos syntax.Pos, format string, args ...any) {
+	forgoMacroFailed = true
+	ex.errorf(pos, format, args...)
+}
+
+// report reports an error that a macro found in what is at pos. Two on one
+// line are both reported even if the messages start with "syntax error".
+func (ex *forgoExpander) report(pos syntax.Pos, msg string) {
+	forgoMacroFailed = true
+	xpos := ex.m.makeXPos(pos)
+	where := base.FmtPos(xpos)
+	// A src.XPos has no room for a column this large, which is common in
+	// long strings.
+	if pos.Base().IsFileBase() && pos.Col() > src.MaxColumn && base.Flag.C == 0 && base.Flag.L == 0 {
+		where += ":" + strconv.FormatUint(uint64(pos.Col()), 10)
+	}
+	base.ForgoErrorAt(xpos, where, msg)
+}
+
+// forgoBad returns what is left of a macro call that could not be expanded.
+// Nothing reports another error for it.
+func forgoBad(call syntax.Node) syntax.Expr {
+	bad := new(syntax.BadExpr)
+	bad.SetPos(call.Pos())
+	return bad
+}
+
 // evalMacroCall runs the macro and returns the (not yet further-expanded)
-// node it produced. If that fails, it reports an error and returns nil.
+// node it produced. If that fails, it reports why and returns a bad
+// expression.
 func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.CallExpr) syntax.Node {
 	if ex.aborted {
-		return nil
+		return forgoBad(call)
 	}
 	if ex.depth > fgoeval.MaxMacroDepth {
 		ex.aborted = true
-		ex.errorf(syntax.StartPos(call), "macro %s: expansion does not end", fdecl.Name.Value)
-		return nil
+		ex.failed(syntax.StartPos(call), "macro %s: expansion does not end", fdecl.Name.Value)
+		return forgoBad(call)
 	}
 	argNodes := make([]syntax.Node, len(call.ArgList))
 	for i, a := range call.ArgList {
@@ -304,12 +339,25 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 	ex.interp.TemplatePos = templatePos
 	if err != nil {
 		pos := syntax.StartPos(call)
+		if diags, ok := err.(fgoeval.Diags); ok {
+			for _, d := range diags {
+				if p, ok := d.Pos.(syntax.Pos); ok && p.IsKnown() {
+					ex.report(p, d.Msg)
+				} else {
+					ex.report(pos, d.Msg)
+				}
+			}
+			return forgoBad(call)
+		}
+		if err == fgoeval.ErrReported {
+			return forgoBad(call)
+		}
 		var pe *forgo.PosError
 		if errors.As(err, &pe) {
 			pos = pe.Pos
 		}
-		ex.errorf(pos, "macro %s: %v", fdecl.Name.Value, err)
-		return nil
+		ex.failed(pos, "macro %s: %v", fdecl.Name.Value, err)
+		return forgoBad(call)
 	}
 	decls := ex.declared
 	ex.added[ex.file] = append(ex.added[ex.file], decls...)
@@ -360,9 +408,6 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 		if call, ok := x.X.(*syntax.CallExpr); ok {
 			if fdecl, ok := ex.macroFor(call); ok {
 				node := ex.evalMacroCall(fdecl, call)
-				if node == nil {
-					return []syntax.Stmt{x}
-				}
 				ex.depth++
 				defer func() { ex.depth-- }()
 				return ex.expandProduced(node)
@@ -382,6 +427,12 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 
 	case *syntax.CallStmt:
 		x.Call = ex.expr(x.Call)
+		if bad, ok := syntax.Unparen(x.Call).(*syntax.BadExpr); ok {
+			// The type checker insists on a call here.
+			call := &syntax.CallExpr{Fun: bad}
+			call.SetPos(bad.Pos())
+			x.Call = call
+		}
 		return []syntax.Stmt{x}
 
 	case *syntax.ReturnStmt:
@@ -492,17 +543,17 @@ func (ex *forgoExpander) simpleStmt(s syntax.SimpleStmt) syntax.SimpleStmt {
 	if s == nil {
 		return nil
 	}
-	errs := base.Errors()
+	pos := syntax.StartPos(s)
 	out := ex.stmt(s)
 	if len(out) == 1 {
 		if simp, ok := out[0].(syntax.SimpleStmt); ok {
 			return simp
 		}
 	}
-	if base.Errors() == errs {
-		ex.errorf(syntax.StartPos(s), "macro call does not expand to a simple statement")
-	}
-	return s
+	ex.failed(pos, "macro call does not expand to a simple statement")
+	bad := &syntax.ExprStmt{X: forgoBad(s)}
+	bad.SetPos(s.Pos())
+	return bad
 }
 
 func (ex *forgoExpander) exprOrNil(e syntax.Expr) syntax.Expr {
@@ -629,16 +680,13 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 	case *syntax.CallExpr:
 		if fdecl, ok := ex.macroFor(x); ok {
 			node := ex.evalMacroCall(fdecl, x)
-			if node == nil {
-				return x
-			}
 			if expr, ok := node.(syntax.Expr); ok {
 				ex.depth++
 				defer func() { ex.depth-- }()
 				return ex.expr(expr)
 			}
-			ex.errorf(syntax.StartPos(x), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Value)
-			return x
+			ex.failed(syntax.StartPos(x), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Value)
+			return forgoBad(x)
 		}
 		ex.exprs(x.ArgList)
 		x.Fun = ex.expr(x.Fun)
