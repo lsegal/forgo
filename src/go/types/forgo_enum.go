@@ -42,6 +42,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"internal/fgoeval"
 	. "internal/types/errors"
 	"strings"
 )
@@ -96,6 +97,7 @@ func (check *Checker) forgoResolved(t Type) bool {
 // forgoEnumVariant returns the index of the field of enum struct s that
 // holds variant name, or -1.
 func forgoEnumVariant(s *Struct, name string) int {
+	name = fgoeval.Unqualified(name) // in an expansion of another package's macro
 	for i := 1; i < len(s.fields); i++ {
 		if s.fields[i].name == name {
 			return i
@@ -212,7 +214,7 @@ func (check *Checker) forgoLookupPkg(T Type, sel string) *Package {
 			}
 		}
 	}
-	return check.pkg
+	return check.forgoMemberPkg(T, sel)
 }
 
 // forgoEnumSelector evaluates the operand e.X of a selector expression. If

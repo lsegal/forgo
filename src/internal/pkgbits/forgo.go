@@ -28,7 +28,7 @@ func (pr *PkgDecoder) ForgoPackage() string {
 	r := pr.NewDecoder(SectionMeta, PublicRootIdx, SyncPublic)
 	r.Sync(SyncPkg)
 	p := pr.NewDecoder(SectionPkg, r.Reloc(SectionPkg), SyncPkgDef)
-	p.String() // path
+	_ = p.String() // path
 	return p.String()
 }
 

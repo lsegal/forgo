@@ -150,11 +150,6 @@ func forgoIsMacro(fd *syntax.FuncDecl) bool {
 	return ok && fd.Recv == nil && fp.ForgoMacro()
 }
 
-func forgoIsComptime(fd *syntax.FuncDecl) bool {
-	fp, ok := fd.Pragma.(syntax.ForgoPragma)
-	return ok && fd.Recv == nil && fp.ForgoComptime()
-}
-
 // forgoExport is what this package's export data has for importers to run.
 var forgoExport forgoExported
 
@@ -239,7 +234,7 @@ func forgoExportLibrary(noders []*noder, imports map[*syntax.File][]*forgoImport
 				if d.Recv != nil || d.Name.Value == "init" || d.Name.Value == "_" {
 					continue
 				}
-				if d.Body == nil || !forgoIsMacro(d) && !forgoIsComptime(d) {
+				if d.Body == nil || !forgoIsMacro(d) && !forgoIsComptime(d.Pragma) {
 					x.decls[d.Name.Value] = true
 					continue
 				}
