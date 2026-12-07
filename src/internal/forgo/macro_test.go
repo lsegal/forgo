@@ -80,3 +80,161 @@ func F() { bad(1) }
 		t.Errorf("got error %v, want a macro evaluation error", err)
 	}
 }
+
+// expand expands the macros in src, a package p, returning the
+// declaration of F, or the error.
+func expand(t *testing.T, src string) (string, *ast.File, error) {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", "package p\n"+src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ExpandMacros(fset, []*ast.File{f}); err != nil {
+		return "", f, err
+	}
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "F" {
+			var buf strings.Builder
+			if err := format.Node(&buf, token.NewFileSet(), fd.Body); err != nil {
+				t.Fatal(err)
+			}
+			return strings.Join(strings.Fields(buf.String()), " "), f, nil
+		}
+	}
+	t.Fatal("no func F")
+	return "", nil, nil
+}
+
+func TestMacroComptime(t *testing.T) {
+	const decls = `
+//fgo:comptime
+func isNumber(s string) bool {
+	return false if s == ""
+	for _, c := range s {
+		return false if c < '0' || c > '9'
+	}
+	return true
+}
+
+//fgo:macro
+func parse(s Node) Node {
+	text := Literal(s)
+	if isNumber(text) {
+		return Quote(func() { number(Splice(text)) })
+	}
+	return Quote(func() { word(Splice(text), Splice(len(text))) })
+}
+
+//fgo:macro
+func value(x Node) Node { v := Literal(x); return Quote(func() { Splice(v) }) }
+
+//fgo:macro
+func computed(x Node) Node { return Quote(func() { f(Splice(Literal(x) == 1), Splice(strconv.Itoa(Literal(x)*2))) }) }
+
+//fgo:macro
+func countdown(n Node) Node {
+	if Literal(n) == 0 {
+		return Quote(func() { done() })
+	}
+	return Quote(func() { next(countdown(Splice(Literal(n) - 1))) })
+}
+
+//fgo:macro
+func stmts(c, x Node) Node {
+	s := Quote(func() { Splice(x)++ })
+	if Literal(c) > 0 {
+		s = Quote(func() { Splice(x)-- })
+	}
+	return Quote(func() { Splice(s); use(Splice(x)) })
+}
+
+// The macro call in late's body must be expanded before useLate runs it.
+//
+//fgo:macro
+func useLate(n Node) Node { return Quote(func() { Splice(late(Literal(n))) }) }
+`
+	for _, test := range []struct{ body, want string }{
+		{`parse("123")`, `number("123")`},
+		{"parse(`a\"b`)", `word("a\"b", 3)`},
+		{`parse(("12"))`, `number("12")`},
+		{`value(-5)`, `-5`},
+		{`value(2.0)`, `2.0`},
+		{`value(-1.5e300)`, `-1.5e+300`},
+		{`value("\xff\n")`, `"\xff\n"`},
+		{`computed(1)`, `f(true, "2")`},
+		{`countdown(2)`, `next(next(done()))`},
+		{`stmts(0, x)`, `x++ use(x)`},
+		{`stmts(1, x)`, `x-- use(x)`},
+		{`useLate(4)`, `8`},
+	} {
+		src := decls + "func F() { " + test.body + " }\n" + `
+//fgo:macro
+func twice(x Node) Node { return Quote(func() { Splice(x) + Splice(x) }) }
+
+//fgo:comptime
+func late(n int) int { return twice(n) }
+`
+		got, _, err := expand(t, src)
+		if err != nil {
+			t.Errorf("%s: %v", test.body, err)
+		} else if want := "{ " + test.want + " }"; got != want {
+			t.Errorf("%s expanded to %s, want %s", test.body, got, want)
+		}
+	}
+}
+
+func TestMacroComptimeErrors(t *testing.T) {
+	for _, test := range []struct{ src, want string }{
+		{"//fgo:macro\nfunc m(x, y Node) Node { v := Literal(y); return Quote(func() { Splice(v) }) }\nfunc F(s string) { m(1, s) }",
+			"p.go:4:25: macro m: argument must be a literal"},
+		{"//fgo:macro\nfunc m(x Node) Node { return Quote(func() { m(Splice(x)) }) }\nfunc F() { m(1) }",
+			"macro m: expansion does not end"},
+		{"//fgo:macro\nfunc m(x Node) Node { v := Literal(x) + 1; return Quote(func() { Splice(v) }) }\nfunc F() { m(\"a\") }",
+			"p.go:4:12: macro m: forgo: invalid operation"},
+		{"//fgo:comptime\nfunc c(n int) int { return n }\n//fgo:macro\nfunc m(x Node) Node { v := c(x); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
+			"p.go:6:12: macro m: forgo: cannot pass unevaluated syntax to comptime function c"},
+		{"//fgo:comptime\nfunc c(n int) int { return m(1) }\n//fgo:macro\nfunc m(x Node) Node { v := c(Literal(x)); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
+			"p.go:3:28: macro m: forgo: cannot call c while expanding a macro call in its own body"},
+		{"//fgo:macro\nfunc m(x Node) Node { v := []int{1}; return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
+			"p.go:4:12: macro m: forgo: cannot splice this value"},
+	} {
+		_, _, err := expand(t, test.src)
+		if err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s\ngot error %v, want %q", test.src, err, test.want)
+		}
+	}
+}
+
+func TestMacroImports(t *testing.T) {
+	_, f, err := expand(t, `
+import (
+	"errors"
+	"os"
+	"strconv"
+	"unused"
+)
+
+//fgo:macro
+func m(x Node) Node {
+	if Literal(x) == 0 {
+		return Quote(func() { errors.New("zero") })
+	}
+	return Quote(func() { os.Exit(Splice(len(strconv.Itoa(Literal(x))))) })
+}
+
+func F() (err error) {
+	m(1)
+	throw "x"
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, blank := range []bool{false, false, true, false} {
+		imp := f.Imports[i]
+		if got := imp.Name != nil && imp.Name.Name == "_"; got != blank {
+			t.Errorf("import %s made blank: %v, want %v", imp.Path.Value, got, blank)
+		}
+	}
+}

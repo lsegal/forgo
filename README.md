@@ -177,10 +177,45 @@ double(compute()) // expands to: compute() + compute()
   the macro can be used in expression position; anything else is treated as
   a statement-position macro.
 - `Splice(x)` marks a point in a quoted template where the tree bound to
-  local variable `x` (a macro parameter, or a value derived from one) is
-  substituted in.
+  macro variable `x` (a macro parameter, or something quoted) is
+  substituted in. `x` can be any expression. A computed int, float, string
+  or bool is substituted as an untyped literal.
+- `Literal(x)` is the value of macro argument `x`, which must be a string
+  or number literal, optionally signed or in parentheses. Anything else is
+  a compile error at that argument. (If the package has a comptime function
+  named `Literal`, that is called instead.)
 - Macro parameter/return types (`Node` above) are placeholders — v1 does not
   define a real `Node` type, since macro signatures are never type-checked.
+
+A macro body can use the control flow and locals that
+[`//fgo:comptime` functions](#fgocomptime-functions) support, and can call
+the package's comptime functions, `fmt.Sprintf`, `strconv.Itoa`,
+`comptime/embed` and `comptime/json`. So a macro can parse the text it is
+given and expand to different code depending on what it finds:
+
+```go
+//fgo:comptime
+func isNumber(s string) bool { ... }
+
+//fgo:macro
+func column(s Node) Node {
+	name := Literal(s)
+	if isNumber(name) {
+		return Quote(func() { columnByIndex(Splice(parseInt(name))) })
+	}
+	return Quote(func() { columnByName(Splice(name)) })
+}
+
+column("3")     // expands to: columnByIndex(3)
+column("email") // expands to: columnByName("email")
+column(x)       // compile error at x: argument must be a literal
+```
+
+Comptime functions take values, not syntax: pass them `Literal(x)`, not
+`x`. A macro that fails, or whose expansion never ends, is an ordinary
+compile error at the macro call. See
+[examples/macrocomptime](examples/macrocomptime/main.fgo) for a runnable
+version.
 
 Macro call recognition is purely syntactic (unqualified function-name
 match), and expansion happens once per call site, recursively into the

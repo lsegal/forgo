@@ -1,0 +1,127 @@
+# forgo: macros can run //fgo:comptime functions and the native
+# compile-time helpers, and vet agrees with the compiler.
+
+go run ./ok
+stdout '^number 42\nword "abc" of 3\nhello, world\nzero\n$'
+go vet ./ok
+! stderr .
+
+# A failing macro is an ordinary compile error, at the argument that is not
+# a literal or at the call, and every failure is reported.
+! go build ./bad
+stderr 'bad\.fgo:20:11: macro value: argument must be a literal'
+stderr 'bad\.fgo:21:2: macro missing: forgo: embed\.ReadFile\("missing\.txt"\)'
+stderr 'bad\.fgo:17:\d+: macro forever: expansion does not end'
+! stderr 'internal compiler error'
+! stderr 'undefined'
+! go vet ./bad
+stderr 'bad\.fgo:20:11: macro value: argument must be a literal'
+
+-- go.mod --
+module m
+
+go 1.27
+-- ok/main.fgo --
+package main
+
+import (
+	"comptime/embed"
+	"fmt"
+	"strconv"
+)
+
+//fgo:macro
+func show(s Node) Node {
+	text := Literal(s)
+	if isNumber(text) {
+		return Quote(func() {
+			fmt.Println("number", Splice(parseInt(text)))
+		})
+	}
+	desc := strconv.Itoa(len(text))
+	return Quote(func() {
+		fmt.Printf("word %q of %s\n", Splice(text), Splice(desc))
+	})
+}
+
+//fgo:macro
+func file(name Node) Node {
+	text := embed.ReadFile(Literal(name))
+	return Quote(func() {
+		fmt.Print(Splice(text))
+	})
+}
+
+func main() {
+	show("42")
+	show("abc")
+	file("hello.txt")
+	fmt.Println(sign(0))
+}
+-- ok/hello.txt --
+hello, world
+-- ok/parse.fgo --
+package main
+
+//fgo:comptime
+func isNumber(s string) bool {
+	return false if s == ""
+	for _, c := range s {
+		return false if c < '0' || c > '9'
+	}
+	return true
+}
+
+//fgo:comptime
+func parseInt(s string) int {
+	n := 0
+	for _, c := range s {
+		n = add(n*10, int(c-'0'))
+	}
+	return n
+}
+
+//fgo:macro
+func add(x, y Node) Node {
+	return Quote(func() {
+		Splice(x) + Splice(y)
+	})
+}
+
+//fgo:macro
+func sign(n Node) Node {
+	if Literal(n) == 0 {
+		return Quote(func() {
+			"zero"
+		})
+	}
+	return Quote(func() {
+		"nonzero"
+	})
+}
+-- bad/bad.fgo --
+package bad
+
+import "comptime/embed"
+
+//fgo:macro
+func value(a, b Node) Node {
+	v := Literal(b)
+	return Quote(func() { use(Splice(v)) })
+}
+
+//fgo:macro
+func missing() Node {
+	return Quote(func() { use(Splice(len(embed.ReadFile("missing.txt")))) })
+}
+
+//fgo:macro
+func forever() Node { return Quote(func() { forever() }) }
+
+func F(n int) {
+	value(1, n+1)
+	missing()
+	forever()
+}
+
+func use(int) {}
