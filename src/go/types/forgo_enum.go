@@ -243,7 +243,7 @@ func (check *Checker) forgoEnumSelector(x *operand, e *ast.SelectorExpr) bool {
 func (check *Checker) forgoVariantExpr(x *operand, e *ast.SelectorExpr, s *Struct, i int) {
 	enum := x.typ()
 	fld := s.fields[i]
-	if !fld.Exported() && fld.pkg != check.pkg {
+	if !check.forgoFieldAccess(fld, e.Sel) {
 		check.errorf(e.Sel, UnexportedName, "variant %s of enum %s is not exported", fld.name, enum)
 		// ok to continue
 	}
@@ -484,7 +484,7 @@ func (check *Checker) forgoEnumCase(e ast.Expr, enum Type, es *Struct) int {
 		return -1
 	}
 	fld := es.fields[i]
-	if !fld.Exported() && fld.pkg != check.pkg {
+	if !check.forgoFieldAccess(fld, sel.Sel) {
 		check.errorf(sel.Sel, UnexportedName, "variant %s of enum %s is not exported", fld.name, enum)
 	}
 	check.recordUse(sel.Sel, check.forgoVariantObj(enum, i))

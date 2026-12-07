@@ -85,8 +85,9 @@ func (check *Checker) forgoMemberPkg(T Type, sel string) *Package {
 	return check.pkg
 }
 
-// forgoFieldAccess reports whether fld can be set in a composite literal of
-// type expression typ that has no keys.
+// forgoFieldAccess reports whether this package, or the macro that typ is
+// from, has access to fld. That is a field of a composite literal without
+// keys of type expression typ, or the enum variant that typ names.
 func (check *Checker) forgoFieldAccess(fld *Var, typ ast.Expr) bool {
 	if fld.Exported() || fld.pkg == check.pkg {
 		return true
