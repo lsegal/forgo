@@ -180,7 +180,7 @@ func (ex *forgoExpander) resolve(file *syntax.File, macros []*syntax.FuncDecl, i
 			}
 		}
 		if ex.macros[key] != nil {
-			call.Fun = syntax.NewName(call.Fun.Pos(), key)
+			call.Fun = syntax.NewName(syntax.StartPos(call.Fun), key)
 		}
 	}
 
