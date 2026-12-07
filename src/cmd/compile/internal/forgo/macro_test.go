@@ -86,7 +86,8 @@ func m(x Node) Node { v := Literal("a"); return Quote(func() { f(Splice(x), Spli
 
 func TestMacroComptimeErrors(t *testing.T) {
 	for _, test := range []struct{ decls, call, want string }{
-		{`func m(x Node) Node { v := Literal(x) + 1; return Quote(func() { Splice(v) }) }`, `m("a")`, "invalid operation"},
+		{`func m(x Node) Node { v := Literal(x) + 1; return Quote(func() { Splice(v) }) }`, `m("a")`, `mismatched operands in comptime evaluation: "a" + 1`},
+		{`func m(x Node) Node { v := !Literal(x); return Quote(func() { Splice(v) }) }`, `m(1)`, "invalid operation"},
 		{`func c(n int) int { return n }
 func m(x Node) Node { v := c(x); return Quote(func() { Splice(v) }) }`, `m(1)`, "cannot pass unevaluated syntax to comptime function c"},
 		{`func m(x Node) Node { v := []int{1}; return Quote(func() { Splice(v) }) }`, `m(1)`, "cannot splice this value"},

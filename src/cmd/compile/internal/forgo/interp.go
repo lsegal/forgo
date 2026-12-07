@@ -777,7 +777,7 @@ func (in *Interp) evalOperation(sc *scope, op *syntax.Operation) Value {
 
 	switch op.Op {
 	case syntax.Eql, syntax.Neq, syntax.Lss, syntax.Leq, syntax.Gtr, syntax.Geq:
-		return constant.MakeBool(constant.Compare(x, tokenFor(op.Op), y))
+		return constant.MakeBool(fgoeval.Compare(x, tokenFor(op.Op), y))
 	}
 	return binaryOp(x, tokenFor(op.Op), y, in.typeOf(sc, op))
 }

@@ -191,6 +191,8 @@ func TestMacroComptimeErrors(t *testing.T) {
 		{"//fgo:macro\nfunc m(x Node) Node { return Quote(func() { m(Splice(x)) }) }\nfunc F() { m(1) }",
 			"macro m: expansion does not end"},
 		{"//fgo:macro\nfunc m(x Node) Node { v := Literal(x) + 1; return Quote(func() { Splice(v) }) }\nfunc F() { m(\"a\") }",
+			`p.go:4:12: macro m: forgo: mismatched operands in comptime evaluation: "a" + 1`},
+		{"//fgo:macro\nfunc m(x Node) Node { v := !Literal(x); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
 			"p.go:4:12: macro m: forgo: invalid operation"},
 		{"//fgo:comptime\nfunc c(n int) int { return n }\n//fgo:macro\nfunc m(x Node) Node { v := c(x); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
 			"p.go:6:12: macro m: forgo: cannot pass unevaluated syntax to comptime function c"},

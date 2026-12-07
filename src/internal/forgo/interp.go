@@ -606,7 +606,7 @@ func (in *Interp) eval(sc *scope, e ast.Expr) Value {
 		b := fgoeval.Scalar(in.eval(sc, x.Y), "operand")
 		switch x.Op {
 		case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
-			return constant.MakeBool(constant.Compare(a, x.Op, b))
+			return constant.MakeBool(fgoeval.Compare(a, x.Op, b))
 		}
 		return fgoeval.BinaryOp(a, x.Op, b, in.typeOf(sc, x))
 	case *ast.CallExpr:

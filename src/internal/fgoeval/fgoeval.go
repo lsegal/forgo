@@ -58,6 +58,7 @@ func Fail(format string, a ...any) {
 // type t ("" for untyped constants): integer division truncates, shifts
 // shift, and integer results wrap around to t's size.
 func BinaryOp(x constant.Value, op token.Token, y constant.Value, t string) constant.Value {
+	checkKinds(x, op, y)
 	switch op {
 	case token.SHL, token.SHR:
 		n, ok := constant.Uint64Val(constant.ToInt(y))
@@ -79,6 +80,28 @@ func BinaryOp(x constant.Value, op token.Token, y constant.Value, t string) cons
 		}
 	}
 	return Convert(constant.BinaryOp(x, op, y), t)
+}
+
+// Compare reports whether x op y holds.
+func Compare(x constant.Value, op token.Token, y constant.Value) bool {
+	checkKinds(x, op, y)
+	return constant.Compare(x, op, y)
+}
+
+// checkKinds fails if x and y cannot be the operands of one operation.
+// Macro bodies are not type-checked, and go/constant does not reject
+// mismatched operands.
+func checkKinds(x constant.Value, op token.Token, y constant.Value) {
+	class := func(v constant.Value) constant.Kind {
+		if k := v.Kind(); k != constant.Float && k != constant.Complex {
+			return k
+		}
+		return constant.Int
+	}
+	cx, cy := class(x), class(y)
+	if cx != cy && cx != constant.Unknown && cy != constant.Unknown {
+		Fail("forgo: mismatched operands in comptime evaluation: %s %s %s", x, op, y)
+	}
 }
 
 // basicInts gives the size in bits and signedness of each integer type.
