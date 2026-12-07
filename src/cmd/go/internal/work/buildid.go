@@ -698,7 +698,12 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	if err != nil {
 		return err
 	}
-	newID := a.buildID[:strings.LastIndex(a.buildID, buildIDSeparator)] + buildIDSeparator + buildid.HashToString(hash)
+	prefix := a.buildID[:strings.LastIndex(a.buildID, buildIDSeparator)]
+	if a.Mode == "build" {
+		// forgo: compiling may have changed the action ID (see recordComptimeInputs).
+		prefix = buildid.HashToString(a.actionID)
+	}
+	newID := prefix + buildIDSeparator + buildid.HashToString(hash)
 	if len(newID) != len(a.buildID) {
 		return fmt.Errorf("internal error: build ID length mismatch %q vs %q", a.buildID, newID)
 	}
