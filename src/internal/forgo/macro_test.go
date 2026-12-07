@@ -256,7 +256,7 @@ func m(x, i ast.Node) ast.Node { x.Error("whole"); c(x, i.IntValue()); x.ErrorRa
 		{"m(`a\nb\n cd`, 5)", "8:11-10:5: whole 8:12-8:13: range 10:2: at"},
 		{"m(`a\r\nb\r\n cd`, 5)", "8:11-10:5: whole 8:12-8:13: range 10:2: at"},
 		{"m((\"abc\"), 3)", "8:11-8:18: whole 8:13-8:14: range 8:16: at"},
-		{"m(\"a\", 0) + m(\"b\", 9)", "8:11-8:14: whole 8:12-8:13: range 8:12: at 8:23-8:26: whole"},
+		{"m(\"a\", 0) + m(\"b\", 9)", "8:11-8:14: whole 8:12: at 8:12-8:13: range 8:23-8:26: whole"},
 	} {
 		_, f, err := expand(t, decls+"var _ = "+test.call+"\nfunc F() {}")
 		errs, ok := err.(MacroErrors)

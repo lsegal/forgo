@@ -113,7 +113,7 @@ func m(x Node) Node { v := c(x); return Quote(func() { Splice(v) }) }`, `m(1)`, 
 }
 
 func TestMacroDiags(t *testing.T) {
-	// The calls are on line 6.
+	// The calls are on line 7.
 	const decls = `
 func c(n ast.Node, offset int) { n.ErrorAt(offset, "at") }
 func m(x, i ast.Node) ast.Node { x.Error("whole"); c(x, i.IntValue()); x.ErrorRange(0, 1, "range"); return ast.None() }
@@ -123,10 +123,10 @@ func m(x, i ast.Node) ast.Node { x.Error("whole"); c(x, i.IntValue()); x.ErrorRa
 		call string
 		want string
 	}{
-		{"m(\"a\\tbc\", 2)", "6:11: whole 6:15: at 6:12: range"},
-		{"m(`a\nb\n cd`, 5)", "6:11: whole 8:2: at 6:12: range"},
-		{"m(`a\r\nb\r\n cd`, 5)", "6:11: whole 8:2: at 6:12: range"},
-		{"m((\"abc\"), 3)", "6:11: whole 6:16: at 6:13: range"},
+		{"m(\"a\\tbc\", 2)", "7:11: whole 7:15: at 7:12: range"},
+		{"m(`a\nb\n cd`, 5)", "7:11: whole 9:2: at 7:12: range"},
+		{"m(`a\r\nb\r\n cd`, 5)", "7:11: whole 9:2: at 7:12: range"},
+		{"m((\"abc\"), 3)", "7:11: whole 7:16: at 7:13: range"},
 	} {
 		_, err := evalMacro(t, decls, test.call)
 		diags, ok := err.(fgoeval.Diags)

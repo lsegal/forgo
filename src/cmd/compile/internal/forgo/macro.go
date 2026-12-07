@@ -103,7 +103,7 @@ func (in *Interp) evalNodeCall(sc *scope, call *syntax.CallExpr) (Value, bool) {
 		return nil, false
 	}
 	if isAST(sc, sel.X) {
-		pos := call.Pos()
+		pos := syntax.StartPos(call)
 		if in.TemplatePos != nil {
 			pos = in.TemplatePos(pos)
 		}

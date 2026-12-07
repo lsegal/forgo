@@ -22,8 +22,8 @@ func TestLiteralOffset(t *testing.T) {
 		{`""`, 0, 1, 1},
 		{`"\t\"x"`, 2, 5, 5},
 		{`"\101\x42x"`, 2, 9, 9},
-		{`"éx"`, 2, 7, 7},
-		{`"éx"`, 1, 1, 7}, // inside an escape sequence
+		{`"\u00e9x"`, 2, 7, 7},
+		{`"\u00e9x"`, 1, 1, 7}, // inside an escape sequence
 		{`"\U0001F600x"`, 4, 11, 11},
 		{`"\xffx"`, 1, 5, 5},
 		{`"éx"`, 2, 3, 3},
