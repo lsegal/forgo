@@ -109,6 +109,7 @@ type Action struct {
 	built            string         // the actual created package or executable
 	cachedExecutable string         // the cached executable, if CacheExecutable was set
 	actionID         cache.ActionID // cache ID of action input
+	sourceID         cache.ActionID // Mode=="build": actionID before adding comptime inputs (forgo)
 	buildID          string         // build ID of action output
 
 	VetxOnly   bool   // Mode=="vet": only being called to supply info about dependencies

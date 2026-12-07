@@ -305,6 +305,10 @@ func (b *Builder) buildActionID(a *Action) cache.ActionID {
 	// same compiler settings and can reuse each other's results.
 	// If not, the reason is already recorded in buildGcflags.
 	fmt.Fprintf(h, "compile\n")
+	if tracksComptimeInputs(p) {
+		// Don't use packages cached before comptime inputs were tracked.
+		fmt.Fprintf(h, "comptime inputs\n")
+	}
 
 	b.addPackageOrigin(h, p)
 
@@ -1050,6 +1054,15 @@ func (b *Builder) buildObject(ctx context.Context, a *Action) error {
 		}
 	}
 
+	// The compiler has now found out what the package's comptime evaluation
+	// depends on, which is part of its action ID.
+	if id := b.recordComptimeInputs(a.sourceID, a.Objdir+comptimeInputsFile); id != a.sourceID {
+		a.actionID = id
+		if a.json != nil {
+			a.json.ActionID = buildid.HashToString(id)
+		}
+	}
+
 	if err := b.updateBuildID(a, objpkg); err != nil {
 		return err
 	}
@@ -1102,18 +1115,23 @@ func (b *Builder) checkDirectives(a *Action) error {
 	return nil
 }
 
+// The files cached by the functions below are derived from the package's
+// source files before comptime evaluation, so they are stored under the
+// source ID, which is known before compiling and does not change with
+// comptime inputs.
+
 func (b *Builder) cacheObjdirFile(a *Action, c cache.Cache, name string) error {
 	f, err := os.Open(a.Objdir + name)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, _, err = c.Put(cache.Subkey(a.actionID, name), f)
+	_, _, err = c.Put(cache.Subkey(a.sourceID, name), f)
 	return err
 }
 
 func (b *Builder) findCachedObjdirFile(a *Action, c cache.Cache, name string) (string, error) {
-	file, _, err := cache.GetFile(c, cache.Subkey(a.actionID, name))
+	file, _, err := cache.GetFile(c, cache.Subkey(a.sourceID, name))
 	if err != nil {
 		return "", fmt.Errorf("loading cached file %s: %w", name, err)
 	}
@@ -1153,7 +1171,7 @@ func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) {
 			return
 		}
 	}
-	cache.PutBytes(c, cache.Subkey(a.actionID, "srcfiles"), buf.Bytes())
+	cache.PutBytes(c, cache.Subkey(a.sourceID, "srcfiles"), buf.Bytes())
 }
 
 // coverProviderCached is the structure we'll use to represent a coverProvider
@@ -1512,7 +1530,7 @@ func (b *Builder) loadCachedRunCgoOutputs(a *Action) (*runCgoProvider, error) {
 
 func (b *Builder) loadCachedSrcFiles(a *Action) ([]string, error) {
 	c := cache.Default()
-	list, _, err := cache.GetBytes(c, cache.Subkey(a.actionID, "srcfiles"))
+	list, _, err := cache.GetBytes(c, cache.Subkey(a.sourceID, "srcfiles"))
 	if err != nil {
 		return nil, fmt.Errorf("reading srcfiles list: %w", err)
 	}
@@ -1535,7 +1553,7 @@ func (b *Builder) loadCachedSrcFiles(a *Action) ([]string, error) {
 
 func (b *Builder) loadCachedCompiledGoFiles(a *Action) error {
 	c := cache.Default()
-	list, _, err := cache.GetBytes(c, cache.Subkey(a.actionID, "srcfiles"))
+	list, _, err := cache.GetBytes(c, cache.Subkey(a.sourceID, "srcfiles"))
 	if err != nil {
 		return fmt.Errorf("reading srcfiles list: %w", err)
 	}
@@ -1911,10 +1929,13 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 			}
 		}
 	}
+	// The package may be vetted without being compiled, so vet reports the
+	// comptime inputs it used itself. It runs in the package directory.
+	sourceID := cache.ActionID(h.Sum())
 	var (
-		id            = cache.ActionID(h.Sum())     // for .vetx file
-		stdoutKey     = cache.Subkey(id, "stdout")  // for .stdout file
-		fixArchiveKey = cache.Subkey(id, "fix.zip") // for .fix.zip file
+		id            = b.addComptimeInputs(sourceID, a.Package, a.Package.Dir) // for .vetx file
+		stdoutKey     = cache.Subkey(id, "stdout")                              // for .stdout file
+		fixArchiveKey = cache.Subkey(id, "fix.zip")                             // for .fix.zip file
 	)
 
 	// Check the cache; -a forces a rebuild.
