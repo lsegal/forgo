@@ -71,14 +71,17 @@ func m(s Node) Node {
 		{value, `m(2.0)`, `2.0`},
 		{value, `m(-1.5e300)`, `-1.5e+300`},
 		{value, `m("\xff\n")`, `"\xff\n"`},
-		{`func m(x Node) Node { return Quote(func() { f(Splice(Literal(x) == 1), Splice(strconv.Itoa(Literal(x)*2))) }) }`, `m(1)`, `f(true, "2")`},
+		{`func m(x Node) Node { return Quote(func() { f(Splice(Literal(x) == 1), Splice(strconv.Itoa(Literal(x)*2))) }) }`, `m(1)`, `f(.true, "2")`},
+		// Literal and Quote are only builtins in macros.
 		{`func Literal(s string) string { return s + "!" }
-func m(x Node) Node { v := Literal("a"); return Quote(func() { f(Splice(x), Splice(v)) }) }`, `m(y)`, `f(y, "a!")`},
+func quoted(s string) string { return Literal(s) }
+func m(x Node) Node { return Quote(func() { f(Splice(x), Splice(quoted("a"))) }) }`, `m(y)`, `f(y, "a!")`},
+		{`func m(x Node) Node { s := Quote(func() { Splice(x)++ }); return Quote(func() { if c { Splice(s) } }) }`, `m(y)`, "if c { y++ }"},
 	} {
 		got, err := evalMacro(t, test.decls, test.call)
 		if err != nil {
 			t.Errorf("%s: %v", test.call, err)
-		} else if got != test.want {
+		} else if got = strings.Join(strings.Fields(got), " "); got != test.want {
 			t.Errorf("%s expanded to %s, want %s", test.call, got, test.want)
 		}
 	}

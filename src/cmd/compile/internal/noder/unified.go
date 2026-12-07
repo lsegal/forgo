@@ -511,12 +511,14 @@ func writeUnifiedExport(out io.Writer) {
 			assert(xpath == pr.PkgPath())
 			assert(xtag != pkgbits.ObjStub)
 
-			if types.IsExported(xname) {
+			if types.IsExported(xname) || forgoExport.refs[types.LocalPkg.Path+"."+xname] {
 				l.relocIdx(pr, pkgbits.SectionObj, idx)
 			}
 		}
 
 		r.Sync(pkgbits.SyncEOF)
+
+		forgoExport.relocImported(&l) // forgo: what exported macros refer to
 	}
 
 	{
@@ -546,6 +548,9 @@ func writeUnifiedExport(out io.Writer) {
 		}
 
 		w.Sync(pkgbits.SyncEOF)
+		if forgoExport.data != "" {
+			w.String(forgoExport.data) // forgo: see pkgbits.PkgDecoder.ForgoLibraries
+		}
 		w.Flush()
 	}
 

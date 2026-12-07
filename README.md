@@ -118,8 +118,9 @@ Supported inside a comptime function body:
 - slices: literals, `make`, `append`, `len`, `cap`, indexing, element
   assignment, and slicing of slices and strings; struct and map literals,
   field selection and map indexing;
-- calls to other `//fgo:comptime` functions, and a small allow-list of
-  real stdlib calls (`fmt.Sprintf`, `strconv.Itoa`, and the
+- constants declared outside the function, of this or another package;
+- calls to other `//fgo:comptime` functions, including those of imported
+  packages, and a small allow-list of real stdlib calls (`fmt.Sprintf`, `strconv.Itoa`, and the
   [`comptime/embed`](#comptimeembed--compile-time-file-reads) helpers
   below).
 
@@ -150,8 +151,8 @@ Called at run time, a comptime function is nogc code: it is a
 Folding only triggers for `const` initializers, not other
 constant-expression contexts written directly as a call (an array length,
 a `case` label, etc.) — go through an intermediate `const` if you need
-that. Comptime calls also can't cross package boundaries in v1: a function
-must be tagged `//fgo:comptime` in the same package where it's folded.
+that. The function can be from another package (`const n = pkg.F(3)`): see
+[Macros and comptime functions from other packages](#macros-and-comptime-functions-from-other-packages).
 
 ### `//fgo:macro` functions — AST macros
 
@@ -182,14 +183,13 @@ double(compute()) // expands to: compute() + compute()
   or bool is substituted as an untyped literal.
 - `Literal(x)` is the value of macro argument `x`, which must be a string
   or number literal, optionally signed or in parentheses. Anything else is
-  a compile error at that argument. (If the package has a comptime function
-  named `Literal`, that is called instead.)
+  a compile error at that argument.
 - Macro parameter/return types (`Node` above) are placeholders — v1 does not
   define a real `Node` type, since macro signatures are never type-checked.
 
 A macro body can use the control flow and locals that
 [`//fgo:comptime` functions](#fgocomptime-functions) support, and can call
-the package's comptime functions, `fmt.Sprintf`, `strconv.Itoa`,
+comptime functions of its own and imported packages, `fmt.Sprintf`, `strconv.Itoa`,
 `comptime/embed` and `comptime/json`. So a macro can parse the text it is
 given and expand to different code depending on what it finds:
 
@@ -212,17 +212,65 @@ column(x)       // compile error at x: argument must be a literal
 ```
 
 Comptime functions take values, not syntax: pass them `Literal(x)`, not
-`x`. A macro that fails, or whose expansion never ends, is an ordinary
+`x`. Macros are expanded before constants are evaluated, so neither a macro
+body nor a comptime function it calls can use a package-level constant
+(templates can). A macro that fails, or whose expansion never ends, is an ordinary
 compile error at the macro call. See
 [examples/macrocomptime](examples/macrocomptime/main.fgo) for a runnable
 version.
 
-Macro call recognition is purely syntactic (unqualified function-name
-match), and expansion happens once per call site, recursively into the
-result. Macros are expanded within function bodies; using a macro directly
-in a package-level `var`/`const` initializer isn't supported in v1. Macros
-have no hygiene/renaming and only cover the AST node kinds needed for
-straightforward expression/statement templates.
+A macro is called by its name, or as `pkg.Macro(...)` if it is from another
+package, unless a variable shadows either. Expansion happens once per call
+site, recursively into the result. Macros are expanded within function
+bodies; using a macro directly in a package-level `var`/`const` initializer
+isn't supported in v1. Variables that a statement macro's template declares
+are declared in the calling function, with no hygiene/renaming.
+
+### Macros and comptime functions from other packages
+
+A package can export macros and comptime functions like anything else, by
+giving them a capitalized name:
+
+```go
+package sql
+
+import "example.com/sql/parse"
+
+//fgo:macro
+func Query(db, q Node) Node {
+	return Quote(func() {
+		run(Splice(db), Splice(q), parse.Options{Strict: strict})
+	})
+}
+
+//fgo:comptime
+func Columns(table string) int { return parse.Count(table) * perTable }
+```
+
+```go
+import "example.com/sql" // or import db "example.com/sql", or a dot import
+
+rows := sql.Query(conn, "SELECT 1")
+const n = sql.Columns("a, b")
+```
+
+- Names in a template mean what they mean in the macro's own file: its
+  package's declarations (unexported ones too, such as `run` and `strict`
+  above, and unexported fields and methods), its imports, and the
+  predeclared identifiers, whatever the caller has declared or imported. A
+  name that is none of those is looked up where the macro is called.
+- The packages a macro uses don't have to be imported by its caller, and an
+  import that only a macro call or a macro's body uses is not unused.
+- A comptime function can use the unexported comptime functions and
+  constants of its package, and those of the packages it imports.
+- Errors in an expansion are reported at the template or at the argument
+  they are in. Debug information and stack traces have the line of the call.
+- `comptime/embed` paths in a library are relative to the library's source
+  file. With `-trimpath` that directory isn't known to importing packages.
+
+The source of these functions travels in the package's export data, next to
+its types, so it works with the build cache, and changing only the body of a
+macro, or of something it uses at compile time, rebuilds the importers.
 
 ### `?` — Rust-style error propagation
 
