@@ -57,11 +57,20 @@ func forgoExpandMacros(noders []*noder) {
 type forgoExpander struct {
 	macros map[string]*syntax.FuncDecl
 	interp *forgo.Interp
+	depth  int // nesting of macro calls produced by other macro calls
 }
+
+// forgoMaxMacroDepth limits how deeply macro expansions may nest, so that a
+// macro expanding to a call to itself is an error. internal/forgo has the
+// same limit.
+const forgoMaxMacroDepth = 1000
 
 // evalMacroCall runs the macro and returns the (not yet further-expanded)
 // node it produced.
 func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.CallExpr) syntax.Node {
+	if ex.depth >= forgoMaxMacroDepth {
+		base.Fatalf("%v: macro %s: expansion nested too deeply (does the macro expand to itself?)", call.Pos(), fdecl.Name.Value)
+	}
 	argNodes := make([]syntax.Node, len(call.ArgList))
 	for i, a := range call.ArgList {
 		argNodes[i] = a
@@ -74,11 +83,27 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 }
 
 func (ex *forgoExpander) block(b *syntax.BlockStmt) {
+	b.List = ex.stmts(b.List)
+}
+
+func (ex *forgoExpander) stmts(list []syntax.Stmt) []syntax.Stmt {
 	var out []syntax.Stmt
-	for _, s := range b.List {
+	for _, s := range list {
 		out = append(out, ex.stmt(s)...)
 	}
-	b.List = out
+	return out
+}
+
+// oneStmt expands s where the syntax has room for a single statement,
+// wrapping an expansion to any other number of statements in a block.
+func (ex *forgoExpander) oneStmt(s syntax.Stmt) syntax.Stmt {
+	out := ex.stmt(s)
+	if len(out) == 1 {
+		return out[0]
+	}
+	b := &syntax.BlockStmt{List: out, Rbrace: s.Pos()}
+	b.SetPos(s.Pos())
+	return b
 }
 
 // nodeToStmts flattens a macro expansion result for insertion into a
@@ -151,6 +176,54 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 		}
 		return []syntax.Stmt{x}
 
+	case *syntax.LabeledStmt:
+		x.Stmt = ex.oneStmt(x.Stmt)
+		return []syntax.Stmt{x}
+
+	case *syntax.SendStmt:
+		x.Chan = ex.expr(x.Chan)
+		x.Value = ex.expr(x.Value)
+		return []syntax.Stmt{x}
+
+	case *syntax.CallStmt:
+		x.Call = ex.expr(x.Call)
+		return []syntax.Stmt{x}
+
+	case *syntax.RangeClause:
+		x.Lhs = ex.exprOrNil(x.Lhs)
+		x.X = ex.expr(x.X)
+		return []syntax.Stmt{x}
+
+	case *syntax.SwitchStmt:
+		x.Init = ex.simpleStmt(x.Init)
+		x.Tag = ex.exprOrNil(x.Tag)
+		for _, c := range x.Body {
+			c.Cases = ex.exprOrNil(c.Cases)
+			c.Body = ex.stmts(c.Body)
+		}
+		return []syntax.Stmt{x}
+
+	case *syntax.SelectStmt:
+		for _, c := range x.Body {
+			c.Comm = ex.simpleStmt(c.Comm)
+			c.Body = ex.stmts(c.Body)
+		}
+		return []syntax.Stmt{x}
+
+	case *syntax.ThrowStmt:
+		x.X = ex.expr(x.X)
+		return []syntax.Stmt{x}
+
+	case *syntax.PostfixIfStmt:
+		x.Stmt = ex.oneStmt(x.Stmt)
+		x.Cond = ex.expr(x.Cond)
+		return []syntax.Stmt{x}
+
+	case *syntax.WithStmt:
+		x.Value = ex.expr(x.Value)
+		ex.block(x.Body)
+		return []syntax.Stmt{x}
+
 	default:
 		return []syntax.Stmt{s}
 	}
@@ -160,6 +233,8 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 // node (which may itself contain further macro calls) and flattens it into
 // a statement list.
 func (ex *forgoExpander) expandProduced(n syntax.Node) []syntax.Stmt {
+	ex.depth++
+	defer func() { ex.depth-- }()
 	switch x := n.(type) {
 	case *syntax.BlockStmt:
 		ex.block(x)
@@ -223,10 +298,52 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 		x.Index = ex.expr(x.Index)
 		return x
 
+	case *syntax.SliceExpr:
+		x.X = ex.expr(x.X)
+		for i, e := range x.Index {
+			x.Index[i] = ex.exprOrNil(e)
+		}
+		return x
+
+	case *syntax.AssertExpr:
+		x.X = ex.expr(x.X)
+		return x
+
+	case *syntax.TypeSwitchGuard:
+		x.X = ex.expr(x.X)
+		return x
+
+	case *syntax.TryExpr:
+		x.X = ex.expr(x.X)
+		return x
+
+	case *syntax.ListExpr:
+		for i, e := range x.ElemList {
+			x.ElemList[i] = ex.expr(e)
+		}
+		return x
+
+	case *syntax.CompositeLit:
+		for i, e := range x.ElemList {
+			x.ElemList[i] = ex.expr(e)
+		}
+		return x
+
+	case *syntax.KeyValueExpr:
+		x.Key = ex.expr(x.Key)
+		x.Value = ex.expr(x.Value)
+		return x
+
+	case *syntax.FuncLit:
+		ex.block(x.Body)
+		return x
+
 	case *syntax.CallExpr:
 		if fdecl, ok := ex.macroFor(x); ok {
 			node := ex.evalMacroCall(fdecl, x)
 			if expr, ok := node.(syntax.Expr); ok {
+				ex.depth++
+				defer func() { ex.depth-- }()
 				return ex.expr(expr)
 			}
 			// Macro was used in expression position but expanded to a

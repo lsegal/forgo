@@ -72,6 +72,14 @@ func (in *Interp) subst(sc *scope, n syntax.Node) syntax.Node {
 		nn.Index = in.subst(sc, x.Index).(syntax.Expr)
 		return &nn
 
+	case *syntax.ListExpr:
+		nn := *x
+		nn.ElemList = make([]syntax.Expr, len(x.ElemList))
+		for i, e := range x.ElemList {
+			nn.ElemList[i] = in.subst(sc, e).(syntax.Expr)
+		}
+		return &nn
+
 	case *syntax.CallExpr:
 		if name, ok := x.Fun.(*syntax.Name); ok && name.Value == "Splice" {
 			if len(x.ArgList) != 1 {
