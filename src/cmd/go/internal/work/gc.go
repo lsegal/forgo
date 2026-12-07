@@ -151,6 +151,9 @@ func (gcToolchain) gc(b *Builder, a *Action, archive string, importcfg, embedcfg
 		}
 		args = append(args, "-embedcfg", objdir+"embedcfg")
 	}
+	if tracksComptimeInputs(p) {
+		args = append(args, "-comptimedir", p.Dir, "-comptimeinputs", objdir+comptimeInputsFile)
+	}
 	if ofile == archive {
 		args = append(args, "-pack")
 	}

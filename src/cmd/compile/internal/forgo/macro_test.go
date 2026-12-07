@@ -41,7 +41,7 @@ func evalMacro(t *testing.T, decls, call string) (string, error) {
 			}
 		}
 	}
-	n, err := in.EvalMacro(macro, args)
+	n, err := in.EvalMacro(macro, f.Pos(), args)
 	if err != nil {
 		return "", err
 	}
