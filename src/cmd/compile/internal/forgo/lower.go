@@ -75,14 +75,17 @@ func (in *Interp) funcType(t *syntax.FuncType) *fgoeval.FuncType {
 // Statements
 
 func (in *Interp) block(b *syntax.BlockStmt) *fgoeval.Block {
-	out := &fgoeval.Block{Src: at(b)}
-	for _, s := range b.List {
+	return in.stmts(b, b.List)
+}
+
+// stmts returns list, the statements of n, as a block.
+func (in *Interp) stmts(n syntax.Node, list []syntax.Stmt) *fgoeval.Block {
+	out := &fgoeval.Block{Src: at(n)}
+	for _, s := range list {
 		switch s := s.(type) {
 		case *syntax.EmptyStmt:
 		case *syntax.DeclStmt:
-			for _, d := range s.DeclList {
-				out.List = append(out.List, in.localDecl(d))
-			}
+			out.List = append(out.List, in.localDecls(s.DeclList)...)
 		default:
 			out.List = append(out.List, in.stmt(s))
 		}
@@ -90,26 +93,37 @@ func (in *Interp) block(b *syntax.BlockStmt) *fgoeval.Block {
 	return out
 }
 
-func (in *Interp) localDecl(d syntax.Decl) fgoeval.Stmt {
-	switch d := d.(type) {
-	case *syntax.VarDecl:
-		return in.varDecl(d, d.NameList, d.Type, d.Values)
-	case *syntax.ConstDecl:
-		if d.Values != nil {
-			return in.varDecl(d, d.NameList, d.Type, d.Values)
+// localDecls translates the declarations of one statement.
+func (in *Interp) localDecls(list []syntax.Decl) []fgoeval.Stmt {
+	var out []fgoeval.Stmt
+	var last *fgoeval.Const // with its own type and values
+	for i, d := range list {
+		switch d := d.(type) {
+		case *syntax.VarDecl:
+			out = append(out, &fgoeval.Var{Src: at(d), Names: names(d.NameList), Type: in.optExpr(d.Type), Values: in.exprs(d.Values)})
+		case *syntax.ConstDecl:
+			c := &fgoeval.Const{Src: at(d), Names: names(d.NameList), Type: in.optExpr(d.Type), Values: in.exprs(d.Values), Iota: i}
+			if c.Type != nil || c.Values != nil {
+				last = c
+			} else if last != nil {
+				c.Type, c.Values = last.Type, last.Values
+			}
+			out = append(out, c)
+		case *syntax.TypeDecl:
+			out = append(out, in.lowerType(d))
+		default:
+			out = append(out, bad(d, fgoeval.BadDecl))
 		}
-	case *syntax.TypeDecl:
-		return in.lowerType(d)
 	}
-	return bad(d, fgoeval.BadDecl)
+	return out
 }
 
-func (in *Interp) varDecl(n syntax.Node, names []*syntax.Name, typ, values syntax.Expr) fgoeval.Stmt {
-	v := &fgoeval.Var{Src: at(n), Type: in.optExpr(typ), Values: in.exprs(values)}
-	for _, name := range names {
-		v.Names = append(v.Names, name.Value)
+func names(list []*syntax.Name) []string {
+	var out []string
+	for _, n := range list {
+		out = append(out, n.Value)
 	}
-	return v
+	return out
 }
 
 // optStmt is stmt, or nil for nil.
@@ -177,20 +191,40 @@ func (in *Interp) stmt(s syntax.Stmt) fgoeval.Stmt {
 		return out
 
 	case *syntax.BranchStmt:
-		switch {
-		case x.Label != nil && x.Tok != syntax.Goto:
-			return bad(x, fgoeval.BadLabel)
-		case x.Tok == syntax.Break:
-			return &fgoeval.Branch{Src: at(x), Tok: token.BREAK}
-		case x.Tok == syntax.Continue:
-			return &fgoeval.Branch{Src: at(x), Tok: token.CONTINUE}
+		b := &fgoeval.Branch{Src: at(x)}
+		switch x.Tok {
+		case syntax.Break:
+			b.Tok = token.BREAK
+		case syntax.Continue:
+			b.Tok = token.CONTINUE
+		case syntax.Fallthrough:
+			b.Tok = token.FALLTHROUGH
+		default:
+			return bad(x, fgoeval.BadGoto)
 		}
-		return bad(x, fgoeval.BadGoto)
+		if x.Label != nil {
+			b.Label = x.Label.Value
+		}
+		return b
 
 	case *syntax.LabeledStmt:
-		return bad(x, fgoeval.BadLabel)
+		return fgoeval.Labeled(x.Label.Value, in.stmt(x.Stmt))
+
 	case *syntax.SwitchStmt:
-		return bad(x, fgoeval.BadSwitch)
+		var init fgoeval.Stmt
+		if x.Init != nil {
+			init = in.stmt(x.Init)
+		}
+		guard, ok := x.Tag.(*syntax.TypeSwitchGuard)
+		if !ok {
+			return &fgoeval.Switch{Src: at(x), Init: init, Tag: in.optExpr(x.Tag), Clauses: in.clauses(x.Body)}
+		}
+		out := &fgoeval.TypeSwitch{Src: at(x), Init: init, X: in.expr(guard.X), Clauses: in.clauses(x.Body)}
+		if guard.Lhs != nil {
+			out.Name = guard.Lhs.Value
+		}
+		return out
+
 	case *syntax.SelectStmt:
 		return bad(x, fgoeval.BadSelect)
 	case *syntax.SendStmt:
@@ -206,6 +240,14 @@ func (in *Interp) stmt(s syntax.Stmt) fgoeval.Stmt {
 		return bad(x, fgoeval.BadDefer)
 	}
 	return bad(s, fgoeval.BadStmt)
+}
+
+func (in *Interp) clauses(list []*syntax.CaseClause) []*fgoeval.Clause {
+	var out []*fgoeval.Clause
+	for _, c := range list {
+		out = append(out, &fgoeval.Clause{Default: c.Cases == nil, Cases: in.exprs(c.Cases), Body: in.stmts(c, c.Body)})
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -300,7 +342,7 @@ func (in *Interp) expr(e syntax.Expr) fgoeval.Expr {
 		t := &fgoeval.InterfaceType{Src: at(x)}
 		for _, m := range x.MethodList {
 			if m.Name != nil {
-				t.Methods = append(t.Methods, m.Name.Value)
+				t.Methods = append(t.Methods, fgoeval.Method{Name: m.Name.Value, Type: in.funcType(m.Type.(*syntax.FuncType))})
 			} else {
 				t.Embeds = append(t.Embeds, in.expr(m.Type))
 			}
@@ -308,7 +350,7 @@ func (in *Interp) expr(e syntax.Expr) fgoeval.Expr {
 		return t
 
 	case *syntax.AssertExpr:
-		return bad(x, fgoeval.BadAssert)
+		return &fgoeval.TypeAssert{Src: at(x), X: in.expr(x.X), Type: in.expr(x.Type)}
 	case *syntax.TryExpr:
 		return bad(x, fgoeval.BadTry)
 	case *syntax.EnumType:
