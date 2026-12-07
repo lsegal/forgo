@@ -1,0 +1,177 @@
+# forgo: relative comptime/embed paths are relative to the package being
+# compiled, however its files reach the compiler.
+
+[short] skip
+env GOPROXY=off
+
+# -trimpath: the paths in the binary don't matter, and checkouts of the same
+# source in different directories share a cache but not their inputs.
+cd $WORK/gopath/src/a
+go build -trimpath -o ../a$GOEXE .
+cd ../b
+go build -trimpath -o ../b$GOEXE .
+cd ..
+exec ./a$GOEXE
+stdout '^dir a$'
+exec ./b$GOEXE
+stdout '^dir b$'
+cd a
+go build -trimpath -o ../a$GOEXE .
+! stderr .
+exec ../a$GOEXE
+stdout '^dir a$'
+
+# Coverage and cgo compile rewritten copies of the source files.
+go test -trimpath -cover ./plain
+stdout '^ok'
+[cgo] go test -trimpath ./withcgo
+[cgo] stdout '^ok'
+[cgo] go vet -trimpath ./withcgo
+
+# Overlays replace source files. They don't apply to comptime inputs.
+go test -overlay=overlay.json ./plain
+stdout '^ok'
+
+# Vendoring copies the files next to a package's source files, and those
+# named by //go:embed, but not other directories.
+cd ../usesdep
+go mod vendor
+exists vendor/example.com/dep/data.txt
+exists vendor/example.com/dep/sub/embedded.txt
+! exists vendor/example.com/dep/other/other.txt
+go run -mod=vendor .
+stdout '^dep data embedded$'
+
+-- a/go.mod --
+module comptimedir.example
+
+go 1.27
+-- a/who.txt --
+a
+-- a/main.fgo --
+package main
+
+import (
+	"comptime/embed"
+	"fmt"
+)
+
+const who = embed.ReadFile("who.txt")
+
+func main() { fmt.Print("dir ", who) }
+-- b/go.mod --
+module comptimedir.example
+
+go 1.27
+-- b/who.txt --
+b
+-- b/main.fgo --
+package main
+
+import (
+	"comptime/embed"
+	"fmt"
+)
+
+const who = embed.ReadFile("who.txt")
+
+func main() { fmt.Print("dir ", who) }
+-- a/overlay.json --
+{"Replace": {"plain/plain.go": "elsewhere/plain.go"}}
+-- a/elsewhere/plain.go --
+package plain
+
+import "comptime/embed"
+
+const Data = embed.ReadFile("data.txt")
+
+func F() string { return Data }
+-- a/plain/data.txt --
+data
+-- a/plain/plain.go --
+package plain
+
+import "comptime/embed"
+
+const Data = embed.ReadFile("data.txt")
+
+func F() string { return Data }
+-- a/plain/plain_test.go --
+package plain
+
+import "testing"
+
+func Test(t *testing.T) {
+	if F() != "data\n" {
+		t.Fatal(F())
+	}
+}
+-- a/withcgo/data.txt --
+data
+-- a/withcgo/withcgo.go --
+package withcgo
+
+// static int one(void) { return 1; }
+import "C"
+
+import "comptime/embed"
+
+const Data = embed.ReadFile("data.txt")
+
+func F() (string, int) { return Data, int(C.one()) }
+-- a/withcgo/withcgo_test.go --
+package withcgo
+
+import "testing"
+
+func Test(t *testing.T) {
+	if s, n := F(); s != "data\n" || n != 1 {
+		t.Fatal(s, n)
+	}
+}
+-- usesdep/go.mod --
+module usesdep
+
+go 1.27
+
+require example.com/dep v1.0.0
+
+replace example.com/dep => ../dep
+-- usesdep/main.go --
+package main
+
+import (
+	"example.com/dep"
+	"fmt"
+)
+
+func main() { fmt.Println("dep", dep.Data, dep.Embedded) }
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+-- dep/dep.fgo --
+package dep
+
+import (
+	"comptime/embed"
+	_ "embed"
+)
+
+//go:embed sub/embedded.txt
+var _ string
+
+//fgo:comptime
+func read(name string) string {
+	s := embed.ReadFile(name)
+	return s[:len(s)-1]
+}
+
+const Data = read("data.txt")
+const Embedded = read("sub/embedded.txt")
+-- dep/data.txt --
+data
+-- dep/sub/embedded.txt --
+embedded
+-- dep/other/other.txt --
+other
