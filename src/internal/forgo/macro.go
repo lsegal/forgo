@@ -245,6 +245,7 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 // names, and marks the imports that are used by them, or by n if it is a
 // macro itself.
 func (ex *expander) resolve(n ast.Node, imports []*fileImport, macro bool) {
+	writable := ex.cp == nil || ex.cp.owns(n)
 	ast.Inspect(n, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.Ident:
@@ -259,7 +260,7 @@ func (ex *expander) resolve(n ast.Node, imports []*fileImport, macro bool) {
 				}
 			}
 		case *ast.CallExpr:
-			if imp, key := ex.libraryMacro(n, imports); imp != nil {
+			if imp, key := ex.libraryMacro(n, imports); imp != nil && writable {
 				imp.markUsed()
 				n.Fun = &ast.Ident{NamePos: n.Fun.Pos(), Name: key}
 			}

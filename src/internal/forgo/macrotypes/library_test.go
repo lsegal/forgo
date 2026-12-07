@@ -389,10 +389,32 @@ var v = lib.Size("a")
 	c.wantErrors(
 		`7:10-7:10: macro Size can only be called, in a function`,
 		`11:13-11:13: macro Size can only be called, in a function`,
-		`5:2-5:18: cannot convert example.com/lib.scale (untyped int constant 10) to type string (in expansion of macro Declare)`,
+		`5:2-5:18: invalid operation: declared += example.com/lib.scale (mismatched types string and untyped int) (in expansion of macro Declare)`,
 		`6:15-6:15: undefined: undefined`,
 		`9:6-9:6: lib.Size undefined (type T has no field or method Size)`,
 	)
+}
+
+func TestLibraryPositions(t *testing.T) {
+	c := checkLibrary(t, library, `package p
+import "example.com/lib"
+//fgo:macro
+func local(x Node) Node { return Quote(func() { helper(Splice(x)) }) }
+func helper(n int) int { return n }
+func unused() {}
+func F(s string) int { return lib.Size(s) + local(1) }
+`)
+	c.wantErrors()
+	size, local := c.m.x.Calls[0], c.m.x.Calls[1]
+	if !c.m.InLibrary(size.Pos()) || c.m.InLibrary(size.Args[0].Pos()) || c.m.InLibrary(local.Pos()) {
+		t.Error("InLibrary does not tell the code of the library from other code")
+	}
+	for name, want := range map[string]bool{"helper": true, "unused": false} {
+		obj := c.pkg.Scope().Lookup(name)
+		if got := c.m.UsedByMacro(obj.Pos(), obj.Pos()+1); got != want {
+			t.Errorf("UsedByMacro for %s = %v, want %v", name, got, want)
+		}
+	}
 }
 
 // Functions that don't parse are left out, and the others work.

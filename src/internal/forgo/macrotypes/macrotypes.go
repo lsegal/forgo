@@ -41,6 +41,7 @@ type Package struct {
 	fset  *token.FileSet
 	x     *forgo.Expansion
 	calls map[token.Pos]*ast.CallExpr // macro calls in the source by position
+	used  []token.Pos                 // what the package's own macros refer to; see UsedByMacro
 }
 
 // HasMacros reports whether files declare macros or import packages that do,
@@ -248,6 +249,7 @@ func (p *Package) checkMacros(conf *types.Config, pkg *types.Package, info *type
 		}
 	}
 	for id, obj := range macroInfo.Uses {
+		p.used = append(p.used, obj.Pos())
 		if orig := pkgNames[obj]; orig != nil {
 			macroInfo.Uses[id] = orig
 		}
@@ -416,6 +418,20 @@ func (p *Package) Range(pos, start, end token.Pos) (_, _ token.Pos, inMacro bool
 		return pos, pos, false
 	}
 	return start, end, false
+}
+
+// InLibrary reports whether what is at pos in the expanded files is the code
+// of another package's macro.
+func (p *Package) InLibrary(pos token.Pos) bool {
+	call := p.calls[pos]
+	return call != nil && p.x.Macros[macroName(call)] == nil
+}
+
+// UsedByMacro reports whether one of the package's macros uses something
+// declared between start and end. The macros are not in the expanded files,
+// but importers can call them.
+func (p *Package) UsedByMacro(start, end token.Pos) bool {
+	return slices.ContainsFunc(p.used, func(pos token.Pos) bool { return start <= pos && pos < end })
 }
 
 // Overlaps reports whether the source range from start to end has any part

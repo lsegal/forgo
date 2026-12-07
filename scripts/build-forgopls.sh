@@ -28,8 +28,10 @@
 # section below.
 #
 # Finally, it makes gopls type check an expanded copy of every package that
-# declares //fgo:macro functions, and transfer the types to the source: see
-# the "//fgo:macro" section below. forgopls/macros_test.go tests the result.
+# declares or imports //fgo:macro functions, and transfer the types to the
+# source, and pass macros and comptime functions on to importing packages: see
+# the "//fgo:macro" section below. forgopls/macros_test.go and
+# forgopls/library_test.go test the result.
 #
 # Usage:
 #   GOROOT=/path/to/forgo GOTOOLCHAIN=local scripts/build-forgopls.sh [gopls version] [output path]
@@ -212,6 +214,133 @@ PYEOF
 	echo "patched $INVOKE_FILE to run forgo"
 fi
 
+# gopls passes type information between packages in its own export data. It
+# must include what the expansions of a package's macros refer to, exported or
+# not, and constants that //fgo:comptime functions return that are structs,
+# maps or slices, which it would panic on.
+"$PYTHON" - "$PATCHED/internal/gcimporter" <<'PYEOF'
+import os, sys
+
+def patch(file, *edits):
+    path = os.path.join(sys.argv[1], file)
+    s = open(path, encoding="utf-8", newline="").read()
+    for old, new in edits:
+        assert old in s, "%r not found; x/tools/internal/gcimporter/%s layout may have changed" % (old, file)
+        s = s.replace(old, new, 1)
+    open(path, "w", encoding="utf-8", newline="").write(s)
+
+push = """\
+			if token.IsExported(name) {
+				p.pushDecl(scope.Lookup(name))
+			}
+		}
+"""
+switch = "\tswitch b := typ.Underlying().(*types.Basic); b.Info() & types.IsConstType {\n"
+patch(
+    "iexport.go",
+    (
+        push,
+        push
+        + """\
+		if shallow && ForgoRefs != nil {
+			for _, name := range ForgoRefs(pkg) {
+				if obj := scope.Lookup(name); obj != nil {
+					p.pushDecl(obj)
+				}
+			}
+		}
+""",
+    ),
+    (
+        switch,
+        """\
+	if v.Kind() == constant.Composite {
+		w.forgoComposite(v)
+		return
+	}
+
+"""
+        + switch,
+    ),
+)
+patch(
+    "iimport.go",
+    ("\t\t_ = constant.Kind(r.int64())\n\t}\n", "\t\tif constant.Kind(r.int64()) == constant.Composite {\n\t\t\treturn typ, r.forgoComposite()\n\t\t}\n\t}\n"),
+)
+PYEOF
+cat >"$PATCHED/internal/gcimporter/forgo.go" <<'GOEOF'
+package gcimporter
+
+import (
+	"go/constant"
+	"go/types"
+)
+
+// ForgoRefs returns the names of the declarations of pkg that shallow export
+// data must have in addition to the exported ones.
+var ForgoRefs func(pkg *types.Package) []string
+
+// forgoComposite writes v, a struct, map or slice.
+func (w *exportWriter) forgoComposite(v constant.Value) {
+	isArray := constant.CompositeIsArray(v)
+	w.bool(isArray)
+	if isArray {
+		elems := constant.CompositeElems(v)
+		w.uint64(uint64(len(elems)))
+		for _, e := range elems {
+			w.forgoElem(e)
+		}
+		return
+	}
+	keys := constant.CompositeKeys(v)
+	w.uint64(uint64(len(keys)))
+	for _, k := range keys {
+		f, _ := constant.CompositeField(v, k)
+		w.string(k)
+		w.forgoElem(f)
+	}
+}
+
+func (w *exportWriter) forgoElem(v constant.Value) {
+	// The type only tells how the value is written.
+	kind := types.Invalid
+	switch v.Kind() {
+	case constant.Bool:
+		kind = types.UntypedBool
+	case constant.String:
+		kind = types.UntypedString
+	case constant.Int:
+		kind = types.UntypedInt
+	case constant.Float:
+		kind = types.UntypedFloat
+	case constant.Complex:
+		kind = types.UntypedComplex
+	}
+	w.value(types.Typ[kind], v)
+}
+
+// forgoComposite is the inverse of exportWriter.forgoComposite.
+func (r *importReader) forgoComposite() constant.Value {
+	isArray := r.bool()
+	n := r.uint64()
+	if isArray {
+		elems := make([]constant.Value, n)
+		for i := range elems {
+			_, elems[i] = r.value()
+		}
+		return constant.MakeCompositeArray(elems)
+	}
+	keys := make([]string, n)
+	fields := make(map[string]constant.Value, n)
+	for i := range keys {
+		keys[i] = r.string()
+		_, fields[keys[i]] = r.value()
+	}
+	return constant.MakeCompositeStruct(keys, fields)
+}
+GOEOF
+echo "patched $PATCHED/internal/gcimporter for macros and comptime constants"
+
 "$FORGO" mod edit -replace "golang.org/x/tools@${TOOLS_VERSION}=${PATCHED}"
 
 # Register forgo's own gopls analyzers (see forgopls/errtry and
@@ -273,6 +402,11 @@ fi
 # source files, which every editing feature keeps using. Analyzers run on the
 # expanded files, as in go vet. gopls can't import the standard library's
 # internal packages, so copy them into it.
+#
+# The macros and comptime functions importers can run (internal/fgoeval's
+# Library) are in a field of *types.Package, where go/types looks for them.
+# gopls gets them from the source of a package, and keeps them along with its
+# export data.
 FORGO_PKGS="$PATCHED_GOPLS/internal/forgo"
 mkdir -p "$FORGO_PKGS"
 cp -R "$REPO_ROOT/src/internal/fgoeval" "$FORGO_PKGS/fgoeval"
@@ -281,16 +415,183 @@ cat >"$PATCHED_GOPLS/internal/cache/macros.go" <<'GOEOF'
 package cache
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"go/ast"
+	"go/token"
+	"go/types"
+	"reflect"
+
 	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/cache/typerefs"
+	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/forgo/fgoeval"
+	"golang.org/x/tools/gopls/internal/forgo/forgo"
 	"golang.org/x/tools/gopls/internal/forgo/forgo/macrotypes"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/settings"
+	"golang.org/x/tools/gopls/internal/util/bug"
+	"golang.org/x/tools/internal/gcimporter"
 )
+
+func init() {
+	// go/types does the same for the standard library's internal/forgo.
+	libraries := func(pkg forgo.Package) *string {
+		f := reflect.ValueOf(pkg.(*types.Package)).Elem().FieldByName("forgoLibs")
+		return (*string)(f.Addr().UnsafePointer())
+	}
+	forgo.SetPackageLibraries = func(pkg forgo.Package, data string) { *libraries(pkg) = data }
+	forgo.PackageLibraries = func(pkg forgo.Package) string { return *libraries(pkg) }
+
+	// Packages that pass a library on refer to the package it is from, so
+	// each package only has to export its own declarations.
+	gcimporter.ForgoRefs = func(pkg *types.Package) (names []string) {
+		libs, _ := fgoeval.DecodeLibraries(forgo.PackageLibraries(pkg))
+		for _, lib := range libs {
+			for _, ref := range lib.Refs {
+				if path, name, _ := fgoeval.SplitQualified(ref); path == pkg.Path() {
+					names = append(names, name)
+				}
+			}
+		}
+		return names
+	}
+}
+
+// hasForgoFuncs reports whether fhs may declare macros or comptime functions.
+func hasForgoFuncs(fhs ...file.Handle) bool {
+	for _, fh := range fhs {
+		content, err := fh.Content()
+		if err == nil && (bytes.Contains(content, []byte("//fgo:macro")) || bytes.Contains(content, []byte("//fgo:comptime"))) {
+			return true
+		}
+	}
+	return false
+}
+
+// setLibraries makes the macros and comptime functions in pgfs, the files of
+// pkg, available to its importers.
+func setLibraries(fset *token.FileSet, pkg *types.Package, pgfs []*parsego.File, imp types.Importer) {
+	files := make([]forgo.SourceFile, len(pgfs))
+	for i, pgf := range pgfs {
+		files[i] = forgo.SourceFile{File: pgf.File, Src: pgf.Src}
+	}
+	forgo.SetPackageLibraries(pkg, macrotypes.Libraries(fset, pkg.Path(), files, imp))
+}
+
+// declareMacros calls [setLibraries] and makes files, the syntax trees of
+// pgfs, ready for type checking for import.
+func declareMacros(fset *token.FileSet, pkg *types.Package, pgfs []*parsego.File, files []*ast.File, imp types.Importer) {
+	setLibraries(fset, pkg, pgfs, imp)
+	macrotypes.DeclareMacros(files)
+}
+
+// exportPackage returns the export data of pkg, followed by its libraries and
+// their length.
+func exportPackage(fset *token.FileSet, pkg *types.Package) ([]byte, error) {
+	data, err := gcimporter.IExportShallow(fset, pkg, bug.Reportf)
+	if err != nil {
+		return nil, err
+	}
+	libs := forgo.PackageLibraries(pkg)
+	data = append(data, libs...)
+	return binary.LittleEndian.AppendUint64(data, uint64(len(libs))), nil
+}
+
+// splitExport returns the parts of what exportPackage returned.
+func splitExport(data []byte) (export []byte, libs string, err error) {
+	end := len(data) - 8
+	if end < 0 {
+		return nil, "", errors.New("invalid export data")
+	}
+	n := binary.LittleEndian.Uint64(data[end:])
+	if n > uint64(end) {
+		return nil, "", errors.New("invalid export data")
+	}
+	start := end - int(n)
+	return data[:start], string(data[start:end]), nil
+}
+
+// importLibraries makes libs available to importers of pkg, along with the
+// packages they refer to. The type checker looks for those among the imports
+// of pkg, but export data only has the ones that pkg's own declarations need.
+func (b *typeCheckBatch) importLibraries(ctx context.Context, pkg *types.Package, libs string, lookup func(PackagePath) (id, altID PackageID)) error {
+	if libs == "" {
+		return nil
+	}
+	decoded, err := fgoeval.DecodeLibraries(libs)
+	if err != nil {
+		return err
+	}
+	imports := pkg.Imports()
+	imported := map[string]bool{pkg.Path(): true, "unsafe": true}
+	for _, imp := range imports {
+		imported[imp.Path()] = true
+	}
+	for _, lib := range decoded {
+		for _, path := range lib.Imports {
+			if imported[path] {
+				continue
+			}
+			imported[path] = true
+			id, alt := lookup(PackagePath(path))
+			if id == "" || alt != "" {
+				continue
+			}
+			imp, err := b.getImportPackage(ctx, id)
+			if err != nil {
+				return err
+			}
+			imports = append(imports, imp)
+		}
+	}
+	pkg.SetImports(imports)
+	forgo.SetPackageLibraries(pkg, libs)
+	return nil
+}
+
+// libraryDeps returns all packages that n depends on if it has macros or
+// comptime functions, and nil otherwise. What such a function does in an
+// importing package can depend on any of them, while the symbol reference
+// graph leaves out function bodies.
+func (b *packageHandleBuilder) libraryDeps(n *handleNode) *typerefs.PackageSet {
+	b.transitiveRefsMu.Lock()
+	defer b.transitiveRefsMu.Unlock()
+	return b.libraryDepsLocked(n)
+}
+
+func (b *packageHandleBuilder) libraryDepsLocked(n *handleNode) *typerefs.PackageSet {
+	if !n.ph.hasForgoFuncs {
+		return nil
+	}
+	var deps func(n *handleNode) *typerefs.PackageSet
+	deps = func(n *handleNode) *typerefs.PackageSet {
+		set := b.allDeps[n.idxID]
+		if set == nil {
+			set = b.s.view.pkgIndex.NewSet()
+			b.allDeps[n.idxID] = set
+			for _, succ := range n.succs {
+				set.Add(succ.idxID)
+				set.Union(deps(succ))
+			}
+		}
+		return set
+	}
+	return deps(n)
+}
 
 // adjustMacroDiagnostic makes d, which a found in files with macro calls
 // expanded, apply to the source. It reports whether d is worth showing: a
-// hint about a macro's own code is of no use to its callers.
+// hint about a macro's own code is of no use to its callers, and neither is
+// anything about the code of another package's macro, which go vet leaves out
+// too.
 func adjustMacroDiagnostic(macros *macrotypes.Package, a *analysis.Analyzer, d *analysis.Diagnostic) bool {
+	if macros.InLibrary(d.Pos) || a.Name == "unusedfunc" && macros.UsedByMacro(d.Pos, d.End) {
+		return false
+	}
 	var inMacro bool
 	d.Pos, d.End, inMacro = macros.Range(d.Pos, d.Pos, max(d.Pos, d.End))
 	if inMacro {
@@ -348,7 +649,7 @@ patch(
     (
         "\ttypesInfo       *types.Info\n",
         "\ttypesInfo       *types.Info\n"
-        "\tmacros          *macrotypes.Package // forgo: expanded files; nil if the package declares no macros\n",
+        "\tmacros          *macrotypes.Package // forgo: expanded files; nil if the package can call no macros\n",
     ),
 )
 
@@ -361,12 +662,12 @@ patch(
         "\t\t_ = check.Files(files) // 50us-15ms, depending on size of package\n",
         """\
 		info := pkg.typesInfo
-		if macrotypes.HasMacros(files) {
+		if macrotypes.HasMacros(files, cfg.Importer) {
 			for _, cgf := range pkg.compiledGoFiles {
 				cgf.Resolve()
 			}
 		}
-		pkg.macros = macrotypes.Expand(pkg.fset, files)
+		pkg.macros = macrotypes.Expand(pkg.fset, files, cfg.Importer)
 		if pkg.macros != nil {
 			files, info = pkg.macros.Files, pkg.macros.Info
 		}
@@ -374,8 +675,85 @@ patch(
 		if pkg.macros != nil {
 			pkg.typeErrors = pkg.macros.Finish(cfg, pkg.types, pkg.typesInfo, pkg.typeErrors)
 		}
+		if ph.hasForgoFuncs {
+			setLibraries(pkg.fset, pkg.types, pkg.compiledGoFiles, cfg.Importer)
+		}
 """,
     ),
+    # storePackageResults
+    ("gcimporter.IExportShallow(p.pkg.fset, p.pkg.types, bug.Reportf)", "exportPackage(p.pkg.fset, p.pkg.types)"),
+    # importPackage
+    (
+        "\timported, err := gcimporter.IImportShallow(",
+        """\
+	data, libs, err := splitExport(data)
+	if err != nil {
+		return nil, fmt.Errorf("import failed for %q: %v", mp.ID, err)
+	}
+	imported, err := gcimporter.IImportShallow(""",
+    ),
+    (
+        "\treturn imported, nil\n",
+        """\
+	if err := b.importLibraries(ctx, imported, libs, importLookup); err != nil {
+		return nil, fmt.Errorf("import failed for %q: %v", mp.ID, err)
+	}
+	return imported, nil
+""",
+    ),
+    # checkPackageForImport
+    (
+        "\t\t\t\tpgf, err := parseGoImpl(ctx, b.fset, fh, parser.SkipObjectResolution, false)\n",
+        """\
+				mode := parser.SkipObjectResolution
+				if hasForgoFuncs(fh) {
+					mode |= parser.ParseComments // for the directives
+				}
+				pgf, err := parseGoImpl(ctx, b.fset, fh, mode, false)
+""",
+    ),
+    (
+        "\t_ = check.Files(files) // ignore errors\n",
+        """\
+	if ph.hasForgoFuncs {
+		declareMacros(b.fset, pkg, pgfs, files, cfg.Importer)
+	}
+	_ = check.Files(files) // ignore errors
+""",
+    ),
+    ("gcimporter.IExportShallow(b.fset, pkg, bug.Reportf)", "exportPackage(b.fset, pkg)"),
+    # Cache keys: see libraryDeps.
+    (
+        "\tisOpen bool\n",
+        "\tisOpen bool\n"
+        "\t// hasForgoFuncs reports whether the package may have macros or comptime\n"
+        "\t// functions. Derived from localInputs.\n"
+        "\thasForgoFuncs bool\n",
+    ),
+    (
+        "\t\ttransitiveRefs: make(map[typerefs.IndexID]*partialRefs),\n",
+        "\t\ttransitiveRefs: make(map[typerefs.IndexID]*partialRefs),\n"
+        "\t\tallDeps:        make(map[typerefs.IndexID]*typerefs.PackageSet),\n",
+    ),
+    (
+        "\ttransitiveRefs   map[typerefs.IndexID]*partialRefs // see getTransitiveRefs\n",
+        "\ttransitiveRefs   map[typerefs.IndexID]*partialRefs // see getTransitiveRefs\n"
+        "\tallDeps          map[typerefs.IndexID]*typerefs.PackageSet // see libraryDeps; guarded by transitiveRefsMu\n",
+    ),
+    (
+        "\ttrefs := b.transitiveRefs[sym.Package]\n",
+        """\
+	if n := b.nodes[sym.Package]; n != nil {
+		if deps := b.libraryDepsLocked(n); deps != nil {
+			return deps
+		}
+	}
+
+	trefs := b.transitiveRefs[sym.Package]
+""",
+    ),
+    ("\t\tph.localInputs = inputs\n", "\t\tph.localInputs = inputs\n\t\tph.hasForgoFuncs = hasForgoFuncs(inputs.compiledGoFiles...)\n"),
+    ("\t\t\treachable.Add(succ.idxID)\n", "\t\t\treachable.Add(succ.idxID)\n\t\t\treachable.Union(b.libraryDeps(succ))\n"),
     # typeErrorsToDiagnostics
     (
         "\t\t\tif !start.IsValid() {\n",
@@ -387,6 +765,9 @@ patch(
 """,
     ),
 )
+
+# Dependencies can have .fgo files too.
+patch("internal/cache/parse.go", ('ext != ".go" && ext != ""', 'ext != ".go" && ext != ".fgo" && ext != ""'))
 
 # Analyzers see the expanded files.
 lookup = "\t// The fact decoder needs a means to look up a Package by path.\n"
@@ -432,12 +813,12 @@ patch(
         "\t\tchecker := types.NewChecker(cfg, orig.FileSet(), pkg, info)\n",
         """\
 		checkInfo := info
-		if macrotypes.HasMacros(files) {
+		if macrotypes.HasMacros(files, cfg.Importer) {
 			for _, pgf := range orig.CompiledGoFiles() {
 				pgf.Resolve()
 			}
 		}
-		macros := macrotypes.Expand(orig.FileSet(), files)
+		macros := macrotypes.Expand(orig.FileSet(), files, cfg.Importer)
 		if macros != nil {
 			files, checkInfo = macros.Files, macros.Info
 		}
@@ -456,7 +837,7 @@ fmt.Errorf("type checking rewritten package: %v", err)
     ),
 )
 PYEOF
-echo "patched gopls to expand //fgo:macro calls"
+echo "patched gopls to expand //fgo:macro calls and pass macros to importing packages"
 
 "$FORGO" mod edit -replace "golang.org/x/tools/gopls@${GOPLS_VERSION}=${PATCHED_GOPLS}"
 

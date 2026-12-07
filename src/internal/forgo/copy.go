@@ -183,8 +183,8 @@ func (cp *copyExpand) findCalls(ex *expander, fd *ast.FuncDecl, imports []*fileI
 	return len(cp.x.Calls) > n
 }
 
-// owns reports whether fd is a copy, which the expander may write to.
-func (cp *copyExpand) owns(fd *ast.FuncDecl) bool { return cp.source[fd] != nil }
+// owns reports whether n is a copy, which the expander may write to.
+func (cp *copyExpand) owns(n ast.Node) bool { return cp.source[n] != nil }
 
 // copied implements Interp.Copied.
 func (cp *copyExpand) copied(node, orig ast.Node, template bool) {
