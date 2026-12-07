@@ -247,7 +247,7 @@ func F() (err error) {
 }
 
 func TestMacroErrors(t *testing.T) {
-	const decls = `
+	const decls = `import "comptime/ast"
 //fgo:comptime
 func c(n ast.Node, offset int) { n.ErrorAt(offset, "at") }
 //fgo:macro
