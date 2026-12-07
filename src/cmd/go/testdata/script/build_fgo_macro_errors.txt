@@ -4,9 +4,9 @@
 # package is still checked.
 
 ! go build -gcflags=-e ./bad
-stderr -count=17 '\.fgo:'
+stderr -count=21 '\.fgo:'
 stderr '^bad[/\\]bad\.fgo:8:4: bad word: third$'
-stderr '^bad[/\\]bad\.fgo:12:25: bad word: escaped$'
+stderr '^bad[/\\]bad\.fgo:12:29: bad word: escaped$'
 stderr '^bad[/\\]bad\.fgo:13:18: syntax error: one$'
 stderr '^bad[/\\]bad\.fgo:13:26: syntax error: two$'
 stderr '^bad[/\\]bad\.fgo:14:322: bad word: far$'
@@ -18,15 +18,19 @@ stderr '^bad[/\\]bad\.fgo:24:11: bad word: name$'
 stderr '^bad[/\\]bad\.fgo:26:17: bad word: two_results$'
 stderr '^bad[/\\]bad\.fgo:28:12: bad word: init$'
 stderr '^bad[/\\]bad\.fgo:29:5: cannot use "text"'
-stderr '^bad[/\\]bad\.fgo:36:9: bad word: result$'
-stderr '^bad[/\\]bad\.fgo:40:11: bad word: type$'
-stderr '^bad[/\\]bad\.fgo:44:42: bad word: comptime$'
-stderr '^bad[/\\]bad\.fgo:50:16: bad word: outer$'
+stderr '^bad[/\\]bad\.fgo:36:9: bad word: statement$'
+stderr '^bad[/\\]bad\.fgo:37:13: bad word: try$'
+stderr '^bad[/\\]bad\.fgo:38:15: bad word: throw$'
+stderr '^bad[/\\]bad\.fgo:42:9: bad word: result$'
+stderr '^bad[/\\]bad\.fgo:45:16: bad word: length$'
+stderr '^bad[/\\]bad\.fgo:47:20: bad word: type$'
+stderr '^bad[/\\]bad\.fgo:50:42: bad word: comptime$'
+stderr '^bad[/\\]bad\.fgo:56:16: bad word: outer$'
 
 ! go vet ./bad
-stderr -count=17 '\.fgo:'
+stderr -count=21 '\.fgo:'
 stderr 'bad[/\\]bad\.fgo:8:4: bad word: third$'
-stderr 'bad[/\\]bad\.fgo:12:25: bad word: escaped$'
+stderr 'bad[/\\]bad\.fgo:12:29: bad word: escaped$'
 stderr 'bad[/\\]bad\.fgo:13:18: syntax error: one$'
 stderr 'bad[/\\]bad\.fgo:13:26: syntax error: two$'
 stderr 'bad[/\\]bad\.fgo:14:322: bad word: far$'
@@ -38,18 +42,27 @@ stderr 'bad[/\\]bad\.fgo:24:11: bad word: name$'
 stderr 'bad[/\\]bad\.fgo:26:17: bad word: two_results$'
 stderr 'bad[/\\]bad\.fgo:28:12: bad word: init$'
 stderr 'bad[/\\]bad\.fgo:29:5: cannot use "text"'
-stderr 'bad[/\\]bad\.fgo:36:9: bad word: result$'
-stderr 'bad[/\\]bad\.fgo:40:11: bad word: type$'
-stderr 'bad[/\\]bad\.fgo:44:42: bad word: comptime$'
-stderr 'bad[/\\]bad\.fgo:50:16: bad word: outer$'
+stderr 'bad[/\\]bad\.fgo:36:9: bad word: statement$'
+stderr 'bad[/\\]bad\.fgo:37:13: bad word: try$'
+stderr 'bad[/\\]bad\.fgo:38:15: bad word: throw$'
+stderr 'bad[/\\]bad\.fgo:42:9: bad word: result$'
+stderr 'bad[/\\]bad\.fgo:45:16: bad word: length$'
+stderr 'bad[/\\]bad\.fgo:47:20: bad word: type$'
+stderr 'bad[/\\]bad\.fgo:50:42: bad word: comptime$'
+stderr 'bad[/\\]bad\.fgo:56:16: bad word: outer$'
 
-# Mistakes in how errors are reported are errors at the call.
+# Mistakes in how errors are reported are errors at the call. A literal that a
+# macro made has no offsets in the source, so errors in it are where that is.
 ! go build ./misuse
-stderr 'misuse[/\\]misuse\.fgo:18:9: macro at: forgo: ErrorAt: 4 is out of range for a string of 3 bytes$'
-stderr 'misuse[/\\]misuse\.fgo:19:12: macro at: argument must be a string literal$'
-stderr 'misuse[/\\]misuse\.fgo:20:9: macro empty: forgo: Error: the message must not be empty$'
-# A literal that the macro made has no offsets in the source.
-stderr 'misuse[/\\]misuse\.fgo:15:41: in a made literal$'
+stderr 'misuse[/\\]misuse\.fgo:18:10: macro at: forgo: ErrorAt: 4 is out of range for a string of 3 bytes$'
+stderr 'misuse[/\\]misuse\.fgo:19:13: macro at: argument must be a string literal$'
+stderr 'misuse[/\\]misuse\.fgo:20:10: macro empty: forgo: Error: the message must not be empty$'
+stderr 'misuse[/\\]misuse\.fgo:15:62: in a made literal$'
+! go vet ./misuse
+stderr 'misuse[/\\]misuse\.fgo:18:10: macro at: forgo: ErrorAt: 4 is out of range for a string of 3 bytes$'
+stderr 'misuse[/\\]misuse\.fgo:19:13: macro at: argument must be a string literal$'
+stderr 'misuse[/\\]misuse\.fgo:20:10: macro empty: forgo: Error: the message must not be empty$'
+stderr 'misuse[/\\]misuse\.fgo:15:62: in a made literal$'
 
 -- go.mod --
 module m
@@ -120,7 +133,7 @@ func F() {
 	_ = x
 	args := os.Args // only used by a call that fails
 	n := 1
-	check("\t\"é\xff\n é !escaped", args)
+	check("\t\"\u00e9\xff\n é !escaped", args)
 	checkSyntax("ok !one ok !two", n)
 	check("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa !far")
 }
@@ -143,13 +156,19 @@ func G() {
 
 func f(a, b int) {}
 
+func try() (n int, err error) {
+	check("!statement")?
+	n = check("!try")?
+	throw check("!throw")
+}
+
 func result() int {
 	check("!result")
 }
 
-type T struct {
-	F check("!type")
-}
+type T [check("!length")]int
+
+var _ = new(check("!type"))
 
 //fgo:comptime
 func size(n int) int { return n + check("!comptime") }
