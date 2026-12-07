@@ -308,6 +308,7 @@ jobs:
           $env:GOTOOLCHAIN = "local"
           $env:PATH = "$env:GITHUB_WORKSPACE\bin;$env:PATH"
           forgo test cmd/compile/internal/syntax/... cmd/compile/internal/forgo/... cmd/compile/internal/fgogpu/... fgo/gpu/... internal/forgo internal/fgoeval
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Macros and comptime functions exported to other modules.
           forgo test -count=1 -run 'TestScript/build_fgo_library' cmd/go
 
