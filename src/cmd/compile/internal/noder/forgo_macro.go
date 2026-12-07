@@ -67,6 +67,24 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 	base.ExitIfErrors()
 }
 
+// forgoExpansions has the position of the macro call that each position
+// base in an expansion comes from. Errors are reported where the template
+// is. The code is compiled as being where the call is, since a function's
+// scopes must be in the order of their positions.
+var forgoExpansions = map[*syntax.PosBase]syntax.Pos{}
+
+// forgoCallPos returns the position of the macro call that pos is in an
+// expansion of, or else pos.
+func forgoCallPos(pos syntax.Pos) syntax.Pos {
+	for {
+		call, ok := forgoExpansions[pos.Base()]
+		if !ok {
+			return pos
+		}
+		pos = call
+	}
+}
+
 type forgoExpander struct {
 	m      posMap
 	macros map[string]*syntax.FuncDecl // by qualified name
@@ -163,6 +181,16 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 	for i, a := range call.ArgList {
 		argNodes[i] = a
 	}
+	bases := map[*syntax.PosBase]*syntax.PosBase{}
+	ex.interp.TemplatePos = func(pos syntax.Pos) syntax.Pos {
+		b := bases[pos.Base()]
+		if b == nil {
+			b = pos.Base().ForgoCopy()
+			bases[pos.Base()] = b
+			forgoExpansions[b] = call.Pos()
+		}
+		return syntax.MakePos(b, pos.Line(), pos.Col())
+	}
 	node, err := ex.interp.EvalMacro(fdecl, argNodes)
 	if err != nil {
 		base.ErrorfAt(ex.m.makeXPos(call.Pos()), 0, "macro %s: %v", fdecl.Name.Value, err)
@@ -202,7 +230,9 @@ func nodeToStmts(n syntax.Node) []syntax.Stmt {
 	case syntax.Stmt:
 		return []syntax.Stmt{x}
 	case syntax.Expr:
-		return []syntax.Stmt{&syntax.ExprStmt{X: x}}
+		s := &syntax.ExprStmt{X: x}
+		s.SetPos(x.Pos())
+		return []syntax.Stmt{s}
 	}
 	base.Fatalf("forgo: macro expansion produced unsupported node %T", n)
 	return nil

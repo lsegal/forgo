@@ -52,16 +52,17 @@ cmp stdout ../want4.txt
 
 # A name that is shadowed is not the package's.
 ! go build ./shadow
-stderr 'shadow.go:11:12: .*lib.Twice undefined'
+stderr 'shadow.go:11:13: lib.Twice undefined'
 ! go build ./unexported
 stderr 'undefined: lib.inner'
 ! go build ./unused
-stderr 'unused.go:3:8: "example.com/lib" imported as lib and not used|"example.com/lib" imported and not used'
+stderr 'unused.go:3:8: "example.com/lib" imported and not used'
 
 # Errors in an expansion are reported where the template is.
 ! go build ./badarg
-stderr 'macros.go:13:9: .*mismatched types string and (untyped )?int|badarg.go:5:'
+stderr 'macros.go:49:3: .*mismatched types int and untyped string'
 ! go vet ./badarg
+stderr 'macros.go:49:3: .*mismatched types int and untyped string'
 
 -- want1.txt --
 twice 14
@@ -204,8 +205,8 @@ func Describe(s Node) Node {
 //fgo:macro
 func Const(name Node) Node {
 	return Quote(func() {
-		const base = helper(1) + t.Base(2)
-		Splice(name) = base
+		const base, more = helper(1), t.Base(2)
+		Splice(name) = base + more
 	})
 }
 
@@ -277,8 +278,8 @@ func Describe(s Node) Node {
 //fgo:macro
 func Const(name Node) Node {
 	return Quote(func() {
-		const base = helper(1) + t.Base(2)
-		Splice(name) = base
+		const base, more = helper(1), t.Base(2)
+		Splice(name) = base + more
 	})
 }
 

@@ -80,6 +80,10 @@ type Interp struct {
 	// fgoeval.Library).
 	Funcs map[string]*syntax.FuncDecl
 
+	// TemplatePos, if set, returns the position for the copy of a node of a
+	// macro's template at pos.
+	TemplatePos func(pos syntax.Pos) syntax.Pos
+
 	// Import returns the qualified name of pkg.name, or of dot-imported
 	// name if pkg is "", as written at pos. It returns "" if pkg is not an
 	// imported package, or name not imported.

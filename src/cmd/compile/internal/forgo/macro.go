@@ -39,7 +39,7 @@ func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
 // with a copy of the syntax tree bound to local variable x (which must hold
 // a NodeVal, i.e. be a macro parameter or a value derived from one).
 func (in *Interp) subst(sc *scope, n syntax.Node) syntax.Node {
-	return copyTree(n, func(n syntax.Node) syntax.Node {
+	return copyTree(n, in.TemplatePos, func(n syntax.Node) syntax.Node {
 		call, ok := n.(*syntax.CallExpr)
 		if !ok {
 			return nil
@@ -62,17 +62,18 @@ func (in *Interp) subst(sc *scope, n syntax.Node) syntax.Node {
 		if !ok {
 			fail("forgo: Splice(%s): %s is not a quoted node", argName.Value, argName.Value)
 		}
-		return copyTree(nv.Node, nil)
+		return copyTree(nv.Node, nil, nil)
 	})
 }
 
 var nodeType = reflect.TypeFor[syntax.Node]()
 
 // copyTree deep copies syntax tree n, except that nodes for which replace
-// (which may be nil) returns a node are replaced by it. Pointers between
+// returns a node are replaced by it. The copies are at the positions that
+// newPos returns. Both functions may be nil. Pointers between
 // nodes of the tree (such as a branch statement's target) point between the
 // copies.
-func copyTree(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {
+func copyTree(n syntax.Node, newPos func(syntax.Pos) syntax.Pos, replace func(syntax.Node) syntax.Node) syntax.Node {
 	memo := map[any]reflect.Value{}
 	var cp func(v reflect.Value) reflect.Value
 	cp = func(v reflect.Value) reflect.Value {
@@ -97,7 +98,16 @@ func copyTree(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node 
 					f.Set(cp(f))
 				}
 			}
+			if newPos != nil {
+				c := c.Interface().(syntax.Node)
+				c.SetPos(newPos(c.Pos()))
+			}
 			return c
+		case reflect.Struct: // the positions of closing braces
+			if pos, ok := v.Interface().(syntax.Pos); ok && newPos != nil {
+				return reflect.ValueOf(newPos(pos))
+			}
+			return v
 		case reflect.Interface:
 			if v.IsNil() {
 				return v

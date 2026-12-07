@@ -323,6 +323,17 @@ var (
 	}
 )
 
+// forgoOwnFile reports whether pos is in one of files.
+func forgoOwnFile(fset *token.FileSet, files []*ast.File, pos token.Pos) bool {
+	tf := fset.File(pos)
+	for _, f := range files {
+		if tf == fset.File(f.FileStart) {
+			return true
+		}
+	}
+	return false
+}
+
 func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]result, error) {
 	// Load, parse, typecheck.
 	var files []*ast.File
@@ -485,6 +496,11 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 				TypeErrors:   nil, // unitchecker doesn't RunDespiteErrors
 				ResultOf:     inputs,
 				Report: func(d analysis.Diagnostic) {
+					// forgo: the templates of other packages' macros
+					// are not this package's code.
+					if d.Pos.IsValid() && !forgoOwnFile(fset, files, d.Pos) {
+						return
+					}
 					// Unitchecker doesn't apply fixes, but it does report them in the JSON output.
 					if err := driverutil.ValidateFixes(fset, a, d.SuggestedFixes); err != nil {
 						// Since we have diagnostics, the exit code will be nonzero,
