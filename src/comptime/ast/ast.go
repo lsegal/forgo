@@ -102,6 +102,8 @@
 // Between ${ and } is any one Go expression, in which there can be braces,
 // strings, comments and newlines. Its identifiers are the caller's, like those
 // in other arguments, and what it refers to is used if the expansion has it.
+// That is also so if the literal is from a macro's template: the names in its
+// holes are never the macro's.
 //
 // To have ${ in the text, write $${. Dollar signs right before a brace come in
 // pairs that each stand for one, so $$${x} is a dollar sign and then a hole.

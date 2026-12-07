@@ -714,7 +714,11 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `go/scanner`, so both sides agree on that, and `NodeHost.ParseExpr` parses
   each with the side's own parser (`syntax.ForgoParseExpr`, `go/parser`), with
   the positions mapped into the literal. The parsers know nothing about holes
-  otherwise. `Names.UseHoles` keeps hygiene off the names in them.
+  otherwise. `Names.UseHoles` keeps hygiene off the names in them. Macro calls
+  are resolved before holes are parsed, so both expanders record what is in
+  scope at each literal with `${` (`holes`) and resolve those in a hole with
+  that: a new statement that declares names needs a case in
+  `noder/forgo_scope.go` and in `internal/forgo/parts.go`'s `localNames`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
 - Comptime has two interpreters that must stay in step: the compiler's

@@ -78,7 +78,7 @@ echo ${HOME} ${not valid go
 echo ${HOME} ${not valid go
 ${x}
 -- app.txt --
-[a  b 14 c]
+[a    b  14  c]
 [ -7 ]
 [ 7 ]
 [ 16 ]
@@ -90,7 +90,10 @@ import "comptime/ast"
 func list(args ...any) []any { return args }
 
 //fgo:macro
-func Split(text ast.Node) ast.Node { return ast.Call(ast.Ident("list"), text.Parts()...) }
+func Split(text ast.Node) ast.Node {
+	f := Quote(func() { list })
+	return ast.Call(f, text.Parts()...)
+}
 -- twice/twice.fgo --
 package twice
 
