@@ -1,0 +1,60 @@
+// Command macroparts shows a macro that takes a string literal with Go
+// expressions in it. query turns the ${...} holes of a query into numbered
+// parameters, so that values are never part of its text.
+package main
+
+import (
+	"comptime/ast"
+	"fmt"
+	"strings"
+)
+
+// A Query is the text of a query and the values of its parameters.
+type Query struct {
+	Text string
+	Args []any
+}
+
+//fgo:macro
+func query(text ast.Node) ast.Node {
+	sql := ""
+	var args []ast.Node
+	for i, p := range text.Parts() {
+		if i%2 == 1 {
+			args = append(args, p)
+			sql += fmt.Sprintf("$%d", len(args))
+			continue
+		}
+		checkQuotes(p)
+		sql += p.StringValue()
+	}
+	return ast.Composite(ast.Ident("Query"),
+		ast.Lit(sql),
+		ast.Composite(ast.SliceType(ast.Ident("any")), args...))
+}
+
+// checkQuotes reports the quotes in a query's text: values belong in holes.
+//
+//fgo:comptime
+func checkQuotes(text ast.Node) {
+	s := text.StringValue()
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\'' {
+			text.ErrorAt(i, "use a ${...} hole instead of a quoted value")
+		}
+	}
+}
+
+func main() {
+	name := "Robert'); DROP TABLE students;--"
+	ages := map[string]int{"min": 18}
+	q := query(`
+		SELECT id FROM students
+		WHERE name = ${strings.TrimSpace(name)}
+		  AND age >= ${ages["min"] + 1}`)
+	fmt.Println(q.Text)
+	fmt.Printf("%q\n", q.Args)
+
+	// To everything else, ${ is just text.
+	fmt.Println("echo ${HOME}")
+}

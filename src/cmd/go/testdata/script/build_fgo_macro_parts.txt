@@ -1,0 +1,221 @@
+# forgo: macros take string literals with ${expr} holes apart.
+
+go run ./good
+cmp stdout want.txt
+go vet ./good
+
+# Errors in holes are reported where they are in the literal.
+! go build -gcflags=-e ./syntax
+stderr -count=7 '\.fgo:'
+stderr '^syntax[/\\]syntax\.fgo:9:12: syntax error: unexpected name b, expected }$'
+stderr '^syntax[/\\]syntax\.fgo:10:6: syntax error: unexpected }, expected expression$'
+stderr '^syntax[/\\]syntax\.fgo:11:17: syntax error: unexpected }, expected expression$'
+stderr '^syntax[/\\]syntax\.fgo:13:4: syntax error: \$\{ without a closing }$'
+stderr '^syntax[/\\]syntax\.fgo:15:3: syntax error: string literal not terminated$'
+stderr '^syntax[/\\]syntax\.fgo:16:24: syntax error: unexpected name b, expected }$'
+stderr '^syntax[/\\]syntax\.fgo:17:15: macro join: argument must be a string literal$'
+
+! go vet ./syntax
+stderr -count=7 '\.fgo:'
+stderr 'syntax[/\\]syntax\.fgo:9:12: syntax error: '
+stderr 'syntax[/\\]syntax\.fgo:10:6: syntax error: '
+stderr 'syntax[/\\]syntax\.fgo:11:17: syntax error: '
+stderr 'syntax[/\\]syntax\.fgo:13:4: syntax error: \$\{ without a closing }$'
+stderr 'syntax[/\\]syntax\.fgo:15:3: syntax error: string literal not terminated$'
+stderr 'syntax[/\\]syntax\.fgo:16:24: syntax error: '
+stderr 'syntax[/\\]syntax\.fgo:17:15: macro join: argument must be a string literal$'
+
+! go build ./types
+stderr -count=3 '\.fgo:'
+stderr '^types[/\\]types\.fgo:10:5: undefined: multi$'
+stderr '^types[/\\]types\.fgo:11:24: undefined: escaped$'
+stderr '^types[/\\]types\.fgo:12:20: .*mismatched types'
+
+# Vet stops at the first type error.
+! go vet ./types
+stderr 'types[/\\]types\.fgo:10:5: undefined: multi$'
+
+# Errors that a macro finds in the text between the holes are there too.
+! go build ./text
+stderr -count=3 '\.fgo:'
+stderr '^text[/\\]text\.fgo:14:19: bad$'
+stderr '^text[/\\]text\.fgo:15:15: bad$'
+stderr '^text[/\\]text\.fgo:16:21: bad$'
+! go vet ./text
+stderr -count=3 '\.fgo:'
+stderr 'text[/\\]text\.fgo:14:19: bad$'
+stderr 'text[/\\]text\.fgo:15:15: bad$'
+stderr 'text[/\\]text\.fgo:16:21: bad$'
+
+-- go.mod --
+module m
+
+go 1.27
+-- want.txt --
+eval 1
+eval 2
+eval 3
+["SELECT 1\n\tWHERE a = " "\n\t  AND b = " " -- " ""] [1 2 3]
+["" ""] [map[}:{1}]]
+["" ""] [a}b]
+["" " and " ""] [4 6]
+["${x} $" " $1 $$ $"] [1]
+["" ""] [1]
+["plain"] []
+["" ""] [5]
+["" ""] [func]
+["" ""] [NESTED]
+["" ""] [9]
+echo ${HOME} ${not valid go
+echo ${HOME} ${not valid go
+${x}
+-- good/macros.fgo --
+package main
+
+import "comptime/ast"
+
+// show prints the text parts and the values of the holes of a literal.
+//
+//fgo:macro
+func show(text ast.Node) ast.Node {
+	var texts, holes []ast.Node
+	for i, p := range text.Parts() {
+		if i%2 == 0 {
+			texts = append(texts, p)
+		} else {
+			holes = append(holes, p)
+		}
+	}
+	return ast.Call(ast.Ident("print2"),
+		ast.Composite(ast.SliceType(ast.Ident("string")), texts...),
+		ast.Composite(ast.SliceType(ast.Ident("any")), holes...))
+}
+
+// same does not call Parts, so holes mean nothing to it.
+//
+//fgo:macro
+func same(text ast.Node) ast.Node { return text }
+
+// local declares a variable that the hole must not refer to.
+//
+//fgo:macro
+func local(text ast.Node) ast.Node {
+	parts := text.Parts()
+	hole := parts[1]
+	return Quote(func() {
+		x := 100
+		y := Splice(hole)
+		print2([]string{"", ""}, []any{y})
+		_ = x
+	})
+}
+
+//fgo:macro
+func double(x ast.Node) ast.Node { return Quote(func() { 2 * Splice(x) }) }
+-- good/good.fgo --
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+type T struct{ N int }
+
+func print2(texts []string, holes []any) { fmt.Printf("%q %v\n", texts, holes) }
+
+func eval(n int) int {
+	fmt.Println("eval", n)
+	return n
+}
+
+func main() {
+	show(`SELECT 1
+	WHERE a = ${eval(1)}
+	  AND b = ${
+		eval(2)
+	} -- ${eval(3) /* } */}`)
+	show(`${map[string]T{"}": {N: 1}}}`)
+	show(`${"a}" + string('b')}`)
+	a := 2 // only used in a hole
+	show("${double(a)} and ${double(a + 1)}")
+	x := 1
+	show(`$${x} $$${x} $1 $$ $`)
+	show("${map[string]int{\"a\": 1}[`a`]}")
+	show(`plain`)
+	_x_1 := 5
+	local(`${_x_1}`)
+	show(`${func() string { if x == 1 { return "func" }; return "}" }()}`)
+	show(`${strings.ToUpper("nested")}`) // an import only used in a hole
+	x = 9
+	local(`${x}`)
+
+	// Elsewhere, literals with ${ are what they always were.
+	fmt.Println(`echo ${HOME} ${not valid go`)
+	fmt.Println(same(`echo ${HOME} ${not valid go`))
+	const c = "${x}"
+	fmt.Println(c)
+}
+-- syntax/syntax.fgo --
+package syntax
+
+import "comptime/ast"
+
+//fgo:macro
+func join(text ast.Node) ast.Node { return ast.Call(ast.Ident("f"), text.Parts()...) }
+
+func g(a, b int) {
+	join(`${a  b}
+	x ${}`)
+	join("é\t${a +} ${a}")
+	join(`x
+	  ${f(a`)
+	join(`${
+		"a}`)
+	join("\"\x41é${a b}")
+	_ = 1 + join(a)
+}
+
+func f(...any) int { return 0 }
+-- types/types.fgo --
+package types
+
+import "comptime/ast"
+
+//fgo:macro
+func join(text ast.Node) ast.Node { return ast.Call(ast.Ident("f"), text.Parts()...) }
+
+func g(n int) {
+	join(`a ${n}
+		${multi}`)
+	join("\"\x41é\n${escaped}")
+	join(`text ${n} ${n + "a"}`)
+}
+
+func f(...any) int { return 0 }
+-- text/text.fgo --
+package text
+
+import "comptime/ast"
+
+//fgo:macro
+func check(text ast.Node) ast.Node {
+	for i, p := range text.Parts() {
+		if i%2 == 0 { find(p) }
+	}
+	return text
+}
+
+func g(a int) {
+	check(`$${a} ${a}!`)
+	check("\t${a}!")
+	check("$$$${a} \"\n!")
+}
+
+//fgo:comptime
+func find(p ast.Node) {
+	s := p.StringValue()
+	for i := 0; i < len(s); i++ {
+		if s[i] == '!' { p.ErrorAt(i, "bad") }
+	}
+}

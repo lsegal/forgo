@@ -428,6 +428,11 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   literal with `n.ErrorAt(offset, msg)` or `n.ErrorRange(start, end, msg)`
   (byte offsets into its value), so that the compile error is at the exact
   line and column. Report every mistake, then return anything.
+- For text with Go expressions in it, call `n.Parts()` on a string literal
+  argument: it returns text, hole, text, ..., text, where the holes are the
+  expressions in `${expr}`. `$${` is a literal `${`. Don't parse holes by hand,
+  and don't expect `${` to mean anything in a string that no macro calls
+  `Parts` on. See `examples/macroparts`.
 - Macro calls are matched by plain function name (no overloading/qualified
   calls) and expanded before type-checking, in function bodies and in
   package-level declarations.
@@ -686,6 +691,11 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   is still type checked. `fgoeval.MayFollow` has the codes of type errors that
   are left out then, by `noder/irgen.go` and vet's `unitchecker`.
   `internal/forgo.MacroErrors` has the positions, with ends, for editors.
+- `fgoeval/parts.go` implements `Node.Parts`. It finds where holes end with
+  `go/scanner`, so both sides agree on that, and `NodeHost.ParseExpr` parses
+  each with the side's own parser (`syntax.ForgoParseExpr`, `go/parser`), with
+  the positions mapped into the literal. The parsers know nothing about holes
+  otherwise. `Names.UseHoles` keeps hygiene off the names in them.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
 - Comptime has two interpreters that must stay in step: the compiler's
