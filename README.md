@@ -116,15 +116,18 @@ Supported inside a comptime function body:
   bitwise operators work, and conversions like `uint64(x)`, `byte(x)`,
   `string(r)` and `[]byte(s)` convert;
 - `if`, `for` loops (3-clause, condition-only, and `range` over an int, a
-  string, a slice or a map), `break` and `continue`, compound assignment,
-  `++`/`--`;
+  string, a slice or a map), `switch` (with `fallthrough`), `break` and
+  `continue`, with or without a label, compound assignment, `++`/`--`;
 - slices and arrays: literals, `make`, `append`, `len`, `cap`, indexing,
   element assignment, and slicing (of strings too); structs and maps with
-  string keys;
+  string keys, including `v, ok := m[k]`;
 - methods with value and pointer receivers, on the package's named types,
   including methods and fields promoted from embedded fields, method values
   (`p.next`) and calls through an interface. A method needs its own
   `//fgo:comptime`;
+- type assertions (`x.(T)`, and with `, ok`) and type switches. The type must
+  be a predeclared one, one of the package, one that an imported package's
+  comptime code uses, or made of those;
 - pointers: `&x`, `&T{...}`, `new`, `*p`, fields through a pointer and
   comparison with `nil`;
 - function literals, which share the variables they use with the code around
@@ -132,16 +135,17 @@ Supported inside a comptime function body:
 - generic functions and generic types with their methods, with explicit or
   inferred type arguments;
 - multiple results, and named ones;
-- constants declared outside the function, of this or another package;
+- constants declared in the function, also in groups that use `iota` or
+  repeat the previous value, and outside it, of this or another package;
 - calls to other `//fgo:comptime` functions, including those of imported
   packages, and a small allow-list of real stdlib calls (`fmt.Sprintf`,
   `strconv.Itoa`, and the
   [`comptime/embed`](#comptimeembed--compile-time-file-reads) helpers
   below).
 
-Anything else (`switch`, labeled `break`, type assertions, `defer`,
-goroutines, channels, package-level variables, ...) reports a compile error
-at its own position if it is reached.
+Anything else (`defer`, `goto`, `select`, goroutines, channels, enums,
+package-level variables, ...) reports a compile error at its own position if
+it is reached.
 
 That is enough for a parser:
 
@@ -179,10 +183,10 @@ func (p *parser) number() *node {
 
 //fgo:comptime
 func (n *node) eval() int {
-	if n.op == '+' {
+	switch n.op {
+	case '+':
 		return n.left.eval() + n.right.eval()
-	}
-	if n.op == '*' {
+	case '*':
 		return n.left.eval() * n.right.eval()
 	}
 	return n.num

@@ -367,9 +367,10 @@ Constraints:
   `const`).
 - The comptime interpreter supports a subset of Go: basic-type locals with
   Go's integer semantics (wraparound, truncating division, shifts,
-  conversions), `if`, `for` (including `range`), `break`/`continue`,
-  slices, arrays, structs, maps with string keys, pointers, closures and
-  function values, methods (each marked `//fgo:comptime` itself; embedding
+  conversions), `if`, `for` (including `range`), `switch`,
+  `break`/`continue` (also labeled), local constants (also `iota` groups),
+  slices, arrays, structs, maps with string keys, pointers, type assertions
+  and type switches, closures and function values, methods (each marked `//fgo:comptime` itself; embedding
   and interfaces work), generic functions and types, multiple results,
   package-level constants, calls to other `//fgo:comptime` functions (of
   this or an imported package), and
@@ -377,10 +378,9 @@ Constraints:
   (or struct or map): `const table = build(n)` puts the table in the
   binary's data, so prefer it over building lookup tables in `init()`.
   The result can't hold pointers or functions.
-  **No `switch`, labeled `break`, type assertions, `defer`, goroutines or
-  package-level variables** inside a comptime function body:
-  use `if` chains and parameters, or compute the value at runtime (`var`,
-  `init()`) instead.
+  **No `defer`, `goto`, goroutines, channels, enums or package-level
+  variables** inside a comptime function body: use parameters, or compute
+  the value at runtime (`var`, `init()`) instead.
 - Called at run time, a comptime function is nogc code (a `//fgo:nogc`
   root, see Rule 4).
 - Read schemas, specs and other data files with `comptime/embed`
