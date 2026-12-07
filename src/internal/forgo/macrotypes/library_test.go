@@ -1,0 +1,426 @@
+// Copyright 2026 The Forgo Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package macrotypes
+
+import (
+	"encoding/json"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"internal/fgoeval"
+	"internal/forgo"
+	"internal/testenv"
+	"internal/txtar"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// everything uses names in every kind of syntax, in a macro's template and in
+// a comptime function.
+const everything = `
+-- every/go.mod --
+module example.com/every
+
+go 1.27
+
+require (
+	example.com/lib v0.0.0
+	example.com/third v0.0.0
+)
+
+replace (
+	example.com/lib => ../lib
+	example.com/third => ../third
+)
+-- every/every.go --
+package every
+
+import (
+	"errors"
+	"fmt"
+	str "strings"
+	"unsafe"
+
+	"example.com/lib"
+	. "example.com/third"
+)
+
+type pair[K comparable, V any] struct {
+	key K
+	val V
+}
+
+type (
+	grid  [size][]*point
+	point struct{ x, y int }
+	named map[string]point
+	shape enum {
+		round(radius int)
+		flat
+	}
+)
+
+const size, other = 2, "o"
+
+var table = map[string]int{other: size}
+
+func (p *point) sum() int { return p.x + p.y }
+
+func (p *point) Close() error { return nil }
+
+func fallible(n int) (int, error) { return n, nil }
+
+func swap[A, B any](a A, b B) (B, A) { return b, a }
+
+//fgo:macro
+func Every(x Node, f Node) Node {
+	return Quote(func() {
+		func(size int, opt ...string) (res int, err error) {
+			const local, third = iota + other2, len(other)
+			var a, b = swap[int, string](size, other)
+			var arr [third]point
+			type inner[T any] struct {
+				point
+				next *inner[T]
+			}
+			_ = inner[int]{point: point{x: 1}}
+			_ = grid{0: {{x: 1, y: local}, &point{2, 3}}}
+			_ = named{other: {x: size}}
+			_ = pair[string, point]{key: a, val: point{}}
+			_ = [...]Wrapper{{N: b}, 1: {N: int(unsafe.Sizeof(arr))}}
+			return
+		}(Splice(x))
+	})
+}
+
+const other2 = 3
+
+//fgo:macro
+func Statements(x Node, ch Node) Node {
+	return Quote(func() {
+	outer:
+		for i, n := 0, size; i < n; i++ {
+			switch y := any(Splice(x)).(type) {
+			case point, *point:
+				_ = y
+			case nil:
+				break outer
+			}
+			switch n := table[other]; n {
+			case size, len(other):
+				n++
+			default:
+				n += size
+			}
+		}
+		for key, val := range table {
+			table[key], table[other] = val, size
+		}
+		select {
+		case v, ok := <-Splice(ch):
+			fmt.Println(v, ok, size)
+		case Splice(ch) <- size:
+		default:
+		}
+		go func() { defer recover() }()
+		if p := (&point{x: size}); p.sum() > 0 && !false {
+			_ = p.x
+		} else if q := p.y; q > size {
+			_ = str.Repeat(other, q)[size:len(other):3]
+		} else {
+			lib.Describe(other)
+		}
+		func() (err error) {
+			with p := (&point{}) {
+				_ = p.sum()
+			}
+			v := fallible(size)?
+			throw errors.New(other) if v > size
+			return nil
+		}()
+		var i interface {
+			sum() int
+			fmt.Stringer
+		}
+		_, _ = i.(*point), map[chan<- point]func(point) shape{}
+		_ = lib.Sum(Splice(x)) + lib.Offset(1) + Base(2)
+		_ = func(s shape) { _ = (*point)(nil) }
+	})
+}
+
+//fgo:comptime
+func Comptime(n int, names []string) string {
+	size := helper(n)
+	for i := 0; i < size; i++ {
+		if i == lib.Offset(0) {
+			continue
+		}
+		size -= i
+	}
+	p := point{x: size, y: Base(other2)}
+	m := map[string]int{other: p.x}
+	return fmt.Sprint(str.ToUpper(names[0]), m[other], size)
+}
+
+//fgo:comptime
+func helper(n int) int { return n + len(other) }
+`
+
+// TestLibraries checks that Libraries returns exactly what the compiler
+// writes to export data.
+func TestLibraries(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	dir := t.TempDir()
+	script, err := os.ReadFile(filepath.Join(testenv.GOROOT(t), "src/cmd/go/testdata/script/build_fgo_library.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range append(txtar.Parse(script).Files, txtar.Parse([]byte(everything)).Files...) {
+		name := filepath.Join(dir, f.Name)
+		if err := os.MkdirAll(filepath.Dir(name), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, f.Data, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "list", "-export", "-deps", "-json=ImportPath,Export,Dir,GoFiles", ".")
+	cmd.Dir = filepath.Join(dir, "every")
+	cmd.Env = append(cmd.Environ(), "GO111MODULE=on", "GOPROXY=off", "GOFLAGS=-mod=mod", "GOWORK=off")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list: %v\n%s", err, stderr.String())
+	}
+	type listed struct {
+		ImportPath, Export, Dir string
+		GoFiles                 []string
+	}
+	pkgs := map[string]listed{}
+	for dec := json.NewDecoder(strings.NewReader(string(out))); ; {
+		var p listed
+		if err := dec.Decode(&p); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		pkgs[p.ImportPath] = p
+	}
+
+	fset := token.NewFileSet()
+	imp := importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+		return os.Open(pkgs[path].Export)
+	})
+	for _, path := range []string{"example.com/third", "example.com/lib", "example.com/every"} {
+		compiled, err := imp.Import(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var files []forgo.SourceFile
+		for _, name := range pkgs[path].GoFiles {
+			name = filepath.Join(pkgs[path].Dir, name)
+			src, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := parser.ParseFile(fset, name, src, parser.ParseComments|parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, forgo.SourceFile{File: f, Src: src})
+		}
+		got, err := fgoeval.DecodeLibraries(Libraries(fset, path, files, imp))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := fgoeval.DecodeLibraries(forgo.PackageLibraries(compiled))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(want) == 0 || len(got) != len(want) {
+			t.Fatalf("%s: got %d libraries, want %d", path, len(got), len(want))
+		}
+		for i, g := range got {
+			w := want[i]
+			if g.Src != w.Src {
+				gl, wl := strings.Split(g.Src, "\n"), strings.Split(w.Src, "\n")
+				for i := range min(len(gl), len(wl)) {
+					if gl[i] != wl[i] {
+						t.Errorf("%s: source of %s differs in line %d:\n got %s\nwant %s", path, w.Path, i+1, gl[i], wl[i])
+						break
+					}
+				}
+			}
+			g.Src, w.Src = "", ""
+			if !reflect.DeepEqual(g, w) {
+				t.Errorf("%s: got library\n%+v\nwant\n%+v", path, g, w)
+			}
+		}
+	}
+}
+
+const library = `package lib
+
+import "strings"
+
+type opts struct{ size int }
+
+func (o opts) get() int { return o.size }
+
+const scale = 10
+
+// Size is a macro.
+//
+//fgo:macro
+func Size(x Node) Node {
+	return Quote(func() {
+		opts{size: len(strings.ToUpper(Splice(x)))}.get()
+	})
+}
+
+//fgo:macro
+func Declare(x Node) Node {
+	return Quote(func() {
+		declared := Splice(x)
+		declared += scale
+	})
+}
+
+//fgo:comptime
+func Scaled(n int) int { return n * scale }
+`
+
+// sourceImporter imports package example.com/lib from source the way forgopls
+// does.
+type sourceImporter struct {
+	types.Importer
+	fset *token.FileSet
+	src  string
+	lib  *types.Package
+}
+
+func (m *sourceImporter) Import(path string) (*types.Package, error) {
+	if path != "example.com/lib" {
+		return m.Importer.Import(path)
+	}
+	if m.lib != nil {
+		return m.lib, nil
+	}
+	f, _ := parser.ParseFile(m.fset, "lib.go", m.src, parser.ParseComments|parser.SkipObjectResolution)
+	files := []*ast.File{f}
+	libs := Libraries(m.fset, path, []forgo.SourceFile{{File: f, Src: []byte(m.src)}}, m)
+	DeclareMacros(files)
+	conf := types.Config{Importer: m, IgnoreFuncBodies: true, Error: func(error) {}}
+	m.lib, _ = conf.Check(path, m.fset, files, nil)
+	forgo.SetPackageLibraries(m.lib, libs)
+	return m.lib, nil
+}
+
+func checkLibrary(t *testing.T, lib, src string) *checked {
+	t.Helper()
+	testenv.MustHaveGoBuild(t) // for the importer
+	fset := token.NewFileSet()
+	return checkFiles(t, fset, &sourceImporter{Importer: importer.Default(), fset: fset, src: lib}, src)
+}
+
+func TestImportedMacros(t *testing.T) {
+	for _, test := range []struct{ name, imp, pkg string }{
+		{"import", `"example.com/lib"`, "lib."},
+		{"renamed", `mac "example.com/lib"`, "mac."},
+		{"dot", `. "example.com/lib"`, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := checkLibrary(t, library, `package p
+import `+test.imp+`
+func F(s string) int {
+	n := `+test.pkg+`Size(s)
+	`+test.pkg+`Declare(n)
+	const c = `+test.pkg+`Scaled(4)
+	var _ [40]int = [c]int{}
+	return n + declared
+}
+`)
+			c.wantErrors()
+			if got := c.info.TypeOf(c.ident(0, "n", 0)); got == nil || got.String() != "int" {
+				t.Errorf("type of n is %v, want int", got)
+			}
+			for _, name := range []string{"Size", "Declare", "Scaled"} {
+				obj := c.info.Uses[c.ident(0, name, 0)]
+				if obj == nil || obj.Pkg().Path() != "example.com/lib" || !strings.HasPrefix(c.fset.Position(obj.Pos()).String(), "lib.go:") {
+					t.Errorf("%s resolves to %v, want its declaration", name, obj)
+				}
+			}
+			ast.Inspect(c.files[0], func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name != "p" && id.Name != "." && id.Name != "_" && c.info.ObjectOf(id) == nil {
+					t.Errorf("%v: %s does not resolve", c.fset.Position(id.Pos()), id.Name)
+				}
+				if call, ok := n.(*ast.CallExpr); ok && macroName(call) == "Size" && (c.info.TypeOf(call) == nil || c.info.TypeOf(call.Fun) == nil) {
+					t.Errorf("call has no type")
+				}
+				return true
+			})
+		})
+	}
+}
+
+func TestImportedMacroErrors(t *testing.T) {
+	c := checkLibrary(t, library, `package p
+import "example.com/lib"
+type T struct{}
+func F(n int) {
+	lib.Declare("a")
+	_ = lib.Size(undefined)
+	_ = lib.Size
+	lib := T{}
+	lib.Size(n)
+}
+var v = lib.Size("a")
+`)
+	c.wantErrors(
+		`7:10-7:10: macro Size can only be called, in a function`,
+		`11:13-11:13: macro Size can only be called, in a function`,
+		`5:2-5:18: cannot convert example.com/lib.scale (untyped int constant 10) to type string (in expansion of macro Declare)`,
+		`6:15-6:15: undefined: undefined`,
+		`9:6-9:6: lib.Size undefined (type T has no field or method Size)`,
+	)
+}
+
+// Functions that don't parse are left out, and the others work.
+func TestBrokenLibrary(t *testing.T) {
+	src := library + `
+//fgo:macro
+func Broken(x Node) Node {
+	return Quote(func() { x +  })
+}
+`
+	for _, src := range []string{src, src + "func (", src + "\nfunc Unfinished() {\n"} {
+		c := checkLibrary(t, src, `package p
+import "example.com/lib"
+func F(s string) int {
+	_ = lib.Broken(s)
+	return lib.Size(s)
+}
+`)
+		c.wantErrors()
+	}
+	// Every prefix of a library is something to be typed.
+	imp := &sourceImporter{Importer: importer.Default()}
+	for i := range len(library) {
+		imp.fset, imp.src, imp.lib = token.NewFileSet(), library[:i], nil
+		if lib, _ := imp.Import("example.com/lib"); lib != nil {
+			if _, err := forgo.LibraryFuncs(imp.fset, []*types.Package{lib}); err != nil {
+				t.Fatalf("library from %q: %v", library[:i], err)
+			}
+		}
+	}
+}
