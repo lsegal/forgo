@@ -8,8 +8,9 @@
 // runtime like any other function.
 //
 // At compile time, a relative path is resolved against the directory of
-// the source file containing the call, so `embed.ReadFile("data.txt")`
-// reads the file next to the .go/.fgo source it's written in. At runtime,
+// the package being compiled, so `embed.ReadFile("data.txt")` reads the
+// file next to the .go/.fgo source of the const it initializes, even if the
+// call is in a function that const calls. At runtime,
 // relative paths are resolved the normal way, against the process's
 // current working directory.
 //
@@ -22,6 +23,12 @@
 // single compile-time constant. Callers that need to handle a
 // missing/unreadable file gracefully at runtime should use the os package
 // directly instead.
+//
+// # Build inputs
+//
+// What is read at compile time is an input of the package: editing, adding
+// or removing a file that was read, listed or tested for existence rebuilds
+// it. Each file and directory is read at most once per package.
 //
 // # Filesystems
 //
@@ -358,8 +365,8 @@ func sortSearch(n int, f func(int) bool) int {
 // when called directly as a const initializer (see AGENTS.md rule 2);
 // this implementation is what runs when Load is instead called as an
 // ordinary function, e.g. assigned to a var or called inside a function
-// body. At compile time, relative patterns resolve against the source
-// file's directory; at runtime they resolve against the process's
+// body. At compile time, relative patterns resolve against the
+// package's directory; at runtime they resolve against the process's
 // current working directory, matching the rest of this package.
 func Load(patterns ...string) FS {
 	var files []file
