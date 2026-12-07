@@ -650,7 +650,8 @@ func f(n int) string {
 	}
 	return s
 }
-const result = f(1) + " " + f(3) + " " + f(5) + " " + f(6) + " " + f(1)
+func g() string { return f(1) + " " + f(3) + " " + f(5) + " " + f(6) + " " + f(1) }
+const result = g()
 
 -- break and continue in a switch --
 want "0 a2 a4 end 5"
