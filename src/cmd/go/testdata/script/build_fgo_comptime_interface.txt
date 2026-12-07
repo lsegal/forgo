@@ -3,21 +3,21 @@
 
 [short] skip
 
-! go build ./elem
+! go build -o $devnull ./elem
 stderr '^elem[/\\]main\.fgo:5:14: compile-time value has interface type any, which a constant can''t have \(use a concrete type such as int instead\)$'
 ! stderr 'internal compiler error'
 ! go vet ./elem
 stderr 'main\.fgo:5:14: compile-time value has interface type any'
 ! stderr panic
 
-! go build ./field
+! go build -o $devnull ./field
 stderr '^field[/\\]main\.fgo:7:14: compile-time value has interface type any'
 ! stderr 'internal compiler error'
 ! go vet ./field
 stderr 'main\.fgo:7:14: compile-time value has interface type any'
 ! stderr panic
 
-! go build ./slice
+! go build -o $devnull ./slice
 stderr '^slice[/\\]main\.fgo:5:11: \[0\] in compile-time value has interface type any'
 ! stderr 'internal compiler error'
 ! go vet ./slice
@@ -25,7 +25,7 @@ stderr 'main\.fgo:5:11: \[0\] in compile-time value has interface type any'
 ! stderr panic
 
 # So is one of a type parameter's type.
-! go build ./typeparam
+! go build -o $devnull ./typeparam
 stderr '^typeparam[/\\]main\.fgo:7:12: compile-time value has type parameter type T, which a constant can''t have$'
 ! go vet ./typeparam
 stderr 'main\.fgo:7:12: compile-time value has type parameter type T'
