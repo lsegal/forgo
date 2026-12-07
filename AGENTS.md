@@ -418,6 +418,12 @@ double(compute()) // expands, at compile time, to: compute() + compute()
 - Macro calls are matched by plain function name (no overloading/qualified
   calls), expanded before type-checking, and only within function bodies
   — not in a package-level `var`/`const` initializer.
+- A macro that needs to know a type is marked `//fgo:macro typed` and imports
+  `comptime/ast`: `x.Type().Kind()`, `.Fields()`, `.Identical(u)` and so on,
+  `x.Mode()`, and `ast.Lookup("name")`. It expands during type checking, and
+  its call has the type of the expansion. The type of an unconverted literal
+  is `untyped ...`: use `x.Type().Default()`. Use an ordinary macro when the
+  expansion does not depend on types. See `examples/macrotyped`.
 
 ## Rule 4: mark allocation-heavy code `//fgo:nogc`
 
@@ -656,6 +662,22 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   themselves, and a comptime function's own macro calls are expanded before
   a macro runs it (`BeforeCall`). Imports only macro bodies use become
   blank ones. Literals are spelled by `fgoeval.LiteralText`.
+- Typed macros (`//fgo:macro typed`): `noder/forgo_typed.go` is the
+  expander's side. The expansion pass leaves their calls alone. If there are
+  any, it type checks the package with `types2.Config.ForgoMacros` set,
+  before anything is lowered (so types2 also checks `?`, `throw` and postfix
+  `if`). `types2/forgo_typed.go` has each call expanded when the checker
+  gets to it, checks the expansion in its place, and adds the package-level
+  declarations from `ast.Declare`. The checker's own order and cycle
+  detection are what orders the expansions. The expander then puts the
+  expansions into the trees, and the package is checked again as usual.
+  Errors of the first check are only reported if an expansion failed.
+  `types2/forgo_query.go` implements `comptime/ast`'s `Type`;
+  `go/types/forgo_query.go` is generated from it. `go/types/forgo_typed.go`
+  and `internal/forgo/typed.go` mirror the rest. Tools call
+  `forgo.ExpandTypedMacros` with their `types.Config`. Tests:
+  `go/types/forgo_typed_test.go` and
+  `cmd/go/testdata/script/build_fgo_macro_typed.txt`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
 - Comptime has two interpreters that must stay in step: the compiler's
