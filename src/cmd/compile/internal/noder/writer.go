@@ -390,7 +390,7 @@ func (pw *pkgWriter) newWriter(k pkgbits.SectionKind, marker pkgbits.SyncMarker)
 // pos writes the position of p into the element bitstream.
 func (w *writer) pos(p poser) {
 	w.Sync(pkgbits.SyncPos)
-	pos := p.Pos()
+	pos := forgoCallPos(p.Pos()) // forgo: expansions are where the macro call is
 
 	// TODO(mdempsky): Track down the remaining cases here and fix them.
 	if !w.Bool(pos.IsKnown()) {

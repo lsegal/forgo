@@ -6,17 +6,77 @@ package forgo
 
 import (
 	"cmd/compile/internal/syntax"
-	"go/constant"
-	"go/token"
+	"fmt"
 	"internal/fgoeval"
+	"path/filepath"
 )
+
+// NodeVal is a syntax tree that a macro works on.
+type NodeVal = fgoeval.NodeVal
+
+// EvalMacro runs a //fgo:macro function, binding its parameters to the
+// unevaluated argument syntax trees, and returns the syntax tree the macro
+// expands to. It calls in.Declare with the package-level declarations the
+// macro adds. None of it shares nodes with the arguments or the macro.
+func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (result syntax.Node, err error) {
+	// Nothing has type-checked the macro, or the comptime functions it
+	// calls, so evaluating them can apply an operation to values it is not
+	// defined for. That is the program's error, not the compiler's.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			if e, ok := r.(runtimeErr); ok {
+				err = e.Err
+			} else {
+				err = fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
+			}
+		}
+	}()
+	if in.Names == nil {
+		in.Names = new(fgoeval.Names)
+	}
+	outer := in.expansion // if a comptime function the macro calls is being expanded
+	in.expansion = &fgoeval.Expansion{Names: in.Names}
+	defer func() { in.expansion = outer }()
+
+	vargs := make([]Value, len(argNodes))
+	for i, n := range argNodes {
+		vargs[i] = NodeVal{Syntax: toNode{}.node(n)}
+	}
+	v, err := in.call(fn, vargs)
+	if err != nil {
+		return nil, err
+	}
+	nv, ok := v.(NodeVal)
+	if !ok || nv.Syntax == nil {
+		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Value)
+	}
+	n, declNodes := in.expansion.Finish(nv.Syntax)
+	var decls []syntax.Decl
+	for _, d := range declNodes {
+		decls = append(decls, fromDecls(d)...)
+	}
+	if n.IsExpr() {
+		result = fromExpr(n)
+	} else {
+		result = fromStmt(n)
+	}
+	for _, d := range decls {
+		if in.Declare == nil {
+			return nil, fmt.Errorf("forgo: ast.Declare cannot be used here")
+		}
+		in.Declare(d)
+	}
+	return result, nil
+}
 
 // evalQuote implements the Quote(func(){ ... }) builtin available inside
 // //fgo:macro bodies. It captures the function literal's body as an AST
 // template (without evaluating it), substitutes any Splice(x) call it finds
-// for the value of x in the current macro scope, and returns the
-// result as a NodeVal. A single-statement expression template unwraps to
-// that expression, so the macro can be used in expression position.
+// for the value of x in the current macro scope (a syntax tree as it is, a
+// computed scalar as a literal), and returns the result as a NodeVal. A
+// single-statement expression template unwraps to that expression, so the
+// macro can be used in expression position.
 func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
 	if len(call.ArgList) != 1 {
 		fail("forgo: Quote takes exactly one func literal argument")
@@ -25,146 +85,81 @@ func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
 	if !ok {
 		fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
 	}
-
-	body := in.subst(sc, lit.Body).(*syntax.BlockStmt)
-
-	if len(body.List) == 1 {
-		if es, ok := body.List[0].(*syntax.ExprStmt); ok {
-			return NodeVal{Node: es.X}
-		}
-		return NodeVal{Node: body.List[0]}
-	}
-	return NodeVal{Node: body}
+	body := toNode{pos: in.TemplatePos}.node(lit.Body)
+	return fgoeval.Template(body, func(arg *node) Value {
+		return in.evalExpr(sc, arg.Src.(syntax.Expr))
+	})
 }
 
-// subst deep-clones n, replacing every Splice(x) call expression it finds
-// with the value of x in the macro: a syntax tree (a macro parameter or
-// something quoted) as it is, a computed scalar as a literal.
-func (in *Interp) subst(sc *scope, n syntax.Node) syntax.Node {
-	if n == nil {
-		return nil
-	}
-	switch x := n.(type) {
-	case *syntax.Name:
-		nn := *x
-		return &nn
-
-	case *syntax.BasicLit:
-		nn := *x
-		return &nn
-
-	case *syntax.ParenExpr:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		return &nn
-
-	case *syntax.Operation:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		if x.Y != nil {
-			nn.Y = in.substExpr(sc, x.Y)
-		}
-		return &nn
-
-	case *syntax.SelectorExpr:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		return &nn
-
-	case *syntax.IndexExpr:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		nn.Index = in.substExpr(sc, x.Index)
-		return &nn
-
-	case *syntax.CallExpr:
-		if name, ok := x.Fun.(*syntax.Name); ok && name.Value == "Splice" {
-			if len(x.ArgList) != 1 {
-				fail("forgo: Splice takes exactly one argument")
-			}
-			v := in.evalExpr(sc, x.ArgList[0])
-			if nv, ok := v.(NodeVal); ok {
-				return nv.Node
-			}
-			return literalNode(x.Pos(), v)
-		}
-		nn := *x
-		nn.Fun = in.substExpr(sc, x.Fun)
-		if x.ArgList != nil {
-			args := make([]syntax.Expr, len(x.ArgList))
-			for i, a := range x.ArgList {
-				args[i] = in.substExpr(sc, a)
-			}
-			nn.ArgList = args
-		}
-		return &nn
-
-	case *syntax.ExprStmt:
-		nn := *x
-		switch n := in.subst(sc, x.X).(type) {
-		case syntax.Expr:
-			nn.X = n
-		default:
-			return n // Splice of a statement
-		}
-		return &nn
-
-	case *syntax.ReturnStmt:
-		nn := *x
-		if x.Results != nil {
-			nn.Results = in.substExpr(sc, x.Results)
-		}
-		return &nn
-
-	case *syntax.AssignStmt:
-		nn := *x
-		nn.Lhs = in.substExpr(sc, x.Lhs)
-		if x.Rhs != nil {
-			nn.Rhs = in.substExpr(sc, x.Rhs)
-		}
-		return &nn
-
-	case *syntax.IfStmt:
-		nn := *x
-		nn.Cond = in.substExpr(sc, x.Cond)
-		nn.Then = in.subst(sc, x.Then).(*syntax.BlockStmt)
-		if x.Else != nil {
-			nn.Else = in.subst(sc, x.Else).(syntax.Stmt)
-		}
-		return &nn
-
-	case *syntax.BlockStmt:
-		nn := *x
-		list := make([]syntax.Stmt, len(x.List))
-		for i, s := range x.List {
-			list[i] = in.subst(sc, s).(syntax.Stmt)
-		}
-		nn.List = list
-		return &nn
-
-	default:
-		// Node kinds not explicitly handled are returned unchanged; they
-		// cannot contain a Splice(...) call created from macro parameters
-		// in the templates forgo v1 supports.
-		return n
-	}
-}
-
-// substExpr is subst where the template needs an expression.
-func (in *Interp) substExpr(sc *scope, e syntax.Expr) syntax.Expr {
-	x, ok := in.subst(sc, e).(syntax.Expr)
+// evalNodeCall evaluates a call of a function of comptime/ast, or of a
+// method of a Node, reporting whether call was one.
+func (in *Interp) evalNodeCall(sc *scope, call *syntax.CallExpr) (Value, bool) {
+	sel, ok := call.Fun.(*syntax.SelectorExpr)
 	if !ok {
-		fail("forgo: cannot splice a statement where an expression is needed")
+		return nil, false
 	}
-	return x
+	if isAST(sc, sel.X) {
+		pos := call.Pos()
+		if in.TemplatePos != nil {
+			pos = in.TemplatePos(pos)
+		}
+		return fgoeval.NodeCall(in.expansion, pos, sel.Sel.Value, in.nodeArgs(sc, call)), true
+	}
+	if x, ok := sel.X.(*syntax.Name); ok {
+		if _, isVar := sc.get(x.Value); !isVar {
+			return nil, false // a package
+		}
+	}
+	nv, ok := in.evalExpr(sc, sel.X).(NodeVal)
+	if !ok {
+		return nil, false
+	}
+	return fgoeval.NodeMethod(nodeHost{}, nv, sel.Sel.Value, in.nodeArgs(sc, call)), true
 }
 
-// checkComptimeArg fails if v, an argument of comptime function fn, is
-// syntax: comptime functions take ordinary values.
-func (in *Interp) checkComptimeArg(fn string, v Value) {
-	if _, ok := v.(NodeVal); ok {
-		fail("forgo: cannot pass unevaluated syntax to comptime function %s; use Literal(x) for the value of a literal macro argument", fn)
+// isAST reports whether x is the name of package comptime/ast.
+func isAST(sc *scope, x syntax.Expr) bool {
+	n, ok := x.(*syntax.Name)
+	if !ok || n.Value != "ast" {
+		return false
 	}
+	_, isVar := sc.get("ast")
+	return !isVar
+}
+
+func (in *Interp) nodeArgs(sc *scope, call *syntax.CallExpr) []Value {
+	var args []Value
+	for i, a := range call.ArgList {
+		if n, ok := a.(*syntax.Name); ok && n.Value == "nil" {
+			args = append(args, nil)
+			continue
+		}
+		v := in.evalExpr(sc, a)
+		if call.HasDots && i == len(call.ArgList)-1 {
+			list, ok := v.(arrayVal)
+			if !ok {
+				fail("forgo: cannot spread this value: it is not a slice")
+			}
+			args = append(args, list.Elems...)
+			continue
+		}
+		args = append(args, v)
+	}
+	return args
+}
+
+// checkComptimeArg fails if v, argument i of comptime function fn, is
+// syntax, unless that is what the function takes.
+func (in *Interp) checkComptimeArg(fn *syntax.FuncDecl, i int, v Value) {
+	if _, ok := v.(NodeVal); !ok {
+		return
+	}
+	if params := fn.Type.ParamList; len(params) > 0 {
+		if t := params[min(i, len(params)-1)].Type; fgoeval.IsNodeType(toNode{}.node(t)) {
+			return
+		}
+	}
+	fail("forgo: cannot pass unevaluated syntax to comptime function %s; use Literal(x) for the value of a literal macro argument", fn.Name.Value)
 }
 
 // evalLiteral implements the Literal(x) builtin available inside
@@ -176,58 +171,23 @@ func (in *Interp) evalLiteral(sc *scope, call *syntax.CallExpr) Value {
 		fail("forgo: Literal takes exactly one argument")
 	}
 	nv, ok := in.evalExpr(sc, call.ArgList[0]).(NodeVal)
-	if !ok {
+	if !ok || nv.Syntax == nil {
 		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
 	}
-	e, _ := nv.Node.(syntax.Expr)
-	if v := literalOf(e); v != nil {
-		return v
-	}
-	panic(runtimeErr{Err: &PosError{Pos: syntax.StartPos(nv.Node), Msg: "argument must be a literal"}})
+	return fgoeval.NodeMethod(nodeHost{}, nv, "Value", nil)
 }
 
-// literalOf returns the value of literal e, or nil if e is not one.
-func literalOf(e syntax.Expr) constant.Value {
-	switch x := e.(type) {
-	case *syntax.ParenExpr:
-		return literalOf(x.X)
-	case *syntax.BasicLit:
-		if x.Kind != syntax.ImagLit {
-			return literalValue(x)
-		}
-	case *syntax.Operation:
-		if x.Y != nil || x.Op != syntax.Sub && x.Op != syntax.Add {
-			return nil
-		}
-		v := literalOf(x.X)
-		if v == nil || v.Kind() != constant.Int && v.Kind() != constant.Float {
-			return nil
-		}
-		return constant.UnaryOp(tokenFor(x.Op), v, 0)
+// nodeHost implements fgoeval.NodeHost.
+type nodeHost struct{}
+
+func (nodeHost) Position(p any) (file string, line, col int) {
+	pos := posOf(p)
+	if base := pos.Base(); base != nil {
+		file = filepath.Base(pos.RelFilename())
 	}
-	return nil
+	return file, int(pos.RelLine()), int(pos.RelCol())
 }
 
-// literalNode returns a new literal at pos with scalar value v.
-func literalNode(pos syntax.Pos, v Value) syntax.Expr {
-	text, kind, neg := fgoeval.LiteralText(v)
-	if kind == token.IDENT {
-		return syntax.NewName(pos, text)
-	}
-	lit := &syntax.BasicLit{Value: text}
-	lit.SetPos(pos)
-	switch kind {
-	case token.INT:
-		lit.Kind = syntax.IntLit
-	case token.FLOAT:
-		lit.Kind = syntax.FloatLit
-	case token.STRING:
-		lit.Kind = syntax.StringLit
-	}
-	if !neg {
-		return lit
-	}
-	op := &syntax.Operation{Op: syntax.Sub, X: lit}
-	op.SetPos(pos)
-	return op
+func (nodeHost) FailAt(n *node, msg string) {
+	panic(runtimeErr{Err: &PosError{Pos: posOf(n.Start().Pos), Msg: msg}})
 }

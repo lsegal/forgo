@@ -69,14 +69,6 @@ func (in *Interp) nativeCall(pos syntax.Pos, pkg, fn string, args []Value) (Valu
 	return fgoeval.NativeCall(dir, pkg, fn, args)
 }
 
-// NodeVal wraps a syntax tree produced or manipulated by a macro.
-type NodeVal struct {
-	Node syntax.Node
-}
-
-// IsSyntaxTree implements fgoeval.SyntaxTree.
-func (NodeVal) IsSyntaxTree() {}
-
 // A PosError is an evaluation error with a better position than that of
 // the call being evaluated.
 type PosError struct {
@@ -96,6 +88,19 @@ type Interp struct {
 	// before it runs. Macro expansion uses it to expand the macro calls
 	// in the function's own body first. It may fail with fgoeval.Fail.
 	BeforeCall func(*syntax.FuncDecl)
+
+	// Declare adds a declaration a macro makes to the package.
+	Declare func(syntax.Decl)
+
+	// Names makes up names for what macros declare. EvalMacro sets it if
+	// it is nil.
+	Names *fgoeval.Names
+
+	// TemplatePos, if not nil, maps the positions of the syntax that
+	// comes from a macro's own source.
+	TemplatePos func(syntax.Pos) syntax.Pos
+
+	expansion *fgoeval.Expansion // of the macro call being evaluated, or nil
 }
 
 type scope struct {
@@ -155,33 +160,6 @@ type returnSignal struct{ val Value }
 // breakSignal and continueSignal end the innermost loop's iteration.
 type breakSignal struct{}
 type continueSignal struct{}
-
-// EvalMacro runs a //fgo:macro function, binding its parameters to the
-// unevaluated argument syntax trees, and returns the syntax tree the macro
-// expands to.
-func (in *Interp) EvalMacro(fn *syntax.FuncDecl, argNodes []syntax.Node) (node syntax.Node, err error) {
-	// Nothing has type-checked the macro, or the comptime functions it
-	// calls, so evaluating them can apply an operation to values it is not
-	// defined for. That is the program's error, not the compiler's.
-	defer func() {
-		if r := recover(); r != nil {
-			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
-		}
-	}()
-	vargs := make([]Value, len(argNodes))
-	for i, n := range argNodes {
-		vargs[i] = NodeVal{Node: n}
-	}
-	v, err := in.call(fn, vargs)
-	if err != nil {
-		return nil, err
-	}
-	nv, ok := v.(NodeVal)
-	if !ok {
-		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Value)
-	}
-	return nv.Node, nil
-}
 
 // EvalExprValue evaluates a self-contained expression (literals,
 // parenthesization, unary/binary operators, composite literals, and calls
@@ -253,7 +231,16 @@ func (in *Interp) call(fn *syntax.FuncDecl, args []Value) (val Value, err error)
 			i++
 			continue
 		}
-		if i < len(args) {
+		if d, ok := p.Type.(*syntax.DotsType); ok && i == len(fn.Type.ParamList)-1 {
+			rest := arrayVal{}
+			for _, v := range args[min(i, len(args)):] {
+				if cv, ok := v.(constant.Value); ok {
+					v = convertTo(cv, typeName(d.Elem))
+				}
+				rest.Elems = append(rest.Elems, v)
+			}
+			sc.define(p.Name.Value, rest)
+		} else if i < len(args) {
 			t := typeName(p.Type)
 			v := args[i]
 			if cv, ok := v.(constant.Value); ok {
@@ -625,6 +612,11 @@ func (in *Interp) evalExpr(sc *scope, e syntax.Expr) Value {
 		return in.evalCompositeLit(sc, x)
 
 	case *syntax.SelectorExpr:
+		if isAST(sc, x.X) {
+			if v, ok := fgoeval.NodeConst(x.Sel.Value); ok {
+				return v
+			}
+		}
 		base := in.evalExpr(sc, x.X)
 		obj, ok := base.(objectVal)
 		if !ok {
@@ -1054,6 +1046,9 @@ func (in *Interp) evalCall(sc *scope, call *syntax.CallExpr) Value {
 	if name, ok := call.Fun.(*syntax.Name); ok && name.Value == "Quote" {
 		return in.evalQuote(sc, call)
 	}
+	if v, ok := in.evalNodeCall(sc, call); ok {
+		return v
+	}
 
 	// Unwrap generic instantiation syntax (f[T](args...), or f[T1, T2](args...)
 	// via T.(*syntax.ListExpr)). The interpreter has no type information, so
@@ -1103,7 +1098,7 @@ func (in *Interp) evalCall(sc *scope, call *syntax.CallExpr) Value {
 		args := make([]Value, len(call.ArgList))
 		for i, a := range call.ArgList {
 			args[i] = in.evalExpr(sc, a)
-			in.checkComptimeArg(name.Value, args[i])
+			in.checkComptimeArg(fn, i, args[i])
 		}
 		if in.BeforeCall != nil {
 			in.BeforeCall(fn)

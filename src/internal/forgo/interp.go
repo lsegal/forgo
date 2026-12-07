@@ -47,14 +47,6 @@ import (
 // evaluation).
 type Value = fgoeval.Value
 
-// NodeVal wraps a syntax tree produced or manipulated by a macro.
-type NodeVal struct {
-	Node ast.Node
-}
-
-// IsSyntaxTree implements fgoeval.SyntaxTree.
-func (NodeVal) IsSyntaxTree() {}
-
 // A PosError is an evaluation error with a better position than that of
 // the call being evaluated.
 type PosError struct {
@@ -80,6 +72,15 @@ type Interp struct {
 	// file containing the call. If nil, paths are relative to the
 	// current directory.
 	Fset *token.FileSet
+
+	// Declare adds a declaration a macro makes to the package.
+	Declare func(ast.Decl)
+
+	// Names makes up names for what macros declare. EvalMacro sets it if
+	// it is nil.
+	Names *fgoeval.Names
+
+	expansion *fgoeval.Expansion // of the macro call being evaluated, or nil
 }
 
 // IsComptime reports whether fd is a function declaration carrying the
@@ -160,36 +161,6 @@ type (
 
 var fail = fgoeval.Fail
 
-// EvalMacro runs a //fgo:macro function, binding its parameters to the
-// unevaluated argument syntax trees, and returns the syntax tree the macro
-// expands to.
-func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (node ast.Node, err error) {
-	// Nothing has type-checked the macro, or the comptime functions it
-	// calls, so evaluating them can apply an operation to values it is not
-	// defined for. That is the program's error, not the compiler's.
-	defer func() {
-		if r := recover(); r != nil {
-			if _, ok := r.(expandError); ok {
-				panic(r) // from BeforeCall, already positioned
-			}
-			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
-		}
-	}()
-	vargs := make([]Value, len(argNodes))
-	for i, n := range argNodes {
-		vargs[i] = NodeVal{Node: n}
-	}
-	v, err := in.call(fn, vargs)
-	if err != nil {
-		return nil, err
-	}
-	nv, ok := v.(NodeVal)
-	if !ok {
-		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Name)
-	}
-	return nv.Node, nil
-}
-
 // EvalExprValue evaluates a self-contained expression (literals,
 // operators, composite literals, and calls to //fgo:comptime functions or
 // forgo's native compile-time helpers, optionally followed by field
@@ -241,6 +212,17 @@ func (in *Interp) call(fn *ast.FuncDecl, args []Value) (val Value, err error) {
 	sc := newScope(nil)
 	i := 0
 	for _, f := range fn.Type.Params.List {
+		if d, ok := f.Type.(*ast.Ellipsis); ok && len(f.Names) == 1 {
+			rest := fgoeval.ArrayVal{}
+			for _, v := range args[min(i, len(args)):] {
+				if cv, ok := v.(constant.Value); ok {
+					v = fgoeval.Convert(cv, typeName(d.Elt))
+				}
+				rest.Elems = append(rest.Elems, v)
+			}
+			sc.define(f.Names[0].Name, rest)
+			break
+		}
 		t := typeName(f.Type)
 		if len(f.Names) == 0 {
 			i++
@@ -614,6 +596,11 @@ func (in *Interp) eval(sc *scope, e ast.Expr) Value {
 	case *ast.CompositeLit:
 		return in.compositeLit(sc, x)
 	case *ast.SelectorExpr:
+		if isAST(sc, x.X) {
+			if v, ok := fgoeval.NodeConst(x.Sel.Name); ok {
+				return v
+			}
+		}
 		obj, ok := in.eval(sc, x.X).(fgoeval.ObjectVal)
 		if !ok {
 			fail("forgo: cannot select field %q from a non-struct/map value in comptime evaluation", x.Sel.Name)
@@ -738,6 +725,9 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 	if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "Quote" {
 		return in.evalQuote(sc, call)
 	}
+	if v, ok := in.evalNodeCall(sc, call); ok {
+		return v
+	}
 	fun := ast.Unparen(call.Fun)
 	switch ix := fun.(type) {
 	case *ast.IndexExpr:
@@ -789,7 +779,7 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 	args := make([]Value, len(call.Args))
 	for i, a := range call.Args {
 		args[i] = in.eval(sc, a)
-		in.checkComptimeArg(name.Name, args[i])
+		in.checkComptimeArg(fn, i, args[i])
 	}
 	if in.BeforeCall != nil {
 		in.BeforeCall(fn)

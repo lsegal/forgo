@@ -8,19 +8,82 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/constant"
 	"go/token"
 	"internal/fgoeval"
 	"path"
+	"path/filepath"
 	"strconv"
 )
+
+// NodeVal is a syntax tree that a macro works on.
+type NodeVal = fgoeval.NodeVal
+
+// EvalMacro runs a //fgo:macro function, binding its parameters to the
+// unevaluated argument syntax trees, and returns the syntax tree the macro
+// expands to. It calls in.Declare with the package-level declarations the
+// macro adds. None of it shares nodes with the arguments or the macro.
+func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (result ast.Node, err error) {
+	// Nothing has type-checked the macro, or the comptime functions it
+	// calls, so evaluating them can apply an operation to values it is not
+	// defined for. That is the program's error, not the compiler's.
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(expandError); ok {
+				panic(r) // from BeforeCall, already positioned
+			}
+			result = nil
+			if e, ok := r.(fgoeval.Error); ok {
+				err = e.Err
+			} else {
+				err = fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
+			}
+		}
+	}()
+	if in.Names == nil {
+		in.Names = new(fgoeval.Names)
+	}
+	outer := in.expansion // if a comptime function the macro calls is being expanded
+	in.expansion = &fgoeval.Expansion{Names: in.Names}
+	defer func() { in.expansion = outer }()
+
+	vargs := make([]Value, len(argNodes))
+	for i, n := range argNodes {
+		vargs[i] = NodeVal{Syntax: toNode(n)}
+	}
+	v, err := in.call(fn, vargs)
+	if err != nil {
+		return nil, err
+	}
+	nv, ok := v.(NodeVal)
+	if !ok || nv.Syntax == nil {
+		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Name)
+	}
+	n, declNodes := in.expansion.Finish(nv.Syntax)
+	var decls []ast.Decl
+	for _, d := range declNodes {
+		decls = append(decls, fromDecl(d))
+	}
+	if n.IsExpr() {
+		result = fromExpr(n)
+	} else {
+		result = fromStmt(n)
+	}
+	for _, d := range decls {
+		if in.Declare == nil {
+			return nil, fmt.Errorf("forgo: ast.Declare cannot be used here")
+		}
+		in.Declare(d)
+	}
+	return result, nil
+}
 
 // evalQuote implements the Quote(func(){ ... }) builtin available inside
 // //fgo:macro bodies. It captures the function literal's body as an AST
 // template (without evaluating it), substitutes any Splice(x) call it finds
-// for the value of x in the current macro scope, and returns the
-// result as a NodeVal. A single-statement expression template unwraps to
-// that expression, so the macro can be used in expression position.
+// for the value of x in the current macro scope (a syntax tree as it is, a
+// computed scalar as a literal), and returns the result as a NodeVal. A
+// single-statement expression template unwraps to that expression, so the
+// macro can be used in expression position.
 func (in *Interp) evalQuote(sc *scope, call *ast.CallExpr) Value {
 	if len(call.Args) != 1 {
 		fail("forgo: Quote takes exactly one func literal argument")
@@ -29,163 +92,81 @@ func (in *Interp) evalQuote(sc *scope, call *ast.CallExpr) Value {
 	if !ok {
 		fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
 	}
-
-	body := in.subst(sc, lit.Body).(*ast.BlockStmt)
-
-	if len(body.List) == 1 {
-		if es, ok := body.List[0].(*ast.ExprStmt); ok {
-			return NodeVal{Node: es.X}
-		}
-		return NodeVal{Node: body.List[0]}
-	}
-	return NodeVal{Node: body}
+	body := toNode(lit.Body)
+	return fgoeval.Template(body, func(arg *node) Value {
+		return in.eval(sc, arg.Src.(ast.Expr))
+	})
 }
 
-// subst deep-clones n, replacing every Splice(x) call expression it finds
-// with the value of x in the macro: a syntax tree (a macro parameter or
-// something quoted) as it is, a computed scalar as a literal.
-func (in *Interp) subst(sc *scope, n ast.Node) ast.Node {
-	if n == nil {
-		return nil
-	}
-	switch x := n.(type) {
-	case *ast.Ident:
-		nn := *x
-		nn.Obj = nil
-		return &nn
-
-	case *ast.BasicLit:
-		nn := *x
-		return &nn
-
-	case *ast.ParenExpr:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		return &nn
-
-	case *ast.UnaryExpr:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		return &nn
-
-	case *ast.BinaryExpr:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		nn.Y = in.substExpr(sc, x.Y)
-		return &nn
-
-	case *ast.SelectorExpr:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		nn.Sel = in.subst(sc, x.Sel).(*ast.Ident)
-		return &nn
-
-	case *ast.IndexExpr:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		nn.Index = in.substExpr(sc, x.Index)
-		return &nn
-
-	case *ast.CallExpr:
-		if name, ok := x.Fun.(*ast.Ident); ok && name.Name == "Splice" {
-			if len(x.Args) != 1 {
-				fail("forgo: Splice takes exactly one argument")
-			}
-			v := in.eval(sc, x.Args[0])
-			if nv, ok := v.(NodeVal); ok {
-				return nv.Node
-			}
-			return literalNode(x.Pos(), v)
-		}
-		nn := *x
-		nn.Fun = in.substExpr(sc, x.Fun)
-		if x.Args != nil {
-			args := make([]ast.Expr, len(x.Args))
-			for i, a := range x.Args {
-				args[i] = in.substExpr(sc, a)
-			}
-			nn.Args = args
-		}
-		return &nn
-
-	case *ast.ExprStmt:
-		nn := *x
-		switch n := in.subst(sc, x.X).(type) {
-		case ast.Expr:
-			nn.X = n
-		default:
-			return n // Splice of a statement
-		}
-		return &nn
-
-	case *ast.ReturnStmt:
-		nn := *x
-		nn.Results = in.substList(sc, x.Results)
-		return &nn
-
-	case *ast.AssignStmt:
-		nn := *x
-		nn.Lhs = in.substList(sc, x.Lhs)
-		nn.Rhs = in.substList(sc, x.Rhs)
-		return &nn
-
-	case *ast.IncDecStmt:
-		nn := *x
-		nn.X = in.substExpr(sc, x.X)
-		return &nn
-
-	case *ast.IfStmt:
-		nn := *x
-		nn.Cond = in.substExpr(sc, x.Cond)
-		nn.Body = in.subst(sc, x.Body).(*ast.BlockStmt)
-		if x.Else != nil {
-			nn.Else = in.subst(sc, x.Else).(ast.Stmt)
-		}
-		return &nn
-
-	case *ast.BlockStmt:
-		nn := *x
-		list := make([]ast.Stmt, len(x.List))
-		for i, s := range x.List {
-			list[i] = in.subst(sc, s).(ast.Stmt)
-		}
-		nn.List = list
-		return &nn
-
-	default:
-		// Node kinds not explicitly handled are returned unchanged; they
-		// cannot contain a Splice(...) call created from macro parameters
-		// in the templates forgo v1 supports.
-		return n
-	}
-}
-
-func (in *Interp) substList(sc *scope, list []ast.Expr) []ast.Expr {
-	if list == nil {
-		return nil
-	}
-	out := make([]ast.Expr, len(list))
-	for i, e := range list {
-		out[i] = in.substExpr(sc, e)
-	}
-	return out
-}
-
-// substExpr is subst where the template needs an expression.
-func (in *Interp) substExpr(sc *scope, e ast.Expr) ast.Expr {
-	x, ok := in.subst(sc, e).(ast.Expr)
+// evalNodeCall evaluates a call of a function of comptime/ast, or of a
+// method of a Node, reporting whether call was one.
+func (in *Interp) evalNodeCall(sc *scope, call *ast.CallExpr) (Value, bool) {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
-		fail("forgo: cannot splice a statement where an expression is needed")
+		return nil, false
 	}
-	return x
+	if isAST(sc, sel.X) {
+		return fgoeval.NodeCall(in.expansion, call.Pos(), sel.Sel.Name, in.nodeArgs(sc, call)), true
+	}
+	if x, ok := sel.X.(*ast.Ident); ok {
+		if _, isVar := sc.get(x.Name); !isVar {
+			return nil, false // a package
+		}
+	}
+	nv, ok := in.eval(sc, sel.X).(NodeVal)
+	if !ok {
+		return nil, false
+	}
+	return fgoeval.NodeMethod(nodeHost{in.Fset}, nv, sel.Sel.Name, in.nodeArgs(sc, call)), true
 }
 
-// checkComptimeArg fails if v, an argument of comptime function fn, is
-// syntax: comptime functions take ordinary values.
-func (in *Interp) checkComptimeArg(fn string, v Value) {
-	if _, ok := v.(NodeVal); ok {
-		fail("forgo: cannot pass unevaluated syntax to comptime function %s; use Literal(x) for the value of a literal macro argument", fn)
+// isAST reports whether x is the name of package comptime/ast.
+func isAST(sc *scope, x ast.Expr) bool {
+	n, ok := x.(*ast.Ident)
+	if !ok || n.Name != "ast" {
+		return false
 	}
+	_, isVar := sc.get("ast")
+	return !isVar
+}
+
+func (in *Interp) nodeArgs(sc *scope, call *ast.CallExpr) []Value {
+	var args []Value
+	for i, a := range call.Args {
+		if n, ok := a.(*ast.Ident); ok && n.Name == "nil" {
+			args = append(args, nil)
+			continue
+		}
+		v := in.eval(sc, a)
+		if call.Ellipsis.IsValid() && i == len(call.Args)-1 {
+			list, ok := v.(fgoeval.ArrayVal)
+			if !ok {
+				fail("forgo: cannot spread this value: it is not a slice")
+			}
+			args = append(args, list.Elems...)
+			continue
+		}
+		args = append(args, v)
+	}
+	return args
+}
+
+// checkComptimeArg fails if v, argument i of comptime function fn, is
+// syntax, unless that is what the function takes.
+func (in *Interp) checkComptimeArg(fn *ast.FuncDecl, i int, v Value) {
+	if _, ok := v.(NodeVal); !ok {
+		return
+	}
+	for j, f := range fn.Type.Params.List {
+		i -= max(len(f.Names), 1)
+		if i < 0 || j == len(fn.Type.Params.List)-1 {
+			if fgoeval.IsNodeType(toNode(f.Type)) {
+				return
+			}
+			break
+		}
+	}
+	fail("forgo: cannot pass unevaluated syntax to comptime function %s; use Literal(x) for the value of a literal macro argument", fn.Name.Name)
 }
 
 // evalLiteral implements the Literal(x) builtin available inside
@@ -197,49 +178,25 @@ func (in *Interp) evalLiteral(sc *scope, call *ast.CallExpr) Value {
 		fail("forgo: Literal takes exactly one argument")
 	}
 	nv, ok := in.eval(sc, call.Args[0]).(NodeVal)
-	if !ok {
+	if !ok || nv.Syntax == nil {
 		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
 	}
-	e, _ := nv.Node.(ast.Expr)
-	if v := literalOf(e); v != nil {
-		return v
-	}
-	panic(fgoeval.Error{Err: &PosError{Pos: nv.Node.Pos(), Msg: "argument must be a literal"}})
+	return fgoeval.NodeMethod(nodeHost{in.Fset}, nv, "Value", nil)
 }
 
-// literalOf returns the value of literal e, or nil if e is not one.
-func literalOf(e ast.Expr) constant.Value {
-	switch x := e.(type) {
-	case *ast.ParenExpr:
-		return literalOf(x.X)
-	case *ast.BasicLit:
-		if x.Kind != token.IMAG {
-			return constant.MakeFromLiteral(x.Value, x.Kind, 0)
-		}
-	case *ast.UnaryExpr:
-		if x.Op != token.SUB && x.Op != token.ADD {
-			return nil
-		}
-		v := literalOf(x.X)
-		if v == nil || v.Kind() != constant.Int && v.Kind() != constant.Float {
-			return nil
-		}
-		return constant.UnaryOp(x.Op, v, 0)
+// nodeHost implements fgoeval.NodeHost.
+type nodeHost struct{ fset *token.FileSet }
+
+func (h nodeHost) Position(p any) (file string, line, col int) {
+	if h.fset == nil {
+		return "", 0, 0
 	}
-	return nil
+	pos := h.fset.Position(posOf(p))
+	return filepath.Base(pos.Filename), pos.Line, pos.Column
 }
 
-// literalNode returns a new literal at pos with scalar value v.
-func literalNode(pos token.Pos, v Value) ast.Expr {
-	text, kind, neg := fgoeval.LiteralText(v)
-	if kind == token.IDENT {
-		return &ast.Ident{NamePos: pos, Name: text}
-	}
-	lit := &ast.BasicLit{ValuePos: pos, Kind: kind, Value: text}
-	if !neg {
-		return lit
-	}
-	return &ast.UnaryExpr{OpPos: pos, Op: token.SUB, X: lit}
+func (nodeHost) FailAt(n *node, msg string) {
+	panic(fgoeval.Error{Err: &PosError{Pos: posOf(n.Start().Pos), Msg: msg}})
 }
 
 // ExpandMacros removes every //fgo:macro function declaration from files
@@ -290,14 +247,38 @@ func ExpandMacros(fset *token.FileSet, files []*ast.File) (err error) {
 		fset:   fset,
 		macros: macros,
 		bodies: map[*ast.FuncDecl]bodyState{},
+		files:  map[*ast.FuncDecl]*ast.File{},
+		added:  map[*ast.File][]ast.Decl{},
 	}
-	ex.interp = &Interp{Funcs: comptime, Fset: fset, BeforeCall: ex.beforeCall}
+	names := new(fgoeval.Names)
+	ex.interp = &Interp{
+		Funcs:      comptime,
+		Fset:       fset,
+		BeforeCall: ex.beforeCall,
+		Names:      names,
+		Declare:    func(d ast.Decl) { ex.declared = append(ex.declared, d) },
+	}
 	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if n, ok := n.(*ast.Ident); ok {
+				names.Use(n.Name)
+			}
+			return true
+		})
 		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
-				ex.funcBody(fd)
+			if fd, ok := d.(*ast.FuncDecl); ok {
+				ex.files[fd] = f
 			}
 		}
+	}
+	for _, f := range files {
+		ex.file = f
+		for _, d := range f.Decls {
+			ex.decl(d)
+		}
+	}
+	for _, f := range files {
+		f.Decls = append(f.Decls, ex.added[f]...)
 	}
 	for _, f := range files {
 		if len(macrosIn[f]) > 0 {
@@ -356,6 +337,11 @@ type expander struct {
 	interp *Interp
 	bodies map[*ast.FuncDecl]bodyState
 	depth  int // of macro calls expanding into macro calls
+
+	files    map[*ast.FuncDecl]*ast.File
+	file     *ast.File                // being expanded
+	declared []ast.Decl               // by the macro call just evaluated
+	added    map[*ast.File][]ast.Decl // by macro calls in each file
 }
 
 // bodyState tells how far the macro calls in a function's body are
@@ -374,11 +360,46 @@ func (ex *expander) funcBody(fd *ast.FuncDecl) {
 		return
 	}
 	ex.bodies[fd] = bodyExpanding
-	depth := ex.depth
-	ex.depth = 0
+	depth, file := ex.depth, ex.file
+	if f := ex.files[fd]; f != nil {
+		// Not one that a macro added, whose own expansion may not end.
+		ex.depth, ex.file = 0, f
+	}
 	ex.block(fd.Body)
-	ex.depth = depth
+	ex.depth, ex.file = depth, file
 	ex.bodies[fd] = bodyExpanded
+}
+
+// decl expands the macro calls in d.
+func (ex *expander) decl(d ast.Decl) {
+	switch d := d.(type) {
+	case *ast.GenDecl:
+		for _, spec := range d.Specs {
+			switch spec := spec.(type) {
+			case *ast.ValueSpec:
+				spec.Type = ex.exprOrNil(spec.Type)
+				ex.exprs(spec.Values)
+			case *ast.TypeSpec:
+				ex.fields(spec.TypeParams)
+				spec.Type = ex.exprOrNil(spec.Type)
+			}
+		}
+	case *ast.FuncDecl:
+		ex.fields(d.Recv)
+		ex.expr(d.Type)
+		if d.Body != nil {
+			ex.funcBody(d)
+		}
+	}
+}
+
+// fields expands the macro calls in the types of fields.
+func (ex *expander) fields(list *ast.FieldList) {
+	if list != nil {
+		for _, f := range list.List {
+			f.Type = ex.exprOrNil(f.Type)
+		}
+	}
 }
 
 // beforeCall readies comptime function fd to be run by a macro: the macro
@@ -403,6 +424,7 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 	for i, a := range call.Args {
 		argNodes[i] = a
 	}
+	ex.declared = nil
 	node, err := ex.interp.EvalMacro(fdecl, argNodes)
 	if err != nil {
 		pos := call.Pos()
@@ -412,6 +434,13 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 		}
 		ex.fail(pos, "macro %s: %v", fdecl.Name.Name, err)
 	}
+	decls := ex.declared
+	ex.added[ex.file] = append(ex.added[ex.file], decls...)
+	ex.depth++
+	for _, d := range decls {
+		ex.decl(d)
+	}
+	ex.depth--
 	return node
 }
 
@@ -426,11 +455,15 @@ func (ex *expander) fail(pos token.Pos, format string, args ...any) {
 type expandError struct{ err error }
 
 func (ex *expander) block(b *ast.BlockStmt) {
+	b.List = ex.stmts(b.List)
+}
+
+func (ex *expander) stmts(list []ast.Stmt) []ast.Stmt {
 	var out []ast.Stmt
-	for _, s := range b.List {
+	for _, s := range list {
 		out = append(out, ex.stmt(s)...)
 	}
-	b.List = out
+	return out
 }
 
 // nodeToStmts flattens a macro expansion result for insertion into a
@@ -466,6 +499,53 @@ func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
 		x.X = ex.expr(x.X)
 		return []ast.Stmt{x}
 
+	case *ast.LabeledStmt:
+		x.Stmt = ex.oneStmt(x.Stmt)
+		return []ast.Stmt{x}
+
+	case *ast.SendStmt:
+		x.Chan = ex.expr(x.Chan)
+		x.Value = ex.expr(x.Value)
+		return []ast.Stmt{x}
+
+	case *ast.GoStmt:
+		x.Call = ex.callStmt(x.Call)
+		return []ast.Stmt{x}
+
+	case *ast.DeferStmt:
+		x.Call = ex.callStmt(x.Call)
+		return []ast.Stmt{x}
+
+	case *ast.ThrowStmt:
+		x.X = ex.expr(x.X)
+		return []ast.Stmt{x}
+
+	case *ast.WithStmt:
+		x.Value = ex.expr(x.Value)
+		ex.block(x.Body)
+		return []ast.Stmt{x}
+
+	case *ast.PostfixIfStmt:
+		x.Cond = ex.expr(x.Cond)
+		x.Stmt = ex.oneStmt(x.Stmt)
+		return []ast.Stmt{x}
+
+	case *ast.SwitchStmt:
+		x.Init = ex.simpleStmt(x.Init)
+		x.Tag = ex.exprOrNil(x.Tag)
+		ex.clauses(x.Body)
+		return []ast.Stmt{x}
+
+	case *ast.TypeSwitchStmt:
+		x.Init = ex.simpleStmt(x.Init)
+		x.Assign = ex.simpleStmt(x.Assign)
+		ex.clauses(x.Body)
+		return []ast.Stmt{x}
+
+	case *ast.SelectStmt:
+		ex.clauses(x.Body)
+		return []ast.Stmt{x}
+
 	case *ast.ReturnStmt:
 		ex.exprs(x.Results)
 		return []ast.Stmt{x}
@@ -499,23 +579,53 @@ func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
 		return []ast.Stmt{x}
 
 	case *ast.RangeStmt:
+		x.Key = ex.exprOrNil(x.Key)
+		x.Value = ex.exprOrNil(x.Value)
 		x.X = ex.expr(x.X)
 		ex.block(x.Body)
 		return []ast.Stmt{x}
 
 	case *ast.DeclStmt:
-		if gd, ok := x.Decl.(*ast.GenDecl); ok {
-			for _, spec := range gd.Specs {
-				if vs, ok := spec.(*ast.ValueSpec); ok {
-					ex.exprs(vs.Values)
-				}
-			}
-		}
+		ex.decl(x.Decl)
 		return []ast.Stmt{x}
 
 	default:
 		return []ast.Stmt{s}
 	}
+}
+
+// clauses expands the macro calls in the clauses of a switch or select
+// statement.
+func (ex *expander) clauses(body *ast.BlockStmt) {
+	for _, c := range body.List {
+		switch c := c.(type) {
+		case *ast.CaseClause:
+			ex.exprs(c.List)
+			c.Body = ex.stmts(c.Body)
+		case *ast.CommClause:
+			c.Comm = ex.simpleStmt(c.Comm)
+			c.Body = ex.stmts(c.Body)
+		}
+	}
+}
+
+// callStmt expands the macro calls in the call of a go or defer statement.
+func (ex *expander) callStmt(call *ast.CallExpr) *ast.CallExpr {
+	c, ok := ast.Unparen(ex.expr(call)).(*ast.CallExpr)
+	if !ok {
+		ex.fail(call.Pos(), "macro call in go or defer statement does not expand to a call")
+	}
+	return c
+}
+
+// oneStmt expands s where only one statement can be.
+func (ex *expander) oneStmt(s ast.Stmt) ast.Stmt {
+	pos, end := s.Pos(), s.End()
+	out := ex.stmt(s)
+	if len(out) == 1 {
+		return out[0]
+	}
+	return &ast.BlockStmt{Lbrace: pos, List: out, Rbrace: end}
 }
 
 // expandProduced recursively expands a freshly produced macro-expansion
@@ -537,10 +647,12 @@ func (ex *expander) simpleStmt(s ast.Stmt) ast.Stmt {
 	if s == nil {
 		return nil
 	}
-	if out := ex.stmt(s); len(out) == 1 {
-		return out[0]
+	pos := s.Pos()
+	out := ex.stmt(s)
+	if len(out) != 1 || !isSimple(out[0]) {
+		ex.fail(pos, "macro call does not expand to a simple statement")
 	}
-	return s
+	return out[0]
 }
 
 func (ex *expander) exprOrNil(e ast.Expr) ast.Expr {
@@ -578,6 +690,80 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 		x.X = ex.expr(x.X)
 		return x
 
+	case *ast.StarExpr:
+		x.X = ex.expr(x.X)
+		return x
+
+	case *ast.CompositeLit:
+		x.Type = ex.exprOrNil(x.Type)
+		ex.exprs(x.Elts)
+		return x
+
+	case *ast.KeyValueExpr:
+		x.Key = ex.expr(x.Key)
+		x.Value = ex.expr(x.Value)
+		return x
+
+	case *ast.FuncLit:
+		ex.expr(x.Type)
+		ex.block(x.Body)
+		return x
+
+	case *ast.SliceExpr:
+		x.X = ex.expr(x.X)
+		x.Low = ex.exprOrNil(x.Low)
+		x.High = ex.exprOrNil(x.High)
+		x.Max = ex.exprOrNil(x.Max)
+		return x
+
+	case *ast.TypeAssertExpr:
+		x.X = ex.expr(x.X)
+		x.Type = ex.exprOrNil(x.Type)
+		return x
+
+	case *ast.IndexListExpr:
+		x.X = ex.expr(x.X)
+		ex.exprs(x.Indices)
+		return x
+
+	case *ast.ArrayType:
+		x.Len = ex.exprOrNil(x.Len)
+		x.Elt = ex.expr(x.Elt)
+		return x
+
+	case *ast.Ellipsis:
+		x.Elt = ex.exprOrNil(x.Elt)
+		return x
+
+	case *ast.MapType:
+		x.Key = ex.expr(x.Key)
+		x.Value = ex.expr(x.Value)
+		return x
+
+	case *ast.ChanType:
+		x.Value = ex.expr(x.Value)
+		return x
+
+	case *ast.StructType:
+		ex.fields(x.Fields)
+		return x
+
+	case *ast.InterfaceType:
+		ex.fields(x.Methods)
+		return x
+
+	case *ast.FuncType:
+		ex.fields(x.TypeParams)
+		ex.fields(x.Params)
+		ex.fields(x.Results)
+		return x
+
+	case *ast.EnumType:
+		for _, v := range x.Variants {
+			ex.fields(v.Params)
+		}
+		return x
+
 	case *ast.BinaryExpr:
 		x.X = ex.expr(x.X)
 		x.Y = ex.expr(x.Y)
@@ -604,8 +790,7 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 				defer func() { ex.depth-- }()
 				return ex.expr(expr)
 			}
-			// Leave the call in place: the type checker reports it.
-			return x
+			ex.fail(x.Pos(), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Name)
 		}
 		ex.exprs(x.Args)
 		x.Fun = ex.expr(x.Fun)
