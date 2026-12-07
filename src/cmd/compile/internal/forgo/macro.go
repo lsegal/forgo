@@ -15,7 +15,7 @@ import (
 // for the NodeVal bound to x in the current macro scope, and returns the
 // result as a NodeVal. A single-statement expression template unwraps to
 // that expression, so the macro can be used in expression position.
-func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
+func (in *Interp) evalQuote(sc scope, call *syntax.CallExpr) Value {
 	if len(call.ArgList) != 1 {
 		fail("forgo: Quote takes exactly one func literal argument")
 	}
@@ -38,7 +38,7 @@ func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
 // subst deep-clones n, replacing every Splice(x) call expression it finds
 // with a copy of the syntax tree bound to local variable x (which must hold
 // a NodeVal, i.e. be a macro parameter or a value derived from one).
-func (in *Interp) subst(sc *scope, n syntax.Node) syntax.Node {
+func (in *Interp) subst(sc scope, n syntax.Node) syntax.Node {
 	return copyTree(n, in.TemplatePos, func(n syntax.Node) syntax.Node {
 		call, ok := n.(*syntax.CallExpr)
 		if !ok {
@@ -64,6 +64,12 @@ func (in *Interp) subst(sc *scope, n syntax.Node) syntax.Node {
 		}
 		return copyTree(nv.Node, nil, nil)
 	})
+}
+
+// Replace returns a deep copy of n in which nodes for which replace returns
+// a node are replaced by it.
+func Replace(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {
+	return copyTree(n, nil, replace)
 }
 
 var nodeType = reflect.TypeFor[syntax.Node]()

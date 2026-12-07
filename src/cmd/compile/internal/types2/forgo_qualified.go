@@ -10,6 +10,7 @@ package types2
 import (
 	"cmd/compile/internal/syntax"
 	"go/constant"
+	"go/token"
 	"internal/fgoeval"
 )
 
@@ -117,7 +118,7 @@ func (check *Checker) forgoImported(pos syntax.Pos, pkg, name string) string {
 }
 
 // forgoConst implements forgo.Interp's Const.
-func (check *Checker) forgoConst(name string, local bool) (constant.Value, string, bool) {
+func (check *Checker) forgoConst(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
 	var obj Object
 	if _, _, ok := fgoeval.SplitQualified(name); ok || local {
 		obj = check.lookup(name)
@@ -126,17 +127,67 @@ func (check *Checker) forgoConst(name string, local bool) (constant.Value, strin
 	}
 	c, ok := obj.(*Const)
 	if !ok || c.pkg == nil { // iota has no package
-		return nil, "", false
+		return nil, nil, false
 	}
 	if c.typ == nil {
 		check.objDecl(c)
 	}
 	if c.val == nil || c.val.Kind() == constant.Unknown {
-		return nil, "", false
+		return nil, nil, false
 	}
-	typ := ""
-	if b, ok := c.typ.Underlying().(*Basic); ok && b.info&IsUntyped == 0 {
-		typ = b.name
+	return c.val, check.forgoTypeExpr(c.typ), true
+}
+
+// forgoTypeExpr returns the expression for typ, the type of a constant,
+// that the comptime interpreter knows it by, or nil if it is untyped or has
+// no such expression.
+func (check *Checker) forgoTypeExpr(typ Type) fgoeval.Expr {
+	switch t := Unalias(typ).(type) {
+	case *Basic:
+		if t.info&IsUntyped == 0 {
+			return &fgoeval.Name{Name: t.name}
+		}
+	case *Named:
+		obj := t.Obj()
+		if obj.pkg == nil || obj.parent != nil && obj.parent != obj.pkg.scope {
+			break // a local type
+		}
+		n := &fgoeval.Name{Name: obj.name}
+		if obj.pkg != check.pkg {
+			n.Name = fgoeval.Qualified(obj.pkg.path, obj.name)
+			if !forgoInterpreter(check).HasType(n.Name) {
+				return check.forgoTypeExpr(t.Underlying())
+			}
+		}
+		if t.TypeArgs().Len() == 0 {
+			return n
+		}
+		x := &fgoeval.Index{X: n}
+		for i := range t.TypeArgs().Len() {
+			e := check.forgoTypeExpr(t.TypeArgs().At(i))
+			if e == nil {
+				return nil
+			}
+			x.Args = append(x.Args, e)
+		}
+		return x
+	case *Slice:
+		if e := check.forgoTypeExpr(t.elem); e != nil {
+			return &fgoeval.ArrayType{Slice: true, Elem: e}
+		}
+	case *Array:
+		if e := check.forgoTypeExpr(t.elem); e != nil {
+			return &fgoeval.ArrayType{Len: &fgoeval.Lit{Val: constant.MakeInt64(t.len)}, Elem: e}
+		}
+	case *Map:
+		k, e := check.forgoTypeExpr(t.key), check.forgoTypeExpr(t.elem)
+		if k != nil && e != nil {
+			return &fgoeval.MapType{Key: k, Elem: e}
+		}
+	case *Pointer:
+		if e := check.forgoTypeExpr(t.base); e != nil {
+			return &fgoeval.Unary{Op: token.MUL, X: e}
+		}
 	}
-	return c.val, typ, true
+	return nil
 }

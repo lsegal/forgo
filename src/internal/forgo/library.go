@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"internal/fgoeval"
+	"maps"
 	"path"
 	"strconv"
 )
@@ -29,21 +30,24 @@ var (
 	PackageLibraries    func(pkg Package) string
 )
 
-// LibraryFuncs returns the comptime functions that pkgs make available, by
-// qualified name.
-func LibraryFuncs[P Package](fset *token.FileSet, pkgs []P) (map[string]*ast.FuncDecl, error) {
-	all := map[string]*ast.FuncDecl{}
+// ImportedLibrary returns the comptime functions that pkgs make available.
+func ImportedLibrary[P Package](fset *token.FileSet, pkgs []P) (*Library, error) {
+	all := newLibrary()
 	parsed := map[string]bool{}
 	for _, pkg := range pkgs {
-		_, funcs, err := parseLibraries(fset, PackageLibraries(pkg), parsed)
+		_, lib, err := parseLibraries(fset, PackageLibraries(pkg), parsed)
 		if err != nil {
 			return nil, err
 		}
-		for name, fd := range funcs {
-			all[name] = fd
-		}
+		maps.Copy(all.Funcs, lib.Funcs)
+		maps.Copy(all.Types, lib.Types)
+		all.Methods = append(all.Methods, lib.Methods...)
 	}
 	return all, nil
+}
+
+func newLibrary() *Library {
+	return &Library{Funcs: map[string]*ast.FuncDecl{}, Types: map[string]*ast.TypeSpec{}}
 }
 
 // libraryFile is the file name that the source of libraries is parsed under.
@@ -57,18 +61,18 @@ func InLibrary(fset *token.FileSet, pos token.Pos) bool {
 }
 
 // parseLibraries parses the libraries in data, except those in parsed, which
-// it adds the others to. It returns their macros and comptime functions by
-// qualified name.
-func parseLibraries(fset *token.FileSet, data string, parsed map[string]bool) (macros, funcs map[string]*ast.FuncDecl, err error) {
+// it adds the others to. It returns their macros, by qualified name, and
+// their comptime functions.
+func parseLibraries(fset *token.FileSet, data string, parsed map[string]bool) (macros map[string]*ast.FuncDecl, out *Library, err error) {
+	out = newLibrary()
 	if data == "" {
-		return nil, nil, nil
+		return nil, out, nil
 	}
 	libs, err := fgoeval.DecodeLibraries(data)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading macros: %v", err)
 	}
 	macros = map[string]*ast.FuncDecl{}
-	funcs = map[string]*ast.FuncDecl{}
 	for _, lib := range libs {
 		if parsed[lib.Path] {
 			continue
@@ -87,19 +91,28 @@ func parseLibraries(fset *token.FileSet, data string, parsed map[string]bool) (m
 			return true
 		})
 		for _, d := range file.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			key := fgoeval.Qualified(lib.Path, fd.Name.Name)
-			if IsMacro(fd) {
-				macros[key] = fd
-			} else {
-				funcs[key] = fd
+			switch d := d.(type) {
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					if spec, ok := spec.(*ast.TypeSpec); ok {
+						spec.Name.Name = fgoeval.Qualified(lib.Path, spec.Name.Name)
+						out.Types[spec.Name.Name] = spec
+					}
+				}
+			case *ast.FuncDecl:
+				key := fgoeval.Qualified(lib.Path, d.Name.Name)
+				switch {
+				case d.Recv != nil:
+					out.Methods = append(out.Methods, d)
+				case IsMacro(d):
+					macros[key] = d
+				default:
+					out.Funcs[key] = d
+				}
 			}
 		}
 	}
-	return macros, funcs, nil
+	return macros, out, nil
 }
 
 // A fileImport is an import of a file whose macros are being expanded.
