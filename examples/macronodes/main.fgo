@@ -1,0 +1,106 @@
+// Macronodes shows macros that build syntax with comptime/ast: each call of
+// table makes a struct type out of its column list and a function that
+// parses rows into it.
+package main
+
+import (
+	"comptime/ast"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+//fgo:comptime
+func columns(spec string) []string {
+	var out []string
+	start := 0
+	for i := 0; i <= len(spec); i++ {
+		if i == len(spec) || spec[i] == ' ' {
+			if i > start {
+				out = append(out, spec[start:i])
+			}
+			start = i + 1
+		}
+	}
+	return out
+}
+
+//fgo:comptime
+func cut(s string, sep byte) []string {
+	for i := 0; i < len(s); i++ {
+		if s[i] == sep {
+			return []string{s[:i], s[i+1:]}
+		}
+	}
+	return []string{s, "string"}
+}
+
+// column returns the statement that sets field name of row to column i of
+// cells, converted to typ.
+//
+//fgo:comptime
+func column(row, cells ast.Node, i int, name, typ string) ast.Node {
+	field := ast.Selector(row, ast.Ident(name))
+	cell := ast.Index(cells, ast.Lit(i))
+	if typ == "int" {
+		atoi := ast.Selector(ast.Ident("strconv"), ast.Ident("Atoi"))
+		return ast.Assign("=", []ast.Node{field, ast.Ident("_")}, []ast.Node{ast.Call(atoi, cell)})
+	}
+	return ast.Assign("=", []ast.Node{field}, []ast.Node{cell})
+}
+
+// table("Name Age:int", text) returns text, which has a row on each line and
+// a comma between columns, as a slice of structs with those fields.
+//
+//fgo:macro
+func table(spec, text ast.Node) ast.Node {
+	row := ast.Ident("row")
+	r := ast.Ident("r")
+	cells := ast.Ident("cells")
+	var fields, body []ast.Node
+	for i, c := range columns(spec.Value()) {
+		parts := cut(c, ':')
+		fields = append(fields, ast.Field(ast.Ident(parts[0]), ast.Ident(parts[1])))
+		body = append(body, column(r, cells, i, parts[0], parts[1]))
+	}
+	body = append(body, ast.Return(r))
+
+	parse := ast.Ident("parse")
+	ast.Declare(
+		ast.TypeDecl(row, ast.StructType(fields...)),
+		ast.FuncDecl(parse, ast.FuncType(
+			[]ast.Node{ast.Field(cells, ast.SliceType(ast.Ident("string")))},
+			[]ast.Node{ast.Field(r, row)},
+		), ast.Block(body...)),
+	)
+	return Quote(func() {
+		func(text string) []row {
+			var rows []row
+			for line := range strings.Lines(text) {
+				rows = append(rows, parse(strings.Split(strings.TrimSpace(line), ",")))
+			}
+			return rows
+		}(Splice(text))
+	})
+}
+
+// The macro's names and these have nothing to do with each other.
+type row int
+
+func parse(s string) (row, error) {
+	n, err := strconv.Atoi(s)
+	return row(n), err
+}
+
+var people = table("Name Age:int", "Ada,36\nAlan,41")
+
+func main() {
+	for _, p := range people {
+		fmt.Println(p.Name, p.Age+1)
+	}
+	for _, c := range table("City Country", "Montreal,Canada") {
+		fmt.Printf("%s in %s\n", c.City, c.Country)
+	}
+	r, _ := parse("7")
+	fmt.Println(r)
+}

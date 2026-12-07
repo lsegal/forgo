@@ -103,14 +103,14 @@ var nodeOps = map[string][]string{
 	KindRange:    {"=", ":="},
 }
 
-// HasNodeFunc reports whether comptime/ast has a function called name.
-func HasNodeFunc(name string) bool {
-	switch name {
-	case "Ident", "CallerIdent", "Lit", "None", "Declare":
-		return true
+// NodeFuncs returns the names of comptime/ast's functions, in order.
+func NodeFuncs() []string {
+	names := []string{"Ident", "CallerIdent", "Lit", "None", "Declare"}
+	for name := range nodeFuncs {
+		names = append(names, name)
 	}
-	_, ok := nodeFuncs[name]
-	return ok
+	slices.Sort(names)
+	return names
 }
 
 // NodeConst returns the value of comptime/ast's constant called name.
