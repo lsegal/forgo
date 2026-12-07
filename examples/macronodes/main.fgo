@@ -16,9 +16,7 @@ func columns(spec string) []string {
 	start := 0
 	for i := 0; i <= len(spec); i++ {
 		if i == len(spec) || spec[i] == ' ' {
-			if i > start {
-				out = append(out, spec[start:i])
-			}
+			out = append(out, spec[start:i]) if i > start
 			start = i + 1
 		}
 	}
@@ -28,9 +26,7 @@ func columns(spec string) []string {
 //fgo:comptime
 func cut(s string, sep byte) []string {
 	for i := 0; i < len(s); i++ {
-		if s[i] == sep {
-			return []string{s[:i], s[i+1:]}
-		}
+		return []string{s[:i], s[i+1:]} if s[i] == sep
 	}
 	return []string{s, "string"}
 }

@@ -376,7 +376,7 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		if b == nil {
 			b = pos.Base().ForgoCopy()
 			bases[pos.Base()] = b
-			forgoExpansions[b] = call.Pos()
+			forgoExpansions[b] = syntax.StartPos(call)
 		}
 		return syntax.MakePos(b, pos.Line(), pos.Col())
 	}

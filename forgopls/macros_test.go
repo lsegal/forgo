@@ -139,7 +139,7 @@ func TestMacroErrors(t *testing.T) {
 func Use(text string, flag bool) int {
 	n := double(len(text) * missing)
 	inc(other)
-	record(text)
+	record(recorded, text)
 	return n + double(1+"a")
 }
 
@@ -149,13 +149,13 @@ func Value(n int) int { return inc(n) }
 	s.wantDiagnostics("use.fgo",
 		"4:26-4:33: undefined: missing",
 		"5:6-5:11: undefined: other",
-		"6:2-6:14: cannot use recorded (variable of type string) as int value in argument to save (in expansion of macro record)",
+		"6:9-6:17: cannot use recorded (variable of type string) as int value in argument to save",
 		`7:20-7:25: invalid operation: 1 + "a" (mismatched types untyped int and untyped string)`,
 		"10:32-10:38: macro inc expands to statements, so it can't be used as an expression",
 	)
 }
 
-// The example has a macro call everywhere the compiler expands one.
+// The example has a macro call everywhere a function body has room for one.
 func TestMacroExample(t *testing.T) {
 	src, err := os.ReadFile("../examples/macros/main.fgo")
 	if err != nil {
@@ -163,6 +163,28 @@ func TestMacroExample(t *testing.T) {
 	}
 	s := start(t, map[string]string{"main.fgo": string(src)})
 	s.wantDiagnostics("main.fgo")
+}
+
+// Macros can build what they expand to, in package-level declarations too.
+func TestMacroNodes(t *testing.T) {
+	s := start(t, map[string]string{"main.fgo": `package p
+
+import "comptime/ast"
+
+//fgo:macro
+func record(name ast.Node) ast.Node {
+	ast.Declare(ast.TypeDecl(ast.Ident("row"), ast.StructType(ast.Field(ast.Ident(name.Value()), ast.Ident("int")))))
+	return ast.Composite(ast.Ident("row"))
+}
+
+var Rec = record("ID")
+
+func Use() int { return Rec.ID + Rec.Missing }
+`})
+	s.wantDiagnostics("main.fgo", "13:38-13:45: Rec.Missing undefined (type _row_1 has no field or method Missing)")
+	if got := s.hover("main.fgo", "ID +"); !strings.Contains(got, "field ID int") {
+		t.Errorf("hover at a generated field: got %q", got)
+	}
 }
 
 // A server is a running forgopls with a workspace of open files.
