@@ -84,7 +84,7 @@ func forgoImports(file *syntax.File) []*forgoImport {
 
 // forgoLibraries holds the libraries read from each imported package, by
 // its path, and forgoLibraryMacros the macros of all of them, by qualified
-// name. Their comptime functions are in forgo.LibraryFuncs.
+// name. Their comptime functions are in forgo.Imported.
 var (
 	forgoLibraries     = map[string][]*fgoeval.Library{}
 	forgoLibraryMacros = map[string]*syntax.FuncDecl{}
@@ -135,12 +135,10 @@ func forgoParseLibrary(lib *fgoeval.Library) {
 		return true
 	})
 	for _, d := range file.DeclList {
-		fd := d.(*syntax.FuncDecl)
-		key := fgoeval.Qualified(lib.Path, fd.Name.Value)
-		if forgoIsMacro(fd) {
-			forgoLibraryMacros[key] = fd
+		if fd, ok := d.(*syntax.FuncDecl); ok && forgoIsMacro(fd) {
+			forgoLibraryMacros[fgoeval.Qualified(lib.Path, fd.Name.Value)] = fd
 		} else {
-			forgo.LibraryFuncs[key] = fd
+			forgo.Imported.Add(lib.Path, d)
 		}
 	}
 }
@@ -182,15 +180,23 @@ type forgoExporter struct {
 	funcs  map[string]*syntax.FuncDecl // macros and comptime functions
 	consts map[string]bool
 	decls  map[string]bool // all other package-level declarations, and consts
-	types  map[string]syntax.Expr
+	types  map[string]*forgoTypeSource
 
 	lib     *fgoeval.Library
 	imports map[string]int // indexes in lib.Imports
 	refs    map[string]bool
 	libs    map[string]*fgoeval.Library // other libraries used
 
-	queue  []*syntax.FuncDecl
-	queued map[*syntax.FuncDecl]bool
+	queue  []syntax.Decl // functions and types to write
+	queued map[syntax.Decl]bool
+}
+
+// A forgoTypeSource is a type declaration of this package.
+type forgoTypeSource struct {
+	decl     *syntax.TypeDecl
+	src      *forgoSource
+	methods  []*syntax.FuncDecl
+	comptime bool // has a comptime method
 }
 
 // A forgoSource is a file of this package.
@@ -208,12 +214,14 @@ func forgoExportLibrary(noders []*noder, imports map[*syntax.File][]*forgoImport
 		funcs:   map[string]*syntax.FuncDecl{},
 		consts:  map[string]bool{},
 		decls:   map[string]bool{},
-		types:   map[string]syntax.Expr{},
+		types:   map[string]*forgoTypeSource{},
 		imports: map[string]int{},
 		refs:    map[string]bool{},
 		libs:    map[string]*fgoeval.Library{},
-		queued:  map[*syntax.FuncDecl]bool{},
+		queued:  map[syntax.Decl]bool{},
 	}
+	var methods []*syntax.FuncDecl
+	var order []*forgoTypeSource
 	for _, p := range noders {
 		src := &forgoSource{imports: imports[p.file]}
 		for _, d := range p.file.DeclList {
@@ -229,9 +237,16 @@ func forgoExportLibrary(noders []*noder, imports map[*syntax.File][]*forgoImport
 				}
 			case *syntax.TypeDecl:
 				x.decls[d.Name.Value] = true
-				x.types[d.Name.Value] = d.Type
+				t := &forgoTypeSource{decl: d, src: src}
+				x.types[d.Name.Value] = t
+				order = append(order, t)
 			case *syntax.FuncDecl:
-				if d.Recv != nil || d.Name.Value == "init" || d.Name.Value == "_" {
+				if d.Recv != nil {
+					methods = append(methods, d)
+					x.files[d] = src
+					continue
+				}
+				if d.Name.Value == "init" || d.Name.Value == "_" {
 					continue
 				}
 				if d.Body == nil || !forgoIsMacro(d) && !forgoIsComptime(d.Pragma) {
@@ -246,17 +261,40 @@ func forgoExportLibrary(noders []*noder, imports map[*syntax.File][]*forgoImport
 			}
 		}
 	}
+	for _, m := range methods {
+		if t := x.types[forgoRecvTypeName(m.Recv.Type)]; t != nil {
+			t.methods = append(t.methods, m)
+			t.comptime = t.comptime || forgoIsComptime(m.Pragma) && m.Body != nil
+		}
+	}
+	for _, t := range order {
+		if t.comptime && types.IsExported(t.decl.Name.Value) {
+			x.enqueue(t.decl)
+		}
+	}
 	if len(x.queue) == 0 || noders[0].file.PkgName.Value == "main" {
 		return
+	}
+
+	// Code can have values of any type, through constants for example.
+	for _, t := range order {
+		if t.comptime {
+			x.enqueue(t.decl)
+		}
 	}
 
 	x.lib = &fgoeval.Library{Path: base.Ctxt.Pkgpath, Name: noders[0].file.PkgName.Value}
 	var out strings.Builder
 	fmt.Fprintf(&out, "package %s\n", x.lib.Name)
 	for len(x.queue) > 0 {
-		fd := x.queue[0]
+		d := x.queue[0]
 		x.queue = x.queue[1:]
-		x.function(&out, fd)
+		switch d := d.(type) {
+		case *syntax.FuncDecl:
+			x.function(&out, d)
+		case *syntax.TypeDecl:
+			x.typeDecl(&out, x.types[d.Name.Value])
+		}
 	}
 	x.lib.Src = out.String()
 	x.lib.Refs = slices.Sorted(maps.Keys(x.refs))
@@ -274,10 +312,10 @@ func forgoExportLibrary(noders []*noder, imports map[*syntax.File][]*forgoImport
 	}
 }
 
-func (x *forgoExporter) enqueue(fd *syntax.FuncDecl) {
-	if !x.queued[fd] {
-		x.queued[fd] = true
-		x.queue = append(x.queue, fd)
+func (x *forgoExporter) enqueue(d syntax.Decl) {
+	if !x.queued[d] {
+		x.queued[d] = true
+		x.queue = append(x.queue, d)
 	}
 }
 
@@ -310,7 +348,91 @@ func (x *forgoExporter) function(out *strings.Builder, fd *syntax.FuncDecl) {
 		edits[src.offset(from.Pos())] = edit{end, text}
 	}
 
-	w := &forgoNames{typeExpr: func(name string) syntax.Expr { return x.types[name] }}
+	w := x.names(src, replace)
+	w.funcDecl(fd, forgoIsMacro(fd))
+
+	if forgoIsMacro(fd) {
+		out.WriteString("\n//fgo:macro\nfunc ")
+	} else {
+		out.WriteString("\n//fgo:comptime\nfunc ")
+	}
+	pos := fd.Name.Pos()
+	if fd.Recv != nil {
+		pos = fd.Pos() // of the receiver's parenthesis
+	}
+	out.WriteString(forgoLine(pos, true))
+	off := src.offset(pos)
+	for _, start := range slices.Sorted(maps.Keys(edits)) {
+		e := edits[start]
+		out.Write(src.text[off:start])
+		out.WriteString(e.text)
+		// What follows keeps its position.
+		out.WriteString(forgoLine(e.end, false))
+		off = src.offset(e.end)
+	}
+	out.Write(src.text[off : src.offset(fd.Body.Rbrace)+1])
+	out.WriteString("\n")
+}
+
+// typeDecl writes type t to out, marking the names in it, and queues its
+// comptime methods.
+func (x *forgoExporter) typeDecl(out *strings.Builder, t *forgoTypeSource) {
+	marked := map[*syntax.Name]string{} // by the first name of what it replaces
+	w := x.names(t.src, func(from, name *syntax.Name, text string) { marked[from] = text })
+	write := func(n syntax.Node) {
+		n = forgo.Replace(n, func(n syntax.Node) syntax.Node {
+			name, _ := n.(*syntax.Name)
+			if sel, ok := n.(*syntax.SelectorExpr); ok {
+				name, _ = sel.X.(*syntax.Name)
+			}
+			if text, ok := marked[name]; ok {
+				return syntax.NewName(n.Pos(), text)
+			}
+			return nil
+		})
+		if _, err := syntax.Fprint(out, n, 0); err != nil {
+			base.Fatalf("forgo: exporting %s: %v", t.decl.Name.Value, err)
+		}
+	}
+
+	w.push()
+	w.tparams(t.decl.TParamList)
+	w.expr(t.decl.Type)
+	w.pop()
+	out.WriteString("\ntype ")
+	decl := *t.decl
+	decl.Group = new(syntax.Group) // printed without its own keyword
+	write(&decl)
+	out.WriteString("\n")
+
+	for _, m := range t.methods {
+		if forgoIsComptime(m.Pragma) && m.Body != nil {
+			x.enqueue(m)
+			continue
+		}
+		// Only that there is such a method matters.
+		w.push()
+		for _, n := range forgoRecvTParams(m.Recv.Type) {
+			w.def(n)
+		}
+		w.expr(m.Recv.Type)
+		w.pop()
+		out.WriteString("\nfunc (_ ")
+		write(m.Recv.Type)
+		fmt.Fprintf(out, ") %s()\n", m.Name.Value)
+	}
+}
+
+// names returns a walker that calls replace for each name of file src that
+// is not declared in what is walked, with the text to write instead. What to
+// replace starts at from and ends with name.
+func (x *forgoExporter) names(src *forgoSource, replace func(from, name *syntax.Name, text string)) *forgoNames {
+	w := &forgoNames{typeExpr: func(name string) syntax.Expr {
+		if t := x.types[name]; t != nil {
+			return t.decl.Type
+		}
+		return nil
+	}}
 	// Expansions refer to what templates do. Comptime functions are
 	// evaluated from their source, and need the values of constants.
 	self := base.Ctxt.Pkgpath
@@ -324,6 +446,9 @@ func (x *forgoExporter) function(out *strings.Builder, fd *syntax.FuncDecl) {
 			return sel == nil
 		}
 		if x.decls[n.Value] {
+			if t := x.types[n.Value]; t != nil && !w.template {
+				x.enqueue(t.decl)
+			}
 			if w.template || x.consts[n.Value] {
 				x.refs[fgoeval.Qualified(self, n.Value)] = true
 			}
@@ -355,33 +480,14 @@ func (x *forgoExporter) function(out *strings.Builder, fd *syntax.FuncDecl) {
 			replace(n, n, x.mark(self, n.Value))
 		}
 	}
-	w.funcDecl(fd, forgoIsMacro(fd))
-
-	if forgoIsMacro(fd) {
-		out.WriteString("\n//fgo:macro\nfunc ")
-	} else {
-		out.WriteString("\n//fgo:comptime\nfunc ")
-	}
-	pos := fd.Name.Pos()
-	out.WriteString(forgoLine(pos, true))
-	off := src.offset(pos)
-	for _, start := range slices.Sorted(maps.Keys(edits)) {
-		e := edits[start]
-		out.Write(src.text[off:start])
-		out.WriteString(e.text)
-		// What follows keeps its position.
-		out.WriteString(forgoLine(e.end, false))
-		off = src.offset(e.end)
-	}
-	out.Write(src.text[off : src.offset(fd.Body.Rbrace)+1])
-	out.WriteString("\n")
+	return w
 }
 
 // imported records a use of name in imported package imp, by a template or
 // by code that is evaluated. It reports whether there is such a name.
 func (x *forgoExporter) imported(imp *forgoImport, name string, template bool) bool {
 	key := fgoeval.Qualified(imp.path, name)
-	isFunc := forgoLibraryMacros[key] != nil || forgo.LibraryFuncs[key] != nil
+	isFunc := forgoLibraryMacros[key] != nil || forgo.Imported.Funcs[key] != nil || forgo.Imported.Types[key] != nil
 	if isFunc {
 		for _, lib := range imp.libs {
 			x.libs[lib.Path] = lib
