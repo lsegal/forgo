@@ -41,6 +41,7 @@ package types2
 import (
 	"cmd/compile/internal/syntax"
 	"fmt"
+	"internal/fgoeval"
 	. "internal/types/errors"
 	"strings"
 )
@@ -95,6 +96,7 @@ func (check *Checker) forgoResolved(t Type) bool {
 // forgoEnumVariant returns the index of the field of enum struct s that
 // holds variant name, or -1.
 func forgoEnumVariant(s *Struct, name string) int {
+	name = fgoeval.Unqualified(name) // in an expansion of another package's macro
 	for i := 1; i < len(s.fields); i++ {
 		if s.fields[i].name == name {
 			return i
@@ -206,7 +208,7 @@ func (check *Checker) forgoLookupPkg(T Type, sel string) *Package {
 			}
 		}
 	}
-	return check.pkg
+	return check.forgoMemberPkg(T, sel)
 }
 
 // forgoEnumSelector evaluates the operand e.X of a selector expression. If
@@ -235,7 +237,7 @@ func (check *Checker) forgoEnumSelector(x *operand, e *syntax.SelectorExpr) bool
 func (check *Checker) forgoVariantExpr(x *operand, e *syntax.SelectorExpr, s *Struct, i int) {
 	enum := x.typ()
 	fld := s.fields[i]
-	if !fld.Exported() && fld.pkg != check.pkg {
+	if !check.forgoFieldAccess(fld, e.Sel) {
 		check.errorf(e.Sel, UnexportedName, "variant %s of enum %s is not exported", fld.name, enum)
 		// ok to continue
 	}
@@ -475,7 +477,7 @@ func (check *Checker) forgoEnumCase(e syntax.Expr, enum Type, es *Struct) int {
 		return -1
 	}
 	fld := es.fields[i]
-	if !fld.Exported() && fld.pkg != check.pkg {
+	if !check.forgoFieldAccess(fld, sel.Sel) {
 		check.errorf(sel.Sel, UnexportedName, "variant %s of enum %s is not exported", fld.name, enum)
 	}
 	check.recordUse(sel.Sel, check.forgoVariantObj(enum, i))

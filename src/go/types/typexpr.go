@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/constant"
+	"internal/fgoeval"
 	. "internal/types/errors"
 	"strings"
 )
@@ -26,7 +27,7 @@ func (check *Checker) ident(x *operand, e *ast.Ident, wantType bool) {
 	case nil:
 		if e.Name == "_" {
 			check.error(e, InvalidBlank, "cannot use _ as value or type")
-		} else if isValidName(e.Name) {
+		} else if isValidName(fgoeval.Unqualified(e.Name)) { // forgo: qualified names
 			check.errorf(e, UndeclaredName, "undefined: %s", e.Name)
 		}
 		return

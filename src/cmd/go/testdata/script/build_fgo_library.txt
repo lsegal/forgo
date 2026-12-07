@@ -1,0 +1,517 @@
+# Macros and comptime functions exported from a package in another module.
+
+env GO111MODULE=on
+env GOPROXY=off
+env GOSUMDB=off
+env GOFLAGS=-mod=mod
+
+# The consumer builds, vets and tests, though it only imports some packages
+# for their macros and only sees example.com/third through example.com/lib.
+cd app
+go build -o app$GOEXE .
+exec ./app$GOEXE
+cmp stdout ../want1.txt
+go vet . ./renamed
+go test . ./renamed
+exec ./app$GOEXE
+cmp stdout ../want1.txt
+
+# Nothing is rebuilt without a change, and the library can come from the
+# build cache.
+go build -x -o app$GOEXE .
+! stderr 'compile.* -p '
+go build -a -o app$GOEXE .
+exec ./app$GOEXE
+cmp stdout ../want1.txt
+
+# Changing only the body of a macro rebuilds its importers.
+cp ../edit/macros.go ../lib/macros.go
+go build -o app$GOEXE .
+exec ./app$GOEXE
+cmp stdout ../want2.txt
+
+# So does changing only the body of a helper.
+cp ../edit/helpers.go ../lib/helpers.go
+go build -o app$GOEXE .
+exec ./app$GOEXE
+cmp stdout ../want3.txt
+
+# So does changing only the body of a comptime function that a library uses
+# from another one.
+cp ../edit/third.go ../third/third.go
+go build -o app$GOEXE .
+exec ./app$GOEXE
+cmp stdout ../want4.txt
+! go test ./renamed
+stdout 'Doubled = 43'
+
+# Paths in a library don't depend on where it was built.
+go build -trimpath -o app$GOEXE .
+exec ./app$GOEXE
+cmp stdout ../want4.txt
+
+# A name that is shadowed is not the package's.
+! go build ./shadow
+stderr 'shadow.go:11:13: lib.Twice undefined'
+! go build ./unexported
+stderr 'undefined: lib.inner'
+! go build ./unused
+stderr 'unused.go:3:8: "example.com/lib" imported and not used'
+
+# Errors in an expansion are reported where the template is.
+! go build ./badarg
+stderr 'macros.go:49:3: .*mismatched types int and untyped string'
+! go vet ./badarg
+stderr 'macros.go:49:3: .*mismatched types int and untyped string'
+
+-- want1.txt --
+twice 14
+renamed 14
+dot 6
+describe: len 5, limit 10
+const 1042
+sum 1050
+config lib/3
+shadowed 8
+nested 28
+both 12 <7>
+loop 6
+loop 4
+-- want2.txt --
+twice 21
+renamed 21
+dot 9
+describe: len 5, limit 10
+const 1042
+sum 1050
+config lib/3
+shadowed 8
+nested 63
+both 18 <7>
+loop 6
+loop 4
+-- want3.txt --
+twice 21
+renamed 21
+dot 9
+describe: len 5, limit 20
+const 2042
+sum 2050
+config lib/3
+shadowed 8
+nested 63
+both 18 <7>
+loop 6
+loop 4
+-- want4.txt --
+twice 21
+renamed 21
+dot 9
+describe: len 5, limit 20
+const 2043
+sum 2051
+config lib/3
+shadowed 8
+nested 63
+both 18 [7]
+loop 6
+loop 4
+-- third/go.mod --
+module example.com/third
+
+go 1.27
+-- third/third.go --
+package third
+
+// Wrapper is only used through example.com/lib.
+type Wrapper struct{ N int }
+
+func Show(w Wrapper) string { return open + itoa(w.N) + shut }
+
+const (
+	open = "<"
+	shut = ">"
+)
+
+func itoa(n int) string { return string(rune('0' + n)) }
+
+//fgo:comptime
+func Base(n int) int { return n + offset }
+
+const offset = 40
+-- edit/third.go --
+package third
+
+// Wrapper is only used through example.com/lib.
+type Wrapper struct{ N int }
+
+func Show(w Wrapper) string { return open + itoa(w.N) + shut }
+
+const (
+	open = "["
+	shut = "]"
+)
+
+func itoa(n int) string { return string(rune('0' + n)) }
+
+//fgo:comptime
+func Base(n int) int { return n + offset + 1 }
+
+const offset = 40
+-- lib/go.mod --
+module example.com/lib
+
+go 1.27
+
+require example.com/third v0.0.0
+
+replace example.com/third => ../third
+-- lib/macros.go --
+package lib
+
+import (
+	"fmt"
+
+	t "example.com/third"
+)
+
+// Twice uses an unexported macro.
+//
+//fgo:macro
+func Twice(x Node) Node {
+	return Quote(func() {
+		inner(Splice(x))
+	})
+}
+
+//fgo:macro
+func inner(x Node) Node {
+	return Quote(func() {
+		Splice(x) + Splice(x)
+	})
+}
+
+// Describe uses an import, unexported declarations and predeclared names.
+//
+//fgo:macro
+func Describe(s Node) Node {
+	return Quote(func() {
+		fmt.Printf("describe: len %d, limit %d\n", len(Splice(s)), limit)
+	})
+}
+
+// Const uses an unexported comptime helper and one from another package.
+//
+//fgo:macro
+func Const(name Node) Node {
+	return Quote(func() {
+		const base, more = helper(1), t.Base(2)
+		Splice(name) = base + more
+	})
+}
+
+// Sum calls them at run time.
+//
+//fgo:macro
+func Sum(x Node) Node {
+	return Quote(func() {
+		helper(1) + t.Base(2) + Splice(x)
+	})
+}
+
+// Conf uses a struct type with unexported fields and methods.
+//
+//fgo:macro
+func Conf(n Node) Node {
+	return Quote(func() {
+		(&config{name: prefix, n: Splice(n)}).text() + suffix(config{"", 0}.name)
+	})
+}
+
+// Both expands to statements that declare things.
+//
+//fgo:macro
+func Both(x Node) Node {
+	return Quote(func() {
+		for _, w := range []t.Wrapper{{N: Splice(x)}} {
+			v := struct{ twice int }{inner(w.N)}
+			fmt.Println("both", v.twice, t.Show(t.Wrapper{N: 7}))
+		}
+	})
+}
+-- edit/macros.go --
+package lib
+
+import (
+	"fmt"
+
+	t "example.com/third"
+)
+
+// Twice uses an unexported macro.
+//
+//fgo:macro
+func Twice(x Node) Node {
+	return Quote(func() {
+		inner(Splice(x))
+	})
+}
+
+//fgo:macro
+func inner(x Node) Node {
+	return Quote(func() {
+		Splice(x) + Splice(x) + Splice(x)
+	})
+}
+
+// Describe uses an import, unexported declarations and predeclared names.
+//
+//fgo:macro
+func Describe(s Node) Node {
+	return Quote(func() {
+		fmt.Printf("describe: len %d, limit %d\n", len(Splice(s)), limit)
+	})
+}
+
+// Const uses an unexported comptime helper and one from another package.
+//
+//fgo:macro
+func Const(name Node) Node {
+	return Quote(func() {
+		const base, more = helper(1), t.Base(2)
+		Splice(name) = base + more
+	})
+}
+
+// Sum calls them at run time.
+//
+//fgo:macro
+func Sum(x Node) Node {
+	return Quote(func() {
+		helper(1) + t.Base(2) + Splice(x)
+	})
+}
+
+// Conf uses a struct type with unexported fields and methods.
+//
+//fgo:macro
+func Conf(n Node) Node {
+	return Quote(func() {
+		(&config{name: prefix, n: Splice(n)}).text() + suffix(config{"", 0}.name)
+	})
+}
+
+// Both expands to statements that declare things.
+//
+//fgo:macro
+func Both(x Node) Node {
+	return Quote(func() {
+		for _, w := range []t.Wrapper{{N: Splice(x)}} {
+			v := struct{ twice int }{inner(w.N)}
+			fmt.Println("both", v.twice, t.Show(t.Wrapper{N: 7}))
+		}
+	})
+}
+-- lib/helpers.go --
+package lib
+
+import "strconv"
+
+const prefix = "lib/"
+
+var limit = 10
+
+type config struct {
+	name string
+	n    int
+}
+
+func (c *config) text() string { return c.name + strconv.Itoa(c.n) }
+
+func suffix(s string) string { return s }
+
+//fgo:comptime
+func helper(n int) int { return n * scale }
+
+const scale = 1000
+-- edit/helpers.go --
+package lib
+
+import "strconv"
+
+const prefix = "lib/"
+
+var limit = 20
+
+type config struct {
+	name string
+	n    int
+}
+
+func (c *config) text() string { return c.name + strconv.Itoa(c.n) }
+
+func suffix(s string) string { return s }
+
+//fgo:comptime
+func helper(n int) int { return 2 * n * scale }
+
+const scale = 1000
+-- lib/comptime.go --
+package lib
+
+import (
+	"fmt"
+
+	. "example.com/third"
+)
+
+// Offset calls a dot-imported comptime function.
+//
+//fgo:comptime
+func Offset(n int) int { return Base(n) }
+
+// Label uses a map with constants as keys.
+//
+//fgo:comptime
+func Label(n int) string {
+	names := map[string]string{prefix: "p", other: "o"}
+	return fmt.Sprintf("%s%s%d", names[prefix], names[other], n)
+}
+
+const other = "x"
+-- app/go.mod --
+module example.com/app
+
+go 1.27
+
+require (
+	example.com/lib v0.0.0
+	example.com/third v0.0.0
+)
+
+replace (
+	example.com/lib => ../lib
+	example.com/third => ../third
+)
+-- app/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/app/renamed"
+	"example.com/lib"
+)
+
+func main() {
+	fmt.Println("twice", lib.Twice(7))
+	fmt.Println("renamed", renamed.Twice(7))
+	dot()
+	describe()
+	var c int
+	lib.Const(c)
+	fmt.Println("const", c)
+	fmt.Println("sum", lib.Sum(8))
+	fmt.Println("config", lib.Conf(3))
+	shadowed(4)
+	fmt.Println("nested", lib.Twice(lib.Twice(7)))
+	lib.Both(6)
+	for _, f := range []func(int) int{func(n int) int {
+		switch {
+		case n > 2:
+			return n + n
+		}
+		return lib.Offset(n) - lib.Offset(0)
+	}} {
+		fmt.Println("loop", f(3))
+		fmt.Println("loop", f(2)+f(2))
+	}
+}
+
+func describe() {
+	// The macro's names are not affected by these.
+	len, limit, fmt := 1, 2, 3
+	lib.Describe("hello")
+	_, _, _ = len, limit, fmt
+}
+
+type local struct{}
+
+func (local) Twice(n int) int { return n * 2 }
+
+func shadowed(n int) {
+	lib := local{}
+	fmt.Println("shadowed", lib.Twice(n))
+}
+-- app/dot.go --
+package main
+
+import (
+	"fmt"
+
+	. "example.com/lib"
+)
+
+func dot() { fmt.Println("dot", Twice(3)) }
+-- app/renamed/renamed.go --
+package renamed
+
+import (
+	mac "example.com/lib"
+)
+
+func Twice(n int) int { return mac.Twice(n) }
+
+// Doubled goes through a comptime function of this package.
+const Doubled = same(mac.Offset(two))
+
+const two = 2
+
+const Label = mac.Label(two)
+
+//fgo:comptime
+func same(n int) int { return n + mac.Offset(0) - mac.Offset(0) }
+-- app/renamed/renamed_test.go --
+package renamed
+
+import "testing"
+
+var _ [Doubled]int
+
+func Test(t *testing.T) {
+	if Doubled != 42 {
+		t.Errorf("Doubled = %d", Doubled)
+	}
+	if Label != "po2" {
+		t.Errorf("Label = %q", Label)
+	}
+}
+-- app/shadow/shadow.go --
+package shadow
+
+import "example.com/lib"
+
+type T struct{}
+
+func F() int { return lib.Twice(1) }
+
+func G() int {
+	lib := T{}
+	return lib.Twice(1)
+}
+-- app/unexported/unexported.go --
+package unexported
+
+import "example.com/lib"
+
+func F() int { return lib.inner(1) }
+-- app/unused/unused.go --
+package unused
+
+import "example.com/lib"
+-- app/badarg/badarg.go --
+package badarg
+
+import "example.com/lib"
+
+func F() string { return lib.Sum("s") }

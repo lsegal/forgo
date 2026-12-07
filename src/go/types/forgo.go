@@ -2,26 +2,65 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// This file implements forgo's //fgo:comptime const folding for go/types,
-// so that tools built on it (forgopls, vet) see the same constants the
-// compiler does. It is the go/ast counterpart of
-// cmd/compile/internal/types2/forgo.go and the interpreter in
-// cmd/compile/internal/forgo: the two walk different syntax trees and
-// share everything else (values, Go's semantics for operations on them,
-// natively evaluated library calls) through internal/fgoeval. Keep them
-// in step.
+// This file implements forgo's //fgo:comptime const folding, mirroring
+// cmd/compile/internal/types2/forgo.go so that tools built on go/types
+// (cmd/vet in particular) see the same constants the compiler does. It is
+// called from exactly one place in decl.go (constDecl) and otherwise stays
+// out of the way of the rest of the type checker: no Checker struct field
+// is used (a side table keyed by *Checker holds the interpreter instead).
+//
+// //fgo:comptime directives are read from function doc comments, so the
+// files must have been parsed with parser.ParseComments. //fgo:macro calls
+// are not handled here: like the compiler, callers expand them before type
+// checking (see internal/forgo.ExpandMacrosImporting).
 package types
 
 import (
 	"go/ast"
-	"go/constant"
-	"go/token"
 	"internal/fgoeval"
-	"path/filepath"
-	"strings"
-
+	"internal/forgo"
 	. "internal/types/errors"
 )
+
+var forgoInterpByChecker sync.Map // *Checker -> *forgo.Interp
+
+// forgoInterpreter returns the (lazily built) interpreter used to evaluate
+// //fgo:comptime function calls appearing in constant declarations.
+func forgoInterpreter(check *Checker) *forgo.Interp {
+	if in, ok := forgoInterpByChecker.Load(check); ok {
+		return in.(*forgo.Interp)
+	}
+	funcs, err := forgo.LibraryFuncs(check.fset, check.pkg.imports)
+	if err != nil {
+		check.errorf(atPos(nopos), InvalidConstInit, "%s", err)
+		funcs = map[string]*ast.FuncDecl{}
+	}
+	in := &forgo.Interp{
+		Funcs:  funcs,
+		Fset:   check.fset,
+		Import: check.forgoImported,
+		Const:  check.forgoConst,
+	}
+	for _, file := range check.files {
+		for _, d := range file.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Recv != nil {
+				continue
+			}
+			if forgo.IsComptime(fd) {
+				in.Funcs[fd.Name.Name] = fd
+			}
+		}
+	}
+	forgoInterpByChecker.Store(check, in)
+	return in
+}
+
+// forgoForgetChecker drops check's interpreter, if any, once checking is
+// done, so the side table does not keep every Checker alive.
+func forgoForgetChecker(check *Checker) {
+	forgoInterpByChecker.Delete(check)
+}
 
 // forgoEvalConstCall tries to evaluate init as a compile-time expression:
 // a call to a //fgo:comptime function declared in this package, a call to
@@ -34,7 +73,6 @@ func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
 	if call == nil {
 		return false
 	}
-	in := forgoInterpreter(check)
 	fun := ast.Unparen(call.Fun)
 	switch ix := fun.(type) {
 	case *ast.IndexExpr:
@@ -42,18 +80,37 @@ func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
 	case *ast.IndexListExpr:
 		fun = ix.X
 	}
+
+	// The function must be declared in a package, not a local variable.
+	// (check.expr has marked the imports used.)
+	var obj Object
 	switch f := fun.(type) {
 	case *ast.Ident:
-		if _, ok := in.funcs[f.Name]; !ok {
-			return false
-		}
+		obj = check.lookup(f.Name)
 	case *ast.SelectorExpr:
 		pkg, ok := f.X.(*ast.Ident)
-		if !ok || !fgoeval.HasNative(pkg.Name, f.Sel.Name) {
+		if !ok {
 			return false
 		}
-	default:
+		pname, ok := check.lookup(pkg.Name).(*PkgName)
+		if !ok {
+			return false
+		}
+		obj = pname.imported.scope.Lookup(f.Sel.Name)
+	}
+	fn, ok := obj.(*Func)
+	if !ok || fn.pkg == nil {
 		return false
+	}
+	in := forgoInterpreter(check)
+	if fn.pkg == check.pkg {
+		if _, ok := in.Funcs[fn.name]; !ok {
+			return false
+		}
+	} else if _, ok := in.Funcs[fgoeval.Qualified(fn.pkg.path, fn.name)]; !ok {
+		if pkg := fgoeval.NativePackage(fn.pkg.path); pkg == "" || !in.HasNative(pkg, fn.name) {
+			return false
+		}
 	}
 
 	if cv, ok := in.cache[init]; ok {

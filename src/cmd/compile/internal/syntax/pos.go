@@ -173,6 +173,16 @@ func NewLineBase(pos Pos, filename string, trimmed bool, line, col uint) *PosBas
 	return &PosBase{pos, filename, sat32(line), sat32(col), trimmed}
 }
 
+// ForgoCopy returns a distinct PosBase with the positions of base, which
+// tells positions in one expansion of a macro from those in others.
+func (base *PosBase) ForgoCopy() *PosBase {
+	if base == nil {
+		return nil
+	}
+	c := *base
+	return &c
+}
+
 func (base *PosBase) IsFileBase() bool {
 	if base == nil {
 		return false

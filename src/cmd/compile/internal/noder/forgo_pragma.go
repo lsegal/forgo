@@ -53,7 +53,7 @@ func (p *pragmas) ForgoMacro() bool { return p != nil && p.IsMacro }
 // passes see the wrapped STMT as an ordinary statement inside a regular
 // *syntax.IfStmt, which they already know how to walk into.
 func forgoTransform(m posMap, noders []*noder) {
-	forgoExpandMacros(noders)
+	forgoExpandMacros(m, noders)
 	forgoLowerPostfixIf(noders)
 	forgoLowerThrow(m, noders)
 	forgoLowerTry(m, noders)

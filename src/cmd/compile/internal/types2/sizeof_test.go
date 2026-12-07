@@ -57,7 +57,7 @@ func TestSizeof(t *testing.T) {
 
 		// Misc
 		{Scope{}, 48 + extra, 96 + extra},
-		{Package{}, 44, 88},
+		{Package{}, 52, 104},
 		{_TypeSet{}, 28, 56},
 	}
 

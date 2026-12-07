@@ -388,15 +388,6 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 		}
 		files = append(files, f)
 	}
-	// forgo: expand //fgo:macro calls before type checking, as the
-	// compiler does. go/types folds //fgo:comptime constants itself.
-	if err := forgo.ExpandMacros(fset, files); err != nil {
-		if cfg.SucceedOnTypecheckFailure {
-			err = nil
-		}
-		return nil, err
-	}
-
 	// Read all direct imports' vetx files (for types and facts).
 	vetxEntries, err := readVetxFiles(cfg.PackageVetx)
 	if err != nil {
@@ -422,6 +413,21 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 		}
 		return exportdata.Decode(fset, path, entry.types, exportdata.PackagesFromMap(imports), exportdata.DecodeOptions{})
 	})
+
+	// forgo: expand //fgo:macro calls before type checking, as the
+	// compiler does. go/types folds //fgo:comptime constants itself.
+	importPkg := func(path string) forgo.Package {
+		if pkg, err := importer.Import(path); err == nil {
+			return pkg
+		}
+		return nil // type checking reports it
+	}
+	if err := forgo.ExpandMacrosImporting(fset, files, importPkg); err != nil {
+		if cfg.SucceedOnTypecheckFailure {
+			err = nil
+		}
+		return nil, err
+	}
 
 	tc := &types.Config{
 		Importer:  importer,
@@ -565,6 +571,11 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 				TypeErrors:   nil, // unitchecker doesn't RunDespiteErrors
 				ResultOf:     inputs,
 				Report: func(d analysis.Diagnostic) {
+					// forgo: the templates of other packages' macros
+					// are not this package's code.
+					if d.Pos.IsValid() && forgo.InLibrary(fset, d.Pos) {
+						return
+					}
 					// Unitchecker doesn't apply fixes, but it does report them in the JSON output.
 					if err := driverutil.ValidateFixes(fset, a, d.SuggestedFixes); err != nil {
 						// Since we have diagnostics, the exit code will be nonzero,
