@@ -117,7 +117,8 @@ type operand struct {
 type entry struct {
 	name string
 	cell *Value // nil for a type
-	typ  *Type
+	typ  *Type  // nil for an untyped constant
+	rune bool   // an untyped rune constant
 }
 
 // A scope holds the variables and types of a block.
@@ -125,7 +126,8 @@ type scope struct {
 	parent *scope
 	list   []entry
 	frame  *frame
-	fold   bool // belongs to an expression being folded, not to a function
+	fold   bool           // belongs to an expression being folded, not to a function
+	iota   constant.Value // in a constant declaration
 }
 
 // A frame is a running call.
@@ -133,12 +135,13 @@ type frame struct {
 	results []*Type
 	named   []*Value // named results
 	ret     []operand
+	label   string // of the break or continue being executed
 }
 
 func newScope(parent *scope) *scope {
 	sc := &scope{parent: parent}
 	if parent != nil {
-		sc.frame, sc.fold = parent.frame, parent.fold
+		sc.frame, sc.fold, sc.iota = parent.frame, parent.fold, parent.iota
 	}
 	return sc
 }
@@ -165,11 +168,11 @@ func (s *scope) local(name string) *entry {
 func (s *scope) define(name string, v Value, t *Type) *Value {
 	cell := new(Value)
 	*cell = v
-	s.add(entry{name, cell, t})
+	s.add(entry{name: name, cell: cell, typ: t})
 	return cell
 }
 
-func (s *scope) defineType(name string, t *Type) { s.add(entry{name, nil, t}) }
+func (s *scope) defineType(name string, t *Type) { s.add(entry{name: name, typ: t}) }
 
 func (s *scope) add(e entry) {
 	if e.name == "_" || e.name == "" {
@@ -427,6 +430,27 @@ func (in *Interp) assignable(x operand, t *Type) Value {
 	return copyValue(x.v)
 }
 
+// decoded is assignable for v, which is (part of) what was decoded from
+// JSON. An interface holds the same types as with the encoding/json package.
+func (in *Interp) decoded(v Value, t *Type) Value {
+	if in.kindOf(t) == interfaceType {
+		switch v := v.(type) {
+		case ObjectVal:
+			return Iface{typeJSONObject, in.typed(v, typeJSONObject)}
+		case ArrayVal:
+			return Iface{typeJSONArray, in.typed(v, typeJSONArray)}
+		case constant.Value:
+			switch {
+			case v.Kind() == constant.Unknown: // null
+				return Nil{}
+			case isNumeric(v.Kind()):
+				return Iface{universe["float64"], constant.ToFloat(v)}
+			}
+		}
+	}
+	return in.assignable(operand{v: v}, t)
+}
+
 // typed gives v, an ObjectVal or ArrayVal of unknown type that a native
 // call returned, type t.
 func (in *Interp) typed(v Value, t *Type) Value {
@@ -438,7 +462,7 @@ func (in *Interp) typed(v Value, t *Type) Value {
 			s := &StructVal{typ: u, Fields: make([]Value, len(u.fields))}
 			for i, f := range u.fields {
 				if fv, ok := v.Fields[f.name]; ok {
-					s.Fields[i] = in.assignable(operand{v: fv}, f.typ)
+					s.Fields[i] = in.decoded(fv, f.typ)
 				} else {
 					s.Fields[i] = Unset{}
 				}
@@ -447,7 +471,7 @@ func (in *Interp) typed(v Value, t *Type) Value {
 		case mapType:
 			m := &MapVal{Elems: map[string]*Value{}}
 			for _, k := range v.Keys {
-				m.set(k, in.assignable(operand{v: v.Fields[k]}, u.elem))
+				m.set(k, in.decoded(v.Fields[k], u.elem))
 			}
 			return m
 		case pointerType:
@@ -460,7 +484,7 @@ func (in *Interp) typed(v Value, t *Type) Value {
 		case sliceType, arrayType:
 			elems := make([]Value, len(v.Elems))
 			for i, e := range v.Elems {
-				elems[i] = in.assignable(operand{v: e}, u.elem)
+				elems[i] = in.decoded(e, u.elem)
 			}
 			if u.kind == sliceType {
 				return ArrayVal{elems}
@@ -628,6 +652,9 @@ func (in *Interp) callValue(sc *scope, x *Call, f *FuncVal) []operand {
 	vals := make([]Value, len(args))
 	for i, a := range args {
 		vals[i] = a.v
+		if p := in.funcSig(f).params[i]; in.kindOf(p) == interfaceType {
+			vals[i] = in.assignable(a, p) // the result can depend on its type
+		}
 	}
 	v, _ := in.Inputs.Call(f.decl, in.dirFor(x.src()), vals, func() (Value, error) {
 		return in.call(x, f, args)[0].v, nil // or fails
@@ -725,8 +752,23 @@ const (
 	ctlNext ctl = iota
 	ctlBreak
 	ctlContinue
+	ctlFallthrough
 	ctlReturn
 )
+
+// leaves reports whether c, how the body of a loop or switch with the given
+// label ended, also ends the statements around it. If not, a break or
+// continue was for this statement.
+func (fr *frame) leaves(c ctl, label string) bool {
+	if c != ctlBreak && c != ctlContinue {
+		return c != ctlNext
+	}
+	if fr.label != "" && fr.label != label {
+		return true
+	}
+	fr.label = ""
+	return false
+}
 
 func (in *Interp) block(parent *scope, b *Block) ctl {
 	sc := newScope(parent)
@@ -753,6 +795,9 @@ func (in *Interp) stmt(sc *scope, s Stmt) ctl {
 
 	case *Var:
 		in.varDecl(sc, x)
+
+	case *Const:
+		in.constDecl(sc, x)
 
 	case *TypeDecl:
 		if len(x.TParams) > 0 {
@@ -792,10 +837,12 @@ func (in *Interp) stmt(sc *scope, s Stmt) ctl {
 			in.stmt(child, x.Init)
 		}
 		for x.Cond == nil || in.evalBool(child, x.Cond) {
-			if c := in.block(child, x.Body); c == ctlBreak {
-				break
-			} else if c == ctlReturn {
+			c := in.block(child, x.Body)
+			if sc.frame.leaves(c, x.Label) {
 				return c
+			}
+			if c == ctlBreak {
+				break
 			}
 			// Each iteration has its own copy of the loop variables.
 			next := newScope(sc)
@@ -811,7 +858,17 @@ func (in *Interp) stmt(sc *scope, s Stmt) ctl {
 	case *Range:
 		return in.rangeStmt(sc, x)
 
+	case *Switch:
+		return in.switchStmt(sc, x)
+
+	case *TypeSwitch:
+		return in.typeSwitch(sc, x)
+
 	case *Branch:
+		if x.Tok == token.FALLTHROUGH {
+			return ctlFallthrough
+		}
+		sc.frame.label = x.Label
 		if x.Tok == token.BREAK {
 			return ctlBreak
 		}
@@ -824,6 +881,93 @@ func (in *Interp) stmt(sc *scope, s Stmt) ctl {
 		in.fail(s, "unsupported statement in comptime function")
 	}
 	return ctlNext
+}
+
+func (in *Interp) switchStmt(sc *scope, x *Switch) ctl {
+	sc = newScope(sc)
+	if x.Init != nil {
+		in.stmt(sc, x.Init)
+	}
+	tag := operand{v: constant.MakeBool(true), t: universe["bool"]}
+	if x.Tag != nil {
+		tag = in.eval(sc, x.Tag, nil)
+		tag.v = copyValue(tag.v)
+		if _, ok := tag.v.(constant.Value); ok && tag.t == nil {
+			tag.t = defaultType(tag)
+			tag.v = in.assignable(tag, tag.t)
+		}
+	}
+	i := findClause(x.Clauses, func(e Expr) bool {
+		y := in.eval(sc, e, nil)
+		in.at = e.src()
+		return in.equal(e, tag, y)
+	})
+	for ; i < len(x.Clauses); i++ {
+		c := in.block(sc, x.Clauses[i].Body)
+		if c != ctlFallthrough {
+			return sc.frame.afterSwitch(c, x.Label)
+		}
+	}
+	return ctlNext
+}
+
+// findClause returns the index of the first clause with a case that
+// matches, else of the default clause, else len(list).
+func findClause(list []*Clause, match func(Expr) bool) int {
+	def := len(list)
+	for i, c := range list {
+		if c.Default {
+			def = i
+		}
+		for _, e := range c.Cases {
+			if match(e) {
+				return i
+			}
+		}
+	}
+	return def
+}
+
+// afterSwitch returns how a switch ends if one of its clauses ended with c.
+func (fr *frame) afterSwitch(c ctl, label string) ctl {
+	if c == ctlContinue || fr.leaves(c, label) {
+		return c // a continue is for a loop around it
+	}
+	return ctlNext
+}
+
+func (in *Interp) typeSwitch(sc *scope, x *TypeSwitch) ctl {
+	sc = newScope(sc)
+	if x.Init != nil {
+		in.stmt(sc, x.Init)
+	}
+	v := nodeValue(in.eval(sc, x.X, nil))
+	in.needInterface(x.X, v)
+	var found operand // what the variable is if the clause has one case
+	i := findClause(x.Clauses, func(e Expr) bool {
+		found = v
+		if n, ok := e.(*Name); ok && sc.lookup(n.Name) == nil && predeclaredName(in.global(sc, n)) == "nil" {
+			return isNil(v.v)
+		}
+		t := in.resolve(sc, e)
+		if isNil(v.v) || !in.hasType(e, v.v.(Iface).typ, t) {
+			return false
+		}
+		found = asserted(v, t, in.kindOf(t))
+		return true
+	})
+	if i == len(x.Clauses) {
+		return ctlNext
+	}
+	clause := x.Clauses[i]
+	sc = newScope(sc)
+	if x.Name != "" {
+		if len(clause.Cases) != 1 {
+			found = v
+		}
+		in.declare(sc, x.Name, found, nil)
+	}
+	return sc.frame.afterSwitch(in.block(sc, clause.Body), x.Label)
 }
 
 func (in *Interp) returnStmt(sc *scope, x *Return) {
@@ -867,6 +1011,10 @@ func (in *Interp) values(sc *scope, at Expr, list []Expr, n int, hint func(i int
 			if vals := in.evalCall(sc, c); len(vals) == n {
 				return vals
 			}
+		} else if n == 2 {
+			if v, ok, valid := in.commaOK(sc, list[0]); valid {
+				return []operand{{v: copyValue(v.v), t: v.t}, {v: constant.MakeBool(ok)}}
+			}
 		}
 		in.fail(list[0], "this does not give %d values in comptime functions", n)
 	}
@@ -895,6 +1043,24 @@ func (in *Interp) varDecl(sc *scope, x *Var) {
 	vals := in.values(sc, x, x.Values, len(x.Names), func(int) *Type { return t })
 	for i, n := range x.Names {
 		in.declare(sc, n, vals[i], t)
+	}
+}
+
+func (in *Interp) constDecl(sc *scope, x *Const) {
+	var t *Type
+	if x.Type != nil {
+		t = in.resolve(sc, x.Type)
+	}
+	init := newScope(sc)
+	init.iota = constant.MakeInt64(int64(x.Iota))
+	vals := in.values(init, x, x.Values, len(x.Names), func(int) *Type { return t })
+	for i, n := range x.Names {
+		v := vals[i]
+		if _, ok := v.v.(constant.Value); ok && v.t == nil && t == nil {
+			sc.add(entry{name: n, cell: &v.v, rune: v.rune}) // untyped
+			continue
+		}
+		in.declare(sc, n, v, t)
 	}
 }
 
@@ -1050,10 +1216,10 @@ func (in *Interp) rangeStmt(sc *scope, r *Range) ctl {
 			}
 		}
 		c := in.block(child, r.Body)
-		if c == ctlBreak {
-			return ctlNext, true
+		if sc.frame.leaves(c, r.Label) {
+			return c, true
 		}
-		return c, c == ctlReturn
+		return ctlNext, c == ctlBreak
 	}
 	intVal := func(i int) operand { return operand{v: constant.MakeInt64(int64(i)), t: universe["int"]} }
 

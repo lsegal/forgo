@@ -326,6 +326,47 @@ func F() { m(x, y) }
 	}
 }
 
+// Comptime functions can tell literals, and kinds of nodes, apart.
+func TestNodeSwitch(t *testing.T) {
+	got, err := expandAll(t, `
+//fgo:comptime
+func describe(n ast.Node) string {
+	switch n.Kind() {
+	case ast.KindLiteral, ast.KindUnary:
+		v := n.Value()
+		switch v := v.(type) {
+		case string:
+			return "string " + v
+		case int:
+			return "int"
+		}
+		_, ok := n.Value().(float64)
+		return "float" if ok
+	case ast.KindIdent:
+		return n.Name()
+	}
+	return "other"
+}
+
+//fgo:macro
+func m(list ...Node) Node {
+	var out []ast.Node
+	for _, n := range list {
+		out = append(out, ast.Lit(describe(n)))
+	}
+	return ast.Call(ast.Ident("f"), out...)
+}
+
+var F = m("a", -1, 2.5, x, f())
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `var F = f("string a", "int", "float", "x", "other")`; !strings.Contains(got, want) {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
 func TestNodeErrors(t *testing.T) {
 	for _, test := range []struct{ expr, want string }{
 		{`ast.Nosuch()`, "undefined: ast.Nosuch"},

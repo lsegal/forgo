@@ -211,7 +211,8 @@ func (n Node) Op() string { panic(notInMacro) }
 // Value returns the value of n, a string, rune or number literal. A number
 // may have a sign. If n is anything else, the macro call is an error, which
 // is reported where n is. Macro bodies can use the result as it is, like that
-// of the builtin Literal. Comptime functions are type-checked, so they need
+// of the builtin Literal. Comptime functions are type-checked, so they need a
+// type assertion or type switch to string, int or float64, or
 // [Node.StringValue] or [Node.IntValue].
 func (n Node) Value() any { panic(notInMacro) }
 

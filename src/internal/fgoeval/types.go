@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"go/constant"
 	"go/token"
+	"maps"
 	"strings"
 )
 
@@ -43,7 +44,10 @@ type Type struct {
 	params   []*Type // func; the last one is a slice if variadic
 	results  []*Type
 	variadic bool
-	methods  map[string]bool // interface
+
+	// For an interfaceType:
+	methods map[string]func() *Type // signatures, resolved when needed
+	partial bool                    // embeds a type that is not known
 
 	// For a namedType:
 	decl  *TypeDecl
@@ -59,10 +63,17 @@ type field struct {
 }
 
 var (
-	typeByte  = &Type{kind: basicType, name: "uint8"}
-	typeRune  = &Type{kind: basicType, name: "int32"}
-	typeAny   = &Type{kind: interfaceType}
-	typeError = &Type{kind: interfaceType, methods: map[string]bool{"Error": true}}
+	typeByte   = &Type{kind: basicType, name: "uint8"}
+	typeRune   = &Type{kind: basicType, name: "int32"}
+	typeString = &Type{kind: basicType, name: "string"}
+	typeAny    = &Type{kind: interfaceType}
+	typeError  = &Type{kind: interfaceType, methods: map[string]func() *Type{
+		"Error": func() *Type { return &Type{kind: funcType, results: []*Type{typeString}} },
+	}}
+
+	// What encoding/json decodes to in an interface.
+	typeJSONObject = &Type{kind: mapType, key: typeString, elem: typeAny}
+	typeJSONArray  = &Type{kind: sliceType, elem: typeAny}
 
 	// universe holds the predeclared types.
 	universe = map[string]*Type{
@@ -155,12 +166,12 @@ func identical(a, b *Type) bool {
 		if len(a.methods) != len(b.methods) {
 			return false
 		}
-		for m := range a.methods {
-			if !b.methods[m] {
+		for name, sig := range a.methods {
+			if b.methods[name] == nil || !identical(sig(), b.methods[name]()) {
 				return false
 			}
 		}
-		return true
+		return a.partial == b.partial
 	}
 	return a.name == b.name
 }
@@ -227,7 +238,12 @@ func (in *Interp) resolve(sc *scope, e Expr) *Type {
 			return &Type{name: pkg.Name + "." + x.Sel}
 		}
 	case *Index: // an instantiation of an unknown type
-		return in.resolve(sc, x.X)
+		t := in.resolve(sc, x.X)
+		args := make([]*Type, len(x.Args))
+		for i, a := range x.Args {
+			args[i] = in.resolve(sc, a)
+		}
+		return &Type{name: t.name + "[" + typeList(args) + "]"}
 	}
 	return &Type{name: "?"}
 }
@@ -317,15 +333,17 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 		return t
 
 	case *InterfaceType:
-		t := &Type{kind: interfaceType, methods: map[string]bool{}}
+		t := &Type{kind: interfaceType, methods: map[string]func() *Type{}}
 		for _, m := range x.Methods {
-			t.methods[m] = true
+			t.methods[m.Name] = func() *Type { return in.signature(sc, m.Type) }
 		}
 		for _, e := range x.Embeds {
-			if u := in.underlying(in.lookupType(sc, e)); u != nil {
-				for m := range u.methods {
-					t.methods[m] = true
-				}
+			u := in.underlying(in.lookupType(sc, e))
+			if u == nil || u.kind != interfaceType || u.partial {
+				t.partial = true
+			}
+			if u != nil {
+				maps.Copy(t.methods, u.methods)
 			}
 		}
 		return t
@@ -585,21 +603,26 @@ func (inf *inference) scope(env *scope) *scope {
 
 // hasParam reports whether t mentions a type parameter being inferred.
 func hasParam(t *Type) bool {
+	return mentions(t, func(t *Type) bool { return t.kind == paramType })
+}
+
+// mentions reports whether f holds for t or a type that it is written with.
+func mentions(t *Type, f func(*Type) bool) bool {
 	if t == nil {
 		return false
 	}
-	if t.kind == paramType || hasParam(t.elem) || hasParam(t.key) {
+	if f(t) || mentions(t.elem, f) || mentions(t.key, f) {
 		return true
 	}
 	for _, list := range [][]*Type{t.args, t.params, t.results} {
 		for _, t := range list {
-			if hasParam(t) {
+			if mentions(t, f) {
 				return true
 			}
 		}
 	}
-	for _, f := range t.fields {
-		if hasParam(f.typ) {
+	for _, fd := range t.fields {
+		if mentions(fd.typ, f) {
 			return true
 		}
 	}

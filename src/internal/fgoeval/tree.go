@@ -80,6 +80,12 @@ type (
 		Dots bool
 	}
 
+	// TypeAssert is X.(Type).
+	TypeAssert struct {
+		Src
+		X, Type Expr
+	}
+
 	Composite struct {
 		Src
 		Type  Expr // nil if elided
@@ -111,7 +117,7 @@ type (
 
 	InterfaceType struct {
 		Src
-		Methods []string
+		Methods []Method
 		Embeds  []Expr
 	}
 
@@ -134,7 +140,7 @@ type (
 	// an error only if it is reached.
 	Bad struct {
 		Src
-		What string // such as "switch statements"
+		What string // such as "defer statements"
 	}
 )
 
@@ -151,6 +157,12 @@ type Param struct {
 	Type Expr
 }
 
+// Method is a method of an interface type.
+type Method struct {
+	Name string
+	Type *FuncType
+}
+
 // A Stmt is a statement.
 type Stmt interface{ src() any }
 
@@ -165,13 +177,21 @@ type (
 		X Expr
 	}
 
-	// Var declares variables (or constants, which are evaluated like
-	// variables).
 	Var struct {
 		Src
 		Names  []string
 		Type   Expr   // nil if absent
 		Values []Expr // nil for zero values
+	}
+
+	// Const declares constants. One that repeats the type and values
+	// before it in its group has those.
+	Const struct {
+		Src
+		Names  []string
+		Type   Expr // nil if absent
+		Values []Expr
+		Iota   int
 	}
 
 	// Assign is Lhs = Rhs (Op ASSIGN), Lhs := Rhs (Op DEFINE), or
@@ -197,25 +217,69 @@ type (
 
 	For struct {
 		Src
-		Init, Post Stmt // or nil
-		Cond       Expr // or nil
+		Label      string // "" if none, as in the other statements
+		Init, Post Stmt   // or nil
+		Cond       Expr   // or nil
 		Body       *Block
 	}
 
 	Range struct {
 		Src
+		Label      string
 		Key, Value Expr // or nil
 		Def        bool
 		X          Expr
 		Body       *Block
 	}
 
-	// Branch is an unlabeled break or continue.
+	Switch struct {
+		Src
+		Label   string
+		Init    Stmt // or nil
+		Tag     Expr // or nil
+		Clauses []*Clause
+	}
+
+	// TypeSwitch is switch Name := X.(type), where the cases are types
+	// or nil.
+	TypeSwitch struct {
+		Src
+		Label   string
+		Init    Stmt   // or nil
+		Name    string // "" if none
+		X       Expr
+		Clauses []*Clause
+	}
+
+	// Branch is a break, continue or fallthrough.
 	Branch struct {
 		Src
-		Tok token.Token
+		Tok   token.Token
+		Label string
 	}
 )
+
+// Clause is a clause of a switch.
+type Clause struct {
+	Default bool
+	Cases   []Expr // nil if Default
+	Body    *Block
+}
+
+// Labeled returns s, which is labeled label in the source.
+func Labeled(label string, s Stmt) Stmt {
+	switch s := s.(type) {
+	case *For:
+		s.Label = label
+	case *Range:
+		s.Label = label
+	case *Switch:
+		s.Label = label
+	case *TypeSwitch:
+		s.Label = label
+	}
+	return s // only goto uses other labels
+}
 
 // TypeDecl is a type declaration. A local one is also a Stmt.
 type TypeDecl struct {
@@ -262,14 +326,11 @@ func splitRecv(t Expr) (name string, tparams []string, ptr bool) {
 
 // What Bad nodes stand for.
 const (
-	BadAssert = "type assertions"
 	BadChan   = "channel operations"
 	BadDefer  = "defer statements"
 	BadGo     = "go statements"
-	BadGoto   = "goto and fallthrough"
-	BadLabel  = "labeled statements, break and continue"
+	BadGoto   = "goto statements"
 	BadSelect = "select statements"
-	BadSwitch = "switch statements"
 	BadThrow  = "throw statements"
 	BadTry    = "? operators"
 	BadWith   = "with statements"

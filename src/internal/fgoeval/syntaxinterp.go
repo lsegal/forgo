@@ -4,6 +4,8 @@
 
 package fgoeval
 
+import "go/constant"
+
 // This file lets macros, and the comptime functions they call, use
 // comptime/ast.
 
@@ -73,4 +75,15 @@ func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) operand {
 		return operand{v: v, t: universe["int"]}
 	}
 	return operand{v: v} // Value, as if it was written in place of the call
+}
+
+// nodeValue returns v, the operand of a type assertion or type switch, as an
+// interface value if it is a scalar. It is from NodeMethod's Value then, whose
+// type is any for the type checker: nothing else that is not an interface
+// value gets here.
+func nodeValue(v operand) operand {
+	if _, ok := v.v.(constant.Value); ok {
+		return operand{v: Iface{defaultType(v), v.v}, t: typeAny}
+	}
+	return v
 }

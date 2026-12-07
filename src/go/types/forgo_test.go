@@ -435,8 +435,7 @@ func TestForgoComptimeErrorPos(t *testing.T) {
 //fgo:comptime
 func f(n int) int {
 	n++
-	switch n {
-	}
+	defer f(0)
 	return n
 }
 
@@ -451,8 +450,8 @@ const x = f(5)
 	conf := Config{Error: func(err error) { got = append(got, err.Error()) }}
 	conf.Check("p", fset, []*ast.File{f}, nil)
 	want := []string{
-		"p.go:6:2: compile-time evaluation failed: forgo: switch statements are not supported in comptime functions",
-		"p.go:11:11: \tevaluating this constant initializer",
+		"p.go:6:2: compile-time evaluation failed: forgo: defer statements are not supported in comptime functions",
+		"p.go:10:11: \tevaluating this constant initializer",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("got errors:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))

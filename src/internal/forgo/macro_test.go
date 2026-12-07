@@ -151,6 +151,16 @@ func stmts(c, x Node) Node {
 	return Quote(func() { Splice(s); use(Splice(x)) })
 }
 
+//fgo:macro
+func pick(x Node) Node {
+	switch v := Literal(x); v {
+	case "a", "b":
+		return Quote(func() { early(Splice(v)) })
+	default:
+		return Quote(func() { late2(Splice(x)) })
+	}
+}
+
 // The types in a macro's signature are placeholders, even if they exist.
 type Node interface{ eval() int }
 
@@ -215,6 +225,8 @@ func useLate(n Node) Node { return Quote(func() { Splice(late(Literal(n))) }) }
 		{`stmts(1, x)`, `x-- use(x)`},
 		{`useLate(4)`, `8`},
 		{`calc("12+30+1")`, `result(43)`},
+		{`pick("b")`, `early("b")`},
+		{`pick("c")`, `late2("c")`},
 	} {
 		src := decls + "func F() { " + test.body + " }\n" + `
 //fgo:macro

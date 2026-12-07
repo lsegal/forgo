@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"go/constant"
 	"go/token"
+	"maps"
+	"slices"
 )
 
 // This file evaluates expressions.
@@ -61,6 +63,18 @@ func (in *Interp) eval(sc *scope, e Expr, hint *Type) operand {
 			in.fail(x, "this call gives %d values where one is needed", len(res))
 		}
 		return res[0]
+
+	case *TypeAssert:
+		v, t, ok := in.assert(sc, x)
+		switch {
+		case ok:
+			return asserted(v, t, in.kindOf(t))
+		case isNil(v.v):
+			in.fail(x, "type assertion failed in comptime evaluation: the value is nil, not %s", t)
+		case in.kindOf(t) == interfaceType:
+			in.fail(x, "type assertion failed in comptime evaluation: %s does not implement %s", v.v.(Iface).typ, t)
+		}
+		in.fail(x, "type assertion failed in comptime evaluation: the value is %s, not %s", v.v.(Iface).typ, t)
 
 	case *Composite:
 		return in.composite(sc, x, hint)
@@ -137,7 +151,7 @@ func (in *Interp) evalRef(sc *scope, e Expr, lhs bool) (operand, *Value) {
 			if v.cell == nil {
 				in.fail(x, "type %s cannot be used as a value", x.Name)
 			}
-			return operand{v: *v.cell, t: v.typ}, v.cell
+			return operand{v: *v.cell, t: v.typ, rune: v.rune}, v.cell
 		}
 		name := in.global(sc, x)
 		if fn := in.function(name); fn != nil {
@@ -148,6 +162,10 @@ func (in *Interp) evalRef(sc *scope, e Expr, lhs bool) (operand, *Value) {
 			return operand{v: constant.MakeBool(predeclared == "true")}, nil
 		case "nil":
 			return operand{v: Nil{}}, nil
+		case "iota":
+			if sc.iota != nil {
+				return operand{v: sc.iota}, nil
+			}
 		}
 		if c, ok := in.constant(sc, name); ok {
 			return c, nil
@@ -214,15 +232,50 @@ func (in *Interp) index(sc *scope, x *Index) (operand, *Value) {
 		}
 		return operand{v: v}, nil
 	}
-	if u := in.underlying(base.t); u != nil && u.kind == mapType {
-		k := in.mapKey(sc, x.Args[0], u)
-		if m, ok := base.v.(*MapVal); ok && m.Elems[k] != nil {
-			return operand{v: *m.Elems[k], t: u.elem}, nil
-		}
-		return operand{v: in.zero(u.elem), t: u.elem}, nil
+	if v, _, isMap := in.mapElem(sc, x, base); isMap {
+		return v, nil
 	}
 	cell, t := in.elem(sc, x, base)
 	return operand{v: *cell, t: t}, cell
+}
+
+// mapElem returns the element of base that x denotes, and whether there is
+// one, if base is a map.
+func (in *Interp) mapElem(sc *scope, x *Index, base operand) (v operand, ok, isMap bool) {
+	if obj, isObj := base.v.(ObjectVal); isObj {
+		v.v, ok = obj.Fields[ScalarString(in.eval(sc, x.Args[0], nil).v, "index expression")]
+		if !ok {
+			v.v = Unset{}
+		}
+		return v, ok, true
+	}
+	u := in.underlying(base.t)
+	if u == nil || u.kind != mapType {
+		return operand{}, false, false
+	}
+	k := in.mapKey(sc, x.Args[0], u)
+	if m, isMap := base.v.(*MapVal); isMap && m.Elems[k] != nil {
+		return operand{v: *m.Elems[k], t: u.elem}, true, true
+	}
+	return operand{v: in.zero(u.elem), t: u.elem}, false, true
+}
+
+// commaOK evaluates e as the right side of v, ok = e. It reports whether e
+// can be that.
+func (in *Interp) commaOK(sc *scope, e Expr) (v operand, ok, valid bool) {
+	switch x := e.(type) {
+	case *TypeAssert:
+		v, t, ok := in.assert(sc, x)
+		if ok {
+			return asserted(v, t, in.kindOf(t)), true, true
+		}
+		return operand{v: in.zero(t), t: t}, false, true
+	case *Index:
+		if len(x.Args) == 1 {
+			return in.mapElem(sc, x, in.eval(sc, x.X, nil))
+		}
+	}
+	return operand{}, false, false
 }
 
 // mapKey evaluates a key of map type m.
@@ -241,23 +294,31 @@ func (in *Interp) mapKey(sc *scope, e Expr, m *Type) string {
 type member struct {
 	path  []int // fields to follow from the type
 	fn    *Func // a method of recv, nil for the field at the end of path
-	recv  *Type
-	ptr   bool // fn has a pointer receiver
-	iface bool // a method of the interface at the end of path
+	recv  *Type // the type that has the method
+	ptr   bool  // fn has a pointer receiver
+	iface bool  // a method of the interface at the end of path
 }
 
 // member finds field or method name of t, at the least depth of embedding.
+// It returns nil if there are several at that depth.
 func (in *Interp) member(t *Type, name string) *member {
 	type level struct {
-		t    *Type
-		path []int
+		t        *Type
+		path     []int
+		multiple bool // t is embedded several times at this depth
 	}
 	if u := in.underlying(t); u != nil && u.kind == pointerType {
 		t = u.elem
 	}
 	seen := map[*Type]bool{}
-	for list := []level{{t, nil}}; len(list) > 0; {
+	for list := []level{{t: t}}; len(list) > 0; {
 		var next []level
+		var found *member
+		ambiguous := false
+		add := func(l level, m *member) {
+			ambiguous = ambiguous || found != nil || l.multiple
+			found = m
+		}
 		for _, l := range list {
 			if l.t == nil || seen[l.t] {
 				continue
@@ -266,26 +327,39 @@ func (in *Interp) member(t *Type, name string) *member {
 			if l.t.kind == namedType && in.Method != nil && in.typeDecl(l.t.name) == l.t.decl {
 				if fn := in.Method(l.t.name, name); fn != nil {
 					_, _, ptr := splitRecv(fn.Recv.Type)
-					return &member{path: l.path, fn: fn, recv: l.t, ptr: ptr}
+					add(l, &member{path: l.path, fn: fn, recv: l.t, ptr: ptr})
+					continue
 				}
 			}
 			u := in.underlying(l.t)
-			if u.kind == interfaceType && u.methods[name] {
-				return &member{path: l.path, iface: true}
+			if u.kind == interfaceType && u.methods[name] != nil {
+				add(l, &member{path: l.path, iface: true, recv: l.t})
+				continue
 			}
 			for i, f := range u.fields {
 				path := append(l.path[:len(l.path):len(l.path)], i)
 				if f.name == name {
-					return &member{path: path}
+					add(l, &member{path: path})
+					continue
 				}
 				if f.embedded {
 					ft := f.typ
 					if ft.kind == pointerType {
 						ft = ft.elem
 					}
-					next = append(next, level{ft, path})
+					if i := slices.IndexFunc(next, func(l level) bool { return l.t == ft }); i >= 0 {
+						next[i].multiple = true
+						continue
+					}
+					next = append(next, level{ft, path, l.multiple})
 				}
 			}
+		}
+		if ambiguous {
+			return nil
+		}
+		if found != nil {
+			return found
 		}
 		list = next
 	}
@@ -391,6 +465,10 @@ func (in *Interp) methodFunc(at Expr, m *member) *FuncVal {
 	if !m.fn.Comptime {
 		in.fail(at, "%s.%s is not a //fgo:comptime method and cannot be called at compile time", m.recv.name, m.fn.Name)
 	}
+	return in.unboundMethod(m)
+}
+
+func (in *Interp) unboundMethod(m *member) *FuncVal {
 	f := *in.declared(m.fn)
 	f.decl = nil
 	if _, names, _ := splitRecv(m.fn.Recv.Type); len(names) > 0 {
@@ -422,6 +500,129 @@ func (in *Interp) methodExpr(x *Selector, t *Type) operand {
 	}
 	in.fail(x, "method expressions through a pointer to a value receiver are not supported in comptime functions")
 	panic("unreachable")
+}
+
+// ---------------------------------------------------------------------------
+// Type assertions
+
+// assert evaluates x's operand and type, and reports whether the operand
+// has that type.
+func (in *Interp) assert(sc *scope, x *TypeAssert) (v operand, t *Type, ok bool) {
+	v = nodeValue(in.eval(sc, x.X, nil))
+	in.needInterface(x.X, v)
+	t = in.resolve(sc, x.Type)
+	return v, t, !isNil(v.v) && in.hasType(x, v.v.(Iface).typ, t)
+}
+
+// asserted returns interface value v, which has type t, as a t.
+func asserted(v operand, t *Type, kind typeKind) operand {
+	if kind == interfaceType {
+		return operand{v: v.v, t: t}
+	}
+	return operand{v: v.v.(Iface).V, t: t}
+}
+
+// needInterface fails if v, the value of e, is not nil or an Iface.
+func (in *Interp) needInterface(e Expr, v operand) {
+	if _, ok := v.v.(Iface); !ok && !(isNil(v.v) && in.kindOf(v.t) == interfaceType) {
+		in.fail(e, "this is not a value of a known interface type in comptime evaluation")
+	}
+}
+
+// hasType reports whether a value whose dynamic type is dyn has type t, in
+// a type assertion or case at node at.
+func (in *Interp) hasType(at Expr, dyn, t *Type) bool {
+	in.at = at.src()
+	if dyn == nil {
+		in.fail(at, "the dynamic type of this value is not known in comptime evaluation")
+	}
+	unknown := mentions(t, func(t *Type) bool { return t.kind == opaqueType && t.name == "?" })
+	switch kind := in.kindOf(t); {
+	case kind == interfaceType:
+		return in.implements(at, dyn, t)
+	case identical(dyn, t) && !unknown:
+		return true
+	case kind == opaqueType || unknown:
+		// It may be an interface.
+		in.fail(at, "type %s is not known in comptime evaluation", t)
+	}
+	return false
+}
+
+// implements reports whether t, which is not an interface, implements
+// iface.
+func (in *Interp) implements(at Expr, t, iface *Type) bool {
+	u := in.underlying(iface)
+	unknown := u.partial
+	for _, name := range slices.Sorted(maps.Keys(u.methods)) {
+		m := in.methodOf(t, name)
+		switch {
+		case m == nil:
+			if !in.embedsOpaque(t, map[*Type]bool{}) {
+				return false
+			}
+			unknown = true
+		case m.iface:
+			if !identical(in.underlying(m.recv).methods[name](), u.methods[name]()) {
+				return false
+			}
+		case !m.fn.Comptime && m.fn.Body == nil:
+			unknown = true // another package's, without its signature
+		case !identical(in.funcSig(in.unboundMethod(m)), u.methods[name]()):
+			return false
+		}
+	}
+	if unknown {
+		in.fail(at, "whether %s implements %s is not known in comptime evaluation", t, iface)
+	}
+	return true
+}
+
+// methodOf returns the method called name in t's method set, or nil.
+func (in *Interp) methodOf(t *Type, name string) *member {
+	ptr := t.kind == pointerType
+	if ptr {
+		t = t.elem
+	}
+	if k := in.kindOf(t); k == pointerType || ptr && k == interfaceType {
+		return nil
+	}
+	m := in.member(t, name)
+	if m == nil || m.fn == nil && !m.iface {
+		return nil
+	}
+	for _, i := range m.path {
+		t = in.underlying(t).fields[i].typ
+		if t.kind == pointerType {
+			t, ptr = t.elem, true
+		}
+	}
+	if m.ptr && !ptr {
+		return nil
+	}
+	return m
+}
+
+// embedsOpaque reports whether t may have methods the interpreter does not
+// know, because it is or embeds an opaque type.
+func (in *Interp) embedsOpaque(t *Type, seen map[*Type]bool) bool {
+	if t.kind == pointerType {
+		t = t.elem
+	}
+	if t.kind == opaqueType || seen[t] {
+		return t.kind == opaqueType
+	}
+	seen[t] = true
+	u := in.underlying(t)
+	if u.partial {
+		return true
+	}
+	for _, f := range u.fields {
+		if f.embedded && in.embedsOpaque(f.typ, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -854,7 +1055,7 @@ func (in *Interp) native(sc *scope, x *Call, pkg, fn string, targs []Expr) opera
 	var t *Type
 	if len(targs) == 1 { // json.Unmarshal[T]
 		t = in.resolve(sc, targs[0])
-		return operand{v: in.assignable(operand{v: v}, t), t: t}
+		return operand{v: in.decoded(v, t), t: t}
 	}
 	if cv, ok := v.(constant.Value); ok {
 		t = universe[DefaultType(cv)]
