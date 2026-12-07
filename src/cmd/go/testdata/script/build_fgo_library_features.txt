@@ -11,6 +11,8 @@ cd app
 go run .
 cmp stdout ../want.txt
 go vet . example.com/lib/...
+go run -trimpath .
+cmp stdout ../want.txt
 go run -gcflags=all='-N -l' .
 cmp stdout ../want.txt
 
@@ -20,7 +22,7 @@ cmp stdout ../want.txt
 K 2 q 1 z 8
 J 3 q 1 z 8
 circle 4
-create table users|create table users|sub x 3 9
+create table users|create table app|create table app|sub x 3 9
 local 1
 local 2
 local 2
@@ -98,13 +100,16 @@ func Shape(n Node) Node {
 func Schema(v Node) Node {
 	return Quote(func() {
 		const s = embed.ReadFile("schema.sql")
-		const t = Table()
-		Splice(v) = TrimSpace(s) + "|" + TrimSpace(t) + "|" + sub.Name
+		const t = Table("schema.sql")
+		Splice(v) = TrimSpace(own) + "|" + TrimSpace(s) + "|" + TrimSpace(t) + "|" + sub.Name
 	})
 }
 
+// own is the library's schema. Table and Schema read their caller's.
+const own = embed.ReadFile("schema.sql")
+
 //fgo:comptime
-func Table() string { return embed.ReadFile("schema.sql") }
+func Table(name string) string { return embed.ReadFile(name) }
 
 type Conf struct {
 	Name string
@@ -256,6 +261,8 @@ module example.com/app
 go 1.27
 require example.com/lib v0.0.0
 replace example.com/lib => ../lib
+-- app/schema.sql --
+create table app
 -- app/main.go --
 package main
 

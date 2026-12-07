@@ -299,8 +299,11 @@ const n = sql.Columns("a, b")
   of what it returns: `const n = sql.Parse("...").Columns()`.
 - Errors in an expansion are reported at the template or at the argument
   they are in. Debug information and stack traces have the line of the call.
-- `comptime/embed` paths in a library are relative to the library's source
-  file. With `-trimpath` that directory isn't known to importing packages.
+- `comptime/embed` paths in a macro or comptime function are relative to the
+  directory of the package calling it, so a library can read its caller's
+  files. A library's own files can be read into a constant of the library,
+  which its macros and comptime functions can use (see
+  [Build inputs](#build-inputs)).
 
 The source of these functions travels in the package's export data, next to
 its types, so it works with the build cache, and changing only the body of a
@@ -771,8 +774,8 @@ const assetNames = embed.ReadDir("assets")    // newline-joined entry names
 It provides `ReadFile`, `ReadFileRange(path, offset, length)` (a "seek" for
 pulling a slice out of a file without reading the whole thing), `Exists`,
 `IsDir`, `ReadDir`, and `Getwd`. A relative path is resolved against the
-directory of the source file containing the call (like Zig's
-`@embedFile`), not the compiler's working directory. Every function panics
+directory of the package being compiled, not the compiler's working
+directory (see "Build inputs" below). Every function panics
 on error rather than returning one, since a `(string, error)` result can't
 be folded into a single compile-time constant — a `comptime.ReadFile` on a
 missing file surfaces as a compile error pointing at the `const` line, not
@@ -810,6 +813,49 @@ materializes), not a value rebuilt from disk at every reference.
 
 See [examples/embedfs](examples/embedfs/main.fgo) for a runnable version
 that embeds a small file tree and serves it over HTTP.
+
+#### Build inputs
+
+Everything read this way is an input of the package that reads it, like its
+source files. `forgo build`, `test`, `vet` and the other build commands
+recompile the package when a file it read changes, when a name is added to
+or removed from a directory it listed or loaded, or when a path it tested
+with `Exists` or `IsDir` appears, disappears or changes kind. That includes
+paths computed at compile time, such as each name in a listing. If none of
+it changed, the cached package is used. There is no generation step and
+nothing is fetched from the network.
+
+- **Which paths can be read.** Any path the user running the build can
+  read: relative paths, including ones that use `..`, and absolute paths.
+  Prefer paths inside the package's module. A path outside it is tracked
+  too, but the package only builds where that path exists.
+- **Relative paths** are relative to the directory of the package being
+  compiled, which is the package containing the `const`. A
+  `//fgo:comptime` function or macro that reads a file reads it for its
+  caller, so one that is given `"migrations"` reads the calling package's
+  `migrations` directory. A library reads its own files by folding them
+  into a package-level `const` of its own, which its comptime functions and
+  macros can use. (Tools that check source files without
+  `cmd/go`, such as forgopls, use the directory of the file containing the
+  `const`, which is the same directory.)
+- **Repeated reads.** A package reads each file and directory once however
+  many calls use it, and all of them see the same contents. A call to a
+  comptime function that reads files is also evaluated once for the same
+  scalar arguments, unless its result holds pointers or functions, so many
+  `const`s can share one parsed schema.
+- **`-trimpath`** changes neither which files are read nor when the
+  package is rebuilt. Only `Getwd`, or an absolute path written in the
+  source, can put a local directory name in the binary.
+- **Modules and vendoring.** A dependency can read what its module zip
+  contains. `forgo mod vendor` copies the files directly in a package's
+  directory, but not its subdirectories unless a `//go:embed` directive in
+  the package names files in them, so a package meant to be vendored should
+  keep its inputs next to its source files or also name them in a
+  `//go:embed`.
+- **`-overlay`** replaces source files only. Compile-time reads always go
+  to disk.
+- **`forgo run --watch`** watches source files only. A changed input is
+  picked up by the next reload.
 
 ### `comptime/json` — compile-time JSON marshal/unmarshal
 

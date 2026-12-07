@@ -28,6 +28,7 @@ package unitchecker
 
 import (
 	"archive/zip"
+	"crypto/sha256"
 	"encoding/gob"
 	"encoding/json"
 	"flag"
@@ -38,7 +39,8 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"internal/forgo" // forgo
+	"internal/fgoeval" // forgo
+	"internal/forgo"   // forgo
 	"io"
 	"log"
 	"os"
@@ -79,6 +81,7 @@ type Config struct {
 	Stdout                    string            // write stdout (e.g. JSON, unified diff) to this file
 	FixArchive                string            // write fixed files to this zip archive, if non-empty
 	SucceedOnTypecheckFailure bool              // obsolete awful hack; see #18395 and below
+	ComptimeInputs            string            // forgo: write the list of files read by comptime evaluation to this file, if there are any
 }
 
 // Main is the main function of a vet-like analysis tool that must be
@@ -337,6 +340,20 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 			return nil, err
 		}
 		files = append(files, f)
+	}
+	// forgo: report what comptime evaluation reads, as the compiler does,
+	// so that 'go vet' reruns when it changes.
+	if cfg.ComptimeInputs != "" {
+		inputs := &fgoeval.Inputs{
+			Dir:  cfg.Dir,
+			Hash: func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) },
+		}
+		forgo.PackageInputs = inputs
+		defer func() {
+			if err := inputs.WriteList(cfg.ComptimeInputs); err != nil {
+				log.Fatal(err)
+			}
+		}()
 	}
 	// forgo: expand //fgo:macro calls before type checking, as the
 	// compiler does. go/types folds //fgo:comptime constants itself.

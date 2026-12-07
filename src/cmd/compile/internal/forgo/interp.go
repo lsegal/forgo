@@ -185,9 +185,13 @@ func (in *Interp) interp() *fgoeval.Interp {
 				}
 				return fgoeval.UsualImport(pkg, name)
 			},
-			Const: in.Const,
-			Native: func(call any, pkg, fn string, args []Value) (Value, bool) {
-				return in.nativeCall(call.(syntax.Node), pkg, fn, args)
+			Const:  in.Const,
+			Inputs: &Inputs,
+			FileDir: func(at any) string {
+				if n, ok := at.(syntax.Node); ok {
+					return fileDir(n.Pos())
+				}
+				return ""
 			},
 		}
 	}
@@ -259,13 +263,17 @@ func (in *Interp) quote(call *syntax.CallExpr) fgoeval.Expr {
 	}}
 }
 
-// nativeCall evaluates one of the native helpers called at call.
-func (in *Interp) nativeCall(call syntax.Node, pkg, fn string, args []Value) (Value, bool) {
-	dir := ""
-	if base := call.Pos().Base(); base != nil && base.Filename() != "" {
-		dir = filepath.Dir(base.Filename())
+// Inputs is what comptime evaluation in the package being compiled has read
+// from the file system. The compiler compiles one package per process, so
+// its interpreters share it.
+var Inputs fgoeval.Inputs
+
+// fileDir returns the directory of the file containing pos.
+func fileDir(pos syntax.Pos) string {
+	if base := pos.Base(); base != nil && base.Filename() != "" {
+		return filepath.Dir(base.Filename())
 	}
-	return fgoeval.NativeCall(dir, pkg, fn, args)
+	return ""
 }
 
 func isComptime(fd *syntax.FuncDecl) bool {

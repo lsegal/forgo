@@ -377,6 +377,7 @@ func (in *Interp) methodFunc(at Expr, m *member) *FuncVal {
 		in.fail(at, "%s.%s is not a //fgo:comptime method and cannot be called at compile time", m.recv.name, m.fn.Name)
 	}
 	f := *in.declared(m.fn)
+	f.decl = nil
 	if _, names, _ := splitRecv(m.fn.Recv.Type); len(names) > 0 {
 		f.sig = nil
 		f.env = newScope(nil)
@@ -820,7 +821,7 @@ func (in *Interp) native(sc *scope, x *Call, pkg, fn string, targs []Expr) opera
 		}
 	}
 	in.at = x.src()
-	v, ok := in.Native(x.src(), pkg, fn, args)
+	v, ok := in.Inputs.NativeCall(in.dirFor(x.src()), pkg, fn, args)
 	for _, a := range args {
 		if f, ok := a.(*stringerArg); ok && f.err != nil {
 			panic(f.err)

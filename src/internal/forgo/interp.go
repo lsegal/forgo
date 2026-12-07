@@ -67,8 +67,8 @@ type Interp struct {
 
 	// Fset resolves positions to file names, so the "embed"
 	// (comptime/embed) helpers can read files relative to the source
-	// file containing the call. If nil, paths are relative to the
-	// current directory.
+	// file containing the expression being evaluated. If nil, paths are
+	// relative to the current directory.
 	Fset *token.FileSet
 
 	// Import returns the qualified name of pkg.name, or of dot-imported
@@ -79,6 +79,8 @@ type Interp struct {
 
 	// Const is fgoeval.Interp's.
 	Const func(name string, local bool) (constant.Value, fgoeval.Expr, bool)
+
+	inputs fgoeval.Inputs // used if PackageInputs is nil
 
 	methods map[methodKey]method
 	types   map[string]*ast.TypeSpec
@@ -196,11 +198,15 @@ func (in *Interp) interp() *fgoeval.Interp {
 				return fgoeval.UsualImport(pkg, name)
 			},
 			Const: in.Const,
-			Native: func(call any, pkg, fn string, args []Value) (Value, bool) {
-				return in.nativeCall(call.(ast.Node), pkg, fn, args)
+			FileDir: func(at any) string {
+				if n, ok := at.(ast.Node); ok {
+					return in.fileDir(n.Pos())
+				}
+				return ""
 			},
 		}
 	}
+	in.eval.Inputs = in.fileInputs()
 	return in.eval
 }
 
@@ -289,13 +295,24 @@ func hasDirective(fd *ast.FuncDecl, directive string) bool {
 	return false
 }
 
-// nativeCall evaluates one of the native helpers called at call.
-func (in *Interp) nativeCall(call ast.Node, pkg, fn string, args []Value) (Value, bool) {
-	dir := ""
-	if in.Fset != nil {
-		dir = filepath.Dir(in.Fset.Position(call.Pos()).Filename)
+// PackageInputs, if not nil, is shared by all interpreters, for a program
+// that checks a single package and needs to know what comptime evaluation
+// read, as cmd/vet does.
+var PackageInputs *fgoeval.Inputs
+
+func (in *Interp) fileInputs() *fgoeval.Inputs {
+	if PackageInputs != nil {
+		return PackageInputs
 	}
-	return fgoeval.NativeCall(dir, pkg, fn, args)
+	return &in.inputs
+}
+
+// fileDir returns the directory of the file containing pos.
+func (in *Interp) fileDir(pos token.Pos) string {
+	if in.Fset == nil {
+		return ""
+	}
+	return filepath.Dir(in.Fset.Position(pos).Filename)
 }
 
 // recvTypeName returns the name of the type fd is a method of.

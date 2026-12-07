@@ -383,6 +383,14 @@ Constraints:
   `init()`) instead.
 - Called at run time, a comptime function is nogc code (a `//fgo:nogc`
   root, see Rule 4).
+- Read schemas, specs and other data files with `comptime/embed`
+  (`embed.ReadFile`, `ReadDir`, `Load`, ...) instead of generating code from
+  them. Relative paths are relative to the directory of the package whose
+  `const` is being computed, also inside a function it calls. Everything
+  read, listed or tested for existence is a tracked build input: never add
+  a dummy edit, `-a` or `forgo clean -cache` to pick up a changed file.
+  Keep the files next to the package's source, since `forgo mod vendor`
+  does not copy subdirectories unless a `//go:embed` names files in them.
 
 ## Rule 3: use `//fgo:macro` for AST-level code generation, not for things a normal function/generic can do
 

@@ -29,8 +29,15 @@ type Interp struct {
 	// It may be nil.
 	Const func(name string, local bool) (constant.Value, Expr, bool)
 
-	// Native is NativeCall for call, a node of the host's tree.
-	Native func(call any, pkg, fn string, args []Value) (Value, bool)
+	// Inputs is how the native calls read files.
+	Inputs *Inputs
+
+	// FileDir returns the directory of the file containing node at of the
+	// host's tree.
+	FileDir func(at any) string
+
+	evaluating bool   // in Eval
+	dir        string // directory of the file containing its expression
 
 	instances map[*TypeDecl][]*Type
 	funcs     map[*Func]*FuncVal
@@ -80,6 +87,7 @@ type (
 
 	FuncVal struct {
 		name    string
+		decl    *Func // nil for a method, an instance or a literal
 		fn      *FuncType
 		tparams []Param // type parameters without arguments yet
 		body    *Block
@@ -202,11 +210,25 @@ func (in *Interp) Eval(e Expr) (v Value, err error) {
 	defer func(at any, depth int) { in.at, in.depth = at, depth }(in.at, in.depth)
 	defer in.catch(&err)
 	in.depth = 0
+	if !in.evaluating {
+		in.evaluating, in.dir = true, in.FileDir(e.src())
+		defer func() { in.evaluating = false }()
+	}
 	sc := newScope(nil)
 	sc.fold = true
 	x := in.eval(sc, e, nil)
 	in.at = e.src()
 	return Plain(x.v), nil
+}
+
+// dirFor returns the directory relative paths are relative to in a call at
+// node at if Inputs.Dir is not set: that of the file containing the
+// expression being evaluated, not of the function it calls.
+func (in *Interp) dirFor(at any) string {
+	if in.evaluating {
+		return in.dir
+	}
+	return in.FileDir(at)
 }
 
 // Call calls fn with args, which the interpreter does not look into
@@ -451,7 +473,7 @@ func (m *MapVal) set(k string, v Value) {
 func (in *Interp) declared(fn *Func) *FuncVal {
 	f := in.funcs[fn]
 	if f == nil {
-		f = &FuncVal{name: fn.Name, fn: fn.Type, tparams: fn.TParams, body: fn.Body}
+		f = &FuncVal{name: fn.Name, decl: fn, fn: fn.Type, tparams: fn.TParams, body: fn.Body}
 		if in.funcs == nil {
 			in.funcs = map[*Func]*FuncVal{}
 		}
@@ -477,7 +499,7 @@ func (in *Interp) instantiate(f *FuncVal, args map[string]*Type) *FuncVal {
 			c.env.defineType(p.Name, t)
 		}
 	}
-	c.tparams, c.sig = nil, nil
+	c.tparams, c.sig, c.decl = nil, nil, nil
 	return &c
 }
 
@@ -574,7 +596,17 @@ func (in *Interp) callValue(sc *scope, x *Call, f *FuncVal) []operand {
 		in.fail(x, "wrong number of arguments in call to %s", f.name)
 	}
 	in.at = x.src()
-	return in.call(x, f, args)
+	if f.decl == nil || len(f.fn.Results) != 1 {
+		return in.call(x, f, args)
+	}
+	vals := make([]Value, len(args))
+	for i, a := range args {
+		vals[i] = a.v
+	}
+	v, _ := in.Inputs.Call(f.decl, in.dirFor(x.src()), vals, func() (Value, error) {
+		return in.call(x, f, args)[0].v, nil // or fails
+	})
+	return []operand{{v: v, t: in.funcSig(f).results[0]}}
 }
 
 // paramAt returns the type of sig's i'th argument.

@@ -652,3 +652,19 @@ func f() int {
 	return 1
 }
 const result = f()
+
+-- changing a copy of a returned struct --
+want "1 9 1 5 0 5"
+type conf struct {
+	arr [2]int
+	m   map[string]int
+}
+func load() conf { return conf{arr: [2]int{1, 2}, m: map[string]int{"a": 5}} }
+func f() string {
+	a, b := load(), load()
+	a.arr[0] = 9
+	delta := a.arr[0]
+	a.m["b"]++
+	return fmt.Sprintf("%d %d %d %d %d %d", b.arr[0], delta, load().arr[0], b.m["a"], b.m["b"], load().m["a"])
+}
+const result = f()
