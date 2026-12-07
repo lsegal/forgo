@@ -1,0 +1,398 @@
+# A macro marked //fgo:macro typed expands during type checking, and can ask
+# about the types of its arguments and look up names where it is called.
+
+[short] skip
+
+go run .
+cmp stdout want
+go vet .
+
+# Dependencies between expansions that can't be resolved are errors, and so
+# are invalid arguments. Vet finds the same.
+! go build -o $devnull ./errs/cyclevar
+stderr 'initialization cycle for a'
+! go vet ./errs/cyclevar
+stderr 'initialization cycle for a'
+! go build -o $devnull ./errs/selfvar
+stderr 'initialization cycle: a refers to itself'
+! go vet ./errs/selfvar
+stderr 'initialization cycle: a refers to itself'
+! go build -o $devnull ./errs/typecycle
+stderr 'invalid recursive type: T refers to itself'
+! go vet ./errs/typecycle
+stderr 'invalid recursive type: T refers to itself'
+! go build -o $devnull ./errs/endless
+stderr 'macro again: expansion does not end'
+! go vet ./errs/endless
+stderr 'macro again: expansion does not end'
+! go build -o $devnull ./errs/undefined
+stderr 'main.fgo:9:11: undefined: nope'
+stderr 'main.fgo:11:20: invalid operation'
+! stderr 'undefined: str'
+! go vet ./errs/undefined
+stderr 'main.fgo:9:11: undefined: nope'
+! go build -o $devnull ./errs/untyped
+stderr 'can only be called in a macro that is marked //fgo:macro typed'
+! go vet ./errs/untyped
+stderr 'can only be called in a macro that is marked //fgo:macro typed'
+
+! go build -o $devnull ./errs/badkind
+stderr 'main.fgo:20:10: macro elem: .*cannot call Elem on type untyped string'
+stderr 'main.fgo:21:10: macro stmt expands to statements'
+stderr 'main.fgo:23:26: macro str: .*len \(a builtin\) has no type'
+
+# Errors that have nothing to do with a macro are reported as usual, once.
+! go build -o $devnull ./errs/other
+stderr -count=1 'cannot use "a"'
+stderr -count=1 'declared and not used: unused'
+stderr -count=1 'undefined: undefined'
+
+# Only an initializer that depends on itself is a cycle.
+go build -o $devnull ./errs/cyclefunc
+
+-- go.mod --
+module example.com/typed
+
+go 1.27
+-- want --
+string x
+ids.UUID 0700
+ids.UUID 0000 ids.UUID 0300 ids.UUID 0000 untyped int 42
+ID:example.com/typed/ids.UUID;Email:string; e
+Label / Label Rename 
+string a@example.com ids.UUID 0700
+13
+var const type package builtin nil  value
+var string undeclared undeclared
+var int 1
+false true true false
+84 string xstring x string xx
+float64 1.5
+{[0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0] } []
+ids.UUID 0700
+string ID:example.com/typed/ids.UUID;Email:string;
+ids.UUID 0000
+5
+6
+no id
+-- ids/ids.go --
+// Package ids has types for the main package's macros to look at.
+package ids
+
+type UUID [16]byte
+
+type Account struct {
+	ID    UUID   `db:"id"`
+	Email string `db:"email"`
+}
+
+func (a Account) Label() string   { return a.Email }
+func (a *Account) Rename(s string) { a.Email = s }
+
+func New(b byte) UUID { return UUID{b} }
+
+func Find(id UUID) (Account, error) { return Account{ID: id, Email: "a@example.com"}, nil }
+
+const Limit = 40 + 2
+-- main.fgo --
+package main
+
+import (
+	"comptime/ast"
+	"encoding/hex"
+	"errors"
+	"fmt"
+
+	"example.com/typed/ids"
+)
+
+// text is different for strings and for named [16]byte types.
+//
+//fgo:macro typed
+func text(x ast.Node) ast.Node {
+	t := x.Type()
+	if t.Kind() == "string" {
+		return Quote(func() { "string " + Splice(x) })
+	}
+	if t.Kind() == "array" && t.Len() == 16 && t.Elem().Kind() == "uint8" && t.Name() != "" {
+		name := t.PkgName() + "." + t.Name() + " "
+		return Quote(func() { Splice(name) + hexBytes(Splice(x)) })
+	}
+	return Quote(func() { Splice(t.String()) + fmt.Sprint(" ", Splice(x)) })
+}
+
+func hexBytes(b ids.UUID) string { return hex.EncodeToString(b[:2]) }
+
+// row declares a struct with the fields of x, upper-cased types aside, and
+// returns a slice of one.
+//
+//fgo:macro typed
+func row(x ast.Node) ast.Node {
+	var fields []ast.Node
+	var values []ast.Node
+	for _, f := range x.Type().Fields() {
+		fields = append(fields, ast.Field(ast.CallerIdent(f.Name), f.Type.Node()))
+		values = append(values, ast.Selector(x, ast.CallerIdent(f.Name)))
+	}
+	r := ast.Ident("row")
+	ast.Declare(
+		ast.TypeDecl(r, ast.StructType(fields...)),
+	)
+	return ast.Composite(ast.SliceType(r), ast.Composite(r, values...))
+}
+
+// names is the names of the fields of the elements of x.
+//
+//fgo:macro typed
+func names(x ast.Node) ast.Node {
+	s := ""
+	for _, f := range x.Type().Elem().Fields() {
+		s += f.Name + ":" + f.Type.String() + ";"
+	}
+	return ast.Lit(s)
+}
+
+//fgo:macro typed
+func methods(x ast.Node) ast.Node {
+	s := ""
+	for _, m := range x.Type().Methods() {
+		s += m.Name + " "
+	}
+	s += "/ "
+	for _, m := range x.Type().Pointer().Methods() {
+		s += m.Name + " "
+	}
+	return ast.Lit(s)
+}
+
+// find has an error result, for ?.
+//
+//fgo:macro typed
+func find(id ast.Node) ast.Node {
+	if id.Type().Default().Kind() == "string" {
+		return Quote(func() { findString(Splice(id)) })
+	}
+	return Quote(func() { ids.Find(Splice(id)) })
+}
+
+func findString(s string) (int, error) {
+	if s == "" {
+		return 0, errors.New("no id")
+	}
+	return len(s), nil
+}
+
+//fgo:macro typed
+func mode(x ast.Node) ast.Node { return ast.Lit(x.Mode()) }
+
+//fgo:macro typed
+func declared(name ast.Node) ast.Node {
+	n := ast.Lookup(name.StringValue())
+	if n.Kind() == ast.KindNone {
+		return ast.Lit("undeclared")
+	}
+	return ast.Lit(n.Mode() + " " + n.Type().String())
+}
+
+//fgo:macro typed
+func fits(x, t ast.Node) ast.Node { return ast.Lit(x.AssignableTo(t.Type())) }
+
+//fgo:macro typed
+func double(x ast.Node) ast.Node { return ast.Lit(x.IntValue() * 2) }
+
+//fgo:macro typed
+func define(name, x ast.Node) ast.Node {
+	y := ast.Ident("y")
+	return ast.Block(
+		ast.Assign(":=", []ast.Node{y}, []ast.Node{x}),
+		ast.VarDecl([]ast.Node{name}, x.Type().Default().Node(), []ast.Node{y}),
+	)
+}
+
+// twice is an ordinary macro.
+//
+//fgo:macro
+func twice(x ast.Node) ast.Node { return Quote(func() { Splice(x) + Splice(x) }) }
+
+//fgo:macro typed
+func zero(t ast.Node) ast.Node { return ast.Unary("*", ast.Call(ast.Ident("new"), t.Type().Node())) }
+
+//fgo:macro typed
+func elem(x ast.Node) ast.Node { return x.Type().Elem().Node() }
+
+var pkgLevel = text(later)
+var later = names(row(ids.Account{}))
+
+type holder struct {
+	id ids.UUID
+}
+
+func run() (err error) {
+	id := ids.New(7)
+	name := "x"
+	fmt.Println(text(name))
+	fmt.Println(text(id))
+	fmt.Println(text(ids.Account{}.ID), text(ids.New(3)), text(holder{}.id), text(42))
+
+	rows := row(ids.Account{ID: id, Email: "e"})
+	fmt.Println(names(rows), rows[0].Email)
+	fmt.Println(methods(ids.Account{}))
+
+	a := find(id)?
+	fmt.Println(text(a.Email), text(a.ID))
+	n := find(text(id))?
+	fmt.Println(n)
+	_ = find(id)? if n > 0
+
+	fmt.Println(mode(id), mode(1+2), mode(ids.UUID), mode(ids), mode(len), mode(nil), mode(nope), mode(ids.New(1)))
+	fmt.Println(declared("name"), declared("nothing"), declared("afterwards"))
+	afterwards := 1
+	fmt.Println(declared("afterwards"), afterwards)
+	fmt.Println(fits(300, uint8), fits(200, uint8), fits(id, [16]byte), fits(id, string))
+	fmt.Println(double(ids.Limit), twice(text(name)), text(twice(name)))
+	define(y, 1.5)
+	fmt.Println(text(y))
+	fmt.Println(zero(ids.Account), zero([]map[string]*ids.UUID))
+	f := func(x ids.UUID) string { return text(x) }
+	fmt.Println(f(id))
+	fmt.Println(pkgLevel)
+	fmt.Println(text(*new(elem([]ids.UUID{}))))
+	for i := range 2 {
+		i += len(text(i))
+		fmt.Println(i)
+	}
+	_ = find("")?
+	return nil
+}
+
+func main() { fmt.Println(run()) }
+-- errs/badkind/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+//fgo:macro typed
+func elem(x ast.Node) ast.Node { return x.Type().Elem().Node() }
+
+//fgo:macro typed
+func stmt(x ast.Node) ast.Node { return ast.Return(x) }
+
+//fgo:macro typed
+func pick(x ast.Node) ast.Node { return Splice(x) }
+
+func f() int { stmt(1) }
+
+func main() {
+	println(elem("a"))
+	println(stmt(1))
+	println(str(elem("b")))
+	println(str(println()), str(len))
+	println(pick(1))
+}
+-- errs/cyclefunc/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+var a = str(f())
+
+func f() string { return a }
+
+func main() { println(a) }
+-- errs/cyclevar/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+var a = str(b)
+var b = str(a)
+
+func main() { println(a, b) }
+-- errs/endless/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+//fgo:macro typed
+func again(x ast.Node) ast.Node { x.Type(); return Quote(func() { again(Splice(x) + 1) }) }
+
+func main() { println(again(1)) }
+-- errs/other/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+func main() {
+	var i int = "a"
+	unused := 1
+	println(i, str(2), undefined)
+	return 1
+}
+-- errs/selfvar/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+var a = str(a)
+
+func main() { println(a) }
+-- errs/typecycle/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+//fgo:macro typed
+func size(x ast.Node) ast.Node { return ast.Lit(len(x.Type().Fields())) }
+
+type T struct {
+	f [size(T{})]int
+	p [size(*new(T))]int
+}
+
+func main() { println(len(T{}.f)) }
+-- errs/undefined/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+func main() {
+	x := str(nope)
+	y := str(x)
+	println(x, y, str(1 + "a"))
+}
+-- errs/untyped/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+//fgo:macro
+func plain(x ast.Node) ast.Node { return ast.Lit(x.Type().String()) }
+
+func main() { println(plain(1)) }

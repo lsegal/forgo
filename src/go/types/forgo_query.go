@@ -386,7 +386,7 @@ func (w *forgoTypeWriter) typ(typ Type) *fgoeval.Syntax {
 		}
 		return w.object(Universe.Lookup(typ.name))
 	case *Named:
-		n := w.object(typ.obj)
+		n := w.object(typ.Origin().obj)
 		if args := typ.TypeArgs().list(); len(args) > 0 {
 			n = w.new(fgoeval.KindIndex, "", n)
 			for _, a := range args {
