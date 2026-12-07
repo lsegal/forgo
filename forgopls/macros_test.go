@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -139,7 +140,7 @@ func TestMacroErrors(t *testing.T) {
 func Use(text string, flag bool) int {
 	n := double(len(text) * missing)
 	inc(other)
-	record(text)
+	record(recorded, text)
 	return n + double(1+"a")
 }
 
@@ -149,7 +150,7 @@ func Value(n int) int { return inc(n) }
 	s.wantDiagnostics("use.fgo",
 		"4:26-4:33: undefined: missing",
 		"5:6-5:11: undefined: other",
-		"6:2-6:14: cannot use recorded (variable of type string) as int value in argument to save (in expansion of macro record)",
+		"6:9-6:17: cannot use recorded (variable of type string) as int value in argument to save",
 		`7:20-7:25: invalid operation: 1 + "a" (mismatched types untyped int and untyped string)`,
 		"10:32-10:38: macro inc expands to statements, so it can't be used as an expression",
 	)
@@ -174,7 +175,7 @@ func check(text ast.Node) ast.Node {
 	)
 }
 
-// The example has a macro call everywhere the compiler expands one.
+// The example has a macro call everywhere a function body has room for one.
 func TestMacroExample(t *testing.T) {
 	src, err := os.ReadFile("../examples/macros/main.fgo")
 	if err != nil {
@@ -182,6 +183,28 @@ func TestMacroExample(t *testing.T) {
 	}
 	s := start(t, map[string]string{"main.fgo": string(src)})
 	s.wantDiagnostics("main.fgo")
+}
+
+// Macros can build what they expand to, in package-level declarations too.
+func TestMacroNodes(t *testing.T) {
+	s := start(t, map[string]string{"main.fgo": `package p
+
+import "comptime/ast"
+
+//fgo:macro
+func record(name ast.Node) ast.Node {
+	ast.Declare(ast.TypeDecl(ast.Ident("row"), ast.StructType(ast.Field(ast.Ident(name.Value()), ast.Ident("int")))))
+	return ast.Composite(ast.Ident("row"))
+}
+
+var Rec = record("ID")
+
+func Use() int { return Rec.ID + Rec.Missing }
+`})
+	s.wantDiagnostics("main.fgo", "13:38-13:45: Rec.Missing undefined (type _row_1 has no field or method Missing)")
+	if got := s.hover("main.fgo", "ID +"); !strings.Contains(got, "field ID int") {
+		t.Errorf("hover at a generated field: got %q", got)
+	}
 }
 
 // A server is a running forgopls with a workspace of open files.
@@ -192,6 +215,8 @@ type server struct {
 	in    io.Writer
 	msgs  chan message
 	id    int
+
+	version int // edits made
 }
 
 type message struct {
@@ -224,7 +249,17 @@ type diagnostic struct {
 	Message string `json:"message"`
 }
 
+// start starts forgopls for a module with the given files, all open.
 func start(t *testing.T, files map[string]string) *server {
+	t.Helper()
+	all := maps.Clone(files)
+	all["go.mod"] = "module example.com/p\n\ngo 1.25\n"
+	return startIn(t, ".", t.TempDir(), all, slices.Collect(maps.Keys(files))...)
+}
+
+// startIn writes files and starts forgopls in directory root, with the given
+// files open and its cache in cache.
+func startIn(t *testing.T, root, cache string, files map[string]string, open ...string) *server {
 	t.Helper()
 	bin := os.Getenv("FORGOPLS")
 	if bin == "" {
@@ -235,19 +270,16 @@ func start(t *testing.T, files map[string]string) *server {
 		t.Fatal(err)
 	}
 	s := &server{t: t, dir: dir, files: files, msgs: make(chan message, 100)}
-	write := func(name, content string) {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o666); err != nil {
+	for name, content := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o777); err != nil {
 			t.Fatal(err)
 		}
-	}
-	write("go.mod", "module example.com/p\n\ngo 1.25\n")
-	for name, content := range files {
-		write(name, content)
+		s.write(name, content)
 	}
 
 	cmd := exec.Command(bin, "serve")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOPLSCACHE="+t.TempDir(), "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod", "GOWORK=off")
+	cmd.Dir = filepath.Join(dir, root)
+	cmd.Env = append(os.Environ(), "GOPLSCACHE="+cache, "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod", "GOWORK=off")
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -273,20 +305,55 @@ func start(t *testing.T, files map[string]string) *server {
 
 	s.call("initialize", map[string]any{
 		"processId": os.Getpid(),
-		"rootUri":   s.uri(""),
+		"rootUri":   s.uri(root),
 		"capabilities": map[string]any{
 			"window":       map[string]any{"workDoneProgress": true},
 			"textDocument": map[string]any{"hover": map[string]any{"contentFormat": []string{"plaintext"}}},
 		},
-		"workspaceFolders": []any{map[string]any{"uri": s.uri(""), "name": "p"}},
+		"workspaceFolders": []any{map[string]any{"uri": s.uri(root), "name": "p"}},
 	})
 	s.notify("initialized", map[string]any{})
-	for name, content := range files {
+	for _, name := range open {
 		s.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
-			"uri": s.uri(name), "languageId": "go", "version": 1, "text": content,
+			"uri": s.uri(name), "languageId": "go", "version": 1, "text": files[name],
 		}})
 	}
 	return s
+}
+
+func (s *server) write(name, content string) {
+	s.t.Helper()
+	if err := os.WriteFile(filepath.Join(s.dir, name), []byte(content), 0o666); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// replace replaces old by new in the file, which must not be open.
+func (s *server) replace(name, old, new string) {
+	s.t.Helper()
+	s.write(name, s.replaced(name, old, new))
+	s.notify("workspace/didChangeWatchedFiles", map[string]any{
+		"changes": []any{map[string]any{"uri": s.uri(name), "type": 2}},
+	})
+}
+
+// edit replaces old by new in the file, which must be open.
+func (s *server) edit(name, old, new string) {
+	s.t.Helper()
+	s.version++
+	s.notify("textDocument/didChange", map[string]any{
+		"textDocument":   map[string]any{"uri": s.uri(name), "version": s.version + 1},
+		"contentChanges": []any{map[string]any{"text": s.replaced(name, old, new)}},
+	})
+}
+
+func (s *server) replaced(name, old, new string) string {
+	s.t.Helper()
+	if !strings.Contains(s.files[name], old) {
+		s.t.Fatalf("%s does not contain %q", name, old)
+	}
+	s.files[name] = strings.Replace(s.files[name], old, new, 1)
+	return s.files[name]
 }
 
 func (s *server) uri(name string) string {

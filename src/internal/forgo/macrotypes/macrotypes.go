@@ -2,13 +2,17 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package macrotypes type checks packages that use //fgo:macro for tools
+// Package macrotypes type checks packages that use macros for tools
 // that need types for the source as it was written, not as it expands.
 //
 // The type checker sees an expanded copy of the package. [Package.Finish]
 // then transfers what it recorded to the source: a macro call has the type of
 // its expansion, the call's arguments have the types they have there, and
 // errors inside an expansion are reported at the call.
+//
+// The macros and comptime functions of imported packages are found with
+// forgo.PackageLibraries. Packages that the compiler exported have them
+// already. For a package type checked from source, [Libraries] returns them.
 //
 // Macros are only ever expanded by internal/forgo, so whatever that package
 // learns to expand is handled here as well.
@@ -22,12 +26,14 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"internal/fgoeval"
 	"internal/forgo"
+	"slices"
 	"strings"
 )
 
-// A Package is a package that declares macros, with its macro calls
-// expanded.
+// A Package is a package that declares or imports macros, with its macro
+// calls expanded.
 type Package struct {
 	Files []*ast.File // expanded files, to be type checked
 	Info  *types.Info // to be filled in by type checking Files
@@ -36,17 +42,63 @@ type Package struct {
 	x     *forgo.Expansion
 	calls map[token.Pos]*ast.CallExpr // macro calls in the source by position
 	ends  map[token.Pos]token.Pos     // of the ranges that macros reported errors about
+	used  []token.Pos                 // what the package's own macros refer to; see UsedByMacro
 }
 
-// HasMacros reports whether files declare macros, so that they need Expand.
-func HasMacros(files []*ast.File) bool { return forgo.HasMacros(files) }
+// HasMacros reports whether files declare macros or import packages that do,
+// so that they need Expand.
+func HasMacros(files []*ast.File, imp types.Importer) bool {
+	return forgo.HasMacros(files, packageImporter(imp))
+}
+
+// packageImporter returns imp as internal/forgo, which go/types imports, needs it.
+func packageImporter(imp types.Importer) func(path string) forgo.Package {
+	return func(path string) forgo.Package {
+		if pkg, err := imp.Import(path); err == nil && pkg != nil {
+			return pkg
+		}
+		return nil // type checking reports it
+	}
+}
+
+// Libraries returns the macros and comptime functions that importers of the
+// package with the given path and files can run, for
+// forgo.SetPackageLibraries. The packages they refer to must be among the
+// package's imports, or theirs, when they are used.
+func Libraries(fset *token.FileSet, path string, files []forgo.SourceFile, imp types.Importer) string {
+	return forgo.ExportLibraries(fset, path, files, func(path string) (forgo.Imported, bool) {
+		pkg, err := imp.Import(path)
+		if err != nil || pkg == nil {
+			return forgo.Imported{}, false
+		}
+		return forgo.Imported{Package: pkg, Object: func(name string) (declared, isConst bool) {
+			obj := pkg.Scope().Lookup(name)
+			_, isConst = obj.(*types.Const)
+			return obj != nil, isConst
+		}}, true
+	})
+}
+
+// DeclareMacros changes the macro declarations in files, which are otherwise
+// not valid Go, to declare functions from any to any. Type checking files
+// while ignoring function bodies then declares them like [Package.Finish]
+// does.
+func DeclareMacros(files []*ast.File) {
+	for _, f := range files {
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && forgo.IsMacro(fd) {
+				fd.Type = anyFunc(fd.Type)
+			}
+		}
+	}
+}
 
 // Expand expands the macro calls in a copy of files, which are not modified.
-// It returns nil if files declare no macros: they can then be type checked
-// directly. As with ExpandMacrosImporting in internal/forgo, identifiers must
+// It returns nil if there are no macros they could call: they can then be
+// type checked directly. As with ExpandMacrosImporting in internal/forgo, identifiers must
 // be resolved to objects for variables that shadow macros to be recognized.
-func Expand(fset *token.FileSet, files []*ast.File) *Package {
-	x := forgo.ExpandCopy(fset, files)
+func Expand(fset *token.FileSet, files []*ast.File, imp types.Importer) *Package {
+	x := forgo.ExpandCopy(fset, files, packageImporter(imp))
 	if x == nil {
 		return nil
 	}
@@ -174,12 +226,7 @@ func (p *Package) checkMacros(conf *types.Config, pkg *types.Package, info *type
 				}
 			case *ast.FuncDecl:
 				if p.x.Macros[d.Name.Name] == d {
-					// Node may only be a placeholder; use any.
-					typ := &ast.FuncType{
-						Func:    d.Type.Func,
-						Params:  anyFields(d.Type.Params),
-						Results: anyFields(d.Type.Results),
-					}
+					typ := anyFunc(d.Type)
 					funcTypes[typ] = d.Type
 					f.Decls = append(f.Decls, &ast.FuncDecl{Name: d.Name, Type: typ, Body: d.Body})
 					macros = true
@@ -207,6 +254,7 @@ func (p *Package) checkMacros(conf *types.Config, pkg *types.Package, info *type
 		}
 	}
 	for id, obj := range macroInfo.Uses {
+		p.used = append(p.used, obj.Pos())
 		if orig := pkgNames[obj]; orig != nil {
 			macroInfo.Uses[id] = orig
 		}
@@ -230,7 +278,12 @@ func (p *Package) checkMacros(conf *types.Config, pkg *types.Package, info *type
 
 	// Resolve the names of macros in calls.
 	for _, call := range p.x.Calls {
-		id := call.Fun.(*ast.Ident)
+		id, _ := call.Fun.(*ast.Ident)
+		if id == nil || p.x.Macros[id.Name] == nil {
+			// The macro is another package's, which declares it.
+			types.CheckExpr(p.fset, pkg, call.Pos(), call.Fun, info)
+			continue
+		}
 		obj := macroInfo.Defs[p.x.Macros[id.Name].Name]
 		if obj == nil {
 			continue
@@ -252,6 +305,16 @@ func add[K comparable, V any](to, from map[K]V) {
 		if _, ok := to[k]; !ok {
 			to[k] = v
 		}
+	}
+}
+
+// anyFunc returns the type of a macro with signature typ, where Node may
+// only be a placeholder.
+func anyFunc(typ *ast.FuncType) *ast.FuncType {
+	return &ast.FuncType{
+		Func:    typ.Func,
+		Params:  anyFields(typ.Params),
+		Results: anyFields(typ.Results),
 	}
 }
 
@@ -307,6 +370,7 @@ func (p *Package) errors(errs []types.Error) []types.Error {
 	for _, e := range p.x.Errors {
 		out = append(out, types.Error{Fset: p.fset, Pos: e.Pos, Msg: e.Msg})
 	}
+	out = append(out, p.uncalled()...)
 	// An argument that a macro uses several times has its errors reported
 	// as often. Errors starting with a tab continue the one before.
 	type key struct {
@@ -317,7 +381,7 @@ func (p *Package) errors(errs []types.Error) []types.Error {
 	drop := false
 	for _, e := range errs {
 		if call := p.calls[e.Pos]; call != nil {
-			e.Msg += " (in expansion of macro " + call.Fun.(*ast.Ident).Name + ")"
+			e.Msg += " (in expansion of macro " + macroName(call) + ")"
 		}
 		if !strings.HasPrefix(e.Msg, "\t") {
 			k := key{e.Pos, e.Msg}
@@ -327,6 +391,51 @@ func (p *Package) errors(errs []types.Error) []types.Error {
 		if !drop {
 			out = append(out, e)
 		}
+	}
+	return out
+}
+
+// uncalled returns an error for each use of another package's macro that is
+// left after expanding. Importers see it as a function, but it isn't one.
+func (p *Package) uncalled() []types.Error {
+	var errs []types.Error
+	for id, obj := range p.Info.Uses {
+		if fn, ok := obj.(*types.Func); ok && fn.Pkg() != nil && fn.Signature().Recv() == nil &&
+			p.x.Macros[fgoeval.Qualified(fn.Pkg().Path(), fn.Name())] != nil {
+			msg := "macro " + fn.Name() + " can only be called"
+			errs = append(errs, types.Error{Fset: p.fset, Pos: id.Pos(), Msg: msg})
+		}
+	}
+	slices.SortFunc(errs, func(a, b types.Error) int { return int(a.Pos - b.Pos) })
+	return errs
+}
+
+// macroName returns the name of the macro that call calls.
+func macroName(call *ast.CallExpr) string {
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.Ident:
+		return fun.Name
+	case *ast.SelectorExpr:
+		return fun.Sel.Name
+	}
+	return "" // can't happen
+}
+
+// LibraryErrors returns errs, from type checking a package, without positions
+// in the source of other packages' comptime functions, which is not a file.
+// The type checker adds where such a function is called from: that is where
+// the error is in the package.
+func LibraryErrors(fset *token.FileSet, errs []types.Error) []types.Error {
+	var out []types.Error
+	for i := 0; i < len(errs); i++ {
+		e := errs[i]
+		if forgo.InLibrary(fset, e.Pos) && i+1 < len(errs) && strings.HasPrefix(errs[i+1].Msg, "\t") {
+			i++
+			msg := e.Msg
+			e = errs[i]
+			e.Msg = msg
+		}
+		out = append(out, e)
 	}
 	return out
 }
@@ -347,6 +456,20 @@ func (p *Package) Range(pos, start, end token.Pos) (_, _ token.Pos, inMacro bool
 		return pos, pos, false
 	}
 	return start, end, false
+}
+
+// InLibrary reports whether what is at pos in the expanded files is the code
+// of another package's macro.
+func (p *Package) InLibrary(pos token.Pos) bool {
+	call := p.calls[pos]
+	return call != nil && p.x.Macros[macroName(call)] == nil
+}
+
+// UsedByMacro reports whether one of the package's macros uses something
+// declared between start and end. The macros are not in the expanded files,
+// but importers can call them.
+func (p *Package) UsedByMacro(start, end token.Pos) bool {
+	return slices.ContainsFunc(p.used, func(pos token.Pos) bool { return start <= pos && pos < end })
 }
 
 // Overlaps reports whether the source range from start to end has any part
