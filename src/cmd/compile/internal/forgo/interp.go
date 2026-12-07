@@ -27,6 +27,7 @@ import (
 	"go/token"
 	"internal/fgoeval"
 	"path/filepath"
+	"strings"
 )
 
 // What the interpreter shares with go/types' (see internal/fgoeval).
@@ -75,13 +76,93 @@ type NodeVal struct {
 type Interp struct {
 	// Funcs holds every //fgo:comptime/macro function declared in the
 	// package, by name, so comptime/macro bodies can call one another.
+	// Functions of other packages are there by qualified name (see
+	// fgoeval.Library).
 	Funcs map[string]*syntax.FuncDecl
+
+	// Import returns the qualified name of pkg.name, or of dot-imported
+	// name if pkg is "", as written at pos. It returns "" if pkg is not an
+	// imported package, or name not imported.
+	Import func(pos syntax.Pos, pkg, name string) string
+
+	// Const returns the value and basic type ("" if it has none) of the
+	// constant called name, which may be a qualified name. If local is set
+	// name is part of the expression being folded, which may be in a
+	// function that declares constants; otherwise it is in a comptime
+	// function, and declared outside of it.
+	Const func(name string, local bool) (constant.Value, string, bool)
+}
+
+// LibraryFuncs holds the //fgo:comptime functions that imported packages
+// make available, by qualified name. The noder sets it before type checking.
+var LibraryFuncs = map[string]*syntax.FuncDecl{}
+
+// imported returns the qualified name that e, a name or a selector
+// expression, stands for, or "" if it is not a reference to another package.
+func (in *Interp) imported(sc *scope, e syntax.Expr) string {
+	var pkg, name string
+	switch e := e.(type) {
+	case *syntax.Name:
+		if _, _, ok := fgoeval.SplitQualified(e.Value); ok {
+			return e.Value
+		}
+		pkg, name = "", e.Value
+	case *syntax.SelectorExpr:
+		x, ok := e.X.(*syntax.Name)
+		if !ok {
+			return ""
+		}
+		pkg, name = x.Value, e.Sel.Value
+	default:
+		return ""
+	}
+	local := pkg
+	if pkg == "" {
+		local = name
+	}
+	if _, ok := sc.get(local); ok || in.Import == nil {
+		return ""
+	}
+	return in.Import(e.Pos(), pkg, name)
+}
+
+// constant returns the value of package-level constant e, if it is one.
+func (in *Interp) constant(sc *scope, e syntax.Expr) (v Value, typ string, ok bool) {
+	if in.Const == nil {
+		return nil, "", false
+	}
+	name := in.imported(sc, e)
+	if name == "" {
+		n, ok := e.(*syntax.Name)
+		if !ok {
+			return nil, "", false
+		}
+		if _, ok := sc.get(n.Value); ok {
+			return nil, "", false
+		}
+		name = n.Value
+	}
+	cv, typ, ok := in.Const(name, sc.folding())
+	if !ok {
+		return nil, "", false
+	}
+	return fgoeval.FromConstant(cv), typ, true
 }
 
 type scope struct {
 	parent *scope
 	vars   map[string]Value
 	types  map[string]string // the basic type each variable was declared with, if known
+	fold   bool              // the scope of an expression being folded
+}
+
+// folding reports whether s belongs to an expression being folded rather
+// than to a function.
+func (s *scope) folding() bool {
+	for s.parent != nil {
+		s = s.parent
+	}
+	return s.fold
 }
 
 func newScope(parent *scope) *scope { return &scope{parent: parent, vars: map[string]Value{}} }
@@ -173,7 +254,9 @@ func (in *Interp) EvalExprValue(e syntax.Expr) (result Value, err error) {
 			panic(r)
 		}
 	}()
-	return in.evalExpr(newScope(nil), e), nil
+	sc := newScope(nil)
+	sc.fold = true
+	return in.evalExpr(sc, e), nil
 }
 
 // EvalConstExpr is like EvalExprValue, but additionally requires the
@@ -567,13 +650,16 @@ func (in *Interp) evalExpr(sc *scope, e syntax.Expr) Value {
 		return in.evalExpr(sc, x.X)
 
 	case *syntax.Name:
-		switch x.Value {
+		switch strings.TrimPrefix(x.Value, ".") { // see fgoeval.Library
 		case "true":
 			return constant.MakeBool(true)
 		case "false":
 			return constant.MakeBool(false)
 		}
 		if v, ok := sc.get(x.Value); ok {
+			return v
+		}
+		if v, _, ok := in.constant(sc, x); ok {
 			return v
 		}
 		fail("forgo: undefined: %s", x.Value)
@@ -591,6 +677,9 @@ func (in *Interp) evalExpr(sc *scope, e syntax.Expr) Value {
 		return in.evalCompositeLit(sc, x)
 
 	case *syntax.SelectorExpr:
+		if v, _, ok := in.constant(sc, x); ok {
+			return v
+		}
 		base := in.evalExpr(sc, x.X)
 		obj, ok := base.(objectVal)
 		if !ok {
@@ -660,7 +749,7 @@ func (in *Interp) evalCompositeLit(sc *scope, lit *syntax.CompositeLit) Value {
 		if !ok {
 			fail("forgo: unsupported composite literal element %T in comptime evaluation", e)
 		}
-		key := in.compositeLitKey(sc, kv.Key)
+		key := in.compositeLitKey(sc, lit, kv.Key)
 		if _, dup := obj.Fields[key]; !dup {
 			obj.Keys = append(obj.Keys, key)
 		}
@@ -674,13 +763,15 @@ func (in *Interp) evalCompositeLit(sc *scope, lit *syntax.CompositeLit) Value {
 // key is an ordinary expression (map[string]int{someKey: 1}). Since the
 // interpreter has no type information to disambiguate the two forms the
 // way the real type checker does, it uses a heuristic: a bare identifier
-// that isn't bound to a local variable is treated as a struct field name;
-// anything else (including a bound identifier) is evaluated as an
-// expression and must produce a string.
-func (in *Interp) compositeLitKey(sc *scope, k syntax.Expr) string {
-	if name, ok := k.(*syntax.Name); ok {
+// that isn't bound to a local variable is treated as a struct field name,
+// unless the literal's type is written as a map type; anything else
+// (including a bound identifier) is evaluated as an expression and must
+// produce a string.
+func (in *Interp) compositeLitKey(sc *scope, lit *syntax.CompositeLit, k syntax.Expr) string {
+	_, isMap := lit.Type.(*syntax.MapType)
+	if name, ok := k.(*syntax.Name); ok && !isMap {
 		if _, bound := sc.get(name.Value); !bound {
-			return name.Value
+			return fgoeval.Unqualified(name.Value)
 		}
 	}
 	key := scalarString(in.evalExpr(sc, k), "composite literal key")
@@ -786,7 +877,13 @@ func (in *Interp) typeOf(sc *scope, e syntax.Expr) string {
 	case *syntax.ParenExpr:
 		return in.typeOf(sc, x.X)
 	case *syntax.Name:
+		if _, t, ok := in.constant(sc, x); ok {
+			return t
+		}
 		return sc.typeOf(x.Value)
+	case *syntax.SelectorExpr:
+		_, t, _ := in.constant(sc, x)
+		return t
 	case *syntax.BasicLit:
 		return ""
 	case *syntax.Operation:
@@ -814,19 +911,30 @@ func (in *Interp) typeOf(sc *scope, e syntax.Expr) string {
 		return in.typeOf(sc, x.X)
 	case *syntax.CallExpr:
 		if n, ok := x.Fun.(*syntax.Name); ok {
-			if isBasicType(n.Value) {
-				return n.Value
+			name := strings.TrimPrefix(n.Value, ".")
+			if isBasicType(name) {
+				return name
 			}
-			switch n.Value {
+			switch name {
 			case "len", "cap":
 				return "int"
 			}
-			if fn, ok := in.Funcs[n.Value]; ok && len(fn.Type.ResultList) == 1 {
-				return typeName(fn.Type.ResultList[0].Type)
-			}
+		}
+		if fn := in.callee(sc, x.Fun); fn != nil && len(fn.Type.ResultList) == 1 {
+			return typeName(fn.Type.ResultList[0].Type)
 		}
 	}
 	return ""
+}
+
+// callee returns the comptime function that fun refers to, or nil.
+func (in *Interp) callee(sc *scope, fun syntax.Expr) *syntax.FuncDecl {
+	if n, ok := fun.(*syntax.Name); ok {
+		if fn, ok := in.Funcs[n.Value]; ok {
+			return fn
+		}
+	}
+	return in.Funcs[in.imported(sc, fun)]
 }
 
 // evalNoFail is evalExpr, returning nil where that would fail.
@@ -1030,7 +1138,13 @@ func (in *Interp) evalCall(sc *scope, call *syntax.CallExpr) Value {
 		fun = ix.X
 	}
 
-	if sel, ok := fun.(*syntax.SelectorExpr); ok {
+	if q := in.imported(sc, fun); q != "" {
+		path, fn, _ := fgoeval.SplitQualified(q)
+		if pkg := fgoeval.NativePackage(path); pkg != "" && in.HasNative(pkg, fn) {
+			v, _ := in.evalStdlibCall(sc, call.Pos(), pkg, fn, call.ArgList)
+			return v
+		}
+	} else if sel, ok := fun.(*syntax.SelectorExpr); ok && in.Import == nil {
 		if pkg, ok := sel.X.(*syntax.Name); ok {
 			if v, handled := in.evalStdlibCall(sc, call.Pos(), pkg.Value, sel.Sel.Value, call.ArgList); handled {
 				return v
@@ -1050,18 +1164,15 @@ func (in *Interp) evalCall(sc *scope, call *syntax.CallExpr) Value {
 		}
 	}
 
-	name, ok := fun.(*syntax.Name)
-	if !ok {
-		fail("forgo: unsupported function call in comptime function")
-	}
-
-	if _, shadowed := sc.get(name.Value); !shadowed {
-		if v, ok := in.evalBuiltin(sc, name.Value, call); ok {
-			return v
+	if name, ok := fun.(*syntax.Name); ok {
+		if _, shadowed := sc.get(name.Value); !shadowed {
+			if v, ok := in.evalBuiltin(sc, strings.TrimPrefix(name.Value, "."), call); ok {
+				return v
+			}
 		}
 	}
 
-	if fn, ok := in.Funcs[name.Value]; ok {
+	if fn := in.callee(sc, fun); fn != nil {
 		args := make([]Value, len(call.ArgList))
 		for i, a := range call.ArgList {
 			args[i] = in.evalExpr(sc, a)
@@ -1073,7 +1184,11 @@ func (in *Interp) evalCall(sc *scope, call *syntax.CallExpr) Value {
 		return v
 	}
 
-	fail("forgo: %s is not a //fgo:comptime function and cannot be called at compile time", name.Value)
+	switch fun.(type) {
+	case *syntax.Name, *syntax.SelectorExpr:
+		fail("forgo: %s is not a //fgo:comptime function and cannot be called at compile time", syntax.String(fun))
+	}
+	fail("forgo: unsupported function call in comptime function")
 	panic("unreachable")
 }
 

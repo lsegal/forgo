@@ -204,22 +204,11 @@ func readImportFile(path string, target *ir.Package, env *types2.Context, packag
 	pkg1.Direct = true
 	target.Imports = append(target.Imports, pkg1)
 
-	f, err := openPackage(path)
+	imp, err := openImport(path) // forgo: shared with macro expansion, which needs it first
 	if err != nil {
 		return
 	}
-	defer f.Close()
-
-	data, err := readExportData(f)
-	if err != nil {
-		return
-	}
-
-	if base.Debug.Export != 0 {
-		fmt.Printf("importing %s (%s)\n", path, f.Name())
-	}
-
-	pr := pkgbits.NewPkgDecoder(pkg1.Path, data)
+	pr, data := imp.pr, imp.data
 
 	// Read package descriptors for both types2 and compiler backend.
 	readPackage(newPkgReader(pr), pkg1, false)
@@ -227,6 +216,41 @@ func readImportFile(path string, target *ir.Package, env *types2.Context, packag
 
 	err = addFingerprint(path, data)
 	return
+}
+
+// An openedImport is the export data of an imported package.
+type openedImport struct {
+	data string
+	pr   pkgbits.PkgDecoder
+}
+
+var openedImports = map[string]openedImport{}
+
+// openImport returns the export data of the package with the given
+// resolved path, which it opens the first time.
+func openImport(path string) (openedImport, error) {
+	if imp, ok := openedImports[path]; ok {
+		return imp, nil
+	}
+
+	f, err := openPackage(path)
+	if err != nil {
+		return openedImport{}, err
+	}
+	defer f.Close()
+
+	data, err := readExportData(f)
+	if err != nil {
+		return openedImport{}, err
+	}
+
+	if base.Debug.Export != 0 {
+		fmt.Printf("importing %s (%s)\n", path, f.Name())
+	}
+
+	imp := openedImport{data, pkgbits.NewPkgDecoder(path, data)}
+	openedImports[path] = imp
+	return imp, nil
 }
 
 // readExportData returns the contents of GC-created unified export data.

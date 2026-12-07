@@ -4,7 +4,10 @@
 
 package forgo
 
-import "cmd/compile/internal/syntax"
+import (
+	"cmd/compile/internal/syntax"
+	"reflect"
+)
 
 // evalQuote implements the Quote(func(){ ... }) builtin available inside
 // //fgo:macro bodies. It captures the function literal's body as an AST
@@ -33,117 +36,96 @@ func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
 }
 
 // subst deep-clones n, replacing every Splice(x) call expression it finds
-// with the syntax tree bound to local variable x (which must hold a
-// NodeVal, i.e. be a macro parameter or a value derived from one).
+// with a copy of the syntax tree bound to local variable x (which must hold
+// a NodeVal, i.e. be a macro parameter or a value derived from one).
 func (in *Interp) subst(sc *scope, n syntax.Node) syntax.Node {
-	if n == nil {
-		return nil
+	return copyTree(n, func(n syntax.Node) syntax.Node {
+		call, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return nil
+		}
+		if name, ok := call.Fun.(*syntax.Name); !ok || name.Value != "Splice" {
+			return nil
+		}
+		if len(call.ArgList) != 1 {
+			fail("forgo: Splice takes exactly one argument")
+		}
+		argName, ok := call.ArgList[0].(*syntax.Name)
+		if !ok {
+			fail("forgo: Splice's argument must be a local variable bound to a macro parameter")
+		}
+		v, ok := sc.get(argName.Value)
+		if !ok {
+			fail("forgo: undefined: %s", argName.Value)
+		}
+		nv, ok := v.(NodeVal)
+		if !ok {
+			fail("forgo: Splice(%s): %s is not a quoted node", argName.Value, argName.Value)
+		}
+		return copyTree(nv.Node, nil)
+	})
+}
+
+var nodeType = reflect.TypeFor[syntax.Node]()
+
+// copyTree deep copies syntax tree n, except that nodes for which replace
+// (which may be nil) returns a node are replaced by it. Pointers between
+// nodes of the tree (such as a branch statement's target) point between the
+// copies.
+func copyTree(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {
+	memo := map[any]reflect.Value{}
+	var cp func(v reflect.Value) reflect.Value
+	cp = func(v reflect.Value) reflect.Value {
+		switch v.Kind() {
+		case reflect.Pointer:
+			if v.IsNil() || !v.Type().Implements(nodeType) || v.Elem().Kind() != reflect.Struct {
+				return v // positions' bases, groups, pragmas: shared
+			}
+			if c, ok := memo[v.Interface()]; ok {
+				return c
+			}
+			if replace != nil {
+				if r := replace(v.Interface().(syntax.Node)); r != nil {
+					return reflect.ValueOf(r)
+				}
+			}
+			c := reflect.New(v.Type().Elem())
+			memo[v.Interface()] = c
+			c.Elem().Set(v.Elem())
+			for i := 0; i < c.Elem().NumField(); i++ {
+				if f := c.Elem().Field(i); f.CanSet() {
+					f.Set(cp(f))
+				}
+			}
+			return c
+		case reflect.Interface:
+			if v.IsNil() {
+				return v
+			}
+			c := reflect.New(v.Type()).Elem()
+			e := cp(v.Elem())
+			if !e.Type().AssignableTo(v.Type()) {
+				fail("forgo: Splice used where a %s can't be", e.Type())
+			}
+			c.Set(e)
+			return c
+		case reflect.Slice:
+			if v.IsNil() {
+				return v
+			}
+			c := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+			for i := 0; i < v.Len(); i++ {
+				c.Index(i).Set(cp(v.Index(i)))
+			}
+			return c
+		case reflect.Array: // SliceExpr's indexes
+			c := reflect.New(v.Type()).Elem()
+			for i := 0; i < v.Len(); i++ {
+				c.Index(i).Set(cp(v.Index(i)))
+			}
+			return c
+		}
+		return v
 	}
-	switch x := n.(type) {
-	case *syntax.Name:
-		nn := *x
-		return &nn
-
-	case *syntax.BasicLit:
-		nn := *x
-		return &nn
-
-	case *syntax.ParenExpr:
-		nn := *x
-		nn.X = in.subst(sc, x.X).(syntax.Expr)
-		return &nn
-
-	case *syntax.Operation:
-		nn := *x
-		nn.X = in.subst(sc, x.X).(syntax.Expr)
-		if x.Y != nil {
-			nn.Y = in.subst(sc, x.Y).(syntax.Expr)
-		}
-		return &nn
-
-	case *syntax.SelectorExpr:
-		nn := *x
-		nn.X = in.subst(sc, x.X).(syntax.Expr)
-		return &nn
-
-	case *syntax.IndexExpr:
-		nn := *x
-		nn.X = in.subst(sc, x.X).(syntax.Expr)
-		nn.Index = in.subst(sc, x.Index).(syntax.Expr)
-		return &nn
-
-	case *syntax.CallExpr:
-		if name, ok := x.Fun.(*syntax.Name); ok && name.Value == "Splice" {
-			if len(x.ArgList) != 1 {
-				fail("forgo: Splice takes exactly one argument")
-			}
-			argName, ok := x.ArgList[0].(*syntax.Name)
-			if !ok {
-				fail("forgo: Splice's argument must be a local variable bound to a macro parameter")
-			}
-			v, ok := sc.get(argName.Value)
-			if !ok {
-				fail("forgo: undefined: %s", argName.Value)
-			}
-			nv, ok := v.(NodeVal)
-			if !ok {
-				fail("forgo: Splice(%s): %s is not a quoted node", argName.Value, argName.Value)
-			}
-			return nv.Node
-		}
-		nn := *x
-		nn.Fun = in.subst(sc, x.Fun).(syntax.Expr)
-		if x.ArgList != nil {
-			args := make([]syntax.Expr, len(x.ArgList))
-			for i, a := range x.ArgList {
-				args[i] = in.subst(sc, a).(syntax.Expr)
-			}
-			nn.ArgList = args
-		}
-		return &nn
-
-	case *syntax.ExprStmt:
-		nn := *x
-		nn.X = in.subst(sc, x.X).(syntax.Expr)
-		return &nn
-
-	case *syntax.ReturnStmt:
-		nn := *x
-		if x.Results != nil {
-			nn.Results = in.subst(sc, x.Results).(syntax.Expr)
-		}
-		return &nn
-
-	case *syntax.AssignStmt:
-		nn := *x
-		nn.Lhs = in.subst(sc, x.Lhs).(syntax.Expr)
-		if x.Rhs != nil {
-			nn.Rhs = in.subst(sc, x.Rhs).(syntax.Expr)
-		}
-		return &nn
-
-	case *syntax.IfStmt:
-		nn := *x
-		nn.Cond = in.subst(sc, x.Cond).(syntax.Expr)
-		nn.Then = in.subst(sc, x.Then).(*syntax.BlockStmt)
-		if x.Else != nil {
-			nn.Else = in.subst(sc, x.Else).(syntax.Stmt)
-		}
-		return &nn
-
-	case *syntax.BlockStmt:
-		nn := *x
-		list := make([]syntax.Stmt, len(x.List))
-		for i, s := range x.List {
-			list[i] = in.subst(sc, s).(syntax.Stmt)
-		}
-		nn.List = list
-		return &nn
-
-	default:
-		// Node kinds not explicitly handled are returned unchanged; they
-		// cannot contain a Splice(...) call created from macro parameters
-		// in the templates forgo v1 supports.
-		return n
-	}
+	return cp(reflect.ValueOf(n)).Interface().(syntax.Node)
 }

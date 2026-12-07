@@ -219,6 +219,7 @@ func (c *DeepCopier) CopyDecl(d syntax.Decl) syntax.Decl {
 			Pragma:       d.Pragma,
 			LocalPkgName: c.CopyName(d.LocalPkgName, false),
 			Path:         c.CopyExpr(d.Path).(*syntax.BasicLit),
+			ForgoUsed:    d.ForgoUsed,
 		}
 		newD.SetPos(d.Pos())
 		return newD
