@@ -271,7 +271,7 @@ expansion, such as `_row_1`. All templates and nodes of one expansion see
 the same declarations. A name the macro uses but does not declare means what
 it means at the call, or, in a template of another package's macro, what it
 means there (see below). `ast.Ident("name")` can't refer to another package's
-declarations, but `Quote(func() { name })` can.
+declarations or macros, but `Quote(func() { name })` can.
 
 Names in the arguments stay the caller's. To declare or use a caller-visible
 name that is not in an argument, use `ast.CallerIdent("name")`.

@@ -44,7 +44,7 @@
 // what it means where the macro is called. For a macro of another package,
 // that is only so for identifiers from [Ident]: those in templates, and
 // predeclared ones, mean what they do in the macro's own file. To refer to a
-// declaration of that package, use a template: Quote(func() { name }).
+// declaration or macro of that package, use a template: Quote(func() { name }).
 //
 // Identifiers in the call's arguments, and those from [CallerIdent], are the
 // caller's: they keep their name and only refer to the caller's

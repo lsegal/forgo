@@ -747,7 +747,7 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 				return ex.expr(expr)
 			}
 			if node != nil {
-				ex.errorf(x.Pos(), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Value)
+				ex.errorf(syntax.StartPos(x), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Value)
 			}
 			return x
 		}
