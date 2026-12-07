@@ -605,7 +605,6 @@ func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.N
 		return ex.bad(call)
 	}
 	node, err := ex.runMacro(fdecl, call)
-	}
 	if err != nil {
 		return ex.failed(fdecl, call, err)
 	}

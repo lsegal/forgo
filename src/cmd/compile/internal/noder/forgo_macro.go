@@ -151,10 +151,11 @@ func forgoCallPos(pos syntax.Pos) syntax.Pos {
 var forgoMacroFailed bool
 
 type forgoExpander struct {
-	m      posMap
-	macros map[string]*syntax.FuncDecl // by qualified name
-	interp *forgo.Interp
-	depth  int // nesting of macro calls produced by other macro calls
+	m       posMap
+	macros  map[string]*syntax.FuncDecl // by qualified name
+	interp  *forgo.Interp
+	depth   int  // nesting of macro calls produced by other macro calls
+	aborted bool // an expansion does not end; stop
 
 	at syntax.Node // the declaration of this package being expanded
 

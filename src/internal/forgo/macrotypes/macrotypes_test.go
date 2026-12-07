@@ -497,7 +497,7 @@ func F(n int) {
 `)
 	c.wantErrors(
 		"16:18-16:22: bad word",
-		"16:15-16:15: bad byte",
+		"16:16-16:16: bad byte",
 		"19:1-19:5: bad word",
 		"18:1-18:1: bad byte",
 		"20:6-20:13: bad word",
