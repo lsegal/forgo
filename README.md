@@ -184,8 +184,9 @@ double(compute()) // expands to: compute() + compute()
   or number literal, optionally signed or in parentheses. Anything else is
   a compile error at that argument. (If the package has a comptime function
   named `Literal`, that is called instead.)
-- Macro parameter/return types (`Node` above) are placeholders — v1 does not
-  define a real `Node` type, since macro signatures are never type-checked.
+- `Node` is [`comptime/ast`](src/comptime/ast/ast.go)'s `ast.Node` (see
+  below). Macro signatures are never type-checked, so the plain name works
+  without importing the package. A last parameter can be `...Node`.
 
 A macro body can use the control flow and locals that
 [`//fgo:comptime` functions](#fgocomptime-functions) support, and can call
@@ -211,18 +212,77 @@ column("email") // expands to: columnByName("email")
 column(x)       // compile error at x: argument must be a literal
 ```
 
-Comptime functions take values, not syntax: pass them `Literal(x)`, not
-`x`. A macro that fails, or whose expansion never ends, is an ordinary
+A comptime function only takes syntax if its parameter is an `ast.Node` or
+`[]ast.Node`: otherwise pass it `Literal(x)`, not `x`. A macro that fails, or whose expansion never ends, is an ordinary
 compile error at the macro call. See
 [examples/macrocomptime](examples/macrocomptime/main.fgo) for a runnable
 version.
 
-Macro call recognition is purely syntactic (unqualified function-name
-match), and expansion happens once per call site, recursively into the
-result. Macros are expanded within function bodies; using a macro directly
-in a package-level `var`/`const` initializer isn't supported in v1. Macros
-have no hygiene/renaming and only cover the AST node kinds needed for
-straightforward expression/statement templates.
+#### Building syntax with `comptime/ast`
+
+Templates have a fixed shape. To build syntax out of computed parts, or to
+look into an argument, import `comptime/ast`:
+
+```go
+import "comptime/ast"
+
+// record("ID", "Name") is a new struct with those string fields.
+//
+//fgo:macro
+func record(names ...ast.Node) ast.Node {
+	var fields []ast.Node
+	for _, n := range names {
+		fields = append(fields, ast.Field(ast.Ident(n.Value()), ast.Ident("string")))
+	}
+	row := ast.Ident("row")
+	ast.Declare(
+		ast.TypeDecl(row, ast.StructType(fields...)),
+		Quote(func() { var count int }),
+	)
+	return Quote(func() {
+		func() row { count++; return row{} }()
+	})
+}
+
+var r = record("ID", "Name") // r.ID and r.Name are strings
+```
+
+- A `Node` has a `Kind`, `Children`, an identifier's `Name`, an operator's
+  `Op`, a literal's `Value`, and a source position (`File`, `Line`,
+  `Column`). There is a constructor for every kind of expression, type,
+  statement and declaration. The package documentation lists them all.
+- `ast.Declare` adds package-level types, functions, variables and constants
+  to the package that calls the macro.
+- `Splice` takes any node, and `Quote` returns one, so templates and
+  constructors mix.
+
+See [examples/macronodes](examples/macronodes/main.fgo) for a runnable
+version that makes a struct and a parser for it from a column list.
+
+#### Names
+
+What a macro declares never collides with the caller's names or with another
+expansion, and the caller can't refer to it by name. Variables, parameters,
+labels, types and functions a macro declares get a new name in each
+expansion, such as `_row_1`. All templates and nodes of one expansion see
+the same declarations. A name the macro uses but does not declare means what
+it means at the call.
+
+Names in the arguments stay the caller's. To declare or use a caller-visible
+name that is not in an argument, use `ast.CallerIdent("name")`.
+
+Struct fields and methods keep their names. In a composite literal of a type
+the macro did not declare, `k` in `{k: v}` is taken to be a field; write
+`{(k): v}` if it is a variable of the macro and the type is a map.
+
+#### Where macros expand
+
+Macro calls are expanded everywhere an expression or statement can be,
+including package-level `var` and `const` initializers, and recursively in
+their own expansions. A macro is recognized by its unqualified name, so it
+can only be called in its own package. Errors in an expansion are reported
+where the macro's template or constructor is, and stack traces and debuggers
+show expanded code at the line of the call.
 
 #### Typed macros
 

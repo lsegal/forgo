@@ -544,8 +544,12 @@ func fromFields(n *node) []*syntax.Field {
 		return nil
 	}
 	var out []*syntax.Field
-	for _, f := range n.Kids {
-		out = append(out, fromField(f))
+	for i, f := range n.Kids {
+		d := fromField(f)
+		if src := f.Kids[1].Src; i > 0 && src != nil && src == n.Kids[i-1].Kids[1].Src {
+			d.Type = out[i-1].Type // names declared together share their type
+		}
+		out = append(out, d)
 	}
 	return out
 }
@@ -719,19 +723,28 @@ func fromDecls(n *node) []syntax.Decl {
 	return out
 }
 
+// groupOf returns the group of declaration n in group. If n was converted
+// from a declaration, that was in group old, which is nil if it was alone.
+func groupOf(n *node, old, group *syntax.Group) *syntax.Group {
+	if n.Src != nil && old == nil {
+		return nil
+	}
+	return group
+}
+
 func fromDecl(n *node, group *syntax.Group) syntax.Decl {
 	switch n.Kind {
 	case fgoeval.KindConstDecl:
 		d := from(n, new(syntax.ConstDecl))
-		d.Group, d.NameList, d.Type, d.Values = group, fromNames(n.Kids[0]), fromExpr(n.Kids[1]), fromListNode(n.Kids[2])
+		d.Group, d.NameList, d.Type, d.Values = groupOf(n, d.Group, group), fromNames(n.Kids[0]), fromExpr(n.Kids[1]), fromListNode(n.Kids[2])
 		return d
 	case fgoeval.KindVarDecl:
 		d := from(n, new(syntax.VarDecl))
-		d.Group, d.NameList, d.Type, d.Values = group, fromNames(n.Kids[0]), fromExpr(n.Kids[1]), fromListNode(n.Kids[2])
+		d.Group, d.NameList, d.Type, d.Values = groupOf(n, d.Group, group), fromNames(n.Kids[0]), fromExpr(n.Kids[1]), fromListNode(n.Kids[2])
 		return d
 	case fgoeval.KindTypeDecl:
 		d := from(n, new(syntax.TypeDecl))
-		d.Group, d.Name, d.TParamList, d.Alias, d.Type = group, fromName(n.Kids[0]), fromFields(n.Kids[1]), n.Text == "=", fromExpr(n.Kids[2])
+		d.Group, d.Name, d.TParamList, d.Alias, d.Type = groupOf(n, d.Group, group), fromName(n.Kids[0]), fromFields(n.Kids[1]), n.Text == "=", fromExpr(n.Kids[2])
 		return d
 	case fgoeval.KindFuncDecl:
 		d := from(n, new(syntax.FuncDecl))

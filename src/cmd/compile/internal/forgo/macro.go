@@ -102,7 +102,7 @@ func (in *Interp) evalNodeCall(sc *scope, call *syntax.CallExpr) (Value, bool) {
 		return nil, false
 	}
 	if isAST(sc, sel.X) {
-		return fgoeval.NodeCall(in.expansion, in.templatePos(call.Pos()), sel.Sel.Value, in.nodeArgs(sc, call)), true
+		return fgoeval.NodeCall(in.expansion, in.templatePos(syntax.StartPos(call)), sel.Sel.Value, in.nodeArgs(sc, call)), true
 	}
 	if x, ok := sel.X.(*syntax.Name); ok {
 		if _, isVar := sc.get(x.Value); !isVar {
@@ -111,7 +111,7 @@ func (in *Interp) evalNodeCall(sc *scope, call *syntax.CallExpr) (Value, bool) {
 	}
 	v := in.evalExpr(sc, sel.X)
 	if t, ok := v.(fgoeval.TypeVal); ok {
-		return in.typeMethod(call.Pos(), t, sel.Sel.Value, in.nodeArgs(sc, call)), true
+		return in.typeMethod(syntax.StartPos(call), t, sel.Sel.Value, in.nodeArgs(sc, call)), true
 	}
 	nv, ok := v.(NodeVal)
 	if !ok {
