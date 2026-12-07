@@ -58,9 +58,43 @@ type Interp struct {
 
 	// Fset resolves positions to file names, so the "embed"
 	// (comptime/embed) helpers can read files relative to the source
-	// file containing the call. If nil, paths are relative to the
+	// file containing the expression being evaluated. If nil, paths are relative to the
 	// current directory.
 	Fset *token.FileSet
+
+	inputs     fgoeval.Inputs // used if PackageInputs is nil
+	evaluating bool           // in EvalExprValue
+	dir        string         // directory of the file containing its expression
+}
+
+// PackageInputs, if not nil, is shared by all interpreters, for a program
+// that checks a single package and needs to know what comptime evaluation
+// read, as cmd/vet does.
+var PackageInputs *fgoeval.Inputs
+
+func (in *Interp) fileInputs() *fgoeval.Inputs {
+	if PackageInputs != nil {
+		return PackageInputs
+	}
+	return &in.inputs
+}
+
+// fileDir returns the directory of the file containing pos.
+func (in *Interp) fileDir(pos token.Pos) string {
+	if in.Fset == nil {
+		return ""
+	}
+	return filepath.Dir(in.Fset.Position(pos).Filename)
+}
+
+// dirFor returns the directory relative paths are relative to in a call at
+// pos if there is no Inputs.Dir: that of the file containing the expression
+// being evaluated, not of the function it calls.
+func (in *Interp) dirFor(pos token.Pos) string {
+	if in.evaluating {
+		return in.dir
+	}
+	return in.fileDir(pos)
 }
 
 // IsComptime reports whether fd is a function declaration carrying the
@@ -176,6 +210,10 @@ func (in *Interp) EvalExprValue(e ast.Expr) (result Value, err error) {
 			panic(r)
 		}
 	}()
+	if !in.evaluating {
+		in.evaluating, in.dir = true, in.fileDir(e.Pos())
+		defer func() { in.evaluating = false }()
+	}
 	return in.eval(newScope(nil), e), nil
 }
 
@@ -717,11 +755,7 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 			for i, a := range call.Args {
 				args[i] = in.eval(sc, a)
 			}
-			dir := ""
-			if in.Fset != nil {
-				dir = filepath.Dir(in.Fset.Position(call.Pos()).Filename)
-			}
-			v, _ := fgoeval.NativeCall(dir, pkg.Name, sel.Sel.Name, args)
+			v, _ := in.fileInputs().NativeCall(in.dirFor(call.Pos()), pkg.Name, sel.Sel.Name, args)
 			return v
 		}
 	}
@@ -753,7 +787,7 @@ func (in *Interp) evalCall(sc *scope, call *ast.CallExpr) Value {
 	for i, a := range call.Args {
 		args[i] = in.eval(sc, a)
 	}
-	v, err := in.call(fn, args)
+	v, err := in.fileInputs().Call(fn, in.dirFor(call.Pos()), args, func() (Value, error) { return in.call(fn, args) })
 	if err != nil {
 		fail("%s", err.Error())
 	}
