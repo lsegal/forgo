@@ -19,17 +19,17 @@ go build -a -trimpath -o b.exe ./record
 cmp -q a.exe b.exe
 
 # Errors are where the mistake is, in the compiler and in vet.
-! go build ./badtype
+! go build -o $devnull ./badtype
 stderr 'badtype[/\\]main.go:7:43: undefined: nosuch'
-! go build ./badnode
+! go build -o $devnull ./badnode
 stderr 'badnode[/\\]main.go:11:6: macro m: forgo: ast.Binary: cannot use a node of kind Return as expression'
 stderr 'badnode[/\\]main.go:12:4: macro s: argument must be a string literal'
 stderr 'badnode[/\\]main.go:13:6: macro stmt expands to statements, so it can''t be used as an expression'
 ! go vet ./badnode
 stderr 'badnode[/\\]main.go:11:6: macro m: forgo: ast.Binary: cannot use a node of kind Return as expression'
-! go build ./badbranch
+! go build -o $devnull ./badbranch
 stderr 'badbranch[/\\]main.go:6:41: break is not in a loop, switch, or select'
-! go build ./private
+! go build -o $devnull ./private
 stderr 'undefined: hidden'
 
 -- go.mod --
