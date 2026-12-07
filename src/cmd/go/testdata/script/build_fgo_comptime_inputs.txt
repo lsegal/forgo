@@ -129,11 +129,11 @@ stdout '^ok'
 
 # A library reading its caller's files makes them inputs of the caller, which
 # need not import comptime/embed, and not of the library.
-go build -v ./usereader
+go build -v -o prog$GOEXE ./usereader
 go run ./usereader
 stdout '^caller one$'
 cp two.txt usereader/data.txt
-go build -v ./usereader
+go build -v -o prog$GOEXE ./usereader
 stderr '^m/usereader$'
 ! stderr '^m/reader$'
 go run ./usereader
