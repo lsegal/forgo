@@ -238,7 +238,7 @@ func TestMacroComptimeErrors(t *testing.T) {
 		{"//fgo:macro\nfunc m(x, y Node) Node { v := Literal(y); return Quote(func() { Splice(v) }) }\nfunc F(s string) { m(1, s) }",
 			"p.go:4:25: macro m: argument must be a literal"},
 		{"//fgo:macro\nfunc m(x Node) Node { return Quote(func() { m(Splice(x)) }) }\nfunc F() { m(1) }",
-			"macro m: expansion does not end"},
+			"macro m: expansion nested too deeply"},
 		{"//fgo:macro\nfunc m(x Node) Node { v := Literal(x) + 1; return Quote(func() { Splice(v) }) }\nfunc F() { m(\"a\") }",
 			`p.go:4:12: macro m: forgo: mismatched operands in comptime evaluation`},
 		{"//fgo:macro\nfunc m(x Node) Node { v := !Literal(x); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
@@ -334,5 +334,28 @@ func m(x, i ast.Node) ast.Node { x.Error("whole"); c(x, i.IntValue()); x.ErrorRa
 			}
 			return true
 		})
+	}
+}
+
+func TestExpandMacrosRecursive(t *testing.T) {
+	const src = `package p
+
+//fgo:macro
+func forever(x Node) Node {
+	return Quote(func() {
+		forever(Splice(x))
+	})
+}
+
+func F() { forever(1) }
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ExpandMacros(fset, []*ast.File{f})
+	if err == nil || !strings.Contains(err.Error(), "macro forever: expansion nested too deeply") {
+		t.Errorf("got error %v, want one about nesting", err)
 	}
 }

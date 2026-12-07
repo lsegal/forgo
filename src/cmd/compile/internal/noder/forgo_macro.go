@@ -154,6 +154,7 @@ type forgoExpander struct {
 	m      posMap
 	macros map[string]*syntax.FuncDecl // by qualified name
 	interp *forgo.Interp
+	depth  int // nesting of macro calls produced by other macro calls
 
 	at syntax.Node // the declaration of this package being expanded
 
@@ -161,10 +162,8 @@ type forgoExpander struct {
 	// something else as, anywhere.
 	shadowed map[string]bool
 
-	bodies  map[*syntax.FuncDecl]forgoBodyState
-	consts  map[string]bool // the package's constants
-	depth   int             // of macro calls expanding into macro calls
-	aborted bool            // an expansion does not end; stop
+	bodies map[*syntax.FuncDecl]forgoBodyState
+	consts map[string]bool // the package's constants
 
 	files    map[*syntax.FuncDecl]*syntax.File
 	file     *syntax.File                   // being expanded
@@ -403,9 +402,9 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 	if ex.aborted {
 		return forgoBad(call)
 	}
-	if ex.depth > fgoeval.MaxMacroDepth {
-		ex.aborted = true
-		ex.failed(syntax.StartPos(call), "macro %s: expansion does not end", fdecl.Name.Value)
+	if ex.depth >= fgoeval.MaxMacroDepth {
+		ex.aborted = true // the expansion may be exponentially large
+		ex.failed(forgoCallPos(syntax.StartPos(call)), "macro %s: %v", fdecl.Name.Value, fgoeval.ErrMacroDepth)
 		return forgoBad(call)
 	}
 	argNodes := make([]syntax.Node, len(call.ArgList))
@@ -529,8 +528,6 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 		if call, ok := x.X.(*syntax.CallExpr); ok {
 			if fdecl, ok := ex.macroFor(call); ok {
 				node := ex.evalMacroCall(fdecl, call)
-				ex.depth++
-				defer func() { ex.depth-- }()
 				return ex.expandProduced(node)
 			}
 		}
@@ -651,6 +648,8 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 // node (which may itself contain further macro calls) and flattens it into
 // a statement list.
 func (ex *forgoExpander) expandProduced(n syntax.Node) []syntax.Stmt {
+	ex.depth++
+	defer func() { ex.depth-- }()
 	switch x := n.(type) {
 	case *syntax.BlockStmt:
 		ex.block(x)

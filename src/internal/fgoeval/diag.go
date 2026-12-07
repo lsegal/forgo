@@ -11,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	typeerrors "internal/types/errors"
 )
 
 // This file implements the errors that macros report with the methods
@@ -57,20 +55,6 @@ func (e *Expansion) report(d Diag) {
 	if !slices.Contains(e.diags, d) {
 		e.diags = append(e.diags, d)
 	}
-}
-
-// MayFollow reports whether a type error with this code can be the result
-// of macro calls that could not be expanded: the code that they would have
-// expanded to could have declared, used or returned something.
-func MayFollow(code typeerrors.Code) bool {
-	switch code {
-	case typeerrors.UnusedVar, typeerrors.UnusedImport, typeerrors.UnusedLabel,
-		typeerrors.UndeclaredName, typeerrors.UndeclaredLabel,
-		typeerrors.MissingFieldOrMethod, typeerrors.InvalidIfaceAssign,
-		typeerrors.MissingReturn:
-		return true
-	}
-	return false
 }
 
 // nodeError calls method m of n, one of Error, ErrorAt and ErrorRange.

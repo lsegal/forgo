@@ -40,8 +40,9 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"internal/fgoeval" // forgo
-	"internal/forgo"   // forgo
+	"internal/fgoeval"                 // forgo
+	"internal/forgo"                   // forgo
+	typeerrors "internal/types/errors" // forgo
 	"io"
 	"log"
 	"os"
@@ -404,7 +405,7 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 			if !ok || strings.HasPrefix(terr.Msg, "\t") {
 				return // a tab starts further details of the last error
 			}
-			if code, _, _, ok := typesinternal.ErrorCodeStartEnd(terr); !ok || !macroErrs.MayCause(int(code)) {
+			if code, _, _, ok := typesinternal.ErrorCodeStartEnd(terr); !ok || !typeerrors.MayFollowMacro(typeerrors.Code(code)) {
 				errs = append(errs, terr)
 			}
 		}

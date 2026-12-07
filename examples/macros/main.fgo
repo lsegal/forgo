@@ -1,0 +1,115 @@
+// Macro calls in every place a function body has room for one.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+//fgo:macro
+func double(x Node) Node {
+	return Quote(func() {
+		Splice(x) + Splice(x)
+	})
+}
+
+//fgo:macro
+func inc(x Node) Node {
+	return Quote(func() {
+		Splice(x)++
+	})
+}
+
+// check is a guard clause: it returns from the function calling it.
+//
+//fgo:macro
+func check(cond, msg Node) Node {
+	return Quote(func() {
+		if !(Splice(cond)) {
+			return 0, errors.New(Splice(msg))
+		}
+	})
+}
+
+// trace declares name in the function calling it. Its own variable does not
+// get in the way of the caller's.
+//
+//fgo:macro
+func trace(name, x Node) Node {
+	return Quote(func() {
+		v := Splice(x)
+		fmt.Println("traced", v)
+		Splice(name) := v
+	})
+}
+
+type file struct{ name string }
+
+func (f file) Close() error {
+	fmt.Println("close", f.name)
+	return nil
+}
+
+func parse(n int) (int, error) {
+	check(n >= 0, "negative")
+	return double(n), nil
+}
+
+func run(n int) (total int, err error) {
+	defer fmt.Println("deferred", double(n))
+
+	trace(traced, double(double(n)))
+	total = traced
+
+	add := func(v int) { total += double(v) }
+	add(1)
+
+	for i := range double(2) {
+		inc(i)
+		total += i
+	}
+	switch double(n) {
+	case double(3):
+		inc(total)
+	}
+	switch v := any(double("s")).(type) {
+	case string:
+		fmt.Println(v)
+	}
+
+	ch := make(chan int, double(1))
+	select {
+	case ch <- double(n):
+		inc(total)
+	default:
+		inc(n)
+	}
+	total += <-ch
+
+	s := []int{double(1), double(2), double(3)}
+	a, b := double(s[0]), s[double(1):double(1)+1]
+	total += a + b[0]
+
+	with f := (file{name: double("f")}) {
+		fmt.Println("using", f.name)
+	}
+	inc(total) if double(n) > 5
+	total += parse(double(n))?
+	throw errors.New(double("too large ")) if total > double(1000)
+
+	return double(total), nil
+}
+
+func main() {
+	total, err := run(3)
+	if err != nil || total != 110 {
+		fmt.Println("unexpected result:", total, err)
+		os.Exit(1)
+	}
+	if _, err := run(-1); err == nil || err.Error() != "negative" {
+		fmt.Println("unexpected error:", err)
+		os.Exit(1)
+	}
+	fmt.Println(total)
+}

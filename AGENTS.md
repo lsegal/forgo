@@ -717,9 +717,10 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   them as `fgoeval.Diags`. Both expanders replace a macro call that fails with
   a bad expression, which nothing reports another error for
   (lowered to `fgoeval.BadMacro`, which fails with `fgoeval.ErrReported`), and the package
-  is still type checked. `fgoeval.MayFollow` has the codes of type errors that
+  is still type checked. `internal/types/errors.MayFollowMacro` has the codes of type errors that
   are left out then, by `noder/irgen.go` and vet's `unitchecker`.
-  `internal/forgo.MacroErrors` has the positions, with ends, for editors.
+  Errors have their ends for editors, in `internal/forgo`'s `ExpandError` for
+  forgopls (`macrotypes.Range`) and `MacroError`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
 - Comptime code is evaluated by `src/internal/fgoeval`, which both the
@@ -746,8 +747,22 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   import. `types2/forgo.go` caches folded values by initializer node
   (`forgoConstCache`), since the noder type checks a package twice when it
   has nogc roots.
+- Macro expansion has two passes that must expand the same calls:
+  `noder/forgo_macro.go` and `src/internal/forgo/macro.go`.
+  `examples/macros` has a call in every position they cover; keep it
+  building, and free of diagnostics in forgopls.
+- forgopls type checks an expanded copy of each package that declares
+  macros (`forgo.ExpandCopy` in `src/internal/forgo/copy.go`), so that
+  gopls keeps working on the source trees.
+  `src/internal/forgo/macrotypes` transfers the types and objects back to
+  the source nodes and errors to the call or argument.
+  Analyzers run on the expanded files. `scripts/build-forgopls.sh` copies
+  these packages into gopls and patches it to call them. New macro
+  abilities belong in `internal/forgo`'s expander, which forgopls and
+  `go vet` both use.
 - After changing `go/types`, `internal/forgo` or `internal/fgoeval`,
-  rebuild forgopls with `scripts/build-forgopls.sh`.
+  rebuild forgopls with `scripts/build-forgopls.sh`, and test it with
+  `cd forgopls && FORGOPLS=$GOROOT/bin/forgopls forgo test ./...`.
 - `src/cmd/compile/internal/syntax/{tokens,scanner,parser,nodes}.go` — the
   `?` token/operator and `//fgo:` pragma parsing.
 - `src/cmd/vendor/golang.org/x/tools` — `go vet`/`go fix` walk the
