@@ -27,7 +27,7 @@ type Interp struct {
 
 const (
 	maxElems = 1 << 24 // in an array, or made in a slice
-	maxDepth = 50000   // of calls
+	maxDepth = 10000   // of calls
 )
 
 // Values besides those fgoeval.go describes. A variable is a *Value, so

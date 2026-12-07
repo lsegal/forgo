@@ -115,21 +115,88 @@ Supported inside a comptime function body:
 - `if`, `for` loops (3-clause, condition-only, and `range` over an int, a
   string, a slice or a map), `break` and `continue`, compound assignment,
   `++`/`--`;
-- slices: literals, `make`, `append`, `len`, `cap`, indexing, element
-  assignment, and slicing of slices and strings; struct and map literals,
-  field selection and map indexing;
+- slices and arrays: literals, `make`, `append`, `len`, `cap`, indexing,
+  element assignment, and slicing (of strings too); structs and maps with
+  string keys;
+- methods with value and pointer receivers, on the package's named types,
+  including methods and fields promoted from embedded fields, method values
+  (`p.next`) and calls through an interface. A method needs its own
+  `//fgo:comptime`;
+- pointers: `&x`, `&T{...}`, `new`, `*p`, fields through a pointer and
+  comparison with `nil`;
+- function literals, which share the variables they use with the code around
+  them, and function values as arguments, results and fields;
+- generic functions and generic types with their methods, with explicit or
+  inferred type arguments;
+- multiple results, and named ones;
 - calls to other `//fgo:comptime` functions, and a small allow-list of
   real stdlib calls (`fmt.Sprintf`, `strconv.Itoa`, and the
   [`comptime/embed`](#comptimeembed--compile-time-file-reads) helpers
   below).
 
-Anything else (closures, goroutines, pointers, method calls, labeled
-`break`, ...) reports a compile error if reached.
+Anything else (`switch`, labeled `break`, type assertions, `defer`,
+goroutines, channels, package-level variables and constants, ...) reports a
+compile error at its own position if it is reached.
 
-A comptime function can return a slice, struct or map, which folds into a
-constant laid out in the binary's data (see "Non-scalar (struct/slice/map)
-consts" below), so building a table at compile time allocates nothing at
-run time:
+That is enough for a parser:
+
+```go
+type node struct {
+	op          byte
+	num         int
+	left, right *node
+}
+
+type parser struct {
+	src string
+	pos int
+}
+
+//fgo:comptime
+func (p *parser) binary(op byte, operand func() *node) *node {
+	n := operand()
+	for p.pos < len(p.src) && p.src[p.pos] == op {
+		p.pos++
+		n = &node{op: op, left: n, right: operand()}
+	}
+	return n
+}
+
+//fgo:comptime
+func (p *parser) number() *node {
+	n := &node{}
+	for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+		n.num = n.num*10 + int(p.src[p.pos]-'0')
+		p.pos++
+	}
+	return n
+}
+
+//fgo:comptime
+func (n *node) eval() int {
+	if n.op == '+' {
+		return n.left.eval() + n.right.eval()
+	}
+	if n.op == '*' {
+		return n.left.eval() * n.right.eval()
+	}
+	return n.num
+}
+
+//fgo:comptime
+func calc(src string) int {
+	p := &parser{src: src}
+	return p.binary('+', func() *node { return p.binary('*', p.number) }).eval()
+}
+
+const answer = calc("2+4*10") // 42
+```
+
+A `const`'s value cannot hold pointers or functions, so a result made of
+them is an error: return what you compute from them instead. A comptime
+function can return a slice, struct or map, which folds into a constant laid
+out in the binary's data (see "Non-scalar (struct/slice/map) consts" below),
+so building a table at compile time allocates nothing at run time:
 
 ```go
 //fgo:comptime
@@ -727,9 +794,9 @@ at; matching against a struct's fields ignores Go's export-name
 capitalization or `json:"..."` struct tags — keep a struct's field names
 identical to the JSON keys you read them by (as `Schema` above already
 does, since it's also what the real `encoding/json` used at runtime expects
-for unadorned exported fields). This isn't available as general local
-variables inside a `//fgo:comptime` function body (no closures, generics,
-or method calls there either).
+for unadorned exported fields). Inside a `//fgo:comptime` function body, the
+result is an ordinary value of type `T`; using a field that the JSON doesn't
+have is an error.
 
 See [examples/schemajson](examples/schemajson/main.fgo) for a runnable
 version that loads and unmarshals a `schema.json` file entirely at compile
