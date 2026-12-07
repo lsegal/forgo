@@ -43,9 +43,40 @@ func (w *names) funcDecl(fd *ast.FuncDecl, macro bool) {
 	w.macro = macro
 	w.push()
 	defer w.pop()
+	if fd.Recv != nil {
+		for _, f := range fd.Recv.List {
+			for _, n := range recvTParams(f.Type) {
+				w.def(n)
+			}
+		}
+		w.fieldTypes(fd.Recv)
+		w.fieldNames(fd.Recv)
+	}
 	w.tparams(fd.Type.TypeParams)
 	w.funcType(fd.Type, !macro)
 	w.stmts(fd.Body.List)
+}
+
+// recvTParams returns the type parameters that receiver type t declares.
+func recvTParams(t ast.Expr) []*ast.Ident {
+	t = ast.Unparen(t)
+	if star, ok := t.(*ast.StarExpr); ok {
+		t = ast.Unparen(star.X)
+	}
+	var args []ast.Expr
+	switch ix := t.(type) {
+	case *ast.IndexExpr:
+		args = []ast.Expr{ix.Index}
+	case *ast.IndexListExpr:
+		args = ix.Indices
+	}
+	var idents []*ast.Ident
+	for _, e := range args {
+		if n, ok := e.(*ast.Ident); ok {
+			idents = append(idents, n)
+		}
+	}
+	return idents
 }
 
 func (w *names) push() { w.scopes = append(w.scopes, map[string]bool{}) }

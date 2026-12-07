@@ -12,16 +12,7 @@ import (
 // The consumer module that cmd/go's test builds has no diagnostics other than
 // the compiler's errors.
 func TestLibraryModule(t *testing.T) {
-	script, err := txtar.ParseFile("../src/cmd/go/testdata/script/build_fgo_library.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := map[string]string{}
-	for _, f := range script.Files {
-		if path.Dir(f.Name) != "." {
-			files[f.Name] = string(f.Data)
-		}
-	}
+	files := scriptFiles(t, "build_fgo_library.txt")
 	cache := t.TempDir()
 	for _, name := range []string{"source", "cached"} {
 		t.Run(name, func(t *testing.T) {
@@ -38,6 +29,101 @@ func TestLibraryModule(t *testing.T) {
 			s.wantDiagnostics("lib/helpers.go")
 			s.wantDiagnostics("app/shadow/shadow.go", "11:13-11:18: lib.Twice undefined (type T has no field or method Twice)")
 			s.wantDiagnostics("app/unused/unused.go", `3:8-3:25: "example.com/lib" imported and not used`)
+		})
+	}
+}
+
+// scriptFiles returns the modules in a script of cmd/go's tests.
+func scriptFiles(t *testing.T, name string) map[string]string {
+	t.Helper()
+	script, err := txtar.ParseFile("../src/cmd/go/testdata/script/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, f := range script.Files {
+		if path.Dir(f.Name) != "." {
+			files[f.Name] = string(f.Data)
+		}
+	}
+	return files
+}
+
+// Comptime functions of a library that use its types and their methods.
+func TestLibraryFeatures(t *testing.T) {
+	files := scriptFiles(t, "build_fgo_library_features.txt")
+	cache := t.TempDir()
+	for _, name := range []string{"source", "cached"} {
+		t.Run(name, func(t *testing.T) {
+			s := startIn(t, "app", cache, files, "app/main.go")
+			// They really are.
+			s.wantDiagnostics("app/main.go", `16:7-16:11: const "name" is unused`, `16:13-16:16: const "num" is unused`)
+		})
+	}
+}
+
+// An error in a library's comptime function is reported where it is called.
+func TestLibraryComptimeError(t *testing.T) {
+	files := libraryFiles()
+	files["lib/fail.go"] = `package lib
+
+//fgo:comptime
+func Index(n int) int { return []int{1}[n] }
+`
+	files["app/fail.go"] = `package app
+
+import "example.com/p/lib"
+
+const First = lib.Index(0)
+
+const Bad = lib.Index(3)
+`
+	s := startIn(t, ".", t.TempDir(), files, "app/fail.go")
+	s.wantDiagnostics("app/fail.go", "7:13-7:25: compile-time evaluation failed: forgo: index 3 out of range in comptime evaluation (length 1)")
+}
+
+// Enums are in no switch of gopls over syntax or types.
+func TestLibraryEnum(t *testing.T) {
+	files := libraryFiles()
+	files["lib/enum.fgo"] = `package lib
+
+import "example.com/p/base"
+
+type Shape enum {
+	Round(radius base.Number)
+	Flat
+}
+
+//fgo:macro
+func Radius(x Node) Node {
+	return Quote(func() {
+		func(s Shape) base.Number {
+			switch v := s.(type) {
+			case Shape.Round:
+				return v.radius
+			case Shape.Flat:
+			}
+			return 0
+		}(Splice(x))
+	})
+}
+`
+	files["base/number.go"] = "package base\n\ntype Number int\n"
+	files["app/enum.go"] = `package app
+
+import "example.com/p/lib"
+
+func Radius() string {
+	r := lib.Radius(lib.Shape.Round(2))
+	return r
+}
+`
+	cache := t.TempDir()
+	for _, name := range []string{"source", "cached"} {
+		t.Run(name, func(t *testing.T) {
+			s := startIn(t, ".", cache, files, "app/enum.go")
+			s.wantDiagnostics("lib/enum.fgo")
+			s.wantDiagnostics("app/enum.go", "7:9-7:10: cannot use r (variable of int type base.Number) as string value in return statement")
 		})
 	}
 }

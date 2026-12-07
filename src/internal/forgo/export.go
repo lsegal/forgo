@@ -49,23 +49,31 @@ func ExportLibraries(fset *token.FileSet, path string, files []SourceFile, impor
 		funcs:     map[string]*ast.FuncDecl{},
 		consts:    map[string]bool{},
 		decls:     map[string]bool{},
-		types:     map[string]ast.Expr{},
+		types:     map[string]*exportType{},
 		imports:   map[string]int{},
 		refs:      map[string]bool{},
 		libs:      map[string]*fgoeval.Library{},
-		queued:    map[*ast.FuncDecl]bool{},
+		queued:    map[ast.Node]bool{},
 		importPkg: importPkg,
+		libMacros: map[string]*ast.FuncDecl{},
 		libFuncs:  map[string]*ast.FuncDecl{},
+		libTypes:  map[string]*ast.TypeSpec{},
 		parsed:    map[string]bool{},
 	}
+	var methods []*ast.FuncDecl
 	for _, f := range files {
 		src := &exportFile{SourceFile: f}
 		for _, d := range f.Decls {
 			switch d := d.(type) {
 			case *ast.GenDecl:
-				x.genDecl(d)
+				x.genDecl(d, src)
 			case *ast.FuncDecl:
-				if d.Recv != nil || d.Name.Name == "init" || d.Name.Name == "_" {
+				if d.Recv != nil {
+					methods = append(methods, d)
+					x.files[d] = src
+					continue
+				}
+				if d.Name.Name == "init" || d.Name.Name == "_" {
 					continue
 				}
 				if d.Body == nil || !IsMacro(d) && !IsComptime(d) {
@@ -80,17 +88,42 @@ func ExportLibraries(fset *token.FileSet, path string, files []SourceFile, impor
 			}
 		}
 	}
+	for _, m := range methods {
+		if t := x.types[recvTypeName(m)]; t != nil {
+			t.methods = append(t.methods, m)
+			t.comptime = t.comptime || IsComptime(m) && m.Body != nil
+		}
+	}
+	for _, t := range x.order {
+		if t.comptime && t.spec.Name.IsExported() {
+			x.enqueue(t.spec)
+		}
+	}
 	if len(x.queue) == 0 || files[0].Name.Name == "main" {
 		return ""
+	}
+
+	// Code can have values of any type, through constants for example.
+	for _, t := range x.order {
+		if t.comptime {
+			x.enqueue(t.spec)
+		}
 	}
 
 	x.lib = &fgoeval.Library{Path: path, Name: files[0].Name.Name}
 	var out strings.Builder
 	fmt.Fprintf(&out, "package %s\n", x.lib.Name)
 	for len(x.queue) > 0 {
-		fd := x.queue[0]
+		d := x.queue[0]
 		x.queue = x.queue[1:]
-		if text := x.function(fd); parses(text) {
+		var text string
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			text = x.function(d)
+		case *ast.TypeSpec:
+			text = x.typeDecl(x.types[d.Name.Name])
+		}
+		if parses(text) {
 			out.WriteString(text)
 		}
 	}
@@ -104,8 +137,9 @@ func ExportLibraries(fset *token.FileSet, path string, files []SourceFile, impor
 	return fgoeval.EncodeLibraries(libs)
 }
 
-func parses(decl string) bool {
-	_, err := parser.ParseFile(token.NewFileSet(), "", "package p\n"+decl, parser.SkipObjectResolution)
+// parses reports whether decls can be part of a file.
+func parses(decls string) bool {
+	_, err := parser.ParseFile(token.NewFileSet(), "", "package p\n"+decls, parser.SkipObjectResolution)
 	return err == nil
 }
 
@@ -117,19 +151,32 @@ type exporter struct {
 	funcs  map[string]*ast.FuncDecl // macros and comptime functions
 	consts map[string]bool
 	decls  map[string]bool // all other package-level declarations, and consts
-	types  map[string]ast.Expr
+	types  map[string]*exportType
+	order  []*exportType // types in source order
 
 	lib     *fgoeval.Library
 	imports map[string]int // indexes in lib.Imports
 	refs    map[string]bool
 	libs    map[string]*fgoeval.Library // other libraries used
 
-	queue  []*ast.FuncDecl
-	queued map[*ast.FuncDecl]bool
+	queue  []ast.Node // functions and types (*ast.TypeSpec) to write
+	queued map[ast.Node]bool
 
 	importPkg func(path string) (Imported, bool)
-	libFuncs  map[string]*ast.FuncDecl // functions of imported libraries, by qualified name
-	parsed    map[string]bool          // libraries in libFuncs, by path
+
+	// What imported libraries have, by qualified name.
+	libMacros map[string]*ast.FuncDecl
+	libFuncs  map[string]*ast.FuncDecl
+	libTypes  map[string]*ast.TypeSpec
+	parsed    map[string]bool // libraries read, by path
+}
+
+// An exportType is a type declaration of the package.
+type exportType struct {
+	spec     *ast.TypeSpec
+	src      *exportFile
+	methods  []*ast.FuncDecl
+	comptime bool // has a comptime method
 }
 
 type exportFile struct {
@@ -145,7 +192,7 @@ type exportImport struct {
 	libs   []*fgoeval.Library
 }
 
-func (x *exporter) genDecl(d *ast.GenDecl) {
+func (x *exporter) genDecl(d *ast.GenDecl, src *exportFile) {
 	for _, spec := range d.Specs {
 		switch spec := spec.(type) {
 		case *ast.ValueSpec:
@@ -157,15 +204,17 @@ func (x *exporter) genDecl(d *ast.GenDecl) {
 			}
 		case *ast.TypeSpec:
 			x.decls[spec.Name.Name] = true
-			x.types[spec.Name.Name] = spec.Type
+			t := &exportType{spec: spec, src: src}
+			x.types[spec.Name.Name] = t
+			x.order = append(x.order, t)
 		}
 	}
 }
 
-func (x *exporter) enqueue(fd *ast.FuncDecl) {
-	if !x.queued[fd] {
-		x.queued[fd] = true
-		x.queue = append(x.queue, fd)
+func (x *exporter) enqueue(d ast.Node) {
+	if !x.queued[d] {
+		x.queued[d] = true
+		x.queue = append(x.queue, d)
 	}
 }
 
@@ -190,9 +239,12 @@ func (x *exporter) fileImports(src *exportFile) []*exportImport {
 		case imp.pkg != nil:
 			data := PackageLibraries(imp.pkg)
 			libs, _ := fgoeval.DecodeLibraries(data)
-			macros, funcs, _ := parseLibraries(token.NewFileSet(), data, x.parsed)
-			maps.Copy(x.libFuncs, macros)
-			maps.Copy(x.libFuncs, funcs)
+			macros, lib, _ := parseLibraries(token.NewFileSet(), data, x.parsed)
+			maps.Copy(x.libMacros, macros)
+			if lib != nil {
+				maps.Copy(x.libFuncs, lib.Funcs)
+				maps.Copy(x.libTypes, lib.Types)
+			}
 			src.imports = append(src.imports, &exportImport{imp, pkg.Object, libs})
 		case spec.Path.Value == `"unsafe"`:
 			imp.pkg = unsafePackage{}
@@ -219,25 +271,118 @@ func (x *exporter) mark(path, name string) string {
 	return fgoeval.Marked(i, name)
 }
 
-// function returns the source of fd with the names in it marked.
+// An exportEdit replaces part of a file's source, up to end.
+type exportEdit struct {
+	end  token.Pos
+	text string
+}
+
+// source returns the source of src from start to end with the names in it
+// marked, after walk has walked it. If lines is set, line directives keep the
+// positions. It returns false if the source is not what was parsed, as after
+// syntax errors.
+func (x *exporter) source(src *exportFile, start, end token.Pos, lines bool, walk func(w *names)) (string, bool) {
+	tok := x.fset.File(src.Package)
+	if !start.IsValid() || !end.IsValid() || tok.Size() != len(src.Src) {
+		return "", false
+	}
+	edits := map[int]exportEdit{} // by offset
+	walk(x.names(src, func(from, name *ast.Ident, text string) {
+		edits[tok.Offset(from.Pos())] = exportEdit{name.End(), text}
+	}))
+
+	var out strings.Builder
+	if lines {
+		out.WriteString(x.line(start, true))
+	}
+	off, limit := tok.Offset(start), tok.Offset(end)
+	for _, start := range slices.Sorted(maps.Keys(edits)) {
+		e := edits[start]
+		if start < off || start >= limit {
+			return "", false
+		}
+		out.Write(src.Src[off:start])
+		out.WriteString(e.text)
+		if lines {
+			// What follows keeps its position.
+			out.WriteString(x.line(e.end, false))
+		}
+		off = tok.Offset(e.end)
+	}
+	if off > limit {
+		return "", false
+	}
+	out.Write(src.Src[off:limit])
+	return out.String(), true
+}
+
+// function returns the source of fd with the names in it marked, or "".
 func (x *exporter) function(fd *ast.FuncDecl) string {
-	src := x.files[fd]
-	tok := x.fset.File(fd.Pos())
-	if !fd.Body.Rbrace.IsValid() || tok.Size() != len(src.Src) {
-		return "" // a syntax error, or not what was parsed
+	macro := fd.Recv == nil && IsMacro(fd)
+	start := fd.Name.Pos()
+	if fd.Recv != nil {
+		start = fd.Recv.Opening
 	}
+	if !fd.Body.Rbrace.IsValid() {
+		return ""
+	}
+	text, ok := x.source(x.files[fd], start, fd.Body.Rbrace+1, true, func(w *names) { w.funcDecl(fd, macro) })
+	if !ok {
+		return ""
+	}
+	if macro {
+		return "\n//fgo:macro\nfunc " + text + "\n"
+	}
+	return "\n//fgo:comptime\nfunc " + text + "\n"
+}
 
-	// edits are the texts that replace parts of the source, by offset.
-	type edit struct {
-		end  token.Pos
-		text string
+// typeDecl returns the source of type t with the names in it marked, or "",
+// and queues its comptime methods.
+func (x *exporter) typeDecl(t *exportType) string {
+	var out strings.Builder
+	text, ok := x.source(t.src, t.spec.Name.Pos(), t.spec.Type.End(), false, func(w *names) {
+		w.push()
+		w.tparams(t.spec.TypeParams)
+		w.expr(t.spec.Type)
+		w.pop()
+	})
+	if !ok {
+		return ""
 	}
-	edits := map[int]edit{}
-	replace := func(from, name *ast.Ident, text string) {
-		edits[tok.Offset(from.Pos())] = edit{name.End(), text}
-	}
+	fmt.Fprintf(&out, "\ntype %s\n", text)
 
-	w := &names{typeExpr: func(name string) ast.Expr { return x.types[name] }}
+	for _, m := range t.methods {
+		if IsComptime(m) && m.Body != nil {
+			x.enqueue(m)
+			continue
+		}
+		// Only that there is such a method matters.
+		recv := m.Recv.List[0].Type
+		text, ok := x.source(x.files[m], recv.Pos(), recv.End(), false, func(w *names) {
+			w.push()
+			for _, n := range recvTParams(recv) {
+				w.def(n)
+			}
+			w.expr(recv)
+			w.pop()
+		})
+		if ok {
+			fmt.Fprintf(&out, "\nfunc (_ %s) %s()\n", text, m.Name.Name)
+		}
+	}
+	return out.String()
+}
+
+// names returns a walker that calls replace for each name of file src that
+// is not declared in what is walked, with the text to write instead. What to
+// replace starts at from and ends with name.
+func (x *exporter) names(src *exportFile, replace func(from, name *ast.Ident, text string)) *names {
+	w := &names{typeExpr: func(name string) ast.Expr {
+		if t := x.types[name]; t != nil {
+			return t.spec.Type
+		}
+		return nil
+	}}
 	// Expansions refer to what templates do. Comptime functions are
 	// evaluated from their source, and need the values of constants.
 	w.use = func(n *ast.Ident, sel *ast.SelectorExpr) bool {
@@ -250,6 +395,9 @@ func (x *exporter) function(fd *ast.FuncDecl) string {
 			return sel == nil
 		}
 		if x.decls[n.Name] {
+			if t := x.types[n.Name]; t != nil && !w.template {
+				x.enqueue(t.spec)
+			}
 			if w.template || x.consts[n.Name] {
 				x.refs[fgoeval.Qualified(x.path, n.Name)] = true
 			}
@@ -281,52 +429,24 @@ func (x *exporter) function(fd *ast.FuncDecl) string {
 			replace(n, n, x.mark(x.path, n.Name))
 		}
 	}
-	w.funcDecl(fd, IsMacro(fd))
-
-	var out strings.Builder
-	if IsMacro(fd) {
-		out.WriteString("\n//fgo:macro\nfunc ")
-	} else {
-		out.WriteString("\n//fgo:comptime\nfunc ")
-	}
-	pos := fd.Name.Pos()
-	out.WriteString(x.line(pos, true))
-	off := tok.Offset(pos)
-	for _, start := range slices.Sorted(maps.Keys(edits)) {
-		e := edits[start]
-		if start < off {
-			return "" // a syntax tree made up after a syntax error
-		}
-		out.Write(src.Src[off:start])
-		out.WriteString(e.text)
-		// What follows keeps its position.
-		out.WriteString(x.line(e.end, false))
-		off = tok.Offset(e.end)
-	}
-	end := tok.Offset(fd.Body.Rbrace)
-	if end < off || end >= len(src.Src) {
-		return ""
-	}
-	out.Write(src.Src[off : end+1])
-	out.WriteString("\n")
-	return out.String()
+	return w
 }
 
 // use records a use of name in imported package imp, by a template or by
 // code that is evaluated. It reports whether there is such a name.
 func (x *exporter) use(imp *exportImport, name string, template bool) bool {
 	key := fgoeval.Qualified(imp.pkg.Path(), name)
-	fd := x.libFuncs[key]
-	if fd != nil {
+	isFunc := x.libMacros[key] != nil || x.libFuncs[key] != nil || x.libTypes[key] != nil
+	if isFunc {
 		for _, lib := range imp.libs {
 			x.libs[lib.Path] = lib
 		}
 	}
 	declared, isConst := imp.object(name)
-	if declared && (template || isConst) && (fd == nil || !IsMacro(fd)) {
+	if declared && (template || isConst) && x.libMacros[key] == nil {
 		x.refs[key] = true
 	}
-	return declared || fd != nil
+	return declared || isFunc
 }
 
 // line returns the line directive for what is at pos. The file name can be

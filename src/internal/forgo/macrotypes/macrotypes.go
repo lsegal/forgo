@@ -405,6 +405,25 @@ func macroName(call *ast.CallExpr) string {
 	return "" // can't happen
 }
 
+// LibraryErrors returns errs, from type checking a package, without positions
+// in the source of other packages' comptime functions, which is not a file.
+// The type checker adds where such a function is called from: that is where
+// the error is in the package.
+func LibraryErrors(fset *token.FileSet, errs []types.Error) []types.Error {
+	var out []types.Error
+	for i := 0; i < len(errs); i++ {
+		e := errs[i]
+		if forgo.InLibrary(fset, e.Pos) && i+1 < len(errs) && strings.HasPrefix(errs[i+1].Msg, "\t") {
+			i++
+			msg := e.Msg
+			e = errs[i]
+			e.Msg = msg
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // Range returns the source range to report something at that was found at
 // pos in the expanded files, where it has the range from start to end. If pos
 // is in code that comes from a macro, that is the macro call. inMacro reports

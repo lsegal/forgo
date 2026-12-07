@@ -7,6 +7,7 @@ package macrotypes
 import (
 	"encoding/json"
 	"go/ast"
+	"go/format"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -172,18 +174,53 @@ func Comptime(n int, names []string) string {
 
 //fgo:comptime
 func helper(n int) int { return n + len(other) }
+
+// Cursor has comptime and other methods.
+type Cursor[T any, K comparable] struct {
+	list[T]
+	lib  map[K]*Wrapper // a comment
+	errs [size]error
+}
+
+type list[T any] struct{ items []T }
+
+type alias = list[Wrapper]
+
+//fgo:comptime
+func (c *Cursor[T, K]) Add(x T, err *alias) int {
+	c.items = append(c.items, x)
+	return len(c.items) + size
+}
+
+func (c Cursor[A, B]) plain(n int) {}
+
+func (l *list[T]) plain() {}
+
+//fgo:comptime
+func (p *point) scale(n int) { p.x *= n * size }
 `
 
-// TestLibraries checks that Libraries returns exactly what the compiler
-// writes to export data.
+// TestLibraries checks that Libraries returns the same as the compiler writes
+// to export data: the same source, except for how types are formatted.
 func TestLibraries(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
+	t.Run("everything", func(t *testing.T) {
+		testLibraries(t, "build_fgo_library.txt", everything, "every", "example.com/third", "example.com/lib", "example.com/every")
+	})
+	t.Run("features", func(t *testing.T) {
+		testLibraries(t, "build_fgo_library_features.txt", "", "app", "example.com/lib")
+	})
+}
+
+// testLibraries tests the packages with the given paths, which main depends
+// on, in the modules of a cmd/go script and extra.
+func testLibraries(t *testing.T, script, extra, main string, paths ...string) {
 	dir := t.TempDir()
-	script, err := os.ReadFile(filepath.Join(testenv.GOROOT(t), "src/cmd/go/testdata/script/build_fgo_library.txt"))
+	data, err := os.ReadFile(filepath.Join(testenv.GOROOT(t), "src/cmd/go/testdata/script", script))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range append(txtar.Parse(script).Files, txtar.Parse([]byte(everything)).Files...) {
+	for _, f := range append(txtar.Parse(data).Files, txtar.Parse([]byte(extra)).Files...) {
 		name := filepath.Join(dir, f.Name)
 		if err := os.MkdirAll(filepath.Dir(name), 0o777); err != nil {
 			t.Fatal(err)
@@ -194,7 +231,7 @@ func TestLibraries(t *testing.T) {
 	}
 
 	cmd := testenv.Command(t, testenv.GoToolPath(t), "list", "-export", "-deps", "-json=ImportPath,Export,Dir,GoFiles", ".")
-	cmd.Dir = filepath.Join(dir, "every")
+	cmd.Dir = filepath.Join(dir, main)
 	cmd.Env = append(cmd.Environ(), "GO111MODULE=on", "GOPROXY=off", "GOFLAGS=-mod=mod", "GOWORK=off")
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -221,7 +258,7 @@ func TestLibraries(t *testing.T) {
 	imp := importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
 		return os.Open(pkgs[path].Export)
 	})
-	for _, path := range []string{"example.com/third", "example.com/lib", "example.com/every"} {
+	for _, path := range paths {
 		compiled, err := imp.Import(path)
 		if err != nil {
 			t.Fatal(err)
@@ -252,8 +289,10 @@ func TestLibraries(t *testing.T) {
 		}
 		for i, g := range got {
 			w := want[i]
-			if g.Src != w.Src {
-				gl, wl := strings.Split(g.Src, "\n"), strings.Split(w.Src, "\n")
+			if gl, wl := normalized(t, g.Src), normalized(t, w.Src); !slices.Equal(gl, wl) {
+				if len(gl) != len(wl) {
+					t.Errorf("%s: source of %s has %d lines, want %d", path, w.Path, len(gl), len(wl))
+				}
 				for i := range min(len(gl), len(wl)) {
 					if gl[i] != wl[i] {
 						t.Errorf("%s: source of %s differs in line %d:\n got %s\nwant %s", path, w.Path, i+1, gl[i], wl[i])
@@ -267,6 +306,41 @@ func TestLibraries(t *testing.T) {
 			}
 		}
 	}
+}
+
+// normalized returns the lines of library source src with its types, and
+// their methods without a body, in standard format.
+func normalized(t *testing.T, src string) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("%v in\n%s", err, src)
+	}
+	var out strings.Builder
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+			file := fset.File(d.Pos())
+			out.WriteString(src[file.Offset(d.Pos()):file.Offset(d.End())])
+		} else {
+			// Fields on lines of their own, without comments.
+			ast.Inspect(d, func(n ast.Node) bool {
+				if s, ok := n.(*ast.StructType); ok {
+					for _, f := range s.Fields.List {
+						f.Comment, f.Doc = nil, nil
+					}
+				}
+				return true
+			})
+			var buf strings.Builder
+			if err := format.Node(&buf, token.NewFileSet(), d); err != nil {
+				t.Fatal(err)
+			}
+			out.WriteString(strings.Join(strings.Fields(buf.String()), " "))
+		}
+		out.WriteString("\n")
+	}
+	return strings.Split(out.String(), "\n")
 }
 
 const library = `package lib
@@ -440,7 +514,7 @@ func F(s string) int {
 	for i := range len(library) {
 		imp.fset, imp.src, imp.lib = token.NewFileSet(), library[:i], nil
 		if lib, _ := imp.Import("example.com/lib"); lib != nil {
-			if _, err := forgo.LibraryFuncs(imp.fset, []*types.Package{lib}); err != nil {
+			if _, err := forgo.ImportedLibrary(imp.fset, []*types.Package{lib}); err != nil {
 				t.Fatalf("library from %q: %v", library[:i], err)
 			}
 		}

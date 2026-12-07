@@ -672,6 +672,7 @@ patch(
 			files, info = pkg.macros.Files, pkg.macros.Info
 		}
 		_ = types.NewChecker(cfg, pkg.fset, pkg.types, info).Files(files)
+		pkg.typeErrors = macrotypes.LibraryErrors(pkg.fset, pkg.typeErrors)
 		if pkg.macros != nil {
 			pkg.typeErrors = pkg.macros.Finish(cfg, pkg.types, pkg.typesInfo, pkg.typeErrors)
 		}
@@ -762,6 +763,28 @@ patch(
 				start, end, _ = pkg.macros.Range(e.Pos, start, end)
 			}
 			if !start.IsValid() {
+""",
+    ),
+)
+
+# What a package's declarations refer to, for cache keys: another switch over
+# every kind of expression.
+case = "\tcase *ast.InterfaceType:\n\t\tvisitFieldList(n.Methods, f)\n"
+patch(
+    "internal/cache/typerefs/refs.go",
+    (
+        case,
+        case
+        + """
+	case *ast.EnumType:
+		for _, v := range n.Variants {
+			if v.Params != nil {
+				visitFieldList(v.Params, f)
+			}
+		}
+
+	case *ast.TryExpr:
+		visitExpr(n.X, f)
 """,
     ),
 )

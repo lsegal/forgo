@@ -720,8 +720,7 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `src/internal/forgo/{export,names}.go` is a `go/ast` port of
   `noder/forgo_library.go` and `forgo_scope.go` that returns the same
   `Library` values; change them together. `TestLibraries` in `macrotypes`
-  compares the two byte for byte, so add new syntax to its `everything`
-  package. gopls keeps the result with its own export data, and its cache
+  compares the two, so add new syntax to its `everything` package. gopls keeps the result with its own export data, and its cache
   keys cover everything that a package with such functions depends on
   (`libraryDeps` in the script). `forgopls/library_test.go` tests this.
 - After changing `go/types`, `internal/forgo` or `internal/fgoeval`,
