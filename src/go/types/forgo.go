@@ -34,7 +34,7 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 	if in, ok := forgoInterpByChecker.Load(check); ok {
 		return in.(*forgo.Interp)
 	}
-	in := &forgo.Interp{Fset: check.fset, Import: check.forgoImported, Const: check.forgoConst}
+	in := &forgo.Interp{Fset: check.fset, Import: check.forgoImported, Const: check.forgoConst, LocalType: check.forgoLocalType}
 	if lib, err := forgo.ImportedLibrary(check.fset, check.pkg.imports); err != nil {
 		check.errorf(atPos(nopos), InvalidConstInit, "%s", err)
 	} else {
@@ -105,7 +105,7 @@ func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
 		x.mode_ = invalid
 		return true
 	}
-	if forgoReportInterfaceConst(check, init, x.typ(), cv) {
+	if forgoReportInterfaceConst(check, init, x.typ(), cv) || forgoReportMismatch(check, init, x.typ(), cv) {
 		x.mode_ = invalid
 		return true
 	}
@@ -198,6 +198,100 @@ func forgoReportInterfaceConst(check *Checker, init ast.Expr, typ Type, val cons
 		}
 	}
 	check.errorf(init, InvalidConstInit, "%s has interface type %s, which a constant can't have (use %s instead)", what, t, hint)
+	return true
+}
+
+// forgoMismatch looks for a part of val, a compile-time value of type typ,
+// that isn't a value of its type. The interpreter checks what it decodes from
+// JSON, but it doesn't know every type, such as those of other packages and
+// local ones, or the size of an int. forgoMismatch returns the path from val
+// to the first such part (see forgoInterfaceValue), its type and its value,
+// or a nil type if there is none.
+func (check *Checker) forgoMismatch(typ Type, val constant.Value) (path string, t Type, v constant.Value) {
+	if !isValid(typ) {
+		return "", nil, nil
+	}
+	composite := val.Kind() == constant.Composite
+	isArray := composite && constant.CompositeIsArray(val)
+	var elem Type
+	switch u := typ.Underlying().(type) {
+	case *Basic:
+		if !composite && val.Kind() != constant.Unknown && representableConst(val, check, u, nil) {
+			return "", nil, nil
+		}
+		return "", typ, val
+	case *Struct:
+		if !composite || isArray {
+			return "", typ, val
+		}
+		for _, f := range u.fields {
+			if fv, ok := constant.CompositeField(val, f.name); ok {
+				if path, t, v := check.forgoMismatch(f.typ, fv); t != nil {
+					return "." + f.name + path, t, v
+				}
+			}
+		}
+		return "", nil, nil
+	case *Map:
+		// The interpreter makes empty values of types it doesn't know
+		// either shape.
+		if !composite || len(constant.CompositeElems(val)) > 0 {
+			return "", typ, val
+		}
+		for _, key := range constant.CompositeKeys(val) {
+			kv, _ := constant.CompositeField(val, key)
+			if path, t, v := check.forgoMismatch(u.elem, kv); t != nil {
+				return "[" + strconv.Quote(key) + "]" + path, t, v
+			}
+		}
+		return "", nil, nil
+	case *Array:
+		elem = u.elem
+	case *Slice:
+		elem = u.elem
+	default:
+		return "", typ, val
+	}
+	if !composite || len(constant.CompositeKeys(val)) > 0 {
+		return "", typ, val
+	}
+	for i, ev := range constant.CompositeElems(val) {
+		if path, t, v := check.forgoMismatch(elem, ev); t != nil {
+			return "[" + strconv.Itoa(i) + "]" + path, t, v
+		}
+	}
+	return "", nil, nil
+}
+
+// forgoReportMismatch reports an error at init, a const initializer of type
+// typ that evaluated to val, if a part of val isn't a value of its type. It
+// reports whether it did.
+func forgoReportMismatch(check *Checker, init ast.Expr, typ Type, val constant.Value) bool {
+	path, t, v := check.forgoMismatch(typ, val)
+	if t == nil {
+		return false
+	}
+	what := "compile-time value"
+	if path != "" {
+		what = path + " in compile-time value"
+	}
+	var kind string
+	switch v.Kind() {
+	case constant.Bool:
+		kind = "a bool"
+	case constant.String:
+		kind = "a string"
+	case constant.Int, constant.Float:
+		kind = "the number " + v.String()
+	case constant.Composite:
+		kind = "a struct or map"
+		if constant.CompositeIsArray(v) {
+			kind = "an array or slice"
+		}
+	default:
+		kind = "null"
+	}
+	check.errorf(init, InvalidConstInit, "%s is %s, which doesn't fit type %s", what, kind, t)
 	return true
 }
 

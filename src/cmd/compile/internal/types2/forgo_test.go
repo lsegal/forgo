@@ -160,3 +160,127 @@ var k string
 		}
 	}
 }
+
+// TestForgoMismatchConst checks that a const initializer whose compile-time
+// value doesn't fit its type is an error, whether the interpreter knows the
+// type or not. go/types and types2 have the same test.
+func TestForgoMismatchConst(t *testing.T) {
+	testenv.MustHaveGoBuild(t) // for importing comptime/json
+
+	const header = `package p
+
+import ("comptime/json"; "time")
+
+var _ time.Duration
+
+type C struct {
+	N  int
+	I8 int8
+	U  uint64
+	F  float32
+	S  string
+	B  bool
+	L  []int
+	A  [2]int
+	M  map[string]int
+	P  *int
+	D  time.Duration
+	By []byte
+	X  Custom
+	C  []C
+}
+
+type Custom int
+
+func (*Custom) UnmarshalJSON([]byte) error { return nil }
+
+`
+	const (
+		interp = "compile-time evaluation failed: forgo: json.Unmarshal: cannot decode JSON "
+		value  = "compile-time value"
+	)
+	for _, test := range []struct {
+		typ, json, sel string
+		want           string // error, or "" if it is valid
+	}{
+		// The wrong kind.
+		{"C", `{"N":"str"}`, "", interp + "string into .N of type int"},
+		{"C", `{"N":"str"}`, ".N", interp + "string into .N of type int"},
+		{"C", `{"N":true}`, "", interp + "bool into .N of type int"},
+		{"C", `{"S":1}`, "", interp + "number into .S of type string"},
+		{"C", `{"B":0}`, "", interp + "number into .B of type bool"},
+		{"C", `{"F":"1"}`, "", interp + "string into .F of type float32"},
+		{"C", `{"P":"1"}`, ".N", interp + "string into .P of type int"},
+		{"int", `"str"`, "", interp + "string into int"},
+
+		// Objects and arrays.
+		{"C", `{"N":{}}`, "", interp + "object into .N of type int"},
+		{"C", `{"S":[1]}`, "", interp + "array into .S of type string"},
+		{"C", `{"L":{"a":1}}`, "", interp + "object into .L of type []int"},
+		{"C", `{"L":1}`, "", interp + "number into .L of type []int"},
+		{"C", `{"A":"a"}`, "", interp + "string into .A of type [2]int"},
+		{"C", `{"M":[]}`, "", interp + "array into .M of type map[string]int"},
+		{"C", `{"M":true}`, "", interp + "bool into .M of type map[string]int"},
+		{"C", `[1]`, "", interp + "array into C"},
+		{"C", `1`, "", interp + "number into C"},
+
+		// Numbers that don't fit.
+		{"C", `{"I8":300}`, "", interp + "number 300 into .I8 of type int8"},
+		{"C", `{"I8":-129}`, "", interp + "number -129 into .I8 of type int8"},
+		{"C", `{"N":1.5}`, "", interp + "number 1.5 into .N of type int"},
+		{"C", `{"N":9223372036854775808}`, "", interp + "number 9223372036854775808 into .N of type int"},
+		{"C", `{"U":-1}`, "", interp + "number -1 into .U of type uint64"},
+		{"C", `{"F":1e39}`, "", interp + "number 1e+39 into .F of type float32"},
+
+		// Elements.
+		{"[]int", `[1,"a"]`, "", interp + "string into [1] of type int"},
+		{"[2]int8", `[1,300]`, "", interp + "number 300 into [1] of type int8"},
+		{"map[string]int", `{"a":"b"}`, `["a"]`, interp + `string into ["a"] of type int`},
+		{"C", `{"C":[{},{"M":{"k":1.5}}]}`, "", interp + `number 1.5 into .C[1].M["k"] of type int`},
+
+		// Types the interpreter doesn't know, or that decode themselves.
+		{"time.Duration", `"1s"`, "", value + " is a string, which doesn't fit type time.Duration"},
+		{"C", `{"D":"1s"}`, "", ".D in " + value + " is a string, which doesn't fit type time.Duration"},
+		{"C", `{"D":1.5}`, "", ".D in " + value + " is the number 1.5, which doesn't fit type time.Duration"},
+		{"[]time.Duration", `[1,[2]]`, "", "[1] in " + value + " is an array or slice, which doesn't fit type time.Duration"},
+		{"map[string]time.Duration", `{"a":{"b":1}}`, "", `["a"] in ` + value + " is a struct or map, which doesn't fit type time.Duration"},
+		{"C", `{"X":"1s"}`, "", ".X in " + value + " is a string, which doesn't fit type Custom"},
+
+		// Values that fit.
+		{"C", `{"N":-3,"I8":-128,"U":18446744073709551615,"F":1.5,"S":"s","B":true,"L":[1],"A":[1,2],"M":{"a":1},"D":5}`, "", ""},
+		{"C", `{"N":null,"S":null,"L":null,"A":null,"D":null,"C":null}`, "", ""},
+		{"C", `{"N":1e3,"F":1,"L":[],"M":{},"C":[],"other":"x"}`, "", ""},
+		{"C", `{"A":[1,2,"dropped"],"By":"aGk="}`, "", ""},
+		{"C", `{"P":1,"X":"1s","S":"s"}`, ".S", ""},
+	} {
+		src := "const x = json.Unmarshal[" + test.typ + "](`" + test.json + "`)" + test.sel
+		got := forgoErrors(header + src)
+		if test.want == "" && len(got) != 0 || test.want != "" && (len(got) != 1 || !strings.HasSuffix(got[0], ": "+test.want) && !strings.Contains(got[0], ": "+test.want+"\n")) {
+			t.Errorf("%s:\ngot  %q\nwant %q", src, got, test.want)
+		}
+	}
+
+	// Local types. (go/types also tests comptime functions, which need the
+	// pragmas that the noder parses.)
+	for _, test := range []struct{ src, want string }{
+		{"func _() { type L struct{ N int }; const x = json.Unmarshal[L](`{\"N\":\"a\"}`) }",
+			".N in compile-time value is a string, which doesn't fit type int"},
+		{"func _() { type C struct{ N string }; const x = json.Unmarshal[C](`{\"N\":\"a\"}`); const _ string = x.N }", ""},
+		{"func _() { const x = json.Unmarshal[[]int](`[1,2]`); type int string; _ = x }", ""},
+	} {
+		got := forgoErrors(header + test.src)
+		if test.want == "" && len(got) != 0 || test.want != "" && (len(got) != 1 || !strings.Contains(got[0], test.want)) {
+			t.Errorf("%s:\ngot  %q\nwant %q", test.src, got, test.want)
+		}
+	}
+}
+
+// forgoErrors returns the errors from type checking src.
+func forgoErrors(src string) (errs []string) {
+	conf := &Config{
+		Importer: defaultImporter(),
+		Error:    func(err error) { errs = append(errs, err.Error()) },
+	}
+	typecheck(src, conf, nil)
+	return errs
+}

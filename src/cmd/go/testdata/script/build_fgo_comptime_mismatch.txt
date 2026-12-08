@@ -1,0 +1,102 @@
+# forgo: JSON that doesn't fit the type given to a compile-time json.Unmarshal
+# is an error, in the compiler and in vet, not a crash.
+
+[short] skip
+
+! go build -o $devnull ./field
+stderr 'main\.fgo:7:\d+: compile-time evaluation failed: forgo: json\.Unmarshal: cannot decode JSON string into \.N of type int$'
+! stderr 'internal compiler error'
+! go vet ./field
+stderr 'main\.fgo:7:\d+: compile-time evaluation failed: forgo: json\.Unmarshal: cannot decode JSON string into \.N of type int'
+! stderr panic
+
+! go build -o $devnull ./func
+stderr 'cannot decode JSON number 300 into \["a"\] of type int8'
+! stderr 'internal compiler error'
+! go vet ./func
+stderr 'cannot decode JSON number 300 into \["a"\] of type int8'
+
+# The interpreter doesn't know time.Duration.
+! go build -o $devnull ./other
+stderr 'main\.fgo:10:11: \.D in compile-time value is a string, which doesn''t fit type time\.Duration$'
+! stderr 'internal compiler error'
+! go vet ./other
+stderr 'main\.fgo:10:11: \.D in compile-time value is a string'
+
+# An int has 32 bits here.
+env GOOS=linux
+env GOARCH=386
+! go build -o $devnull ./size
+stderr '\[0\] in compile-time value is the number 4294967296, which doesn''t fit type int$'
+! go vet ./size
+stderr '\[0\] in compile-time value is the number 4294967296'
+env GOOS=$GOHOSTOS
+env GOARCH=$GOHOSTARCH
+
+go run ./ok
+stderr '^18446744073709551615 9007199254740993 -128 2 104 105 0$'
+go vet ./ok
+
+-- go.mod --
+module m
+
+go 1.27
+-- field/main.fgo --
+package main
+
+import "comptime/json"
+
+type C struct{ N int }
+
+const n = json.Unmarshal[C](`{"N":"str"}`)
+
+func main() { println(n.N) }
+-- func/main.fgo --
+package main
+
+import "comptime/json"
+
+//fgo:comptime
+func get(s string) int8 { return json.Unmarshal[map[string]int8](s)["a"] }
+
+const n = get(`{"a":300}`)
+
+func main() { println(n) }
+-- other/main.fgo --
+package main
+
+import (
+	"comptime/json"
+	"time"
+)
+
+type C struct{ D time.Duration }
+
+const c = json.Unmarshal[C](`{"D":"1s"}`)
+
+func main() { println(c.D) }
+-- size/main.fgo --
+package main
+
+import "comptime/json"
+
+const n = json.Unmarshal[[]int](`[4294967296]`)
+
+func main() { println(n[0]) }
+-- ok/main.fgo --
+package main
+
+import "comptime/json"
+
+type C struct {
+	U uint64
+	N int64
+	I int8
+	L []int
+	B []byte
+	Z int
+}
+
+const c = json.Unmarshal[C](`{"U":18446744073709551615,"N":9007199254740993,"I":-128,"L":[1,2],"B":"aGk=","Z":null}`)
+
+func main() { println(c.U, c.N, c.I, c.L[1], c.B[0], c.B[1], c.Z) }
