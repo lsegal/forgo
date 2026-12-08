@@ -22,6 +22,12 @@ type Interp struct {
 	// returns "" if pkg is not an imported package, or name not imported.
 	Import func(at any, pkg, name string) string
 
+	// ConstDecl returns the declaration of the package-level constant
+	// called name, which is evaluated when it is first used, or nil.
+	// Macro expansion uses it, since it runs before the type checker
+	// evaluates constants. It may be nil.
+	ConstDecl func(name string) *Const
+
 	// Const returns the value and type (nil if untyped) of the constant
 	// called name. If local is set name is part of the expression being
 	// folded, which may be in a function that declares constants;
@@ -47,8 +53,9 @@ type Interp struct {
 	instances map[*TypeDecl][]*Type
 	funcs     map[*Func]*FuncVal
 	consts    map[string]operand
-	at        any // what is being evaluated, for errors
-	depth     int // of calls
+	pending   map[string]bool // constants being evaluated
+	at        any             // what is being evaluated, for errors
+	depth     int             // of calls
 }
 
 const (
