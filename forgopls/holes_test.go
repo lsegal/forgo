@@ -188,3 +188,156 @@ func TestHoleCodeActions(t *testing.T) {
 		t.Errorf("got code actions %v, want one that converts the literal", actions)
 	}
 }
+
+const signatureSrc = `package p
+
+import (
+	"os"
+	"strings"
+)
+
+func pick(key string, unused, count int) int { return len(key) + count }
+
+type box struct{}
+
+func (box) size(a string, b int) int { return b }
+
+`
+
+const signatureMacros = holesMacrosSrc + `
+//fgo:macro typed
+func typed(text ast.Node) ast.Node {
+	for i, part := range text.Parts() {
+		if i%2 == 1 && part.Type().String() != "int" {
+			part.Error("not an int")
+		}
+	}
+	return ast.Call(Quote(func() { values }), text.Parts()...)
+}
+
+// exact only takes one string.
+//
+//fgo:macro
+func exact(text ast.Node) ast.Node {
+	if text.Value() != "${pick(\"a\", 1, 2)}" {
+		text.Error("not what it was")
+	}
+	return ast.Call(Quote(func() { values }), text.Parts()...)
+}
+`
+
+// Renaming the func keyword to a signature changes the signature to that, and
+// all calls with it.
+func TestHoleChangeSignature(t *testing.T) {
+	const (
+		pick   = "func pick(key string, unused, count int) int"
+		remove = "func pick(key string, count int) int"
+		move   = "func pick(count int, key string, unused int) int"
+		// The imports are used in another hole.
+		others = "\n\t_ = list(`${strings.ToUpper(os.Args[0])}`)"
+	)
+	for _, test := range []struct{ name, oldFunc, newFunc, old, new string }{
+		{"raw", pick, remove,
+			"_ = list(`\\t${pick(\"a\", os.Getpid(), 2)}\n\t\t$${pick(1)}`)" + others,
+			"_ = list(`\\t${pick(\"a\", 2)}\n\t\t$${pick(1)}`)" + others},
+		{"interpreted", pick, remove,
+			`_ = list("\té${pick(\"a\\n\", 1, 2) + 1} b")` + others,
+			`_ = list("\té${pick(\"a\\n\", 2) + 1} b")` + others},
+		{"nested", pick, remove,
+			`_ = list("${list(\"\\t${pick(\\\"a\\\", 1, 2)}\")}")` + others,
+			`_ = list("${list(\"\\t${pick(\\\"a\\\", 2)}\")}")` + others},
+		{"nested in raw", pick, remove,
+			"_ = list(`${list(\"\\t${pick(\\\"a\\\", 1, 2)}\")}`)" + others,
+			"_ = list(`${list(\"\\t${pick(\\\"a\\\", 2)}\")}`)" + others},
+		{"move", pick, move,
+			`_ = list("${pick(\"a\", 1, 2)}") + list(` + "`${pick(strings.ToUpper(os.Args[0]), 3, 4)}`)",
+			`_ = list("${pick(2, \"a\", 1)}") + list(` + "`${pick(4, strings.ToUpper(os.Args[0]), 3)}`)"},
+		{"several", pick, remove,
+			`_ = pick("a", 1, 2) + list("${pick(\"b\", 1, 2) + pick(\"c\", 3, 4)}") + pick("d", 1, 2)` + others,
+			`_ = pick("a", 2) + list("${pick(\"b\", 2) + pick(\"c\", 4)}") + pick("d", 2)` + others},
+		{"outside", pick, remove, `_ = pick("a", 1, 2)` + others, `_ = pick("a", 2)` + others},
+		{"typed", pick, remove,
+			`_ = typed("${pick(\"a\", 1, 2)} ${pick(\"b\", 1, 2)}")` + others,
+			`_ = typed("${pick(\"a\", 2)} ${pick(\"b\", 2)}")` + others},
+		{"method", "func (box) size(a string, b int) int", "func (box) size(b int) int",
+			`_ = list("${box{}.size(\"a\", 1)}")` + others,
+			`_ = list("${box{}.size(1)}")` + others},
+		{"unused import", pick, remove,
+			`_ = list("${pick(strings.ToUpper(\"a\"), os.Getpid(), 2)}")`,
+			`_ = list("${pick(strings.ToUpper(\"a\"), 2)}")`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			src := signatureSrc + "func Use() {\n\t" + test.old + "\n}\n"
+			want := strings.NewReplacer(test.oldFunc, test.newFunc, test.old, test.new).Replace(src)
+			if test.name == "unused import" {
+				want = strings.Replace(want, "\t\"os\"\n", "", 1)
+			}
+			s := start(t, map[string]string{"macros.fgo": signatureMacros, "use.fgo": src})
+			s.wantNoErrors("use.fgo")
+			params := strings.TrimPrefix(strings.TrimPrefix(test.newFunc, "func pick"), "func (box) size")
+			got := s.renamed("use.fgo", test.oldFunc, "func"+params)
+			if got != want {
+				t.Errorf("got\n%s\nwant\n%s", got, want)
+			}
+			s.edit("use.fgo", src, got)
+			s.wantNoErrors("use.fgo")
+		})
+	}
+}
+
+// If a call can't be rewritten, that is an error, and nothing changes.
+func TestHoleChangeSignatureErrors(t *testing.T) {
+	for _, test := range []struct{ body, want string }{
+		{`_ = list("${pick(\"a\", 1, 2\x29}")`, "its closing parenthesis is an escape sequence"},
+		{`_ = list("${pick}")`, "non-call function reference"},
+		{`_ = exact("${pick(\"a\", 1, 2)}")`, "not what it was"},
+	} {
+		src := "package p\n\nfunc pick(key string, unused, count int) int { return len(key) + count }\n\nfunc Use() {\n\t" + test.body + "\n}\n"
+		s := start(t, map[string]string{"macros.fgo": signatureMacros, "use.fgo": src})
+		s.wantNoErrors("use.fgo")
+		params := s.at("use.fgo", "func pick")
+		params["newName"] = "func(key string, count int) int"
+		if res, err := s.try("textDocument/rename", params); !strings.Contains(err, test.want) {
+			t.Errorf("%s: got %s, error %q, want error %q", test.body, res, err, test.want)
+		}
+	}
+}
+
+func TestHoleChangeSignatureAcrossPackages(t *testing.T) {
+	lib := strings.NewReplacer("func list(", "func List(", "package p", "package lib").Replace(holesMacrosSrc) +
+		"\nfunc Pick(key string, unused, count int) int { return len(key) + count }\n"
+	app := `package app
+
+import (
+	"os"
+
+	"example.com/p/lib"
+)
+
+var _ = lib.List("${lib.Pick(\"a\", 1, 2)} ${lib.Pick(os.Args[0], 1, 2)}")
+`
+	s := startIn(t, ".", t.TempDir(), map[string]string{
+		"go.mod":     "module example.com/p\n\ngo 1.25\n",
+		"lib/lib.go": lib,
+		"app/app.go": app,
+	}, "lib/lib.go", "app/app.go")
+	s.wantNoErrors("app/app.go")
+	edits := s.renameEdits("lib/lib.go", "func Pick", "func(key string, count int) int")
+	if got, want := apply(app, edits[s.uri("app/app.go")]), strings.ReplaceAll(app, "1, 2", "2"); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+	if got, want := apply(lib, edits[s.uri("lib/lib.go")]), strings.Replace(lib, "unused, count", "count", 1); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+// wantNoErrors checks that the file has no diagnostics other than hints about
+// unused parameters.
+func (s *server) wantNoErrors(name string) {
+	s.t.Helper()
+	for _, d := range s.diagnostics(name) {
+		if !strings.Contains(d, "unused parameter") {
+			s.t.Errorf("%s:%s", name, d)
+		}
+	}
+}

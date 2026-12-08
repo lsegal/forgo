@@ -435,6 +435,16 @@ func (s *server) next(timeout <-chan time.Time) message {
 
 func (s *server) call(method string, params any) json.RawMessage {
 	s.t.Helper()
+	result, err := s.try(method, params)
+	if err != "" {
+		s.t.Errorf("%s: %s", method, err)
+	}
+	return result
+}
+
+// try is like call but returns the server's error.
+func (s *server) try(method string, params any) (_ json.RawMessage, err string) {
+	s.t.Helper()
 	s.id++
 	s.send(map[string]any{"id": s.id, "method": method, "params": params})
 	timeout := time.After(3 * time.Minute)
@@ -444,9 +454,9 @@ func (s *server) call(method string, params any) json.RawMessage {
 			continue
 		}
 		if m.Error != nil {
-			s.t.Errorf("%s: %s", method, m.Error.Message)
+			return nil, m.Error.Message
 		}
-		return m.Result
+		return m.Result, ""
 	}
 }
 
@@ -580,10 +590,13 @@ func (s *server) rename(name, text, newName string) []string {
 // text.
 func (s *server) renamed(name, text, newName string) string {
 	s.t.Helper()
-	src := s.files[name]
+	return apply(s.files[name], s.renameEdits(name, text, newName)[s.uri(name)])
+}
+
+// apply returns src, which must be ASCII, after edits.
+func apply(src string, edits []edit) string {
 	lines := strings.SplitAfter(src, "\n")
 	offset := func(p position) int { return len(strings.Join(lines[:p.Line], "")) + p.Character }
-	edits := s.renameEdits(name, text, newName)[s.uri(name)]
 	slices.SortFunc(edits, func(a, b edit) int { return offset(b.Range.Start) - offset(a.Range.Start) })
 	for _, e := range edits {
 		src = src[:offset(e.Range.Start)] + e.NewText + src[offset(e.Range.End):]

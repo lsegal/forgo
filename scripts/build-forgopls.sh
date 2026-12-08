@@ -675,6 +675,154 @@ func adjustMacroDiagnostic(expanded *macros.Package, a *analysis.Analyzer, d *an
 	return true
 }
 GOEOF
+cat >"$PATCHED_GOPLS/internal/golang/holes.go" <<'GOEOF'
+package golang
+
+import (
+	"bytes"
+	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"slices"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/ast/astutil"
+	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/internal/refactor"
+)
+
+// This file has what changing signatures needs for string literals with holes
+// (ast.BasicLit.Holes).
+
+func hasHoles(f *ast.File) bool {
+	found := false
+	ast.Inspect(f, func(n ast.Node) bool {
+		lit, ok := n.(*ast.BasicLit)
+		found = found || ok && len(lit.Holes) > 0
+		return !found
+	})
+	return found
+}
+
+// escapeEdits returns edits, which replace calls in f, with the escapes that
+// the literals around them need. src is the source of f.
+func escapeEdits(fset *token.FileSet, f *ast.File, src []byte, edits []refactor.Edit) ([]refactor.Edit, error) {
+	edits = slices.Clone(edits)
+	for i := range edits {
+		e := &edits[i]
+		var lits []*ast.BasicLit // around e, outermost first
+		ast.Inspect(f, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok {
+				for _, h := range lit.Holes {
+					if h.Pos() <= e.Pos && e.End <= h.End() {
+						lits = append(lits, lit)
+					}
+				}
+			}
+			return true
+		})
+		if len(lits) == 0 {
+			continue
+		}
+		fail := func(why string) error {
+			return fmt.Errorf("%v: can't rewrite this call in a string: %s", fset.Position(e.Pos), why)
+		}
+		if src[e.End-f.FileStart-1] != ')' {
+			return nil, fail("its closing parenthesis is an escape sequence")
+		}
+		text := string(e.NewText)
+		for _, lit := range slices.Backward(lits) {
+			if lit.Value[0] != '`' {
+				text = strconv.Quote(text)
+				text = text[1 : len(text)-1]
+			} else if strings.ContainsAny(text, "`\r") {
+				return nil, fail("the new code can't be written in a raw string")
+			}
+		}
+		e.NewText = []byte(text)
+	}
+	return edits, nil
+}
+
+// parseContents parses those of contents that are files of pkg.
+func parseContents(pkg *cache.Package, contents map[protocol.DocumentURI][]byte) (map[protocol.DocumentURI]*ast.File, error) {
+	files := make(map[protocol.DocumentURI]*ast.File)
+	for _, pgf := range pkg.CompiledGoFiles() {
+		if src, ok := contents[pgf.URI]; ok {
+			f, err := parser.ParseFile(pkg.FileSet(), pgf.URI.Path(), src, parser.ParseComments)
+			if err != nil {
+				return nil, fmt.Errorf("parsing rewritten file: %v", err)
+			}
+			files[pgf.URI] = f
+		}
+	}
+	return files, nil
+}
+
+// removeUnusedImports returns the content of the file of pkg at uri without
+// the imports that are not used if the files of pkg have the given contents.
+// Only type checking finds that out: an import can be used in a hole, which is
+// just text to the functions that go by syntax.
+func removeUnusedImports(pkg *cache.Package, contents map[protocol.DocumentURI][]byte, uri protocol.DocumentURI) ([]byte, error) {
+	files, err := parseContents(pkg, contents)
+	if err != nil {
+		return nil, err
+	}
+	f := files[uri]
+	var unused []*ast.ImportSpec
+	_, _, err = reTypeCheck(func(string, ...any) {}, pkg, files, true, func(err error) {
+		if err, ok := err.(types.Error); ok && err.Soft {
+			for _, spec := range f.Imports {
+				if spec.Pos() <= err.Pos && err.Pos < spec.End() {
+					unused = append(unused, spec)
+				}
+			}
+		}
+	})
+	if err != nil || len(unused) == 0 {
+		return contents[uri], err
+	}
+	for _, spec := range unused {
+		name := ""
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		path, _ := strconv.Unquote(spec.Path.Value)
+		astutil.DeleteNamedImport(pkg.FileSet(), f, name, path)
+	}
+	var out bytes.Buffer
+	err = format.Node(&out, pkg.FileSet(), f)
+	return out.Bytes(), err
+}
+
+// checkHoles completes contents, the files that changing the signature of a
+// function in pgf rewrote, if pkg, which pgf is a file of, has holes. Macros
+// can do anything with those, so it also checks that pkg is still valid.
+func checkHoles(pkg *cache.Package, pgf *parsego.File, contents map[protocol.DocumentURI][]byte) error {
+	if !slices.ContainsFunc(pkg.CompiledGoFiles(), func(pgf *parsego.File) bool { return hasHoles(pgf.File) }) {
+		return nil
+	}
+	if hasHoles(pgf.File) {
+		src, err := removeUnusedImports(pkg, contents, pgf.URI)
+		if err != nil {
+			return err
+		}
+		contents[pgf.URI] = src
+	}
+	files, err := parseContents(pkg, contents)
+	if err != nil {
+		return err
+	}
+	_, _, err = reTypeCheck(func(string, ...any) {}, pkg, files, false)
+	return err
+}
+GOEOF
 "$PYTHON" - "$PATCHED_GOPLS" <<'PYEOF'
 import os, sys
 root = sys.argv[1]
@@ -714,7 +862,7 @@ patch(
 				cgf.Resolve()
 			}
 		}
-		pkg.macros = macros.Expand(cfg, pkg.types.Path(), pkg.fset, files, true)
+		pkg.macros = macros.Expand(cfg, pkg.types.Path(), pkg.fset, files)
 		if pkg.macros != nil {
 			files, info = pkg.macros.Files, pkg.macros.Info
 		}
@@ -1011,10 +1159,40 @@ patch(
     ),
 )
 
-# The change signature refactorings type check rewritten files again.
+# The change signature refactorings type check rewritten files again. For calls
+# in the holes of string literals and the imports that holes use, see holes.go.
+skip = "parser.ParseComments|parser.SkipObjectResolution"
 patch(
     "internal/golang/change_signature.go",
     add_import,
+    (
+        "src, err := rewriteSignature(fset, idx, src, newDecl)\n\t\tif err != nil {\n\t\t\treturn nil, err\n\t\t}\n\t\tnewContent[pgf.URI] = src\n",
+        """\
+src, err := rewriteSignature(fset, idx, src, newDecl, hasHoles(pgf.File))
+		if err != nil {
+			return nil, err
+		}
+		newContent[pgf.URI] = src
+		if err := checkHoles(pkg, pgf, newContent); err != nil {
+			return nil, err
+		}
+""",
+    ),
+    ("src0 []byte, newDecl *ast.FuncDecl)", "src0 []byte, newDecl *ast.FuncDecl, keepImports bool)"),
+    ("\tif len(file0.Imports) > 0 {\n", "\tif len(file0.Imports) > 0 && !keepImports {\n"),
+    ("rw.pgf.URI.Path(), modifiedSrc, " + skip, "rw.pgf.URI.Path(), modifiedSrc, parser.ParseComments"),
+    (
+        "// If expectErrors is true, reTypeCheck allows errors in the new package.\n",
+        "// It replaces the files in fileMask by those that have the expressions in holes\n"
+        "// of string literals, and calls onError with the errors it allows.\n//\n"
+        "// If expectErrors is true, reTypeCheck allows errors in the new package.\n",
+    ),
+    ("expectErrors bool) (", "expectErrors bool, onError ...func(error)) ("),
+    (
+        '\t\t\t\tlogf("re-type checking: expected error: %v", err)\n',
+        '\t\t\t\tlogf("re-type checking: expected error: %v", err)\n'
+        "\t\t\t\tfor _, f := range onError {\n\t\t\t\t\tf(err)\n\t\t\t\t}\n",
+    ),
     (
         "\t\tchecker := types.NewChecker(cfg, orig.FileSet(), pkg, info)\n",
         """\
@@ -1024,9 +1202,14 @@ patch(
 				pgf.Resolve()
 			}
 		}
-		expanded := macros.Expand(cfg, pkg.Path(), orig.FileSet(), files, false)
+		expanded := macros.Expand(cfg, pkg.Path(), orig.FileSet(), files)
 		if expanded != nil {
 			files, checkInfo = expanded.Files, expanded.Info
+			for i, pgf := range orig.CompiledGoFiles() {
+				if _, ok := fileMask[pgf.URI]; ok {
+					fileMask[pgf.URI] = expanded.Source[i]
+				}
+			}
 		}
 		checker := types.NewChecker(cfg, orig.FileSet(), pkg, checkInfo)
 """,
@@ -1037,10 +1220,66 @@ patch(
 fmt.Errorf("type checking rewritten package: %v", err)
 		}
 		if expanded != nil {
-			expanded.Finish(cfg, pkg, info, nil)
+			errs := expanded.Finish(cfg, pkg, info, nil)
+			if len(errs) > 0 && len(orig.TypeErrors()) == 0 {
+				return nil, nil, fmt.Errorf("expanding macros in rewritten package: %v", errs[0])
+			}
 		}
 """,
     ),
+)
+patch(
+    "internal/golang/inline_all.go",
+    (
+        "\t\tcurrentCall := 0\n",
+        """\
+		holes := hasHoles(file)
+		if holes && len(callInfo.pkg.TypeErrors()) > 0 {
+			return nil, fmt.Errorf("%s: can't rewrite calls in a file with ${expr} in strings while its package has errors: %v", uri, callInfo.pkg.TypeErrors()[0])
+		}
+
+		currentCall := 0
+""",
+    ),
+    (
+        "\t\t\t\tdedits := make([]diff.Edit, len(edits))\n",
+        """\
+				edits, err := escapeEdits(fset, file, content, edits)
+				if err != nil {
+					return nil, err
+				}
+				dedits := make([]diff.Edit, len(edits))
+""",
+    ),
+    (
+        "\t\t\t\tgot, err = driverutil.FormatSourceRemoveImports(tpkg, got)\n",
+        "\t\t\t\tif holes {\n\t\t\t\t\treturn format.Source(got) // see removeUnusedImports below\n\t\t\t\t}\n"
+        "\t\t\t\tgot, err = driverutil.FormatSourceRemoveImports(tpkg, got)\n",
+    ),
+    (
+        "\t\t\t\tcontent = post(content)\n\t\t\t}\n",
+        """\
+				content = post(content)
+			}
+			if holes {
+				content, err = removeUnusedImports(callInfo.pkg, map[protocol.DocumentURI][]byte{uri: content}, uri)
+				if err != nil {
+					return nil, err
+				}
+			}
+""",
+    ),
+    ("uri.Path(), content, " + skip, "uri.Path(), content, parser.ParseComments"),
+    (
+        "reTypeCheck(logf, callInfo.pkg, map[protocol.DocumentURI]*ast.File{uri: file}, true)\n",
+        "reTypeCheck(logf, callInfo.pkg, mask, true)\n",
+    ),
+    ("\t\t\ttpkg, tinfo, err = reTypeCheck(", "\t\t\tmask := map[protocol.DocumentURI]*ast.File{uri: file}\n\t\t\ttpkg, tinfo, err = reTypeCheck("),
+    (
+        'bug.Errorf("type checking after inlining failed: %v", err)\n\t\t\t}\n',
+        'fmt.Errorf("type checking after inlining failed: %v", err)\n\t\t\t}\n\t\t\tfile = mask[uri]\n',
+    ),
+    ('\t"go/ast"\n', '\t"go/ast"\n\t"go/format"\n'),
 )
 PYEOF
 echo "patched gopls to expand //fgo:macro calls and pass macros to importing packages"

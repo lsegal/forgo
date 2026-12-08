@@ -133,14 +133,11 @@ func TestHoleFiles(t *testing.T) {
 		files = append(files, f)
 	}
 	conf := &types.Config{Importer: importer.Default()}
-	p := Expand(conf, "p", fset, files, true)
+	p := Expand(conf, "p", fset, files)
 	if p.Source[0] == files[0] || p.Source[1] != files[1] || p.Source[2] != files[2] {
 		t.Error("only the first file should be a copy")
 	}
-	again := Expand(conf, "p", fset, p.Source, true)
-	if plain := Expand(conf, "p", fset, files, false); plain.Source[0] != files[0] || len(plain.x.Holes) > 0 {
-		t.Error("got holes that were not asked for")
-	}
+	again := Expand(conf, "p", fset, p.Source)
 	for _, p := range []*Package{p, again} {
 		holes := 0
 		for n := range ast.Preorder(p.Source[0]) {
