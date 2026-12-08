@@ -20,6 +20,7 @@ go vet ./app
 ! stderr .
 
 # Changing the file rebuilds the packages that call the macro.
+go build -o $devnull ./app
 go build -v -o $devnull ./app
 ! stderr .
 cp schema2.txt lib/schema.txt

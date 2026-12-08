@@ -288,8 +288,10 @@ column(x)       // compile error at x: argument must be a literal
 
 Comptime functions take values, not syntax: pass them `Literal(x)`, not
 `x`. Macro bodies and the comptime functions they call can use package-level
-constants, including those of imported packages. A constant whose value
-depends on the macro using it is a compile error. A macro that fails, or
+constants, including those of imported packages. The exceptions are compile
+errors: a constant whose value depends on the macro using it, and one of the
+macro's own package whose value needs something comptime functions can't use,
+such as `unsafe.Sizeof`. A macro that fails, or
 whose expansion never ends, is an ordinary compile error at the macro call. See
 [examples/macrocomptime](examples/macrocomptime/main.fgo) for a runnable
 version.
