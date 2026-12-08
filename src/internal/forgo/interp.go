@@ -85,6 +85,9 @@ type Interp struct {
 	// Const is fgoeval.Interp's.
 	Const func(name string, local bool) (constant.Value, fgoeval.Expr, bool)
 
+	// LocalType is fgoeval.Interp's.
+	LocalType func(name string) bool
+
 	// TemplatePos is the position for the code that comes from a macro's
 	// templates. If invalid, it has the positions of the templates.
 	TemplatePos token.Pos
@@ -291,6 +294,7 @@ func (in *Interp) interp() *fgoeval.Interp {
 			},
 			ConstDecl: in.constDecl,
 			Const:     in.Const,
+			LocalType: in.LocalType,
 			FileDir: func(at any) string {
 				if n, ok := at.(ast.Node); ok {
 					return in.fileDir(n.Pos())

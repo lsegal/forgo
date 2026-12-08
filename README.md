@@ -1135,6 +1135,11 @@ diagnostic rather than a crash:
   as a `const` initializer is an error. Use a concrete type
   (`json.Unmarshal[map[string]int](s)["port"]`). An interface field that is
   nil, or that the JSON doesn't have, is fine.
+- JSON that doesn't fit the type given to `json.Unmarshal` is an error that
+  names the part: a string for an `int` field, an object for a slice, `300`
+  for an `int8`. The whole value is checked, also in a comptime function, as
+  at run time. Types with their own `UnmarshalJSON` or `UnmarshalText` method
+  can't be decoded at compile time, though other fields can be selected.
 
 ### `//fgo:nogc` — reference counted memory, no GC
 

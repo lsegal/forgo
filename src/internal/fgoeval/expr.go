@@ -1114,6 +1114,12 @@ func (in *Interp) native(sc *scope, x *Call, pkg, fn string, targs []Expr) opera
 	var t *Type
 	if len(targs) == 1 { // json.Unmarshal[T]
 		t = in.resolve(sc, targs[0])
+		if path, bad, what := in.mismatch(v, t); bad != nil {
+			if path != "" {
+				path += " of type "
+			}
+			in.fail(x, "json.Unmarshal: cannot decode JSON %s into %s%s", what, path, bad)
+		}
 		return operand{v: in.decoded(v, t), t: t}
 	}
 	if cv, ok := v.(constant.Value); ok {

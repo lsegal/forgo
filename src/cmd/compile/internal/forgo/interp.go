@@ -76,6 +76,9 @@ type Interp struct {
 	// Const is fgoeval.Interp's.
 	Const func(name string, local bool) (constant.Value, fgoeval.Expr, bool)
 
+	// LocalType is fgoeval.Interp's.
+	LocalType func(name string) bool
+
 	methods map[methodKey]method
 	types   map[string]*syntax.TypeDecl
 	consts  map[string]*constDecl
@@ -270,6 +273,7 @@ func (in *Interp) interp() *fgoeval.Interp {
 			},
 			ConstDecl: in.constDecl,
 			Const:     in.Const,
+			LocalType: in.LocalType,
 			Inputs:    &Inputs,
 			FileDir: func(at any) string {
 				if n, ok := at.(syntax.Node); ok {
