@@ -5327,7 +5327,7 @@ func syscall_runtime_AfterExec() {
 func malg(stacksize int32) *g {
 	newg := new(g)
 	if stacksize >= 0 {
-		stacksize = round2(stackSystem + stacksize)
+		stacksize = round2(int32(stackSystem) + stacksize)
 		systemstack(func() {
 			newg.stack = stackalloc(uint32(stacksize))
 			if valgrindenabled {
