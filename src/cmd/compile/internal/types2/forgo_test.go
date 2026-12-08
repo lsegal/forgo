@@ -329,7 +329,7 @@ const (
 		{"var _ = [2]int(b)", "cannot convert b (constant [104, 105] of type []byte) to type [2]int"},
 		{"var _ = []rune(b)", "cannot convert b (constant [104, 105] of type []byte) to type []rune"},
 		{"var _ = M(c)", "to type M"},
-		{"func _[T string | int]() { _ = T(b) }", "to type T: cannot convert []byte (in constant"},
+		{"func _[T string | int]() { _ = T(b) }", "to type T: cannot convert []byte to type int (in T)"},
 		{"const _ = string(b)", "string(b) (value of type string) is not constant"},
 	} {
 		got := forgoErrors(header + test.src)

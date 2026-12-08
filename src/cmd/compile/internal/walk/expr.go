@@ -408,8 +408,13 @@ func walkExprListSafe(s []ir.Node, init *ir.Nodes) {
 // result may not be assignable.
 func cheapExpr(n ir.Node, init *ir.Nodes) ir.Node {
 	switch n.Op() {
-	case ir.ONAME, ir.OLITERAL, ir.ONIL:
+	case ir.ONAME, ir.ONIL:
 		return n
+	case ir.OLITERAL:
+		// forgo: composite constants must be walked, which copyExpr does.
+		if n.Val().Kind() != constant.Composite {
+			return n
+		}
 	}
 
 	return copyExpr(n, n.Type(), init)

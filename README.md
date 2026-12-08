@@ -1122,6 +1122,9 @@ diagnostic rather than a crash:
   be used directly as an ordinary runtime value (`fmt.Println(schema)`,
   `content.ReadFile(...)`, passed to a function, etc.). Every reference to
   the same `const` reads from the same underlying data.
+- Converting a composite const works as for a variable of its type
+  (`string(b)` for a `[]byte`, `[2]byte(b)`), but the result is a run-time
+  value, not a constant.
 - A const that is or contains a *map* can be used as a value too, but Go
   can't lay out map data statically, so each use builds the map at run time,
   like a map literal written there. `m["key"]` with a constant key and

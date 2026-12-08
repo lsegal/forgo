@@ -11,11 +11,17 @@ go run ./ok
 cmp stdout ok/want
 go vet ./ok
 
+# The compiler handles conversions differently without optimizations.
+go run -gcflags='-N -l' ./ok
+cmp stdout ok/want
+[race] go run -race ./ok
+[race] cmp stdout ok/want
+
 # Invalid conversions are ordinary errors, and the results aren't constants.
 ! go build -o $devnull ./bad
 stderr '^bad[/\\]main\.fgo:11:16: cannot convert ints \(constant \[1, 2\] of type \[\]int\) to type string$'
 stderr '^bad[/\\]main\.fgo:12:13: cannot convert ints \(constant \[1, 2\] of type \[\]int\) to type int$'
-stderr '^bad[/\\]main\.fgo:8:11: string\(bytes\(\)\) \(value of type string\) is not constant$'
+stderr '^bad[/\\]main\.fgo:8:9: string\(bytes\(\)\) \(value of type string\) is not constant$'
 ! stderr 'internal compiler error'
 ! go vet ./bad
 stderr 'main\.fgo:.*(cannot convert|is not constant)'
