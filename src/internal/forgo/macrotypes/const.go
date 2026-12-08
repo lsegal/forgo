@@ -14,7 +14,7 @@ import (
 
 // This file finds the constants of imported packages that the code macros
 // run uses. go/types/forgo_qualified.go does the same for comptime functions
-// in constant initializers, but gopls can't use that.
+// in constant initializers.
 
 func init() {
 	forgo.PackageConst = packageConst

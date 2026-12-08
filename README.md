@@ -543,12 +543,65 @@ that depends on its own expansion, that is an error.
 
 Limits: in a generic function a macro call is expanded once, so a type can be
 a type parameter. A comptime function with typed macro calls in it can't be
-run before those calls are expanded. In forgopls, calls of typed macros have
-no type yet, though their arguments are checked. Typed macros can be exported
-like ordinary ones.
+run before those calls are expanded. Typed macros can be exported like
+ordinary ones.
 
 See [examples/macrotyped](examples/macrotyped/main.fgo) for a runnable
 version.
+
+### Writing an embedded language as a library
+
+Together, these features let a library check a language inside Go strings when
+its callers are compiled. [examples/embeddedlang](examples/embeddedlang) has
+two such libraries, each in a module of its own. One is for SQL:
+
+```go
+users := sql.Query(ctx, db, `
+	SELECT id, email, created_at FROM users
+	WHERE id = ${userID} AND deleted_at IS NULL
+`)?
+// users is []struct{ ID uuid.UUID; Email string; CreatedAt time.Time }
+```
+
+The columns come from the `.sql` files in the caller's `migrations` directory.
+A `string` for `userID` is a compile error at `userID`, and an unknown column is
+one at its name in the string. There is no generated file and no step to run
+before `forgo build`, and forgo itself knows nothing about SQL. The other
+library, [route](examples/embeddedlang/route/route.fgo), matches URL paths, and
+is a better one to read first: its macro is about 30 lines.
+
+A library like that has these parts:
+
+1. **A typed macro** that is exported and takes the string. `text.Parts()`
+   splits it into text and holes.
+2. **A parser** made of `//fgo:comptime` functions, types and methods, which
+   takes the text as strings. Have each token remember which part it is in, and
+   its start and end there. Return errors as values and go on after one where
+   that makes sense, so that a caller sees all mistakes at once.
+3. **Facts from files**, if the language needs any. A path in `comptime/embed`
+   is relative to the package that calls the macro, so a library can read its
+   caller's schema. The files are build inputs: changing one recompiles the
+   package.
+4. **Checks of the holes**: `hole.AssignableTo(t)`, where `t` is a type of the
+   library's, such as `Quote(func() { uuid.UUID }).Type()`. Names in a template
+   mean what they do in the library, so the caller need not import `uuid`.
+5. **Errors where they are**: `part.ErrorRange(start, end, msg)` for text, and
+   `hole.Error(msg)` for a hole. Report all of them, then return.
+6. **The expansion**. Keep it small: put what is the same for all calls in an
+   ordinary function. Make the holes arguments of one call, as both examples do,
+   so that each is evaluated once and in order. Never paste a hole's value into
+   the text. `sql.Query` sends `$1` and binds the value. For a call that returns
+   a value and an error, `?` works as for any other.
+
+To test it, call the macro in ordinary tests, and keep packages with mistakes in
+`testdata`, with the errors that `forgo build` should report for them: see
+[main_test.fgo](examples/embeddedlang/main_test.fgo). `forgo vet` and forgopls
+report the same errors, and editors show the types of the results. forgopls
+only reads the files from step 3 again after an edit to the Go code.
+
+The SQL is a subset, for showing how this is done: `SELECT` from one table with
+`WHERE`, `ORDER BY` and `LIMIT`, and six column types. The package
+[documents it](examples/embeddedlang/sql/sql.fgo).
 
 ### `?` — Rust-style error propagation
 

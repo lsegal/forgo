@@ -1,0 +1,146 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/embeddedlang/fakedb"
+	"example.com/route"
+	"example.com/sql"
+	"example.com/sql/uuid"
+)
+
+func TestQuery(t *testing.T) {
+	ctx := context.Background()
+	id := uuid.UUID{1}
+	created := time.Unix(1, 0)
+	db := &fakedb.DB{Rows: [][]any{{id, "a@example.com", created}, {uuid.UUID{2}, "b@example.com", created}}}
+
+	users, err := sql.Query(ctx, db, `SELECT id, email, created_at FROM users WHERE id = ${id} AND deleted_at IS NULL`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The assignment checks the type of the result.
+	var got []struct {
+		ID        uuid.UUID
+		Email     string
+		CreatedAt time.Time
+	} = users
+	if len(got) != 2 || got[0].ID != id || got[0].Email != "a@example.com" || got[0].CreatedAt != created || got[1].Email != "b@example.com" {
+		t.Errorf("got %v", got)
+	}
+	if want := "SELECT id, email, created_at FROM users WHERE id = $1 AND deleted_at IS NULL"; db.LastQuery != want {
+		t.Errorf("query is %q, want %q", db.LastQuery, want)
+	}
+	if want := []any{id}; !reflect.DeepEqual(db.Args, want) {
+		t.Errorf("arguments are %v, want %v", db.Args, want)
+	}
+	if !db.Closed {
+		t.Error("rows were not closed")
+	}
+}
+
+func TestQueryForms(t *testing.T) {
+	ctx := context.Background()
+	age := int32(30)
+	db := &fakedb.DB{Rows: [][]any{{uuid.UUID{1}, "a@example.com", age, time.Unix(1, 0), nil}}}
+
+	// Columns that can be NULL are pointers. Constants become the type of
+	// the column.
+	users, err := sql.Query(ctx, db, `
+		select * from users -- all columns
+		where (age >= ${18} or age is null) and email <> 'root' and created_at < ${time.Unix(5, 0)}
+		order by created_at desc, id
+		limit ${10};
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(users) != 1 || *users[0].Age != age || users[0].DeletedAt != nil {
+		t.Errorf("got %v", users)
+	}
+	if want := []any{int32(18), time.Unix(5, 0), int64(10)}; !reflect.DeepEqual(db.Args, want) {
+		t.Errorf("arguments are %v, want %v", db.Args, want)
+	}
+	if !strings.Contains(db.LastQuery, "age >= $1 or") || !strings.Contains(db.LastQuery, "limit $3;") {
+		t.Errorf("query is %q", db.LastQuery)
+	}
+}
+
+func TestQueryError(t *testing.T) {
+	want := errors.New("no connection")
+	if err := printUser(context.Background(), &fakedb.DB{Err: want}, uuid.UUID{}); err != want {
+		t.Errorf("got error %v, want %v", err, want)
+	}
+	// One column too few.
+	db := &fakedb.DB{Rows: [][]any{{uuid.UUID{}, ""}}}
+	if err := printUser(context.Background(), db, uuid.UUID{}); err == nil || !db.Closed {
+		t.Errorf("got error %v, closed is %v", err, db.Closed)
+	}
+}
+
+func TestRoute(t *testing.T) {
+	for path, want := range map[string]string{
+		"/users/a":         "user a",
+		"/users/a/posts/7": "post 7 of a",
+		"/users/a/posts/x": "not found",
+		"/users/a/posts":   "not found",
+		"/users/":          "not found",
+		"/":                "not found",
+	} {
+		if got := serve(path); got != want {
+			t.Errorf("serve(%q) = %q, want %q", path, got, want)
+		}
+	}
+
+	// Variables are only set if everything matches.
+	name, n := "unset", 0
+	if route.Match("/users/a/posts/x", "/users/${name}/posts/${n}") || name != "unset" {
+		t.Errorf("name is %q", name)
+	}
+}
+
+// The packages in testdata have mistakes in them, which the compiler and vet
+// report where they are in the string.
+func TestErrors(t *testing.T) {
+	files, err := filepath.Glob("testdata/*/want")
+	if err != nil || len(files) == 0 {
+		t.Fatal("no tests: ", err)
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := strings.Fields(strings.ReplaceAll(string(data), "\r", ""))
+		dir := "./" + filepath.ToSlash(filepath.Dir(file))
+		for _, args := range [][]string{{"build", "-gcflags=-e", dir}, {"vet", dir}} {
+			out, err := exec.Command("forgo", args...).CombinedOutput()
+			if err == nil {
+				t.Errorf("forgo %s succeeded", strings.Join(args, " "))
+			}
+			var got []string
+			for line := range strings.Lines(string(out)) {
+				if _, msg, ok := strings.Cut(line, "errors.fgo:"); ok {
+					got = append(got, strings.Fields(msg)...)
+				}
+			}
+			want := want
+			if args[0] == "vet" && dir == "./testdata/resulterrors" {
+				// Vet stops at the first error that is not a macro's.
+				first, _, _ := strings.Cut(string(data), "\n")
+				want = strings.Fields(first)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("forgo %s:\n%s\nwant:\n%s", strings.Join(args, " "), out, strings.Join(want, " "))
+			}
+		}
+	}
+}
