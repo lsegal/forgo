@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // This file implements the errors that macros report with the methods
@@ -95,49 +94,11 @@ func nodeError(e *Expansion, h NodeHost, n *Syntax, m string, args []Value) {
 		}
 		Fail("forgo: %s: %s is out of range for a string of %d bytes", m, what, size)
 	}
-	d.Pos = valuePosition(h, n, start, false)
+	n = e.located(n)
+	at := valuePositions(h, n)
+	d.Pos = at(int(start), false)
 	if offsets == 2 && (!n.Made || n.Origin != nil) {
-		d.End = valuePosition(h, n, end, true)
+		d.End = at(int(end), true)
 	}
 	e.report(d)
-}
-
-// literalOffset returns where byte offset of the value of a string literal
-// is in its text. The bytes that an escape sequence stands for are all at
-// its start, or if isEnd is set, all but the first are at its end.
-func literalOffset(text string, offset int64, isEnd bool) int {
-	if text[0] == '`' {
-		i := 1
-		for ; offset > 0; i++ {
-			if text[i] != '\r' { // not part of the value
-				offset--
-			}
-		}
-		return i
-	}
-	rest := text[1 : len(text)-1]
-	for offset > 0 {
-		r, multibyte, tail, err := strconv.UnquoteChar(rest, '"')
-		if err != nil {
-			break // not a valid literal, which has no value
-		}
-		size := int64(1)
-		if multibyte {
-			size = int64(utf8.RuneLen(r))
-		}
-		if offset < size && !isEnd {
-			break
-		}
-		offset -= size
-		rest = tail
-	}
-	return len(text) - 1 - len(rest)
-}
-
-// textPosition returns how many lines below the start of text offset is, and
-// how many bytes after the start of that line, or if it is the first, of
-// text.
-func textPosition(text string, offset int) (line, col int) {
-	before := text[:offset]
-	return strings.Count(before, "\n"), offset - (strings.LastIndexByte(before, '\n') + 1)
 }

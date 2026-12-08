@@ -9,10 +9,10 @@ import (
 	"testing"
 )
 
-func TestLiteralOffset(t *testing.T) {
+func TestLiteralOffsets(t *testing.T) {
 	for _, test := range []struct {
 		text   string
-		offset int64
+		offset int
 		start  int // where the byte is in text
 		end    int // where it is as the end of a range
 	}{
@@ -33,11 +33,12 @@ func TestLiteralOffset(t *testing.T) {
 		{"`a\r\nb`", 2, 4, 4},
 		{"`a\r\nb`", 3, 5, 5},
 	} {
-		if v, err := strconv.Unquote(test.text); err != nil || test.offset > int64(len(v)) {
+		if v, err := strconv.Unquote(test.text); err != nil || test.offset > len(v) {
 			t.Errorf("bad test %q, %d", test.text, test.offset)
 			continue
 		}
-		start, end := literalOffset(test.text, test.offset, false), literalOffset(test.text, test.offset, true)
+		starts, ends := literalOffsets(test.text)
+		start, end := starts[test.offset], ends[test.offset]
 		if start != test.start || end != test.end {
 			t.Errorf("offset %d of %s is at %d and %d, want %d and %d", test.offset, test.text, start, end, test.start, test.end)
 		}

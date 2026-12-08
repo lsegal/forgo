@@ -6,10 +6,13 @@ package fgoeval
 
 import "strconv"
 
-// Names makes up the names of what macros declare in one package.
+// Names makes up the names of what macros declare in one package, and has
+// what else is shared by the package's macro calls.
 type Names struct {
 	used map[string]bool
 	last map[string]int
+
+	nested map[any]*Origin // of string literals in holes of others, by position
 }
 
 // Use records that the package has an identifier called name.
