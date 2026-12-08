@@ -83,6 +83,10 @@ type Interp struct {
 	types   map[string]*syntax.TypeDecl
 	consts  map[string]*constDecl
 
+	// ResolveHole, if not nil, gives the macro calls in x, an expression in
+	// a hole of the string literal at lit, their qualified names.
+	ResolveHole func(lit syntax.Pos, x syntax.Expr)
+
 	// Declare adds a declaration a macro makes to the package.
 	Declare func(syntax.Decl)
 

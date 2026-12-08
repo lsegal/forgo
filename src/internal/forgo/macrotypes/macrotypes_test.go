@@ -510,3 +510,37 @@ func F(n int) {
 		"21:17-21:17: cannot use n (variable of type int) as string value in variable declaration",
 	)
 }
+
+func TestHoles(t *testing.T) {
+	const macros = `package p
+
+import "comptime/ast"
+
+//fgo:macro
+func split(text ast.Node) ast.Node {
+	list := Quote(func() { list })
+	return ast.Call(list, text.Parts()...)
+}
+
+//fgo:macro
+func double(x Node) Node { return Quote(func() { Splice(x) + Splice(x) }) }
+
+func list(args ...any) []any { return args }
+`
+	for _, test := range []struct {
+		body string
+		want []string
+	}{
+		// What is only used in a hole is used.
+		{"n := 1; split(`a ${n} b`)", nil},
+		{"n := 1; split(`a ${double(n)} b`)", nil},
+		{"double := func(s string) int { return 1 }; split(`${double(\"a\")}`)", nil},
+		{"split(`a ${nosuch} b`)", []string{"2:23-2:23: undefined: nosuch"}},
+		{"split(`a ${1 +} b`)", []string{"2:26-2:26: syntax error: expected operand, found '}'"}},
+	} {
+		c := checkFiles(t, token.NewFileSet(), importer.Default(), "package p\nfunc F() { "+test.body+" }\n", macros)
+		if !slices.Equal(c.errs, test.want) {
+			t.Errorf("%s: got errors %q, want %q", test.body, c.errs, test.want)
+		}
+	}
+}

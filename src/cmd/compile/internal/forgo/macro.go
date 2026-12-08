@@ -174,6 +174,18 @@ func (nodeHost) Move(p any, lines, cols int) any {
 	return syntax.MakePos(pos.Base(), pos.Line()+uint(lines), 1+uint(cols))
 }
 
+func (h nodeHost) ParseExpr(lit *node, src string, at func(offset int) any) (*node, *fgoeval.Diag) {
+	x, err := syntax.ForgoParseExpr(src, func(offset int) syntax.Pos { return posOf(at(offset)) })
+	if err != nil {
+		e := err.(syntax.Error)
+		return nil, &fgoeval.Diag{Pos: e.Pos, Msg: e.Msg}
+	}
+	if h.in.ResolveHole != nil {
+		h.in.ResolveHole(posOf(lit.Pos), x)
+	}
+	return toNode{}.node(x), nil
+}
+
 // Replace returns a deep copy of n in which nodes for which replace returns
 // a node are replaced by it.
 func Replace(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {

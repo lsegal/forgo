@@ -106,6 +106,11 @@ type Interp struct {
 	types   map[string]*ast.TypeSpec
 	consts  map[string]*constDecl
 
+	// HoleScope returns the names that are declared in the function around
+	// the string literal at lit, and a function that gives the macro calls
+	// in an expression in a hole of it their qualified names. It may be nil.
+	HoleScope func(lit token.Pos) (locals []string, resolve func(ast.Expr))
+
 	// Declare adds a declaration a macro makes to the package.
 	Declare func(ast.Decl)
 
