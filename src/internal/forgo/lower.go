@@ -82,8 +82,13 @@ func (in *Interp) funcType(t *ast.FuncType) *fgoeval.FuncType {
 // Statements
 
 func (in *Interp) block(b *ast.BlockStmt) *fgoeval.Block {
-	out := &fgoeval.Block{Src: at(b)}
-	for _, s := range b.List {
+	return in.stmts(b, b.List)
+}
+
+// stmts returns list, the statements of n, as a block.
+func (in *Interp) stmts(n ast.Node, list []ast.Stmt) *fgoeval.Block {
+	out := &fgoeval.Block{Src: at(n)}
+	for _, s := range list {
 		switch s := s.(type) {
 		case *ast.EmptyStmt:
 		case *ast.DeclStmt:
@@ -101,11 +106,21 @@ func (in *Interp) localDecl(s *ast.DeclStmt) []fgoeval.Stmt {
 		return []fgoeval.Stmt{bad(s, fgoeval.BadDecl)}
 	}
 	var out []fgoeval.Stmt
-	for _, spec := range gd.Specs {
+	var last *fgoeval.Const // with its own type and values
+	for i, spec := range gd.Specs {
 		switch spec := spec.(type) {
 		case *ast.ValueSpec:
-			if gd.Tok == token.CONST && len(spec.Values) == 0 {
-				out = append(out, bad(spec, fgoeval.BadDecl))
+			if gd.Tok == token.CONST {
+				c := &fgoeval.Const{Src: at(spec), Type: in.optExpr(spec.Type), Values: in.exprs(spec.Values), Iota: i}
+				for _, n := range spec.Names {
+					c.Names = append(c.Names, n.Name)
+				}
+				if c.Type != nil || c.Values != nil {
+					last = c
+				} else if last != nil {
+					c.Type, c.Values = last.Type, last.Values
+				}
+				out = append(out, c)
 				continue
 			}
 			v := &fgoeval.Var{Src: at(spec), Type: in.optExpr(spec.Type), Values: in.exprs(spec.Values)}
@@ -169,18 +184,39 @@ func (in *Interp) stmt(s ast.Stmt) fgoeval.Stmt {
 		return &fgoeval.For{Src: at(x), Init: in.optStmt(x.Init), Cond: in.optExpr(x.Cond), Post: in.optStmt(x.Post), Body: in.block(x.Body)}
 
 	case *ast.BranchStmt:
-		switch {
-		case x.Label != nil && x.Tok != token.GOTO:
-			return bad(x, fgoeval.BadLabel)
-		case x.Tok == token.BREAK || x.Tok == token.CONTINUE:
-			return &fgoeval.Branch{Src: at(x), Tok: x.Tok}
+		if x.Tok == token.GOTO {
+			return bad(x, fgoeval.BadGoto)
 		}
-		return bad(x, fgoeval.BadGoto)
+		b := &fgoeval.Branch{Src: at(x), Tok: x.Tok}
+		if x.Label != nil {
+			b.Label = x.Label.Name
+		}
+		return b
 
 	case *ast.LabeledStmt:
-		return bad(x, fgoeval.BadLabel)
-	case *ast.SwitchStmt, *ast.TypeSwitchStmt:
-		return bad(x, fgoeval.BadSwitch)
+		return fgoeval.Labeled(x.Label.Name, in.stmt(x.Stmt))
+
+	case *ast.SwitchStmt:
+		return &fgoeval.Switch{Src: at(x), Init: in.optStmt(x.Init), Tag: in.optExpr(x.Tag), Clauses: in.clauses(x.Body)}
+	case *ast.TypeSwitchStmt:
+		out := &fgoeval.TypeSwitch{Src: at(x), Init: in.optStmt(x.Init), Clauses: in.clauses(x.Body)}
+		var guard ast.Expr
+		switch a := x.Assign.(type) {
+		case *ast.ExprStmt:
+			guard = a.X
+		case *ast.AssignStmt:
+			if n, ok := a.Lhs[0].(*ast.Ident); ok {
+				out.Name = n.Name
+			}
+			guard = a.Rhs[0]
+		}
+		assert, ok := ast.Unparen(guard).(*ast.TypeAssertExpr)
+		if !ok {
+			return bad(x, fgoeval.BadStmt)
+		}
+		out.X = in.expr(assert.X)
+		return out
+
 	case *ast.SelectStmt:
 		return bad(x, fgoeval.BadSelect)
 	case *ast.SendStmt:
@@ -195,6 +231,15 @@ func (in *Interp) stmt(s ast.Stmt) fgoeval.Stmt {
 		return bad(x, fgoeval.BadDefer)
 	}
 	return bad(s, fgoeval.BadStmt)
+}
+
+func (in *Interp) clauses(body *ast.BlockStmt) []*fgoeval.Clause {
+	var out []*fgoeval.Clause
+	for _, s := range body.List {
+		c := s.(*ast.CaseClause)
+		out = append(out, &fgoeval.Clause{Default: c.List == nil, Cases: in.exprs(c.List), Body: in.stmts(c, c.Body)})
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -290,7 +335,7 @@ func (in *Interp) expr(e ast.Expr) fgoeval.Expr {
 		t := &fgoeval.InterfaceType{Src: at(x)}
 		for _, m := range x.Methods.List {
 			for _, n := range m.Names {
-				t.Methods = append(t.Methods, n.Name)
+				t.Methods = append(t.Methods, fgoeval.Method{Name: n.Name, Type: in.funcType(m.Type.(*ast.FuncType))})
 			}
 			if len(m.Names) == 0 {
 				t.Embeds = append(t.Embeds, in.expr(m.Type))
@@ -299,7 +344,7 @@ func (in *Interp) expr(e ast.Expr) fgoeval.Expr {
 		return t
 
 	case *ast.TypeAssertExpr:
-		return bad(x, fgoeval.BadAssert)
+		return &fgoeval.TypeAssert{Src: at(x), X: in.expr(x.X), Type: in.optExpr(x.Type)}
 	case *ast.TryExpr:
 		return bad(x, fgoeval.BadTry)
 	case *ast.BadExpr:
