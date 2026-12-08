@@ -150,6 +150,9 @@ var _ forgo.TypeHost = forgoHost{}
 // Declared implements forgo.TypeHost.
 func (h forgoHost) Declared(name string) bool { return h.check.lookup(name) != nil }
 
+// Declare implements forgo.TypeHost.
+func (h forgoHost) Declare(pos syntax.Pos, decls []syntax.Decl) { h.check.forgoDeclare(pos, decls) }
+
 // Operand implements forgo.TypeHost.
 func (h forgoHost) Operand(e syntax.Expr, probe bool) fgoeval.Operand {
 	check := h.check

@@ -28,6 +28,9 @@ type names struct {
 	// a struct literal.
 	field func(name *ast.Ident)
 
+	// lit, if not nil, is called for each string literal.
+	lit func(lit *ast.BasicLit)
+
 	// typeExpr returns the type that package-level type name is declared
 	// as, or nil. It tells struct literals from map literals.
 	typeExpr func(name string) ast.Expr
@@ -291,6 +294,10 @@ func (w *names) exprs(list []ast.Expr) {
 
 func (w *names) expr(e ast.Expr) {
 	switch e := e.(type) {
+	case *ast.BasicLit:
+		if e.Kind == token.STRING && w.lit != nil {
+			w.lit(e)
+		}
 	case *ast.Ident:
 		if e.Name != "_" && !w.local(e.Name) {
 			w.use(e, nil)

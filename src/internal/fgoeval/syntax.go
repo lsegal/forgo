@@ -31,6 +31,10 @@ type Syntax struct {
 	// not in the source.
 	Made bool
 
+	// Origin is set for a literal that is the text between the holes of
+	// another, so that errors in it are reported there.
+	Origin *Origin
+
 	// Template marks a node of a template of the macro.
 	Template bool
 

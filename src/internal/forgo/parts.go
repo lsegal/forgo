@@ -1,0 +1,146 @@
+// Copyright 2026 The Forgo Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package forgo
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/scanner"
+	"go/token"
+	"internal/fgoeval"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+)
+
+// This file parses the holes of string literals. See fgoeval/parts.go.
+
+// A holeScope is what is in scope at a string literal.
+type holeScope struct {
+	locals  map[string]bool // declared in the function around it
+	imports []*fileImport
+}
+
+// findHoles records what is in scope at the string literals in d that can have
+// holes.
+func (ex *expander) findHoles(d ast.Node, imports []*fileImport) {
+	w := ex.holeFinder(nil, imports)
+	switch d := d.(type) {
+	case *ast.FuncDecl:
+		if d.Body != nil {
+			w.funcDecl(d, false)
+		}
+	case *ast.GenDecl:
+		for _, spec := range d.Specs {
+			switch spec := spec.(type) {
+			case *ast.ValueSpec:
+				w.expr(spec.Type)
+				w.exprs(spec.Values)
+			case *ast.TypeSpec:
+				w.push()
+				w.tparams(spec.TypeParams)
+				w.expr(spec.Type)
+				w.pop()
+			}
+		}
+	}
+}
+
+// holeFinder returns a walker for findHoles that starts where locals are in
+// scope.
+func (ex *expander) holeFinder(locals map[string]bool, imports []*fileImport) *names {
+	w := &names{
+		use:      func(*ast.Ident, *ast.SelectorExpr) bool { return false },
+		field:    func(*ast.Ident) {},
+		typeExpr: func(string) ast.Expr { return nil },
+	}
+	w.scopes = []map[string]bool{locals}
+	w.lit = func(lit *ast.BasicLit) {
+		if !fgoeval.HasHoles(lit.Value) {
+			return
+		}
+		scope := holeScope{map[string]bool{}, imports}
+		for _, s := range w.scopes {
+			maps.Copy(scope.locals, s)
+		}
+		ex.holes[lit.Pos()] = scope
+	}
+	return w
+}
+
+// holeScope implements Interp's HoleScope.
+func (ex *expander) holeScope(lit token.Pos) (locals []string, resolve func(ast.Expr)) {
+	scope, ok := ex.holes[lit]
+	if !ok {
+		// The literal is from a macro.
+		scope.imports = ex.fileImports[ex.fset.File(ex.file.FileStart)]
+	}
+	return slices.Sorted(maps.Keys(scope.locals)), func(x ast.Expr) {
+		ex.resolveIn(x, scope.imports, false, true)
+		ex.holeFinder(scope.locals, scope.imports).expr(x) // in literals in the hole
+	}
+}
+
+// ParseExpr implements fgoeval.NodeHost.
+func (h nodeHost) ParseExpr(lit *node, src string, at func(offset int) any) (*node, *fgoeval.Diag) {
+	diag := func(err error, start int) *fgoeval.Diag {
+		d := &fgoeval.Diag{Pos: at(0), Msg: "syntax error: " + err.Error()}
+		if list, ok := err.(scanner.ErrorList); ok {
+			d.Pos = at(min(max(list[0].Pos.Offset-start, 0), len(src)))
+			d.Msg = "syntax error: " + strings.Replace(list[0].Msg, "'EOF'", "'}'", 1)
+		}
+		return d
+	}
+	if _, err := parser.ParseExprFrom(token.NewFileSet(), "", src, parser.SkipObjectResolution); err != nil {
+		return nil, diag(err, 0)
+	}
+
+	// Parse it again in a function that declares the same names as the one
+	// around the literal, so that the parser resolves the identifiers.
+	var locals []string
+	var resolve func(ast.Expr)
+	if h.in.HoleScope != nil {
+		locals, resolve = h.in.HoleScope(posOf(lit.Pos))
+	}
+	var prefix strings.Builder
+	prefix.WriteString("package p; func _() { ")
+	for _, name := range locals {
+		prefix.WriteString("{ var " + name + " int; ")
+	}
+	prefix.WriteString("_ = ")
+	start := prefix.Len()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "", prefix.String()+src+"\n"+strings.Repeat("}", len(locals)+1), 0)
+	if err != nil {
+		return nil, diag(err, start)
+	}
+	body := f.Decls[0].(*ast.FuncDecl).Body
+	for range locals {
+		body = body.List[len(body.List)-1].(*ast.BlockStmt)
+	}
+	x := body.List[len(body.List)-1].(*ast.AssignStmt).Rhs[0]
+
+	// Give it the positions of what it is in the literal.
+	file := fset.File(x.Pos())
+	posType := reflect.TypeFor[token.Pos]()
+	ast.Inspect(x, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		v := reflect.ValueOf(n).Elem()
+		for i := range v.NumField() {
+			if f := v.Field(i); f.Type() == posType && f.Int() != 0 {
+				offset := file.Offset(token.Pos(f.Int())) - start
+				f.SetInt(int64(posOf(at(min(offset, len(src))))))
+			}
+		}
+		return true
+	})
+	if resolve != nil {
+		resolve(x)
+	}
+	return toNode(x), nil
+}

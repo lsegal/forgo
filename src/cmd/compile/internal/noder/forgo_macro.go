@@ -43,6 +43,7 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		states:   map[syntax.Decl]forgoExpandState{},
 		imports:  imports,
 		files:    map[syntax.Decl]*syntax.File{},
+		holes:    map[syntax.Pos]forgoHoleScope{},
 		added:    map[*syntax.File][]syntax.Decl{},
 		typed:    map[*syntax.CallExpr]*forgoTypedCall{},
 	}
@@ -59,6 +60,16 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 				}
 			}
 			return ""
+		},
+		ResolveHole: func(lit syntax.Pos, x syntax.Expr) {
+			scope, ok := ex.holes[lit]
+			if !ok {
+				// The literal is from a macro.
+				scope.imports = imports[ex.file]
+			}
+			w := ex.names(scope.imports)
+			w.scopes = []map[string]bool{scope.locals}
+			w.expr(x)
 		},
 	}
 	ex.interp.DeclareLibrary(&forgo.Imported)
@@ -95,8 +106,13 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 	}
 	for _, p := range noders {
 		syntax.Inspect(p.file, func(n syntax.Node) bool {
-			if n, ok := n.(*syntax.Name); ok {
+			switch n := n.(type) {
+			case *syntax.Name:
 				ex.interp.Names.Use(n.Value)
+			case *syntax.BasicLit:
+				if n.Kind == syntax.StringLit {
+					ex.interp.Names.UseHoles(n.Value)
+				}
 			}
 			return true
 		})
@@ -163,6 +179,10 @@ type forgoExpander struct {
 	outermost syntax.Pos  // start of the macro call in the source being expanded
 	at        syntax.Node // the declaration of this package being expanded
 
+	// holes has what is in scope at the package's string literals that can
+	// have holes, by their position.
+	holes map[syntax.Pos]forgoHoleScope
+
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
 	shadowed map[string]bool
@@ -196,15 +216,26 @@ const (
 	forgoExpanded
 )
 
-// resolve gives the macro calls in file, and in the macros that were
-// declared in it, their qualified names, and marks the imports macros use.
-func (ex *forgoExpander) resolve(file *syntax.File, macros []*syntax.FuncDecl, imports []*forgoImport) {
-	declare := func(n *syntax.Name) {
-		if fgoeval.IsPredeclared(n.Value) {
-			ex.shadowed[n.Value] = true
+// A forgoHoleScope is what is in scope at a string literal.
+type forgoHoleScope struct {
+	locals  map[string]bool
+	imports []*forgoImport
+}
+
+// names returns a forgoNames that gives macro calls in a file with the given
+// imports their qualified names.
+func (ex *forgoExpander) names(imports []*forgoImport) *forgoNames {
+	w := &forgoNames{declare: ex.declareName}
+	w.lit = func(lit *syntax.BasicLit) {
+		if !fgoeval.HasHoles(lit.Value) {
+			return
 		}
+		locals := map[string]bool{}
+		for _, s := range w.scopes {
+			maps.Copy(locals, s)
+		}
+		ex.holes[lit.Pos()] = forgoHoleScope{locals, imports}
 	}
-	w := &forgoNames{declare: declare}
 	w.call = func(call *syntax.CallExpr) {
 		key := ""
 		switch fun := call.Fun.(type) {
@@ -240,7 +271,21 @@ func (ex *forgoExpander) resolve(file *syntax.File, macros []*syntax.FuncDecl, i
 			call.Fun = syntax.NewName(syntax.StartPos(call.Fun), key)
 		}
 	}
+	return w
+}
 
+// declareName records that the package declares n, in any scope.
+func (ex *forgoExpander) declareName(n *syntax.Name) {
+	if fgoeval.IsPredeclared(n.Value) {
+		ex.shadowed[n.Value] = true
+	}
+}
+
+// resolve gives the macro calls in file, and in the macros that were
+// declared in it, their qualified names, and marks the imports macros use.
+func (ex *forgoExpander) resolve(file *syntax.File, macros []*syntax.FuncDecl, imports []*forgoImport) {
+	declare := ex.declareName
+	w := ex.names(imports)
 	for _, d := range file.DeclList {
 		switch d := d.(type) {
 		case *syntax.ConstDecl:

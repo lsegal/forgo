@@ -444,6 +444,11 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   literal with `n.ErrorAt(offset, msg)` or `n.ErrorRange(start, end, msg)`
   (byte offsets into its value), so that the compile error is at the exact
   line and column. Report every mistake, then return anything.
+- For text with Go expressions in it, call `n.Parts()` on a string literal
+  argument: it returns text, hole, text, ..., text, where the holes are the
+  expressions in `${expr}`. `$${` is a literal `${`. Don't parse holes by hand,
+  and don't expect `${` to mean anything in a string that no macro calls
+  `Parts` on. See `examples/macroparts`.
 - Macros are called as `name(...)`, or as `pkg.Name(...)` if another
   package exports them. Names in an exported macro's template resolve in the
   macro's own file, including unexported declarations and its imports, so a
@@ -734,6 +739,15 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   are left out then, by `noder/irgen.go` and vet's `unitchecker`.
   Errors have their ends for editors, in `internal/forgo`'s `ExpandError` for
   forgopls (`macrotypes.Range`) and `MacroError`.
+- `fgoeval/parts.go` implements `Node.Parts`. It finds where holes end with
+  `go/scanner`, so both sides agree on that, and `NodeHost.ParseExpr` parses
+  each with the side's own parser (`syntax.ForgoParseExpr`, `go/parser`), with
+  the positions mapped into the literal. The parsers know nothing about holes
+  otherwise. `Names.UseHoles` keeps hygiene off the names in them. Macro calls
+  are resolved before holes are parsed, so both expanders record what is in
+  scope at each literal with `${` (`holes`) and resolve those in a hole with
+  that: the walkers in `noder/forgo_scope.go` and
+  `internal/forgo/names.go` find it.
 - Typed macros (`//fgo:macro typed`): `noder/forgo_typed.go` is the
   expander's side. The expansion pass leaves their calls alone. If there are
   any, it type checks the package with `types2.Config.ForgoMacros` set,

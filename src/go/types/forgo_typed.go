@@ -175,6 +175,9 @@ var _ forgo.TypeHost = forgoHost{}
 // Declared implements forgo.TypeHost.
 func (h forgoHost) Declared(name string) bool { return h.check.lookup(name) != nil }
 
+// Declare implements forgo.TypeHost.
+func (h forgoHost) Declare(pos token.Pos, decls []ast.Decl) { h.check.forgoDeclare(pos, decls) }
+
 // Operand implements forgo.TypeHost.
 func (h forgoHost) Operand(e ast.Expr, probe bool) fgoeval.Operand {
 	check := h.check

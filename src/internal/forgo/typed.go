@@ -219,7 +219,7 @@ func (ex *expander) expandTypedCall(t *typedCall, call *ast.CallExpr, host TypeH
 		return nil
 	}
 
-	ex.interp.Types = host
+	ex.interp.Types = asker{host, ex}
 	n := ex.evalMacroCall(t.macro, call)
 	ex.interp.Types = nil
 	if _, bad := n.(*ast.BadExpr); bad {
@@ -227,6 +227,25 @@ func (ex *expander) expandTypedCall(t *typedCall, call *ast.CallExpr, host TypeH
 	}
 	use(n)
 	return ex.typedDecls
+}
+
+// asker is the TypeHost that a macro asks. What it asks about can have macro
+// calls that are not expanded yet, in the holes of a string.
+type asker struct {
+	TypeHost
+	ex *expander
+}
+
+func (h asker) Operand(e ast.Expr, probe bool) fgoeval.Operand {
+	ex := h.ex
+	declared, added, depth := ex.declared, ex.typedDecls, ex.depth
+	ex.typedDecls, ex.interp.Types = nil, nil
+	ex.depth++
+	e = ex.expr(e)
+	decls := ex.typedDecls
+	ex.declared, ex.typedDecls, ex.depth, ex.interp.Types = declared, added, depth, h
+	h.TypeHost.Declare(e.Pos(), decls)
+	return h.TypeHost.Operand(e, probe)
 }
 
 // failTyped records that call could not be expanded.

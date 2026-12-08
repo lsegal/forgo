@@ -78,6 +78,41 @@
 //		return text
 //	}
 //
+// # Holes in strings
+//
+// A macro can take a string literal with Go expressions in it. [Node.Parts]
+// splits it into its text and the expressions, which are in ${ and }. This
+// macro turns join(`a ${x} b`) into "a " + fmt.Sprint(x) + " b":
+//
+//	//fgo:macro
+//	func join(text ast.Node) ast.Node {
+//		parts := text.Parts()
+//		sum := parts[0]
+//		for i := 1; i < len(parts); i += 2 {
+//			hole := ast.Call(ast.Selector(ast.Ident("fmt"), ast.Ident("Sprint")), parts[i])
+//			sum = ast.Binary("+", ast.Binary("+", sum, hole), parts[i+1])
+//		}
+//		return sum
+//	}
+//
+// This is not a new kind of literal. ${ only means something to a macro that
+// calls Parts, and only in the literals it calls it on. In all others,
+// including the arguments of other macros, it is text.
+//
+// Between ${ and } is any one Go expression, in which there can be braces,
+// strings, comments and newlines. Its identifiers are the caller's, like those
+// in other arguments, and what it refers to is used if the expansion has it.
+// That is also so if the literal is from a macro's template: the names in its
+// holes are never the macro's.
+//
+// To have ${ in the text, write $${. Dollar signs right before a brace come in
+// pairs that each stand for one, so $$${x} is a dollar sign and then a hole.
+// Anywhere else they stand for themselves: $1, $$ and $x need no escape.
+//
+// Parts looks at the value of the literal. In a raw string, a hole cannot have
+// a raw string in it. In an interpreted one, quotes and backslashes in a hole
+// are escaped like those in the text: "${m[\"key\"]}".
+//
 // # Types
 //
 // Macros expand before the package is type-checked, so they know nothing
@@ -283,6 +318,17 @@ func (n Node) StringValue() string { panic(notInMacro) }
 
 // IntValue is like [Node.Value] for an integer or rune literal.
 func (n Node) IntValue() int { panic(notInMacro) }
+
+// Parts splits n, a string literal, at its ${expr} holes. The result is the
+// text before the first hole, its expression, the text up to the next hole, and
+// so on, and ends with the text after the last hole. So it has an odd number of
+// nodes, and those at odd indices are the expressions. The text is a string
+// literal each time, which can be empty. [Node.ErrorAt] and [Node.ErrorRange]
+// take offsets into its value, and report errors where that is in n.
+//
+// If a hole has a syntax error, the macro call fails with it, and it is
+// reported where it is in n.
+func (n Node) Parts() []Node { panic(notInMacro) }
 
 // File returns the name of the file that n is in, without its directory.
 func (n Node) File() string { panic(notInMacro) }

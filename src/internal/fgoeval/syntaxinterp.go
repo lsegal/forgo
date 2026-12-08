@@ -107,7 +107,7 @@ func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) []operand {
 		t = universe["string"]
 	case "AssignableTo":
 		t = universe["bool"]
-	case "Children":
+	case "Children", "Parts":
 		t = &Type{kind: sliceType, elem: typeNode}
 	case "Kind", "Name", "Op", "StringValue", "File":
 		t = universe["string"]
