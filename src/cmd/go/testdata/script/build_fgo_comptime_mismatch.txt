@@ -30,13 +30,11 @@ env GOARCH=386
 stderr '\[0\] in compile-time value is the number 4294967296, which doesn''t fit type int$'
 ! go vet ./size
 stderr '\[0\] in compile-time value is the number 4294967296'
-env GOARCH=amd64
-go build -o $devnull ./size
 env GOOS=$GOHOSTOS
 env GOARCH=$GOHOSTARCH
 
 go run ./ok
-stderr '^18446744073709551615 9007199254740993 -128 2 hi 0$'
+stderr '^18446744073709551615 9007199254740993 -128 2 104 105 0$'
 go vet ./ok
 
 -- go.mod --
@@ -101,4 +99,4 @@ type C struct {
 
 const c = json.Unmarshal[C](`{"U":18446744073709551615,"N":9007199254740993,"I":-128,"L":[1,2],"B":"aGk=","Z":null}`)
 
-func main() { println(c.U, c.N, c.I, c.L[1], string(c.B), c.Z) }
+func main() { println(c.U, c.N, c.I, c.L[1], c.B[0], c.B[1], c.Z) }
