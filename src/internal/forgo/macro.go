@@ -250,20 +250,20 @@ func newExpander(fset *token.FileSet) *expander {
 		macros:   map[string]*ast.FuncDecl{},
 		shadowed: map[string]bool{},
 		parsed:   map[string]bool{},
-		bodies:   map[*ast.FuncDecl]bodyState{},
-		consts:   map[string]bool{},
-		files:    map[*ast.FuncDecl]*ast.File{},
+		states:   map[ast.Node]expandState{},
+		files:    map[ast.Node]*ast.File{},
 		added:    map[*ast.File][]ast.Decl{},
 
 		fileImports: map[*token.File][]*fileImport{},
 	}
 	ex.interp = &Interp{
-		Fset:    fset,
-		Prepare: ex.prepare,
-		Import:  ex.imported,
-		Const:   ex.constant,
-		Names:   new(fgoeval.Names),
-		Declare: func(d ast.Decl) { ex.declared = append(ex.declared, d) },
+		Fset:         fset,
+		Prepare:      ex.prepare,
+		PrepareConst: ex.prepareConst,
+		Import:       ex.imported,
+		Const:        ex.constant,
+		Names:        new(fgoeval.Names),
+		Declare:      func(d ast.Decl) { ex.declared = append(ex.declared, d) },
 	}
 	return ex
 }
@@ -305,16 +305,12 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 		for _, d := range f.Decls {
 			switch d := d.(type) {
 			case *ast.GenDecl:
+				if d.Tok == token.CONST {
+					ex.interp.DeclareConsts(d)
+				}
 				for _, spec := range d.Specs {
-					switch spec := spec.(type) {
-					case *ast.TypeSpec:
+					if spec, ok := spec.(*ast.TypeSpec); ok {
 						ex.interp.DeclareType(spec)
-					case *ast.ValueSpec:
-						if d.Tok == token.CONST {
-							for _, n := range spec.Names {
-								ex.consts[n.Name] = true
-							}
-						}
 					}
 				}
 			case *ast.FuncDecl:
@@ -350,8 +346,15 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 			return true
 		})
 		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok {
-				ex.files[fd] = f
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				ex.files[d] = f
+			case *ast.GenDecl:
+				if d.Tok == token.CONST {
+					for _, spec := range d.Specs {
+						ex.files[spec] = f
+					}
+				}
 			}
 		}
 	}
@@ -444,47 +447,59 @@ type expander struct {
 	// something else as, anywhere.
 	shadowed map[string]bool
 
-	bodies map[*ast.FuncDecl]bodyState
-	consts map[string]bool // the package's constants
+	states map[ast.Node]expandState // of functions and constants (*ast.ValueSpec)
 
 	fileImports map[*token.File][]*fileImport
 
-	files    map[*ast.FuncDecl]*ast.File
+	files    map[ast.Node]*ast.File   // of functions and constants
 	file     *ast.File                // being expanded
 	declared []ast.Decl               // by the macro call just evaluated
 	added    map[*ast.File][]ast.Decl // by macro calls in each file
 }
 
-// bodyState tells how far the macro calls in a function's body are
-// expanded.
-type bodyState int
+// expandState tells how far the macro calls in a function's body or a
+// constant declaration are expanded.
+type expandState int
 
 const (
-	bodyUnexpanded bodyState = iota
-	bodyExpanding
-	bodyExpanded
+	unexpanded expandState = iota
+	expanding
+	expanded
 )
 
-// funcBody expands the macro calls in fd's body, once.
-func (ex *expander) funcBody(fd *ast.FuncDecl) {
-	if ex.bodies[fd] != bodyUnexpanded {
+// once expands the macro calls in n, a function or constant declaration, by
+// calling expand, unless that was done before. It may be in the middle of
+// expanding something else.
+func (ex *expander) once(n ast.Node, expand func()) {
+	if ex.states[n] != unexpanded {
 		return
 	}
 	if ex.cp != nil {
-		if ex.files[fd] != nil && !ex.cp.owns(fd) {
+		if ex.files[n] != nil && !ex.cp.owns(n) {
 			return // shared with the source: it has no macro calls
 		}
 		defer func(outer int) { ex.cp.nodes = outer }(ex.cp.nodes)
 	}
-	ex.bodies[fd] = bodyExpanding
+	ex.states[n] = expanding
 	depth, file := ex.depth, ex.file
-	if f := ex.files[fd]; f != nil {
+	if f := ex.files[n]; f != nil {
 		// Not one that a macro added, whose own expansion may not end.
 		ex.depth, ex.file = 0, f
 	}
-	ex.block(fd.Body)
+	expand()
 	ex.depth, ex.file = depth, file
-	ex.bodies[fd] = bodyExpanded
+	ex.states[n] = expanded
+}
+
+// funcBody expands the macro calls in fd's body.
+func (ex *expander) funcBody(fd *ast.FuncDecl) {
+	ex.once(fd, func() { ex.block(fd.Body) })
+}
+
+// valueSpec expands the macro calls in spec.
+func (ex *expander) valueSpec(spec *ast.ValueSpec) {
+	spec.Type = ex.exprOrNil(spec.Type)
+	ex.exprs(spec.Values)
 }
 
 // decl expands the macro calls in d.
@@ -494,8 +509,11 @@ func (ex *expander) decl(d ast.Decl) {
 		for _, spec := range d.Specs {
 			switch spec := spec.(type) {
 			case *ast.ValueSpec:
-				spec.Type = ex.exprOrNil(spec.Type)
-				ex.exprs(spec.Values)
+				if d.Tok == token.CONST {
+					ex.once(spec, func() { ex.valueSpec(spec) })
+				} else {
+					ex.valueSpec(spec)
+				}
 			case *ast.TypeSpec:
 				ex.fields(spec.TypeParams)
 				spec.Type = ex.exprOrNil(spec.Type)
@@ -526,24 +544,44 @@ func (ex *expander) prepare(fd *ast.FuncDecl) {
 		return
 	}
 	ex.funcBody(fd)
-	if ex.bodies[fd] == bodyExpanding {
+	if ex.states[fd] == expanding {
 		fgoeval.Fail("forgo: cannot call %s while expanding a macro call in its own body", fd.Name.Name)
 	}
 }
 
-// constant implements Interp's Const. The values of constants are not known
-// yet, so using one is an error.
-func (ex *expander) constant(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
-	if path, _, ok := fgoeval.SplitQualified(name); ok && path != "" || !ok && ex.consts[name] {
-		fgoeval.Fail("forgo: cannot use %s in a macro, or in a comptime function it calls: macros are expanded before constants are evaluated", name)
+// prepareConst is prepare for constants.
+func (ex *expander) prepareConst(spec *ast.ValueSpec) {
+	ex.once(spec, func() { ex.valueSpec(spec) })
+	if ex.states[spec] == expanding {
+		fgoeval.Fail("forgo: cannot use constant %s while expanding a macro call in its own declaration", spec.Names[0].Name)
 	}
-	return nil, nil, false
 }
 
-// hasFunc reports whether macros can use the function or type with qualified
-// name q.
-func (ex *expander) hasFunc(q string) bool {
+// constant implements Interp's Const for the constants of other packages.
+// The interpreter evaluates those of this package itself.
+func (ex *expander) constant(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
+	path, name, ok := fgoeval.SplitQualified(name)
+	if !ok || path == "" || PackageConst == nil {
+		return nil, nil, false
+	}
+	var pkgs []Package
+	for _, imps := range ex.fileImports {
+		for _, imp := range imps {
+			if imp.pkg != nil {
+				pkgs = append(pkgs, imp.pkg)
+			}
+		}
+	}
+	return PackageConst(pkgs, path, name, ex.interp.HasType)
+}
+
+// hasDecl reports whether macros can use the function, type or constant with
+// qualified name q.
+func (ex *expander) hasDecl(q string) bool {
 	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) {
+		return true
+	}
+	if _, _, ok := ex.constant(q, false); ok {
 		return true
 	}
 	path, name, _ := fgoeval.SplitQualified(q)
@@ -558,7 +596,13 @@ func (ex *expander) imported(pos token.Pos, pkg, name string) string {
 			path = imp.pkg.Path()
 		}
 		q := fgoeval.Qualified(path, name)
-		if pkg != "" && imp.name == pkg || pkg == "" && imp.name == "." && ast.IsExported(name) && ex.hasFunc(q) {
+		if pkg != "" && imp.name == pkg {
+			if !ast.IsExported(name) { // the type checker doesn't see macros
+				fgoeval.Fail("forgo: name %s not exported by package %s", name, pkg)
+			}
+			return q
+		}
+		if pkg == "" && imp.name == "." && ast.IsExported(name) && ex.hasDecl(q) {
 			return q
 		}
 	}
