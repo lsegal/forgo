@@ -371,6 +371,11 @@ type NodeHost interface {
 	// ParseExpr parses src, the expression in a hole of string literal lit.
 	// Function at returns where a byte of it is, or the one after it.
 	ParseExpr(lit *Syntax, src string, at func(offset int) any) (*Syntax, *Diag)
+
+	// OpenHole is called for a hole whose end is not known, which is an error
+	// that is reported already, with the rest of its first line. The other
+	// parameters are as for ParseExpr.
+	OpenHole(lit *Syntax, src string, at func(offset int) any)
 }
 
 // failAt fails with an error at n, if it is part of the macro's arguments.

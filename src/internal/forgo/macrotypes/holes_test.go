@@ -70,6 +70,12 @@ func TestHoleObjects(t *testing.T) {
 		// Incomplete.
 		{"list(`a ${s.} ${v}`)", "s v"},
 		{"list(`a ${v +}`)", "v"},
+		// Not closed.
+		{"list(`a ${s.`)", "s"},
+		{"list(`a ${v} ${v + s.\nit's ${v}`)", "v v s"},
+		{"list(`a ${v b\n{v`)", "v"},
+		{`list("\t${s.\n v")`, "s"},
+		{`list("\t${\x76")`, `\x76`},
 		// Nothing takes these apart.
 		{"whole(`a ${v}`)", ""},
 		{"values(`a ${v}`)", ""},

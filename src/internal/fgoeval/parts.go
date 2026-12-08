@@ -138,6 +138,8 @@ func nodeParts(e *Expansion, h NodeHost, n *Syntax) Value {
 		if msg != "" {
 			e.report(Diag{Pos: pos(start + errOffset), Msg: "syntax error: " + msg})
 			failed = true
+			line, _, _ := strings.Cut(val[start:], "\n")
+			h.OpenHole(source, line, func(offset int) any { return pos(start + offset) })
 			break // what follows may be in the hole or not
 		}
 		for _, offset := range lits {
