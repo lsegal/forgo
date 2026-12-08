@@ -138,6 +138,12 @@ func (check *Checker) forgoConst(name string, local bool) (constant.Value, fgoev
 	return c.val, check.forgoTypeExpr(c.typ), true
 }
 
+// forgoLocalType implements forgo.Interp's LocalType.
+func (check *Checker) forgoLocalType(name string) bool {
+	t, ok := check.lookup(name).(*TypeName)
+	return ok && t.pkg == check.pkg && t.parent != check.pkg.scope
+}
+
 // forgoTypeExpr returns the expression for typ, the type of a constant,
 // that the comptime interpreter knows it by, or nil if it is untyped or has
 // no such expression.

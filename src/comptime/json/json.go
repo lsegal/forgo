@@ -24,10 +24,10 @@
 // field or element off of it (as in the example above) is. T can be a
 // struct, in which case field access matches the JSON's own object keys
 // verbatim -- unlike the real encoding/json this delegates to at runtime,
-// the compile-time interpreter has no type information, so it doesn't
-// apply Go's export-name capitalization or `json:"..."` struct tags when
-// resolving `.Field`. Keep JSON keys and the Go field names you access
-// them by identical if you want a value to fold at compile time.
+// the compile-time interpreter doesn't apply Go's export-name
+// capitalization or `json:"..."` struct tags when resolving `.Field`. Keep JSON keys and the Go field names you access
+// them by identical if you want a value to fold at compile time. JSON that
+// doesn't fit T is a compile error, where at runtime Unmarshal panics.
 package json
 
 import "encoding/json"

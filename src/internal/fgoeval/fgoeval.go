@@ -479,6 +479,12 @@ func parseJSON(s string) (Value, error) {
 	if err := stdjson.Unmarshal([]byte(s), &raw); err != nil {
 		return nil, err
 	}
+	// Decode it again to get integers that float64 can't represent.
+	d := stdjson.NewDecoder(strings.NewReader(s))
+	d.UseNumber()
+	if err := d.Decode(&raw); err != nil {
+		return nil, err
+	}
 	return fromJSON(raw), nil
 }
 
@@ -492,17 +498,23 @@ func fromJSON(x any) Value {
 		return constant.MakeUnknown()
 	case bool:
 		return constant.MakeBool(v)
-	case float64:
-		// encoding/json decodes every JSON number into `any` as float64,
-		// even whole numbers like 8080. Represent it as an Int constant
-		// when it's exactly representable as one, so it matches a real
-		// int-typed struct field (e.g. `.Port`) the way a plain integer
-		// literal in source would -- an untyped Float constant assigned
-		// to an int-typed const would otherwise panic the compiler.
-		if i := int64(v); float64(i) == v {
-			return constant.MakeInt64(i)
+	case stdjson.Number:
+		// Represent the number as an Int constant if it is an integer, even
+		// one written like 1e3, so it matches a real int-typed struct field
+		// (e.g. `.Port`) the way a plain integer literal in source would --
+		// an untyped Float constant assigned to an int-typed const would
+		// otherwise panic the compiler.
+		if !strings.ContainsAny(v.String(), ".eE") {
+			return constant.MakeFromLiteral(v.String(), token.INT, 0)
 		}
-		return constant.MakeFloat64(v)
+		f, err := v.Float64()
+		if err != nil {
+			Fail("forgo: json.Unmarshal: %s", err)
+		}
+		if math.Abs(f) < 1<<63 && float64(int64(f)) == f {
+			return constant.MakeInt64(int64(f))
+		}
+		return constant.MakeFloat64(f)
 	case string:
 		return constant.MakeString(v)
 	case []any:
