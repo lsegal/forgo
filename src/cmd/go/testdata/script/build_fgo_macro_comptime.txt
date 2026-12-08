@@ -1,0 +1,250 @@
+# forgo: macros can run //fgo:comptime functions and the native
+# compile-time helpers, and vet agrees with the compiler.
+
+go run ./ok
+stdout '^number 42\nword "abc" of 3\nhello, world\nzero\n$'
+go vet ./ok
+! stderr .
+
+# A file a macro reads is a build input: changing it rebuilds the package.
+cp changed.txt ok/hello.txt
+go run ./ok
+stdout '^changed$'
+
+# An exported macro runs its package's unexported comptime functions, those
+# of packages it imports and the native helpers, whatever its caller imports
+# or declares.
+go run ./uselib
+stdout '^4 2 "q:a,b" true\n9\nuselib data\n$'
+go vet ./uselib
+! stderr .
+! go build ./badlib
+stderr 'badlib\.fgo:6:12: macro Split: argument must be a literal'
+stderr 'badlib\.fgo:7:2: macro Const: forgo: cannot use m/lib\.limit in a macro'
+
+# A failing macro is an ordinary compile error, at the argument that is not
+# a literal or at the call, and every failure is reported.
+! go build ./bad
+stderr 'bad\.fgo:20:11: macro value: argument must be a literal'
+stderr 'bad\.fgo:21:2: macro missing: forgo: embed\.ReadFile\("missing\.txt"\)'
+stderr 'bad\.fgo:22:2: macro forever: expansion nested too deeply'
+! stderr 'internal compiler error'
+! stderr 'undefined'
+! go vet ./bad
+stderr 'bad\.fgo:20:11: macro value: argument must be a literal'
+
+-- go.mod --
+module m
+
+go 1.27
+-- ok/main.fgo --
+package main
+
+import (
+	"comptime/embed"
+	"fmt"
+	"strconv"
+)
+
+//fgo:macro
+func show(s Node) Node {
+	text := Literal(s)
+	if isNumber(text) {
+		return Quote(func() {
+			fmt.Println("number", Splice(parseInt(text)))
+		})
+	}
+	desc := strconv.Itoa(len(text))
+	return Quote(func() {
+		fmt.Printf("word %q of %s\n", Splice(text), Splice(desc))
+	})
+}
+
+//fgo:macro
+func file(name Node) Node {
+	text := embed.ReadFile(Literal(name))
+	return Quote(func() {
+		fmt.Print(Splice(text))
+	})
+}
+
+func main() {
+	show("42")
+	show("abc")
+	file("hello.txt")
+	fmt.Println(sign(0))
+}
+-- changed.txt --
+changed
+-- ok/hello.txt --
+hello, world
+-- ok/parse.fgo --
+package main
+
+//fgo:comptime
+func isNumber(s string) bool {
+	return false if s == ""
+	for _, c := range s {
+		return false if c < '0' || c > '9'
+	}
+	return true
+}
+
+//fgo:comptime
+func parseInt(s string) int {
+	n := 0
+	for _, c := range s {
+		n = add(n*10, int(c-'0'))
+	}
+	return n
+}
+
+//fgo:macro
+func add(x, y Node) Node {
+	return Quote(func() {
+		Splice(x) + Splice(y)
+	})
+}
+
+//fgo:macro
+func sign(n Node) Node {
+	if Literal(n) == 0 {
+		return Quote(func() {
+			"zero"
+		})
+	}
+	return Quote(func() {
+		"nonzero"
+	})
+}
+-- lib/parse/parse.fgo --
+package parse
+
+//fgo:comptime
+func Count(s string, sep byte) int {
+	n := 1
+	for i := 0; i < len(s); i++ {
+		n++ if s[i] == sep
+	}
+	return n
+}
+-- lib/lib.fgo --
+package lib
+
+import (
+	"comptime/embed"
+	"fmt"
+	"strconv"
+
+	p "m/lib/parse"
+)
+
+const limit = 10
+
+// A type, with methods, that only code a macro runs uses.
+type counter struct{ n int }
+
+//fgo:comptime
+func (c *counter) add(n int) { c.n = sumOf(c.n, n) }
+
+//fgo:macro
+func sumOf(x, y Node) Node { return Quote(func() { Splice(x) + Splice(y) }) }
+
+//fgo:comptime
+func label(s string) string { return fmt.Sprintf("q:%s", s) }
+
+//fgo:comptime
+func square(n int) int { return product(n, n) }
+
+//fgo:macro
+func product(x, y Node) Node { return Quote(func() { Splice(x) * Splice(y) }) }
+
+//fgo:macro
+func Split(s Node) Node {
+	c := &counter{}
+	c.add(p.Count(Literal(s), ','))
+	n := c.n
+	return Quote(func() {
+		show(Splice(square(n)), Splice(strconv.Itoa(n)), Splice(label(Literal(s))), Splice(n == 2))
+	})
+}
+
+//fgo:macro
+func Square(n Node) Node { return Quote(func() { Splice(square(Literal(n))) }) }
+
+// File reads a file of the calling package.
+//
+//fgo:macro
+func File(name Node) Node {
+	text := embed.ReadFile(Literal(name))
+	return Quote(func() { fmt.Print(Splice(text)) })
+}
+
+//fgo:macro
+func Const() Node {
+	if limit > 1 {
+		return Quote(func() { show(0, "", "", true) })
+	}
+	return Quote(func() { show(1, "", "", true) })
+}
+
+func show(n int, count, label string, two bool) {
+	fmt.Printf("%d %s %q %t\n", n, count, label, two)
+}
+-- uselib/main.fgo --
+package main
+
+import "m/lib"
+
+func label(s string) int { return 0 }
+
+func main() {
+	true := false
+	_ = true
+	lib.Split("a,b")
+	println2(lib.Square(3))
+	lib.File("data.txt")
+}
+-- uselib/data.txt --
+uselib data
+-- uselib/print.fgo --
+package main
+
+import "fmt"
+
+func println2(n int) { fmt.Println(n) }
+-- badlib/badlib.fgo --
+package badlib
+
+import "m/lib"
+
+func F(s string) {
+	lib.Split(s)
+	lib.Const()
+}
+-- bad/bad.fgo --
+package bad
+
+import "comptime/embed"
+
+//fgo:macro
+func value(a, b Node) Node {
+	v := Literal(b)
+	return Quote(func() { use(Splice(v)) })
+}
+
+//fgo:macro
+func missing() Node {
+	return Quote(func() { use(Splice(len(embed.ReadFile("missing.txt")))) })
+}
+
+//fgo:macro
+func forever() Node { return Quote(func() { forever() }) }
+
+func F(n int) {
+	value(1, n+1)
+	missing()
+	forever()
+}
+
+func use(int) {}

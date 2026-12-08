@@ -158,6 +158,18 @@ func Statements(x Node, ch Node) Node {
 	})
 }
 
+//fgo:macro
+func Evaluates(x Node) Node {
+	size := Literal(x)
+	p := &point{x: helper(size)}
+	p.scale(Base(size))
+	text := func(n int) string { return fmt.Sprint(n, lib.Offset(n)) }
+	return Quote(func() {
+		size := len(other)
+		fmt.Println(size, Splice(size+helper(p.x)), Splice(text(size)), Splice(Quote(func() { size + Splice(x) })))
+	})
+}
+
 //fgo:comptime
 func Comptime(n int, names []string) string {
 	size := helper(n)
@@ -517,6 +529,43 @@ func F(s string) int {
 			if _, err := forgo.ImportedLibrary(imp.fset, []*types.Package{lib}); err != nil {
 				t.Fatalf("library from %q: %v", library[:i], err)
 			}
+		}
+	}
+}
+
+// An imported macro runs its package's comptime functions, whose own macro
+// calls are expanded first.
+func TestImportedMacroComptime(t *testing.T) {
+	c := checkLibrary(t, `package lib
+
+import "strconv"
+
+//fgo:macro
+func twice(x Node) Node { return Quote(func() { Splice(x) + Splice(x) }) }
+
+//fgo:comptime
+func count(s string) int { return twice(len(s)) }
+
+//fgo:macro
+func Parse(s Node) Node {
+	if n := count(Literal(s)); n > 2 {
+		return Quote(func() { Splice(n) })
+	}
+	return Quote(func() { Splice(strconv.Itoa(count(Literal(s)))) })
+}
+`, `package p
+import "example.com/lib"
+func F(s string) {
+	a := lib.Parse("abc")
+	b := lib.Parse("a")
+	_ = lib.Parse(s)
+	_, _ = a, b
+}
+`)
+	c.wantErrors(`6:16-6:16: macro Parse: argument must be a literal`)
+	for name, want := range map[string]string{"a": "int", "b": "string"} {
+		if got := c.info.TypeOf(c.ident(0, name, 0)); got == nil || got.String() != want {
+			t.Errorf("%s has type %v, want %s", name, got, want)
 		}
 	}
 }

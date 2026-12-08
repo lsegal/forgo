@@ -5,6 +5,8 @@
 package noder
 
 import (
+	"errors"
+	"go/constant"
 	"internal/fgoeval"
 	"maps"
 
@@ -34,16 +36,40 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		m:        m,
 		macros:   maps.Clone(forgoLibraryMacros),
 		shadowed: map[string]bool{},
-		interp:   &forgo.Interp{Funcs: map[string]*syntax.FuncDecl{}},
+		bodies:   map[*syntax.FuncDecl]forgoBodyState{},
+		consts:   map[string]bool{},
 	}
+	ex.interp = &forgo.Interp{
+		Prepare: ex.prepare,
+		Const:   ex.constant,
+		Import: func(pos syntax.Pos, pkg, name string) string {
+			for _, p := range noders {
+				if p.file.Pos().FileBase() == pos.FileBase() {
+					return ex.imported(imports[p.file], pkg, name)
+				}
+			}
+			return ""
+		},
+	}
+	ex.interp.DeclareLibrary(&forgo.Imported)
 	macros := map[*syntax.File][]*syntax.FuncDecl{}
 	for _, p := range noders {
 		kept := p.file.DeclList[:0]
 		for _, d := range p.file.DeclList {
-			if fd, ok := d.(*syntax.FuncDecl); ok && forgoIsMacro(fd) {
-				macros[p.file] = append(macros[p.file], fd)
-				ex.macros[fgoeval.Qualified(base.Ctxt.Pkgpath, fd.Name.Value)] = fd
-				continue
+			switch d := d.(type) {
+			case *syntax.ConstDecl:
+				for _, n := range d.NameList {
+					ex.consts[n.Value] = true
+				}
+			case *syntax.FuncDecl:
+				if forgoIsMacro(d) {
+					macros[p.file] = append(macros[p.file], d)
+					ex.macros[fgoeval.Qualified(base.Ctxt.Pkgpath, d.Name.Value)] = d
+					continue
+				}
+				ex.interp.DeclareFunc(d, forgoIsComptime(d.Pragma))
+			case *syntax.TypeDecl:
+				ex.interp.DeclareType(d)
 			}
 			kept = append(kept, d)
 		}
@@ -53,6 +79,9 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 	if len(ex.macros) == 0 {
 		return
 	}
+	if base.SyntaxErrors() != 0 {
+		base.ErrorExit() // don't run code that did not parse
+	}
 
 	for _, p := range noders {
 		ex.resolve(p.file, macros[p.file], imports[p.file])
@@ -60,7 +89,8 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 	for _, p := range noders {
 		for _, d := range p.file.DeclList {
 			if fd, ok := d.(*syntax.FuncDecl); ok && fd.Body != nil {
-				ex.block(fd.Body)
+				ex.fn = fd
+				ex.funcBody(fd)
 			}
 		}
 	}
@@ -85,21 +115,32 @@ func forgoCallPos(pos syntax.Pos) syntax.Pos {
 	}
 }
 
-// forgoMaxMacroDepth limits how deeply macro expansions may nest, so that a
-// macro expanding to a call to itself is an error. internal/forgo has the
-// same limit.
-const forgoMaxMacroDepth = 1000
-
 type forgoExpander struct {
 	m      posMap
 	macros map[string]*syntax.FuncDecl // by qualified name
 	interp *forgo.Interp
 	depth  int // nesting of macro calls produced by other macro calls
 
+	outermost syntax.Pos       // start of the macro call in the source being expanded
+	fn        *syntax.FuncDecl // the function of this package being expanded
+
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
 	shadowed map[string]bool
+
+	bodies map[*syntax.FuncDecl]forgoBodyState
+	consts map[string]bool // the package's constants
 }
+
+// forgoBodyState tells how far the macro calls in a function's body are
+// expanded.
+type forgoBodyState int
+
+const (
+	forgoBodyUnexpanded forgoBodyState = iota
+	forgoBodyExpanding
+	forgoBodyExpanded
+)
 
 // resolve gives the macro calls in file, and in the macros that were
 // declared in it, their qualified names, and marks the imports macros use.
@@ -142,7 +183,7 @@ func (ex *forgoExpander) resolve(file *syntax.File, macros []*syntax.FuncDecl, i
 			}
 		}
 		if ex.macros[key] != nil {
-			call.Fun = syntax.NewName(call.Fun.Pos(), key)
+			call.Fun = syntax.NewName(syntax.StartPos(call.Fun), key)
 		}
 	}
 
@@ -180,11 +221,74 @@ func (ex *forgoExpander) resolve(file *syntax.File, macros []*syntax.FuncDecl, i
 	}
 }
 
+// funcBody expands the macro calls in fd's body, once.
+func (ex *forgoExpander) funcBody(fd *syntax.FuncDecl) {
+	if ex.bodies[fd] != forgoBodyUnexpanded {
+		return
+	}
+	ex.bodies[fd] = forgoBodyExpanding
+	depth, outermost := ex.depth, ex.outermost
+	ex.depth = 0
+	ex.block(fd.Body)
+	ex.depth, ex.outermost = depth, outermost
+	ex.bodies[fd] = forgoBodyExpanded
+}
+
+// prepare readies comptime function fd to be run by a macro: the macro
+// calls in its own body must be expanded first.
+func (ex *forgoExpander) prepare(fd *syntax.FuncDecl) {
+	if fd.Body == nil {
+		return
+	}
+	ex.funcBody(fd)
+	if ex.bodies[fd] == forgoBodyExpanding {
+		fgoeval.Fail("forgo: cannot call %s while expanding a macro call in its own body", fd.Name.Value)
+	}
+}
+
+// constant implements Interp's Const. The values of constants are not known
+// yet, so using one is an error.
+func (ex *forgoExpander) constant(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
+	if path, _, ok := fgoeval.SplitQualified(name); ok && path != "" || !ok && ex.consts[name] {
+		fgoeval.Fail("forgo: cannot use %s in a macro, or in a comptime function it calls: macros are expanded before constants are evaluated", name)
+	}
+	return nil, nil, false
+}
+
+// hasFunc reports whether macros can use the function or type with qualified
+// name q.
+func (ex *forgoExpander) hasFunc(q string) bool {
+	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) {
+		return true
+	}
+	path, name, _ := fgoeval.SplitQualified(q)
+	return fgoeval.HasNative(fgoeval.NativePackage(path), name)
+}
+
+// imported returns the qualified name of pkg.name, or of dot-imported name
+// if pkg is "", in a file with the given imports, or "".
+func (ex *forgoExpander) imported(imports []*forgoImport, pkg, name string) string {
+	for _, imp := range imports {
+		q := fgoeval.Qualified(imp.path, name)
+		if pkg != "" && imp.name == pkg || pkg == "" && imp.name == "." && types.IsExported(name) && ex.hasFunc(q) {
+			return q
+		}
+	}
+	return ""
+}
+
+func (ex *forgoExpander) errorf(pos syntax.Pos, format string, args ...any) {
+	base.ErrorfAt(ex.m.makeXPos(pos), 0, format, args...)
+}
+
 // evalMacroCall runs the macro and returns the (not yet further-expanded)
 // node it produced, or nil if it failed.
 func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.CallExpr) syntax.Node {
-	if ex.depth >= forgoMaxMacroDepth {
-		base.ErrorfAt(ex.m.makeXPos(forgoCallPos(call.Pos())), 0, "macro %s: expansion nested too deeply (does the macro expand to itself?)", fdecl.Name.Value)
+	if ex.depth == 0 {
+		ex.outermost = syntax.StartPos(call)
+	}
+	if ex.depth >= fgoeval.MaxMacroDepth {
+		ex.errorf(ex.outermost, "macro %s: %v", fdecl.Name.Value, fgoeval.ErrMacroDepth)
 		base.ErrorExit() // the expansion may be exponentially large
 	}
 	argNodes := make([]syntax.Node, len(call.ArgList))
@@ -192,6 +296,9 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		argNodes[i] = a
 	}
 	bases := map[*syntax.PosBase]*syntax.PosBase{}
+	// The macro may run a comptime function whose body has macro calls to
+	// expand first, in the middle of this.
+	defer func(outer func(syntax.Pos) syntax.Pos) { ex.interp.TemplatePos = outer }(ex.interp.TemplatePos)
 	ex.interp.TemplatePos = func(pos syntax.Pos) syntax.Pos {
 		b := bases[pos.Base()]
 		if b == nil {
@@ -201,9 +308,14 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		}
 		return syntax.MakePos(b, pos.Line(), pos.Col())
 	}
-	node, err := ex.interp.EvalMacro(fdecl, argNodes)
+	node, err := ex.interp.EvalMacro(fdecl, ex.fn, argNodes)
 	if err != nil {
-		base.ErrorfAt(ex.m.makeXPos(call.Pos()), 0, "macro %s: %v", fdecl.Name.Value, err)
+		pos := syntax.StartPos(call)
+		var ae *fgoeval.ArgError
+		if errors.As(err, &ae) {
+			pos = syntax.StartPos(ae.Node.(syntax.Node))
+		}
+		ex.errorf(pos, "macro %s: %v", fdecl.Name.Value, err)
 		return nil
 	}
 	// The library's predeclared identifiers are ordinary names again,
@@ -490,7 +602,7 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 				return ex.expr(expr)
 			}
 			if node != nil {
-				base.ErrorfAt(ex.m.makeXPos(x.Pos()), 0, "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Value)
+				ex.errorf(x.Pos(), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Value)
 			}
 			return x
 		}

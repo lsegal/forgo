@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"internal/fgoeval"
 	"maps"
 )
 
@@ -48,7 +49,7 @@ type Result struct {
 // files have an invalid call with the same arguments in its place, which
 // type checks without further errors.
 type ExpandError struct {
-	Pos token.Pos // position of the call in the source
+	Pos token.Pos // position in the source of the call, or of the argument at fault
 	Msg string
 }
 
@@ -210,11 +211,11 @@ func (cp *copyExpand) start(ex *expander, fdecl *ast.FuncDecl, call *ast.CallExp
 	}
 	ex.interp.TemplatePos = call.Pos()
 	switch {
-	case ex.depth >= maxMacroDepth:
+	case ex.depth >= fgoeval.MaxMacroDepth:
 		cp.failing[fdecl] = true
-		return errMacroDepth
+		return fgoeval.ErrMacroDepth
 	case cp.failing[fdecl]:
-		return errMacroDepth
+		return fgoeval.ErrMacroDepth
 	case cp.nodes >= maxCopiedNodes:
 		return errTooLarge
 	}
@@ -233,10 +234,10 @@ func (cp *copyExpand) recover(err *error) {
 	}
 }
 
-// failed records that call could not be expanded and returns the invalid
+// failed records that call could not be expanded, because of what is at pos, and returns the invalid
 // call to use instead.
-func (cp *copyExpand) failed(call *ast.CallExpr, format string, args ...any) *ast.CallExpr {
-	e := ExpandError{call.Pos(), fmt.Sprintf(format, args...)}
+func (cp *copyExpand) failed(call *ast.CallExpr, pos token.Pos, format string, args ...any) *ast.CallExpr {
+	e := ExpandError{pos, fmt.Sprintf(format, args...)}
 	if !cp.seen[e] {
 		cp.seen[e] = true
 		cp.x.Errors = append(cp.x.Errors, e)

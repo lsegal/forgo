@@ -305,8 +305,13 @@ func (in *Interp) expr(e syntax.Expr) fgoeval.Expr {
 			Lo: in.optExpr(x.Index[0]), Hi: in.optExpr(x.Index[1]), Full: in.optExpr(x.Index[2])}
 
 	case *syntax.CallExpr:
-		if n, ok := x.Fun.(*syntax.Name); ok && n.Value == "Quote" {
-			return in.quote(x)
+		if n, ok := x.Fun.(*syntax.Name); ok && in.macro {
+			switch n.Value {
+			case "Quote":
+				return in.quote(x)
+			case "Literal":
+				return in.literal(x)
+			}
 		}
 		c := &fgoeval.Call{Src: at(x), Fun: in.expr(x.Fun), Dots: x.HasDots}
 		for _, a := range x.ArgList {

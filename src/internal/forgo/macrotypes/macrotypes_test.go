@@ -374,3 +374,42 @@ func F(n int) int {
 		t.Error("other statement overlaps the call")
 	}
 }
+
+// Macros run comptime functions, whose own macro calls are expanded first.
+func TestComptime(t *testing.T) {
+	c := check(t, `
+import "strconv"
+
+func F(s string) {
+	a := parse("12")
+	b := parse("x")
+	_ = parse(s)
+	_, _ = a, b
+}
+
+//fgo:macro
+func parse(s Node) Node {
+	text := Literal(s)
+	if n := number(text); n >= 0 {
+		return Quote(func() { Splice(n) })
+	}
+	return Quote(func() { Splice("bad " + strconv.Itoa(len(text))) })
+}
+
+//fgo:comptime
+func number(s string) int {
+	n := 0
+	for _, c := range s {
+		return -1 if c < '0' || c > '9'
+		n = double(n)*5 + int(c-'0')
+	}
+	return n
+}
+`)
+	c.wantErrors(`8:12-8:12: macro parse: argument must be a literal`)
+	for name, want := range map[string]string{"a": "int", "b": "string"} {
+		if obj := c.info.Defs[c.ident(0, name, 0)]; obj == nil || obj.Type().String() != want {
+			t.Errorf("%s is %v, want type %s", name, obj, want)
+		}
+	}
+}

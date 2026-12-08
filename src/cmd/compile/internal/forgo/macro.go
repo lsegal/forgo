@@ -6,16 +6,63 @@ package forgo
 
 import (
 	"cmd/compile/internal/syntax"
+	"go/constant"
+	"go/token"
+	"internal/fgoeval"
 	"reflect"
 )
+
+// quote returns the expression evaluating call, a call of Quote in a macro.
+// Its arguments are those of the Splice calls in the template.
+func (in *Interp) quote(call *syntax.CallExpr) fgoeval.Expr {
+	h := &fgoeval.Host{Src: at(call)}
+	splices := map[*syntax.CallExpr]int{}
+	syntax.Inspect(call, func(n syntax.Node) bool {
+		c, ok := n.(*syntax.CallExpr)
+		if !ok || spliceCall(c) == nil {
+			return true
+		}
+		if len(c.ArgList) == 1 {
+			splices[c] = len(h.Args)
+			h.Args = append(h.Args, in.expr(c.ArgList[0]))
+		}
+		return false
+	})
+	h.Eval = func(arg func(i int) Value) Value {
+		return in.evalQuote(call, func(c *syntax.CallExpr) Value {
+			i, ok := splices[c]
+			if !ok {
+				fail("forgo: Splice takes exactly one argument")
+			}
+			return arg(i)
+		})
+	}
+	return h
+}
+
+// literal returns the expression evaluating call, a call of Literal in a
+// macro.
+func (in *Interp) literal(call *syntax.CallExpr) fgoeval.Expr {
+	h := &fgoeval.Host{Src: at(call)}
+	for _, a := range call.ArgList {
+		h.Args = append(h.Args, in.expr(a))
+	}
+	h.Eval = func(arg func(i int) Value) Value {
+		if len(h.Args) != 1 {
+			fail("forgo: Literal takes exactly one argument")
+		}
+		return evalLiteral(arg(0))
+	}
+	return h
+}
 
 // evalQuote implements the Quote(func(){ ... }) builtin available inside
 // //fgo:macro bodies. It captures the function literal's body as an AST
 // template (without evaluating it), substitutes any Splice(x) call it finds
-// for the NodeVal bound to x in the current macro scope, and returns the
+// for the value of x, which arg evaluates, and returns the
 // result as a NodeVal. A single-statement expression template unwraps to
 // that expression, so the macro can be used in expression position.
-func (in *Interp) evalQuote(sc scope, call *syntax.CallExpr) Value {
+func (in *Interp) evalQuote(call *syntax.CallExpr, arg func(splice *syntax.CallExpr) Value) Value {
 	if len(call.ArgList) != 1 {
 		fail("forgo: Quote takes exactly one func literal argument")
 	}
@@ -24,7 +71,7 @@ func (in *Interp) evalQuote(sc scope, call *syntax.CallExpr) Value {
 		fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
 	}
 
-	body := in.subst(sc, lit.Body).(*syntax.BlockStmt)
+	body := in.subst(lit.Body, arg).(*syntax.BlockStmt)
 
 	if len(body.List) == 1 {
 		if es, ok := body.List[0].(*syntax.ExprStmt); ok {
@@ -36,34 +83,116 @@ func (in *Interp) evalQuote(sc scope, call *syntax.CallExpr) Value {
 }
 
 // subst deep-clones n, replacing every Splice(x) call expression it finds
-// with a copy of the syntax tree bound to local variable x (which must hold
-// a NodeVal, i.e. be a macro parameter or a value derived from one).
-func (in *Interp) subst(sc scope, n syntax.Node) syntax.Node {
+// with the value of x in the macro: a copy of a syntax tree (a macro
+// parameter or something quoted), or a literal for a computed scalar. A
+// statement can be spliced where the template has Splice as a statement.
+func (in *Interp) subst(n syntax.Node, arg func(*syntax.CallExpr) Value) syntax.Node {
 	return copyTree(n, in.TemplatePos, func(n syntax.Node) syntax.Node {
-		call, ok := n.(*syntax.CallExpr)
-		if !ok {
-			return nil
+		switch n := n.(type) {
+		case *syntax.ExprStmt:
+			if call := spliceCall(n.X); call != nil {
+				tree := in.splice(call, arg(call))
+				x, ok := tree.(syntax.Expr)
+				if !ok {
+					return tree
+				}
+				s := &syntax.ExprStmt{X: x}
+				s.SetPos(x.Pos())
+				return s
+			}
+		case *syntax.CallExpr:
+			if call := spliceCall(n); call != nil {
+				return in.splice(call, arg(call))
+			}
 		}
-		if name, ok := call.Fun.(*syntax.Name); !ok || name.Value != "Splice" {
-			return nil
-		}
-		if len(call.ArgList) != 1 {
-			fail("forgo: Splice takes exactly one argument")
-		}
-		argName, ok := call.ArgList[0].(*syntax.Name)
-		if !ok {
-			fail("forgo: Splice's argument must be a local variable bound to a macro parameter")
-		}
-		v, ok := sc.get(argName.Value)
-		if !ok {
-			fail("forgo: undefined: %s", argName.Value)
-		}
-		nv, ok := v.(NodeVal)
-		if !ok {
-			fail("forgo: Splice(%s): %s is not a quoted node", argName.Value, argName.Value)
-		}
-		return copyTree(nv.Node, nil, nil)
+		return nil
 	})
+}
+
+// spliceCall returns e if it is a call of Splice, or else nil.
+func spliceCall(e syntax.Expr) *syntax.CallExpr {
+	if call, ok := e.(*syntax.CallExpr); ok {
+		if name, ok := call.Fun.(*syntax.Name); ok && name.Value == "Splice" {
+			return call
+		}
+	}
+	return nil
+}
+
+// splice returns the tree that call, a call of Splice, is replaced by if
+// its argument is v.
+func (in *Interp) splice(call *syntax.CallExpr, v Value) syntax.Node {
+	if nv, ok := v.(NodeVal); ok {
+		return copyTree(nv.Node, nil, nil)
+	}
+	pos := call.Pos()
+	if in.TemplatePos != nil {
+		pos = in.TemplatePos(pos)
+	}
+	return literalNode(pos, v)
+}
+
+// evalLiteral implements the Literal(x) builtin available inside
+// //fgo:macro bodies: the value of the literal that x, a syntax tree,
+// consists of. A number may have a sign. Anything else is an error at x's
+// position.
+func evalLiteral(x Value) Value {
+	nv, ok := x.(NodeVal)
+	if !ok {
+		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
+	}
+	e, _ := nv.Node.(syntax.Expr)
+	if v := literalOf(e); v != nil {
+		return v
+	}
+	panic(fgoeval.Error{Err: &fgoeval.ArgError{Node: nv.Node, Msg: "argument must be a literal"}})
+}
+
+// literalOf returns the value of literal e, or nil if e is not one.
+func literalOf(e syntax.Expr) constant.Value {
+	switch x := e.(type) {
+	case *syntax.ParenExpr:
+		return literalOf(x.X)
+	case *syntax.BasicLit:
+		if x.Kind != syntax.ImagLit {
+			return constant.MakeFromLiteral(x.Value, literals[x.Kind], 0)
+		}
+	case *syntax.Operation:
+		if x.Y != nil || x.Op != syntax.Sub && x.Op != syntax.Add {
+			return nil
+		}
+		v := literalOf(x.X)
+		if v == nil || v.Kind() != constant.Int && v.Kind() != constant.Float {
+			return nil
+		}
+		return constant.UnaryOp(operators[x.Op], v, 0)
+	}
+	return nil
+}
+
+// literalNode returns a new literal at pos with scalar value v. true and
+// false are qualified names, whatever the package declares them as.
+func literalNode(pos syntax.Pos, v Value) syntax.Expr {
+	text, kind, neg := fgoeval.LiteralText(v)
+	if kind == token.IDENT {
+		return syntax.NewName(pos, fgoeval.Qualified("", text))
+	}
+	lit := &syntax.BasicLit{Value: text}
+	lit.SetPos(pos)
+	switch kind {
+	case token.INT:
+		lit.Kind = syntax.IntLit
+	case token.FLOAT:
+		lit.Kind = syntax.FloatLit
+	case token.STRING:
+		lit.Kind = syntax.StringLit
+	}
+	if !neg {
+		return lit
+	}
+	op := &syntax.Operation{Op: syntax.Sub, X: lit}
+	op.SetPos(pos)
+	return op
 }
 
 // Replace returns a deep copy of n in which nodes for which replace returns

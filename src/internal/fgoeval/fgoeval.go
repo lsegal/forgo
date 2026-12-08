@@ -531,6 +531,9 @@ func fromJSON(x any) Value {
 // value, failing with a message naming ctx (the argument, operand, or
 // variable it came from) otherwise.
 func Scalar(v Value, ctx string) constant.Value {
+	if _, ok := v.(SyntaxTree); ok {
+		Fail("forgo: %s is unevaluated syntax, not a value; use Literal(x) for the value of a literal macro argument", ctx)
+	}
 	cv, ok := v.(constant.Value)
 	if !ok {
 		Fail("forgo: %s must be a scalar (int/float/string/bool) value in comptime evaluation, not a struct/slice/map", ctx)

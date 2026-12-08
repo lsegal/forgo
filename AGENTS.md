@@ -417,7 +417,16 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   template. A single-expression body unwraps so the macro can be used in
   expression position; anything else makes it a statement-position macro.
 - `Splice(x)` substitutes the syntax tree bound to macro parameter `x` (or
-  a value derived from it) into the template.
+  something quoted) into the template. A computed int, float, string or
+  bool is substituted as an untyped literal.
+- `Literal(x)` is the value of an argument that is a string or number
+  literal; anything else is a compile error at that argument.
+- Macro bodies can use the control flow and locals comptime functions can,
+  and call the package's `//fgo:comptime` functions and the native helpers
+  (`fmt.Sprintf`, `strconv.Itoa`, `comptime/embed`, `comptime/json`). Put
+  parsing and other logic in comptime functions, and pass them
+  `Literal(x)`, never `x` itself. Nothing a macro runs can use package-level
+  constants, which are evaluated later.
 - Macro parameter/return types (`Node` above) are placeholders — macro
   signatures are never type-checked, only their expansion is. Don't try to
   give macro parameters real Go types.
@@ -659,6 +668,13 @@ Users install a release via `install/install.sh` (Linux/macOS) or
 - `src/cmd/compile/internal/noder/forgo_pragma.go` — parses
   `//fgo:comptime`/`//fgo:macro`.
 - `src/cmd/compile/internal/noder/forgo_macro.go` — macro expansion pass.
+  `internal/forgo/macro.go` mirrors it. Both run before anything is type
+  checked, so `EvalMacro` turns panics on ill-typed code into errors, and
+  before anything is lowered, so a comptime function's own macro calls are
+  expanded before a macro first uses it (`Interp.Prepare`). Constants have
+  no values yet, so using one there is an error. `Quote`, with the arguments
+  of the `Splice` calls in it, and `Literal` are `fgoeval.Host` expressions;
+  `fgoeval.LiteralText` spells the literals computed values become.
 - Macros and comptime functions of other packages:
   `src/internal/fgoeval/library.go` documents the format (`Library`) and
   qualified names. `noder/forgo_library.go` writes the source of a package's

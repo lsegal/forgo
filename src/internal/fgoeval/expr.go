@@ -87,11 +87,10 @@ func (in *Interp) eval(sc *scope, e Expr, hint *Type) operand {
 		return operand{v: f, t: in.funcSig(f)}
 
 	case *Host:
-		return operand{v: x.Eval(func(name string) (Value, bool) {
-			if v := sc.lookup(name); v != nil && v.cell != nil {
-				return *v.cell, true
-			}
-			return nil, false
+		return operand{v: x.Eval(func(i int) Value {
+			v := copyValue(in.eval(sc, x.Args[i], nil).v)
+			in.at = x.src()
+			return concrete(v)
 		})}
 
 	case *Bad:
@@ -99,6 +98,14 @@ func (in *Interp) eval(sc *scope, e Expr, hint *Type) operand {
 	}
 	in.fail(e, "a type cannot be used as a value in comptime functions")
 	panic("unreachable")
+}
+
+// concrete returns the value in v if v is an interface value, or else v.
+func concrete(v Value) Value {
+	if i, ok := v.(Iface); ok {
+		return i.V
+	}
+	return v
 }
 
 // constant returns the constant called name, if there is one.

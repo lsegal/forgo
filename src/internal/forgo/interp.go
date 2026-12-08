@@ -23,7 +23,9 @@
 // ExpandMacros). Inside a macro body, Quote(func(){ ... }) captures the
 // enclosed statement/expression as an AST template without evaluating it,
 // and Splice(x) marks a point in that template where the AST bound to local
-// variable x should be substituted.
+// variable x should be substituted. Macro bodies can use everything
+// comptime functions can, and call them: Literal(x) is the value of a
+// literal argument, and Splice of a computed value substitutes a literal.
 package forgo
 
 import (
@@ -55,15 +57,23 @@ type NodeVal struct {
 	Node ast.Node
 }
 
+// IsSyntaxTree implements fgoeval.SyntaxTree.
+func (NodeVal) IsSyntaxTree() {}
+
 // Interp evaluates //fgo:comptime and //fgo:macro function bodies. It
 // translates them to fgoeval's trees (see lower.go), which fgoeval.Interp
 // evaluates.
 type Interp struct {
-	// Funcs holds every //fgo:comptime/macro function declared in the
-	// package, by name, so comptime/macro bodies can call one another.
+	// Funcs holds every //fgo:comptime function declared in the package,
+	// by name, so comptime and macro bodies can call them.
 	// Functions of other packages are there by qualified name (see
 	// fgoeval.Library).
 	Funcs map[string]*ast.FuncDecl
+
+	// Prepare, if not nil, is called with each comptime function or method
+	// before it is first used. Macro expansion uses it to expand the macro
+	// calls in its body. It may fail with fgoeval.Fail.
+	Prepare func(*ast.FuncDecl)
 
 	// Fset resolves positions to file names, so the "embed"
 	// (comptime/embed) helpers can read files relative to the source
@@ -93,6 +103,7 @@ type Interp struct {
 	methods map[methodKey]method
 	types   map[string]*ast.TypeSpec
 
+	macro   bool // translating a macro, where Quote and Literal are builtins
 	eval    *fgoeval.Interp
 	lowered map[ast.Node]any // *fgoeval.Func or *fgoeval.TypeDecl, by declaration
 }
@@ -223,22 +234,58 @@ func (in *Interp) fn(fd *ast.FuncDecl, comptime bool) *fgoeval.Func {
 	if fn, ok := in.lowered[fd]; ok {
 		return fn.(*fgoeval.Func)
 	}
+	if comptime && in.Prepare != nil {
+		in.Prepare(fd)
+	}
 	fn := in.lowerFunc(fd)
 	fn.Comptime = comptime
 	in.lowered[fd] = fn
 	return fn
 }
 
+// macroFn returns macro fd translated. The types in its signature are
+// placeholders, whatever the package declares by their names.
+func (in *Interp) macroFn(fd *ast.FuncDecl) *fgoeval.Func {
+	if fn, ok := in.lowered[fd]; ok {
+		return fn.(*fgoeval.Func)
+	}
+	in.macro = true
+	fn := in.lowerFunc(fd)
+	in.macro = false
+	for _, list := range [][]fgoeval.Param{fn.Type.Params, fn.Type.Results} {
+		for i := range list {
+			list[i].Type = &fgoeval.Name{Name: "?"}
+		}
+	}
+	in.lowered[fd] = fn
+	return fn
+}
+
 // EvalMacro runs a //fgo:macro function, binding its parameters to the
 // unevaluated argument syntax trees, and returns the syntax tree the macro
-// expands to.
-func (in *Interp) EvalMacro(fn *ast.FuncDecl, argNodes []ast.Node) (ast.Node, error) {
+// expands to. It reads files for the file containing node at.
+func (in *Interp) EvalMacro(fn *ast.FuncDecl, at ast.Node, argNodes []ast.Node) (node ast.Node, err error) {
+	// Nothing has type-checked the macro, or the comptime functions it
+	// calls, so evaluating them can apply an operation to values it is not
+	// defined for. That is the program's error, not the compiler's.
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(expandError); ok {
+				panic(r) // from Prepare, already positioned
+			}
+			if r == errTooLarge {
+				node, err = nil, errTooLarge
+				return
+			}
+			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
+		}
+	}()
 	vargs := make([]Value, len(argNodes))
 	for i, n := range argNodes {
 		vargs[i] = NodeVal{Node: n}
 	}
 	interp := in.interp()
-	v, err := interp.Call(in.fn(fn, true), vargs)
+	v, err := interp.Call(in.macroFn(fn), at, vargs)
 	if err != nil {
 		return nil, err
 	}
@@ -269,18 +316,6 @@ func ErrorNode(err error, e ast.Expr) ast.Node {
 		}
 	}
 	return e
-}
-
-// scope looks up the variables of a running macro.
-type scope func(name string) (Value, bool)
-
-func (s scope) get(name string) (Value, bool) { return s(name) }
-
-// quote returns the expression evaluating call, a call of Quote.
-func (in *Interp) quote(call *ast.CallExpr) fgoeval.Expr {
-	return &fgoeval.Host{Src: at(call), Eval: func(lookup func(string) (Value, bool)) Value {
-		return in.evalQuote(lookup, call)
-	}}
 }
 
 // IsComptime reports whether fd is a function declaration carrying the
