@@ -984,13 +984,14 @@ diagnostic rather than a crash:
   be used directly as an ordinary runtime value (`fmt.Println(schema)`,
   `content.ReadFile(...)`, passed to a function, etc.). Every reference to
   the same `const` reads from the same underlying data.
-- A composite const with a *map* field still can't be used bare this
-  way — only through field/index access down to a scalar or a further
-  struct, as in `schema.Tags[0]` or `const name = schema.Name` above.
-  Go doesn't statically lay out map data at all, so materializing one as
-  a plain value at an arbitrary reference site is unsupported; using one
-  where it isn't supported reports a specific compile error rather than
-  crashing.
+- A const that is or contains a *map* can be used as a value too, but Go
+  can't lay out map data statically, so each use builds the map at run time,
+  like a map literal written there. `m["key"]` with a constant key and
+  `len(m)` are constants and build nothing (a missing key gives the zero
+  value, as at run time); `m[k]` with a variable `k` builds the whole map for
+  one lookup, so for those, copy the const to a variable once
+  (`var table = m`). Assigning to an element of a const map, or calling
+  `delete` or `clear` on it, is an error. The keys must be strings.
 - A constant can't hold a value in an interface, at any depth, since Go has
   no constants of interface type: `json.Unmarshal[map[string]any](s)["port"]`
   as a `const` initializer is an error. Use a concrete type
