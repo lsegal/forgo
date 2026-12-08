@@ -155,7 +155,7 @@ func Limits() (bool, bool) {
 	return lib.Short("abcd"), lib.Short("abcde")
 }
 `
-	const long = `6:28-6:46: cannot use "too long" (untyped string constant) as bool value in return statement`
+	const long = `6:28-6:46: cannot use "too long" (untyped string constant) as bool value in return statement (in expansion of macro Short)`
 	cache := t.TempDir()
 	for _, name := range []string{"source", "cached"} {
 		t.Run(name, func(t *testing.T) {
@@ -164,6 +164,8 @@ func Limits() (bool, bool) {
 			s.wantDiagnostics("app/limit.go", long)
 			s.replace("size/size.go", "Max = 2", "Max = 3")
 			s.wantDiagnostics("app/limit.go")
+			s.replace("size/size.go", "Max = 3", "Max = 2")
+			s.wantDiagnostics("app/limit.go", long)
 		})
 	}
 }
