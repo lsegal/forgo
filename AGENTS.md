@@ -817,6 +817,12 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `internal/forgo` that `go/types` uses. New macro
   abilities belong in `internal/forgo`'s expander, which forgopls and
   `go vet` both use.
+- For the holes of string literals, `ExpandCopy` returns copies of the source
+  files (`Expansion.Source`) whose literals have the expressions in
+  `ast.BasicLit.Holes`. Nothing else sets that field. The gopls package uses
+  those files, so features that walk its trees find what is in holes.
+  `parsego.File.NodeEnd`, which the script adds, has the ends of identifiers
+  with escapes in them. `forgopls/holes_test.go` tests this.
 - forgopls type checks dependencies from source, so it can't read macros and
   comptime functions from the compiler's export data.
   `src/internal/forgo/{export,names}.go` is a `go/ast` port of

@@ -535,15 +535,16 @@ func fileLine(uri string, r span) string {
 	return fmt.Sprintf("%s:%d", uri[strings.LastIndex(uri, "/")+1:], r.Start.Line+1)
 }
 
-// rename returns the "file:line" of each edit renaming the name at text.
-func (s *server) rename(name, text, newName string) []string {
+type edit struct {
+	Range   span   `json:"range"`
+	NewText string `json:"newText"`
+}
+
+// renameEdits returns the edits that rename the name at text, by URI.
+func (s *server) renameEdits(name, text, newName string) map[string][]edit {
 	s.t.Helper()
 	params := s.at(name, text)
 	params["newName"] = newName
-	type edit struct {
-		Range   span   `json:"range"`
-		NewText string `json:"newText"`
-	}
 	var res struct {
 		Changes         map[string][]edit `json:"changes"`
 		DocumentChanges []struct {
@@ -554,19 +555,40 @@ func (s *server) rename(name, text, newName string) []string {
 		} `json:"documentChanges"`
 	}
 	json.Unmarshal(s.call("textDocument/rename", params), &res)
+	edits := map[string][]edit{}
+	maps.Copy(edits, res.Changes)
+	for _, c := range res.DocumentChanges {
+		edits[c.TextDocument.URI] = append(edits[c.TextDocument.URI], c.Edits...)
+	}
+	return edits
+}
+
+// rename returns the "file:line" of each edit renaming the name at text.
+func (s *server) rename(name, text, newName string) []string {
+	s.t.Helper()
 	var out []string
-	for uri, edits := range res.Changes {
+	for uri, edits := range s.renameEdits(name, text, newName) {
 		for _, e := range edits {
 			out = append(out, fileLine(uri, e.Range))
 		}
 	}
-	for _, c := range res.DocumentChanges {
-		for _, e := range c.Edits {
-			out = append(out, fileLine(c.TextDocument.URI, e.Range))
-		}
-	}
 	slices.Sort(out)
 	return out
+}
+
+// renamed returns the file, which must be ASCII, after renaming the name at
+// text.
+func (s *server) renamed(name, text, newName string) string {
+	s.t.Helper()
+	src := s.files[name]
+	lines := strings.SplitAfter(src, "\n")
+	offset := func(p position) int { return len(strings.Join(lines[:p.Line], "")) + p.Character }
+	edits := s.renameEdits(name, text, newName)[s.uri(name)]
+	slices.SortFunc(edits, func(a, b edit) int { return offset(b.Range.Start) - offset(a.Range.Start) })
+	for _, e := range edits {
+		src = src[:offset(e.Range.Start)] + e.NewText + src[offset(e.Range.End):]
+	}
+	return src
 }
 
 func (s *server) completion(name, text string) []string {

@@ -32,6 +32,15 @@ func twice(text ast.Node) ast.Node {
 //fgo:macro
 func text(text ast.Node) ast.Node { return text.Parts()[0] }
 
+//fgo:macro typed
+func typed(text ast.Node) ast.Node {
+	parts := text.Parts()
+	if parts[1].Type().Kind() != "int" {
+		parts[1].Error("want an int")
+	}
+	return ast.Call(Quote(func() { values }), parts...)
+}
+
 //fgo:macro
 func whole(text ast.Node) ast.Node { return text }
 
@@ -54,6 +63,7 @@ func TestHoleObjects(t *testing.T) {
 		{"list(`${list(\"${v}\") + v}`)", "v v"},
 		{`list("${list(\"\\t${v}\")}")`, "v"},
 		{"list(`${func(x int) int { return x + v }(1)}`)", "v"},
+		{"typed(`a ${v} ${list(\"${s.f}\")}`)", "v s"},
 		{"list(`$${v} $v {v}`)", ""},
 		// Not part of the expansion.
 		{"text(`a ${v}`)", "v"},
@@ -123,11 +133,14 @@ func TestHoleFiles(t *testing.T) {
 		files = append(files, f)
 	}
 	conf := &types.Config{Importer: importer.Default()}
-	p := Expand(conf, "p", fset, files)
+	p := Expand(conf, "p", fset, files, true)
 	if p.Source[0] == files[0] || p.Source[1] != files[1] || p.Source[2] != files[2] {
 		t.Error("only the first file should be a copy")
 	}
-	again := Expand(conf, "p", fset, p.Source)
+	again := Expand(conf, "p", fset, p.Source, true)
+	if plain := Expand(conf, "p", fset, files, false); plain.Source[0] != files[0] || len(plain.x.Holes) > 0 {
+		t.Error("got holes that were not asked for")
+	}
 	for _, p := range []*Package{p, again} {
 		holes := 0
 		for n := range ast.Preorder(p.Source[0]) {

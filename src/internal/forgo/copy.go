@@ -90,8 +90,9 @@ func isMacroDecl(d ast.Decl) bool {
 // [ExpandMacrosImporting] does, but leaves files alone and keeps going after
 // errors. It returns nil if there are no macros files could call.
 //
-// Conf and path are as for [ExpandTypedMacros].
-func ExpandCopy(conf any, path string, fset *token.FileSet, files []*ast.File, importPkg func(path string) Package) *Expansion {
+// Conf and path are as for [ExpandTypedMacros]. If holes is not set, files are
+// Expansion.Source, and it has no Holes.
+func ExpandCopy(conf any, path string, fset *token.FileSet, files []*ast.File, holes bool, importPkg func(path string) Package) *Expansion {
 	ex := newExpander(fset)
 	ex.conf, ex.pkgPath = conf, path
 	imports, err := ex.imports(files, importPkg)
@@ -144,7 +145,7 @@ func ExpandCopy(conf any, path string, fset *token.FileSet, files []*ast.File, i
 		for _, d := range f.Decls {
 			calls := false
 			if !isMacroDecl(d) {
-				d, calls = cp.sourceDecl(ex, d, imports[i])
+				d, calls = cp.sourceDecl(ex, d, imports[i], holes)
 			}
 			src.Decls = append(src.Decls, d)
 			if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
@@ -197,10 +198,10 @@ type copyExpand struct {
 }
 
 // sourceDecl returns what x.Source has for d: a copy if it has both macro
-// calls and string literals that can have holes.
-func (cp *copyExpand) sourceDecl(ex *expander, d ast.Decl, imports []*fileImport) (_ ast.Decl, calls bool) {
+// calls and string literals that can have holes, and those are wanted.
+func (cp *copyExpand) sourceDecl(ex *expander, d ast.Decl, imports []*fileImport, holes bool) (_ ast.Decl, calls bool) {
 	src := d
-	if len(holeLits(d)) > 0 {
+	if holes && len(holeLits(d)) > 0 {
 		src = new(Interp).copyTree(d).(ast.Decl)
 	}
 	if !cp.findCalls(ex, src, imports) {
@@ -285,7 +286,8 @@ func (cp *copyExpand) findCalls(ex *expander, n ast.Node, imports []*fileImport)
 				cp.x.Calls = append(cp.x.Calls, call)
 			}
 		}
-		return true
+		_, isLit := n.(*ast.BasicLit) // which may have holes from before
+		return !isLit
 	})
 	return len(cp.x.Calls) > before
 }
