@@ -12,8 +12,10 @@ import (
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/forgo"
+	"cmd/compile/internal/importer"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types"
+	"cmd/compile/internal/types2"
 )
 
 // forgoExpandMacros removes every //fgo:macro function declaration from the
@@ -37,7 +39,7 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		macros:   maps.Clone(forgoLibraryMacros),
 		shadowed: map[string]bool{},
 		bodies:   map[*syntax.FuncDecl]forgoBodyState{},
-		consts:   map[string]bool{},
+		imports:  imports,
 	}
 	ex.interp = &forgo.Interp{
 		Prepare: ex.prepare,
@@ -54,13 +56,10 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 	ex.interp.DeclareLibrary(&forgo.Imported)
 	macros := map[*syntax.File][]*syntax.FuncDecl{}
 	for _, p := range noders {
+		ex.interp.DeclareConsts(p.file.DeclList)
 		kept := p.file.DeclList[:0]
 		for _, d := range p.file.DeclList {
 			switch d := d.(type) {
-			case *syntax.ConstDecl:
-				for _, n := range d.NameList {
-					ex.consts[n.Value] = true
-				}
 			case *syntax.FuncDecl:
 				if forgoIsMacro(d) {
 					macros[p.file] = append(macros[p.file], d)
@@ -129,7 +128,9 @@ type forgoExpander struct {
 	shadowed map[string]bool
 
 	bodies map[*syntax.FuncDecl]forgoBodyState
-	consts map[string]bool // the package's constants
+
+	imports  map[*syntax.File][]*forgoImport
+	packages map[string]*types2.Package // see importedConst
 }
 
 // forgoBodyState tells how far the macro calls in a function's body are
@@ -246,19 +247,48 @@ func (ex *forgoExpander) prepare(fd *syntax.FuncDecl) {
 	}
 }
 
-// constant implements Interp's Const. The values of constants are not known
-// yet, so using one is an error.
+// constant implements Interp's Const for the constants of other packages.
+// The interpreter evaluates those of this package itself.
 func (ex *forgoExpander) constant(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
-	if path, _, ok := fgoeval.SplitQualified(name); ok && path != "" || !ok && ex.consts[name] {
-		fgoeval.Fail("forgo: cannot use %s in a macro, or in a comptime function it calls: macros are expanded before constants are evaluated", name)
+	if c := ex.importedConst(name); c != nil {
+		return types2.ForgoConst(c, nil, ex.interp.HasType)
 	}
 	return nil, nil, false
 }
 
-// hasFunc reports whether macros can use the function or type with qualified
-// name q.
-func (ex *forgoExpander) hasFunc(q string) bool {
-	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) {
+// importedConst returns the constant of another package with qualified name
+// q, or nil. The export data of this package's imports has those that the
+// libraries in it refer to, of whatever package and exported or not.
+func (ex *forgoExpander) importedConst(q string) *types2.Const {
+	path, name, ok := fgoeval.SplitQualified(q)
+	if !ok || path == "" {
+		return nil
+	}
+	if ex.packages == nil {
+		// The type checker imports the packages again, into a context of
+		// its own.
+		ex.packages = map[string]*types2.Package{}
+		ctxt := types2.NewContext()
+		for _, imps := range ex.imports {
+			for _, imp := range imps {
+				if pkg := ex.packages[imp.path]; imp.pr != nil && (pkg == nil || !pkg.Complete()) {
+					importer.ReadPackage(ctxt, ex.packages, *imp.pr)
+				}
+			}
+		}
+	}
+	pkg := ex.packages[path]
+	if pkg == nil {
+		return nil
+	}
+	c, _ := pkg.Scope().Lookup(name).(*types2.Const)
+	return c
+}
+
+// hasDecl reports whether macros can use the function, type or constant with
+// qualified name q.
+func (ex *forgoExpander) hasDecl(q string) bool {
+	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) || ex.importedConst(q) != nil {
 		return true
 	}
 	path, name, _ := fgoeval.SplitQualified(q)
@@ -270,7 +300,13 @@ func (ex *forgoExpander) hasFunc(q string) bool {
 func (ex *forgoExpander) imported(imports []*forgoImport, pkg, name string) string {
 	for _, imp := range imports {
 		q := fgoeval.Qualified(imp.path, name)
-		if pkg != "" && imp.name == pkg || pkg == "" && imp.name == "." && types.IsExported(name) && ex.hasFunc(q) {
+		if pkg != "" && imp.name == pkg {
+			if !types.IsExported(name) { // the type checker doesn't see macros
+				fgoeval.Fail("forgo: name %s not exported by package %s", name, pkg)
+			}
+			return q
+		}
+		if pkg == "" && imp.name == "." && types.IsExported(name) && ex.hasDecl(q) {
 			return q
 		}
 	}

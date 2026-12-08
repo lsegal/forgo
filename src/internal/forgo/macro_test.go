@@ -244,6 +244,126 @@ func late(n int) int { return twice(n) }
 	}
 }
 
+func TestMacroConstants(t *testing.T) {
+	const decls = `
+import (
+	"comptime/json"
+	"fmt"
+)
+
+const size = 2
+
+const (
+	_  = iota
+	KB = 1 << (10 * iota)
+	MB
+)
+
+type level uint8
+
+//fgo:comptime
+func (l level) String() string { return names[l] }
+
+const (
+	low, lowBit level = iota, 1 << iota
+	mid, midBit
+	high, highBit
+)
+
+const names = list()
+
+//fgo:comptime
+func list() []string { return []string{"low", "mid", "high"} }
+
+const wrapped uint8 = 200
+
+const (
+	later    = derived + 1
+	derived  = scaled(size)
+	greeting = fmt.Sprintf("%s-%d", "v", derived)
+	letter   = 'a'
+	ratio    = 7 / 2.0
+)
+
+type config struct {
+	Name  string
+	Ports [size]int
+}
+
+const conf = json.Unmarshal[config]("{\"Name\": \"srv\", \"Ports\": [80, 443]}")
+
+//fgo:comptime
+func scaled(n int) int { return triple(n) * size }
+
+//fgo:macro
+func triple(x Node) Node { return Quote(func() { Splice(x) * 3 }) }
+
+//fgo:comptime
+func get(name string) string {
+	switch name {
+	case "size":
+		return fmt.Sprintf("%d", size)
+	case "iota":
+		return fmt.Sprintf("%d %d", KB, MB)
+	case "group":
+		return fmt.Sprintf("%d %d %d %d %v %v", lowBit, midBit, highBit, high, mid, names[2])
+	case "typed":
+		x := wrapped + wrapped
+		return fmt.Sprintf("%d", x)
+	case "order":
+		return fmt.Sprintf("%d %d %s", later, derived, greeting)
+	case "rune":
+		r := letter
+		return fmt.Sprintf("%v", r == 97)
+	case "ratio":
+		return fmt.Sprintf("%v", ratio)
+	case "struct":
+		c := conf
+		return fmt.Sprintf("%s %d %d", c.Name, conf.Ports[1], len(conf.Ports))
+	case "local":
+		const size = 5
+		return fmt.Sprintf("%d", size)
+	}
+	return "?"
+}
+
+//fgo:macro
+func value(name Node) Node { return Quote(func() { Splice(get(Literal(name))) }) }
+
+//fgo:macro
+func direct() Node {
+	if size > 1 {
+		return Quote(func() { big(Splice(size), size) })
+	}
+	return Quote(func() { small() })
+}
+`
+	for _, test := range []struct{ body, want string }{
+		{`direct()`, `big(2, size)`},
+		{`value("size")`, `"2"`},
+		{`value("iota")`, `"1024 1048576"`},
+		{`value("group")`, `"1 2 4 2 mid high"`},
+		{`value("typed")`, `"144"`},
+		{`value("order")`, `"13 12 v-12"`},
+		{`value("rune")`, `"true"`},
+		{`value("ratio")`, `"3.5"`},
+		{`value("struct")`, `"srv 443 2"`},
+		{`value("local")`, `"5"`},
+	} {
+		got, _, err := expand(t, decls+"func F() { "+test.body+" }\n")
+		if err != nil {
+			t.Errorf("%s: %v", test.body, err)
+		} else if want := "{ " + test.want + " }"; got != want {
+			t.Errorf("%s expanded to %s, want %s", test.body, got, want)
+		}
+	}
+
+	got, _, err := expand(t, strings.Replace(decls, "const size = 2", "const size = 1", 1)+"func F() { direct() }\n")
+	if err != nil || got != "{ small() }" {
+		t.Errorf("with another constant, direct() expanded to %s, %v", got, err)
+	}
+}
+
 func TestMacroComptimeErrors(t *testing.T) {
 	for _, test := range []struct{ src, want string }{
 		{"//fgo:macro\nfunc m(x, y Node) Node { v := Literal(y); return Quote(func() { Splice(v) }) }\nfunc F(s string) { m(1, s) }",
@@ -260,8 +380,22 @@ func TestMacroComptimeErrors(t *testing.T) {
 			"p.go:3:28: macro m: forgo: cannot call c while expanding a macro call in its own body"},
 		{"//fgo:macro\nfunc m(x Node) Node { v := []int{1}; return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
 			"p.go:4:12: macro m: forgo: cannot splice this value"},
-		{"const k = 2\n//fgo:comptime\nfunc c(n int) int { return n * k }\n//fgo:macro\nfunc m(x Node) Node { v := c(Literal(x)); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
-			"p.go:7:12: macro m: forgo: cannot use k in a macro"},
+		{"const a = b\nconst b = a + 1\n//fgo:macro\nfunc m() Node { v := a; return Quote(func() { Splice(v) }) }\nfunc F() { m() }",
+			"p.go:6:12: macro m: forgo: constant a depends on itself"},
+		{"const k = c()\n//fgo:comptime\nfunc c() int { return k }\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }\nfunc F() { m() }",
+			"p.go:7:12: macro m: forgo: constant k depends on itself"},
+		{"const k = c()\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }\nfunc F() { m() }\n//fgo:comptime\nfunc c() int { return m() }",
+			"p.go:7:23: macro m: forgo: constant k depends on itself"},
+		{"const k = c()\n//fgo:comptime\nfunc c() int { return m() }\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }",
+			"p.go:4:23: macro m: forgo: cannot call c while expanding a macro call in its own body"},
+		{"const k = &struct{}{}\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }\nfunc F() { m() }",
+			"macro m: forgo: a pointer cannot be part of a constant"},
+		{"const a, k = 1\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }\nfunc F() { m() }",
+			"macro m: forgo: missing init expr for constant k"},
+		{"var k = 1\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }\nfunc F() { m() }",
+			"macro m: forgo: undefined: k"},
+		{"import \"fmt\"\n//fgo:macro\nfunc m() Node { v := fmt.x; return Quote(func() { Splice(v) }) }\nfunc F() { m() }",
+			"macro m: forgo: name x not exported by package fmt"},
 	} {
 		_, _, err := expand(t, test.src)
 		if err == nil || !strings.Contains(err.Error(), test.want) {

@@ -102,6 +102,7 @@ type Interp struct {
 
 	methods map[methodKey]method
 	types   map[string]*ast.TypeSpec
+	consts  map[string]*constGroup
 
 	macro   bool // translating a macro, where Quote and Literal are builtins
 	eval    *fgoeval.Interp
@@ -139,6 +140,42 @@ func (in *Interp) DeclareType(d *ast.TypeSpec) {
 		in.types = map[string]*ast.TypeSpec{}
 	}
 	in.types[d.Name.Name] = d
+}
+
+// A constGroup is a constant declaration, which can declare several in
+// parentheses.
+type constGroup struct {
+	decl    *ast.GenDecl
+	lowered []fgoeval.Stmt // nil until one of them is used
+}
+
+// DeclareConsts adds the package-level constants that d declares, to be
+// evaluated when they are used instead of with Const.
+func (in *Interp) DeclareConsts(d *ast.GenDecl) {
+	if in.consts == nil {
+		in.consts = map[string]*constGroup{}
+	}
+	g := &constGroup{decl: d}
+	for _, spec := range d.Specs {
+		if spec, ok := spec.(*ast.ValueSpec); ok {
+			for _, n := range spec.Names {
+				in.consts[n.Name] = g
+			}
+		}
+	}
+}
+
+// constDecl returns the declaration of the constant called name translated,
+// or nil if DeclareConsts did not add one.
+func (in *Interp) constDecl(name string) *fgoeval.Const {
+	g := in.consts[name]
+	if g == nil {
+		return nil
+	}
+	if g.lowered == nil {
+		g.lowered = in.localDecl(&ast.DeclStmt{Decl: g.decl})
+	}
+	return fgoeval.FindConst(g.lowered, name)
 }
 
 // DeclareLibrary adds the comptime functions of other packages.
@@ -216,7 +253,8 @@ func (in *Interp) interp() *fgoeval.Interp {
 				}
 				return fgoeval.UsualImport(pkg, name)
 			},
-			Const: in.Const,
+			ConstDecl: in.constDecl,
+			Const:     in.Const,
 			FileDir: func(at any) string {
 				if n, ok := at.(ast.Node); ok {
 					return in.fileDir(n.Pos())

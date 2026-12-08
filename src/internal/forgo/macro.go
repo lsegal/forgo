@@ -292,7 +292,6 @@ func newExpander(fset *token.FileSet) *expander {
 		shadowed: map[string]bool{},
 		parsed:   map[string]bool{},
 		bodies:   map[*ast.FuncDecl]bodyState{},
-		consts:   map[string]bool{},
 
 		fileImports: map[*token.File][]*fileImport{},
 	}
@@ -342,16 +341,12 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 		for _, d := range f.Decls {
 			switch d := d.(type) {
 			case *ast.GenDecl:
+				if d.Tok == token.CONST {
+					ex.interp.DeclareConsts(d)
+				}
 				for _, spec := range d.Specs {
-					switch spec := spec.(type) {
-					case *ast.TypeSpec:
+					if spec, ok := spec.(*ast.TypeSpec); ok {
 						ex.interp.DeclareType(spec)
-					case *ast.ValueSpec:
-						if d.Tok == token.CONST {
-							for _, n := range spec.Names {
-								ex.consts[n.Name] = true
-							}
-						}
 					}
 				}
 			case *ast.FuncDecl:
@@ -464,7 +459,6 @@ type expander struct {
 	shadowed map[string]bool
 
 	bodies map[*ast.FuncDecl]bodyState
-	consts map[string]bool // the package's constants
 
 	fileImports map[*token.File][]*fileImport
 }
@@ -510,19 +504,31 @@ func (ex *expander) prepare(fd *ast.FuncDecl) {
 	}
 }
 
-// constant implements Interp's Const. The values of constants are not known
-// yet, so using one is an error.
+// constant implements Interp's Const for the constants of other packages.
+// The interpreter evaluates those of this package itself.
 func (ex *expander) constant(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
-	if path, _, ok := fgoeval.SplitQualified(name); ok && path != "" || !ok && ex.consts[name] {
-		fgoeval.Fail("forgo: cannot use %s in a macro, or in a comptime function it calls: macros are expanded before constants are evaluated", name)
+	path, name, ok := fgoeval.SplitQualified(name)
+	if !ok || path == "" || PackageConst == nil {
+		return nil, nil, false
 	}
-	return nil, nil, false
+	var pkgs []Package
+	for _, imps := range ex.fileImports {
+		for _, imp := range imps {
+			if imp.pkg != nil {
+				pkgs = append(pkgs, imp.pkg)
+			}
+		}
+	}
+	return PackageConst(pkgs, path, name, ex.interp.HasType)
 }
 
-// hasFunc reports whether macros can use the function or type with qualified
-// name q.
-func (ex *expander) hasFunc(q string) bool {
+// hasDecl reports whether macros can use the function, type or constant with
+// qualified name q.
+func (ex *expander) hasDecl(q string) bool {
 	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) {
+		return true
+	}
+	if _, _, ok := ex.constant(q, false); ok {
 		return true
 	}
 	path, name, _ := fgoeval.SplitQualified(q)
@@ -537,7 +543,13 @@ func (ex *expander) imported(pos token.Pos, pkg, name string) string {
 			path = imp.pkg.Path()
 		}
 		q := fgoeval.Qualified(path, name)
-		if pkg != "" && imp.name == pkg || pkg == "" && imp.name == "." && ast.IsExported(name) && ex.hasFunc(q) {
+		if pkg != "" && imp.name == pkg {
+			if !ast.IsExported(name) { // the type checker doesn't see macros
+				fgoeval.Fail("forgo: name %s not exported by package %s", name, pkg)
+			}
+			return q
+		}
+		if pkg == "" && imp.name == "." && ast.IsExported(name) && ex.hasDecl(q) {
 			return q
 		}
 	}

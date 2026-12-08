@@ -7,6 +7,7 @@ package fgoeval
 import (
 	"go/constant"
 	"go/token"
+	"slices"
 )
 
 // This file declares the syntax trees Interp evaluates. They are what
@@ -288,6 +289,17 @@ type TypeDecl struct {
 	TParams []Param
 	Alias   bool
 	Type    Expr
+}
+
+// FindConst returns the declaration in list, the translated declarations of
+// a group, that declares the constant called name, or nil.
+func FindConst(list []Stmt, name string) *Const {
+	for _, s := range list {
+		if c, ok := s.(*Const); ok && slices.Contains(c.Names, name) {
+			return c
+		}
+	}
+	return nil
 }
 
 // Func is a function or method declaration.

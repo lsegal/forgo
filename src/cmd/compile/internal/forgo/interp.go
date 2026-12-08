@@ -83,6 +83,7 @@ type Interp struct {
 
 	methods map[methodKey]method
 	types   map[string]*syntax.TypeDecl
+	consts  map[string]*constGroup
 
 	macro   bool // translating a macro, where Quote and Literal are builtins
 	eval    *fgoeval.Interp
@@ -120,6 +121,50 @@ func (in *Interp) DeclareType(d *syntax.TypeDecl) {
 		in.types = map[string]*syntax.TypeDecl{}
 	}
 	in.types[d.Name.Value] = d
+}
+
+// A constGroup is a constant declaration, or several in parentheses.
+type constGroup struct {
+	decls   []syntax.Decl
+	lowered []fgoeval.Stmt // nil until one of them is used
+}
+
+// DeclareConsts adds the package-level constants in decls, the declarations
+// of a file, to be evaluated when they are used instead of with Const.
+func (in *Interp) DeclareConsts(decls []syntax.Decl) {
+	if in.consts == nil {
+		in.consts = map[string]*constGroup{}
+	}
+	var group *syntax.Group
+	var g *constGroup
+	for _, d := range decls {
+		d, ok := d.(*syntax.ConstDecl)
+		if !ok {
+			group = nil
+			continue
+		}
+		if d.Group == nil || d.Group != group {
+			g = new(constGroup)
+			group = d.Group
+		}
+		g.decls = append(g.decls, d)
+		for _, n := range d.NameList {
+			in.consts[n.Value] = g
+		}
+	}
+}
+
+// constDecl returns the declaration of the constant called name translated,
+// or nil if DeclareConsts did not add one.
+func (in *Interp) constDecl(name string) *fgoeval.Const {
+	g := in.consts[name]
+	if g == nil {
+		return nil
+	}
+	if g.lowered == nil {
+		g.lowered = in.localDecls(g.decls)
+	}
+	return fgoeval.FindConst(g.lowered, name)
 }
 
 // DeclareLibrary adds the comptime functions of other packages.
@@ -197,8 +242,9 @@ func (in *Interp) interp() *fgoeval.Interp {
 				}
 				return fgoeval.UsualImport(pkg, name)
 			},
-			Const:  in.Const,
-			Inputs: &Inputs,
+			ConstDecl: in.constDecl,
+			Const:     in.Const,
+			Inputs:    &Inputs,
 			FileDir: func(at any) string {
 				if n, ok := at.(syntax.Node); ok {
 					return fileDir(n.Pos())

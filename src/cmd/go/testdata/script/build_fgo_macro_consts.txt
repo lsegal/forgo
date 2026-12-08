@@ -1,0 +1,264 @@
+# forgo: macros, and the comptime functions they call, can use package-level
+# constants, and vet agrees with the compiler.
+
+go run ./own
+stdout '^2 fast 2048 mid\nown data 8\n$'
+go vet ./own
+! stderr .
+
+# A file that such a constant reads is a build input.
+cp changed.txt own/data.txt
+go run ./own
+stdout '^changed 7\n$'
+
+# An exported macro can use the unexported constants of its package, and
+# those of packages that the caller doesn't import. Their files are in the
+# library's directory.
+go run ./app
+stdout '^users,posts 2 6 true\n5 3\n$'
+go vet ./app
+! stderr .
+
+# Changing the file rebuilds the packages that call the macro.
+go build -v -o $devnull ./app
+! stderr .
+cp schema2.txt lib/schema.txt
+go build -v -o $devnull ./app
+stderr '^m/lib$'
+stderr '^m/app$'
+go run ./app
+stdout '^users,posts,tags 3 9 true\n5 3\n$'
+go vet ./app
+! stderr .
+
+# Changing only a constant does, too.
+cp deep2.txt lib/deep/deep.fgo
+go run ./app
+stdout '^users,posts,tags 3 12 true\n5 4\n$'
+
+# A constant that depends on the macro using it is a compile error.
+! go build ./cycle
+stderr 'cycle\.fgo:13:9: macro viaFunc: forgo: cannot call count while expanding a macro call in its own body'
+stderr 'cycle\.fgo:23:2: macro direct: forgo: constant a depends on itself'
+! stderr 'internal compiler error'
+! go vet ./cycle
+stderr 'cycle\.fgo:13:'
+
+# The type checker doesn't see macro bodies, so expansion checks this.
+! go build ./unexported
+stderr 'unexported\.fgo:11:2: macro m: forgo: name perTable not exported by package lib'
+
+-- go.mod --
+module m
+
+go 1.27
+-- own/main.fgo --
+package main
+
+import "fmt"
+
+//fgo:macro
+func show() Node {
+	desc := describe()
+	if mode == "fast" {
+		return Quote(func() { fmt.Println(Splice(size), "fast", Splice(desc)) })
+	}
+	return Quote(func() { fmt.Println("slow") })
+}
+
+//fgo:macro
+func data() Node {
+	return Quote(func() { fmt.Println(Splice(text), Splice(length)) })
+}
+
+func main() {
+	show() if length == 8
+	data()
+}
+-- own/consts.fgo --
+package main
+
+import (
+	"comptime/embed"
+	"fmt"
+)
+
+type level int
+
+const (
+	low level = iota
+	mid
+)
+
+//fgo:comptime
+func (l level) String() string {
+	return "low" if l == low
+	return "mid"
+}
+
+const (
+	_  = iota
+	kb = 1 << (10 * iota)
+)
+
+const (
+	total = size * kb
+	size  = pick(mode)
+	mode  = "fast"
+)
+
+const text = trim(embed.ReadFile("data.txt"))
+const length = count(text)
+
+//fgo:comptime
+func trim(s string) string { return s[:len(s)-1] }
+
+//fgo:comptime
+func count(s string) int { return len(s) }
+
+//fgo:comptime
+func pick(m string) int {
+	return 2 if m == "fast"
+	return 1
+}
+
+//fgo:comptime
+func describe() string { return fmt.Sprintf("%d %v", total, mid) }
+-- lib/deep/deep.fgo --
+package deep
+
+const Factor = 3
+-- deep2.txt --
+package deep
+
+const Factor = 4
+-- lib/lib.fgo --
+package lib
+
+import (
+	"comptime/embed"
+	"fmt"
+
+	"m/lib/deep"
+)
+
+const schema = trim(embed.ReadFile("schema.txt"))
+
+//fgo:comptime
+func trim(s string) string { return s[:len(s)-1] }
+
+const perTable uint8 = deep.Factor
+
+type table struct {
+	Name string
+	Size int
+}
+
+const tables = parse(schema)
+
+//fgo:comptime
+func parse(s string) []table {
+	var out []table
+	name := ""
+	for i := 0; i < len(s); i++ {
+		if s[i] == ',' {
+			out = append(out, table{name, i})
+			name = ""
+			continue
+		}
+		name += s[i:i+1]
+	}
+	return append(out, table{name, len(s)})
+}
+
+//fgo:comptime
+func has(name string) bool {
+	for _, t := range tables {
+		return true if t.Name == name
+	}
+	return false
+}
+
+//fgo:macro
+func Table(name Node) Node {
+	ok := has(Literal(name))
+	size := len(tables) * int(perTable)
+	return Quote(func() { found(Splice(schema), Splice(len(tables)), Splice(size), Splice(ok)) })
+}
+
+func found(schema string, tables, size int, ok bool) { fmt.Println(schema, tables, size, ok) }
+
+const Public = 5
+-- app/main.fgo --
+package main
+
+import (
+	"fmt"
+
+	"m/lib"
+	. "m/lib/deep"
+)
+
+const perTable = "not this one"
+
+//fgo:macro
+func sum() Node {
+	a, b := lib.Public, Factor
+	return Quote(func() { fmt.Println(Splice(a), Splice(b)) })
+}
+
+func main() {
+	_ = perTable
+	lib.Table("posts")
+	sum()
+}
+-- cycle/cycle.fgo --
+package cycle
+
+const a = b
+const b = a + 1
+
+//fgo:macro
+func direct() Node { n := a; return Quote(func() { use(Splice(n)) }) }
+
+const viaConst = count()
+
+//fgo:comptime
+func count() int {
+	return viaFunc()
+}
+
+//fgo:macro
+func viaFunc() Node {
+	n := viaConst
+	return Quote(func() { Splice(n) })
+}
+
+func F() {
+	direct()
+	direct()
+	use(viaFunc())
+}
+
+func use(int) {}
+-- unexported/unexported.fgo --
+package unexported
+
+import "m/lib"
+
+//fgo:macro
+func m() Node { n := lib.perTable; return Quote(func() { use(Splice(n)) }) }
+
+func use(any) {}
+
+func F() {
+	m()
+}
+-- own/data.txt --
+own data
+-- changed.txt --
+changed
+-- lib/schema.txt --
+users,posts
+-- schema2.txt --
+users,posts,tags

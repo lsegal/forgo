@@ -110,13 +110,21 @@ func concrete(v Value) Value {
 
 // constant returns the constant called name, if there is one.
 func (in *Interp) constant(sc *scope, name string) (operand, bool) {
-	if in.Const == nil {
-		return operand{}, false
-	}
 	if x, ok := in.consts[name]; ok && !sc.fold {
 		return x, true
 	}
 	at := in.at
+	if in.ConstDecl != nil {
+		if d := in.ConstDecl(name); d != nil {
+			x := in.packageConst(name, d)
+			in.at = at
+			in.keepConst(name, x)
+			return x, true
+		}
+	}
+	if in.Const == nil {
+		return operand{}, false
+	}
 	cv, typ, ok := in.Const(name, sc.fold)
 	in.at = at
 	if !ok {
@@ -128,12 +136,59 @@ func (in *Interp) constant(sc *scope, name string) (operand, bool) {
 		x.v = in.assignable(operand{v: x.v}, x.t)
 	}
 	if !sc.fold {
-		if in.consts == nil {
-			in.consts = map[string]operand{}
-		}
-		in.consts[name] = x
+		in.keepConst(name, x)
 	}
 	return x, true
+}
+
+func (in *Interp) keepConst(name string, x operand) {
+	if in.consts == nil {
+		in.consts = map[string]operand{}
+	}
+	in.consts[name] = x
+}
+
+// packageConst evaluates the constant called name, which d declares. Its
+// value is the one the type checker will give it: one that a constant can
+// have, read from the files of this package.
+func (in *Interp) packageConst(name string, d *Const) operand {
+	if in.pending[name] {
+		Fail("forgo: constant %s depends on itself", name)
+	}
+	if in.pending == nil {
+		in.pending = map[string]bool{}
+	}
+	in.pending[name] = true
+	defer func(dir string) {
+		in.dir = dir
+		delete(in.pending, name)
+	}(in.dir)
+	in.dir = in.FileDir(d.src())
+
+	i := slices.Index(d.Names, name)
+	if i < 0 || i >= len(d.Values) {
+		in.fail(d, "missing init expr for constant %s", name)
+	}
+	sc := newScope(nil)
+	sc.iota = constant.MakeInt64(int64(d.Iota))
+	var t *Type
+	if d.Type != nil {
+		t = in.resolve(sc, d.Type)
+	}
+	x := in.eval(sc, d.Values[i], t)
+	in.at = d.Values[i].src()
+	cv, ok := ToConstant(Plain(x.v))
+	if !ok {
+		in.fail(d.Values[i], "the value of %s is not a constant", name)
+	}
+	x.v = FromConstant(cv)
+	if t != nil {
+		x.t, x.rune = t, false
+	}
+	if x.t != nil {
+		x.v = in.assignable(operand{v: x.v}, x.t)
+	}
+	return x
 }
 
 // evalRef evaluates e and returns the variable it denotes, if any. With

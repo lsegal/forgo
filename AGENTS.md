@@ -423,10 +423,9 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   literal; anything else is a compile error at that argument.
 - Macro bodies can use the control flow and locals comptime functions can,
   and call the package's `//fgo:comptime` functions and the native helpers
-  (`fmt.Sprintf`, `strconv.Itoa`, `comptime/embed`, `comptime/json`). Put
-  parsing and other logic in comptime functions, and pass them
-  `Literal(x)`, never `x` itself. Nothing a macro runs can use package-level
-  constants, which are evaluated later.
+  (`fmt.Sprintf`, `strconv.Itoa`, `comptime/embed`, `comptime/json`), and
+  use package-level constants. Put parsing and other logic in comptime
+  functions, and pass them `Literal(x)`, never `x` itself.
 - Macro parameter/return types (`Node` above) are placeholders — macro
   signatures are never type-checked, only their expansion is. Don't try to
   give macro parameters real Go types.
@@ -671,8 +670,12 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `internal/forgo/macro.go` mirrors it. Both run before anything is type
   checked, so `EvalMacro` turns panics on ill-typed code into errors, and
   before anything is lowered, so a comptime function's own macro calls are
-  expanded before a macro first uses it (`Interp.Prepare`). Constants have
-  no values yet, so using one there is an error. `Quote`, with the arguments
+  expanded before a macro first uses it (`Interp.Prepare`). The type checker
+  has not evaluated constants yet, so `fgoeval.Interp` evaluates the package's
+  own when they are used (`ConstDecl`). Those of imported packages come from
+  export data: the compiler imports the packages with types2 for it
+  (`importedConst`), and `internal/forgo/macrotypes/const.go` looks them up in
+  `*types.Package` for vet and forgopls. `Quote`, with the arguments
   of the `Splice` calls in it, and `Literal` are `fgoeval.Host` expressions;
   `fgoeval.LiteralText` spells the literals computed values become.
 - Macros and comptime functions of other packages:
