@@ -139,7 +139,7 @@ jobs:
           export GOROOT="$GITHUB_WORKSPACE"
           export GOTOOLCHAIN=local
           export PATH="$GITHUB_WORKSPACE/bin:$PATH"
-          for target in linux/arm64 windows/arm64 darwin/amd64 linux/riscv64; do
+          for target in linux/arm64 windows/arm64 darwin/amd64 linux/riscv64 linux/mips; do
             echo "=== $target ==="
             GOOS="${target%/*}" GOARCH="${target#*/}" forgo build std
           done
