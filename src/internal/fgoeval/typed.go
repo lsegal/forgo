@@ -78,6 +78,9 @@ func (e *Expansion) TypedMethod(v NodeVal, m string, args []Value) (Value, bool)
 			return nil, false
 		}
 		k := x.Const.Kind()
+		if k != constant.Bool && k != constant.String && k != constant.Int && k != constant.Float {
+			return nil, false // a struct, say
+		}
 		if m == "StringValue" && k != constant.String || m == "IntValue" && k != constant.Int {
 			return nil, false
 		}

@@ -44,14 +44,16 @@ type forgoSigStubTable struct {
 	owner    uintptr
 	signalFn uintptr
 	raiseFn  uintptr
-	_        uintptr
+	spare    uintptr
 	ent      [128]struct{ fn, kind uintptr }
+	active   [128]uint32
+	next     uintptr
 }
 
 // What the stub does with a signal; see gcc_forgo_unload_unix.c.
 const (
-	forgoStubJump         = 0 // jump to fn
-	forgoStubJumpUnmarked = 1 // drop a signal another forgo runtime handed down, else jump to fn
+	forgoStubJump         = 0 // call fn
+	forgoStubJumpUnmarked = 1 // drop a signal another forgo runtime handed down, else call fn
 	forgoStubIgnore       = 2 // return
 	forgoStubDefault      = 3 // drop a marked signal, else take the default action
 )
@@ -61,7 +63,6 @@ const (
 var forgoSigStub struct {
 	owner, entry uintptr
 	table        *forgoSigStubTable
-	base, size   uintptr
 }
 
 var forgoSigStubTried bool
@@ -139,7 +140,10 @@ func forgoSigStubRedirect(sig uint32) {
 // simply replaced; where another handler sits on top, the stub is
 // redirected and stays mapped. A handler installed without the stub can
 // only be removed while it is still the installed one.
-func forgoRestoreHandlers() {
+//
+// It returns the stub when the destructor can release it: nothing forwards
+// to it any more, and no thread is left in it.
+func forgoRestoreHandlers() uintptr {
 	ours := abi.FuncPCABI0(cgoSigtramp)
 	chained := false
 	for i := uint32(0); i < _NSIG; i++ {
@@ -157,14 +161,46 @@ func forgoRestoreHandlers() {
 		}
 	}
 	if forgoSigStub.entry == 0 {
-		return
+		return 0
 	}
 	atomic.Storeuintptr(&forgoSigStub.table.owner, 0)
-	if !chained {
-		// Nothing forwards to the stub any more; the destructor
-		// unmaps it with the rest.
-		forgoMemAdd(unsafe.Pointer(forgoSigStub.base), forgoSigStub.size)
+	if !forgoSigStubWait() || chained {
+		return 0
 	}
+	return forgoSigStub.entry
+}
+
+// How long forgoSigStubWait waits for threads to leave the stub. A host's
+// own handler for a fault may leave with siglongjmp, through the stub, and
+// such a thread stays counted for good. No one does that from a handler for
+// an asynchronous signal.
+const (
+	forgoSigStubWaitFault = 1e9
+	forgoSigStubWaitAsync = forgoStragglerTimeout
+)
+
+// forgoSigStubWait waits until no thread is in this runtime's signal
+// handler, which the stub no longer calls. Threads of other runtimes in the
+// process and of the host can still be in it: this runtime forwards the
+// signals it gets on them to the handler below, and they return through the
+// library's code. It reports whether every thread has left.
+func forgoSigStubWait() bool {
+	start := nanotime()
+	done := true
+	for i := range forgoSigStub.table.active {
+		limit := int64(forgoSigStubWaitAsync)
+		if i < len(sigtable) && sigtable[i].flags&_SigPanic != 0 {
+			limit = forgoSigStubWaitFault
+		}
+		for atomic.Load(&forgoSigStub.table.active[i]) != 0 {
+			if nanotime()-start > limit {
+				done = false
+				break
+			}
+			usleep(100)
+		}
+	}
+	return done
 }
 
 func forgoClosePoller() {

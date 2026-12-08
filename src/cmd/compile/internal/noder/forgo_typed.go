@@ -30,8 +30,8 @@ import (
 type forgoTypedCall struct {
 	macro *syntax.FuncDecl
 	file  *syntax.File
-	pos   syntax.Pos // see forgoExpander.pos
-	depth int        // see forgoExpander.depth
+	at    syntax.Node // see forgoExpander.at
+	depth int         // see forgoExpander.depth
 	state forgoBodyState
 	expr  syntax.Expr   // what it expands to
 	stmts []syntax.Stmt // what it expands to if it is a statement
@@ -47,7 +47,7 @@ func (ex *forgoExpander) typedCall(call *syntax.CallExpr) *forgoTypedCall {
 			return nil
 		}
 		ex.exprs(call.ArgList)
-		t = &forgoTypedCall{macro: macro, file: ex.file, pos: ex.pos, depth: ex.depth}
+		t = &forgoTypedCall{macro: macro, file: ex.file, at: ex.at, depth: ex.depth}
 		ex.typed[call] = t
 	}
 	return t
@@ -147,6 +147,7 @@ func (ex *forgoExpander) ExpandExpr(call *syntax.CallExpr, host forgo.TypeHost, 
 	t := ex.typed[call]
 	decls := ex.expandTypedCall(t, call, host, check, func(n syntax.Node) {
 		if e, ok := n.(syntax.Expr); ok {
+			ex.depth++
 			t.expr = ex.expr(e)
 		} else {
 			ex.notExpr(call, t.macro)
@@ -190,17 +191,16 @@ func (ex *forgoExpander) expandTypedCall(t *forgoTypedCall, call *syntax.CallExp
 	}
 
 	// The checker may get here while another macro asks it something.
-	defer func(file *syntax.File, pos syntax.Pos, depth int, declared, added []syntax.Decl, types forgo.TypeHost) {
-		ex.file, ex.pos, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types = file, pos, depth, declared, added, types
-	}(ex.file, ex.pos, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types)
-	ex.file, ex.pos, ex.depth, ex.typedDecls = t.file, t.pos, t.depth, nil
+	defer func(file *syntax.File, at syntax.Node, depth int, declared, added []syntax.Decl, types forgo.TypeHost) {
+		ex.file, ex.at, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types = file, at, depth, declared, added, types
+	}(ex.file, ex.at, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types)
+	ex.file, ex.at, ex.depth, ex.typedDecls = t.file, t.at, t.depth, nil
 
 	errs := base.Errors()
 	ex.interp.Types = host
 	n := ex.evalMacroCall(t.macro, call)
 	ex.interp.Types = nil
 	if n != nil {
-		ex.depth++
 		use(n)
 	}
 	t.state = forgoBodyExpanded
@@ -253,8 +253,8 @@ func (ex *forgoExpander) Expanded(e syntax.Expr) syntax.Expr {
 	return ex.expr(e)
 }
 
-// BeforeCall implements forgo.TypedMacros.
-func (ex *forgoExpander) BeforeCall(fd *syntax.FuncDecl) {
+// Prepare implements forgo.TypedMacros.
+func (ex *forgoExpander) Prepare(fd *syntax.FuncDecl) {
 	if fd.Body == nil || ex.hasTyped(fd.Body) == nil {
 		return
 	}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"internal/fgoeval"
 	"path/filepath"
+	"reflect"
 )
 
 // NodeVal is a syntax tree that a macro works on.
@@ -17,41 +18,40 @@ type NodeVal = fgoeval.NodeVal
 // EvalMacro runs a //fgo:macro function, binding its parameters to the
 // unevaluated argument syntax trees, and returns the syntax tree the macro
 // expands to. It calls in.Declare with the package-level declarations the
-// macro adds. None of it shares nodes with the arguments or the macro. pos is
-// in the file that the macro reads files for.
-func (in *Interp) EvalMacro(fn *syntax.FuncDecl, pos syntax.Pos, argNodes []syntax.Node) (result syntax.Node, err error) {
+// macro adds. None of it shares nodes with the arguments or the macro. It
+// reads files for the file containing node at.
+func (in *Interp) EvalMacro(fn *syntax.FuncDecl, at syntax.Node, argNodes []syntax.Node) (result syntax.Node, err error) {
 	// Nothing has type-checked the macro, or the comptime functions it
 	// calls, so evaluating them can apply an operation to values it is not
 	// defined for. That is the program's error, not the compiler's.
 	defer func() {
 		if r := recover(); r != nil {
 			result = nil
-			if e, ok := r.(runtimeErr); ok {
+			if e, ok := r.(fgoeval.Error); ok {
 				err = e.Err
 			} else {
 				err = fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
 			}
 		}
 	}()
-	if !in.evaluating {
-		in.evaluating, in.dir = true, fileDir(pos)
-		defer func() { in.evaluating = false }()
-	}
 	if in.Names == nil {
 		in.Names = new(fgoeval.Names)
 	}
-	outer := in.expansion // if a comptime function the macro calls is being expanded
-	in.expansion = &fgoeval.Expansion{Names: in.Names, Pkg: in.MacroPkg, Macro: in.Macro}
+	interp := in.interp()
+	// The macro may use a comptime function whose body has macro calls to
+	// expand first, in the middle of this.
+	defer func(outer *fgoeval.Expansion) { interp.Expansion = outer }(interp.Expansion)
+	expansion := &fgoeval.Expansion{Names: in.Names, Pkg: in.MacroPkg, Macro: in.Macro}
+	interp.Expansion = expansion
 	if in.Types != nil {
-		in.expansion.Types = typeHost{in.Types}
+		expansion.Types = typeHost{in.Types}
 	}
-	defer func() { in.expansion = outer }()
 
 	vargs := make([]Value, len(argNodes))
 	for i, n := range argNodes {
 		vargs[i] = NodeVal{Syntax: toNode{}.node(n)}
 	}
-	v, err := in.call(fn, vargs, true)
+	v, err := interp.Call(in.macroFn(fn), at, vargs)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +59,7 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, pos syntax.Pos, argNodes []synt
 	if !ok || nv.Syntax == nil {
 		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Value)
 	}
-	n, declNodes := in.expansion.Finish(nv.Syntax)
+	n, declNodes := expansion.Finish(nv.Syntax)
 	var decls []syntax.Decl
 	for _, d := range declNodes {
 		decls = append(decls, fromDecls(d)...)
@@ -78,157 +78,71 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, pos syntax.Pos, argNodes []synt
 	return result, nil
 }
 
-// evalQuote implements the Quote(func(){ ... }) builtin available inside
-// //fgo:macro bodies. It captures the function literal's body as an AST
-// template (without evaluating it), substitutes any Splice(x) call it finds
-// for the value of x in the current macro scope (a syntax tree as it is, a
-// computed scalar as a literal), and returns the result as a NodeVal. A
-// single-statement expression template unwraps to that expression, so the
-// macro can be used in expression position.
-func (in *Interp) evalQuote(sc *scope, call *syntax.CallExpr) Value {
-	if len(call.ArgList) != 1 {
-		fail("forgo: Quote takes exactly one func literal argument")
-	}
-	lit, ok := call.ArgList[0].(*syntax.FuncLit)
-	if !ok {
-		fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
-	}
-	body := toNode{pos: in.TemplatePos}.node(lit.Body)
-	return fgoeval.Template(body, func(arg *node) Value {
-		return in.evalExpr(sc, arg.Src.(syntax.Expr))
-	})
-}
-
-// evalNodeCall evaluates a call of a function of comptime/ast, or of a
-// method of a Node, reporting whether call was one.
-func (in *Interp) evalNodeCall(sc *scope, call *syntax.CallExpr) (Value, bool) {
-	if name := in.astName(sc, call.Fun); name != "" {
-		if name == "Declare" {
-			Inputs.Effect()
-		}
-		return fgoeval.NodeCall(in.expansion, in.templatePos(syntax.StartPos(call)), name, in.nodeArgs(sc, call)), true
-	}
-	sel, ok := call.Fun.(*syntax.SelectorExpr)
-	if !ok {
-		return nil, false
-	}
-	if x, ok := sel.X.(*syntax.Name); ok {
-		if _, isVar := sc.get(x.Value); !isVar {
-			return nil, false // a package
-		}
-	}
-	v := in.evalExpr(sc, sel.X)
-	if t, ok := v.(fgoeval.TypeVal); ok {
-		return in.typeMethod(syntax.StartPos(call), t, sel.Sel.Value, in.nodeArgs(sc, call)), true
-	}
-	nv, ok := v.(NodeVal)
-	if !ok {
-		return nil, false
-	}
-	args := in.nodeArgs(sc, call)
-	if v, ok := in.expansion.TypedMethod(nv, sel.Sel.Value, args); ok {
-		return v, true
-	}
-	return fgoeval.NodeMethod(nodeHost{}, nv, sel.Sel.Value, args), true
-}
-
-func (in *Interp) templatePos(pos syntax.Pos) syntax.Pos {
-	if in.TemplatePos != nil {
-		pos = in.TemplatePos(pos)
-	}
-	return pos
-}
-
-// astName returns the name of the function, type or constant of package
-// comptime/ast that e refers to, or "".
-func (in *Interp) astName(sc *scope, e syntax.Expr) string {
-	if sel, ok := e.(*syntax.SelectorExpr); ok && in.Import == nil {
-		// Without imports the package goes by its name.
-		if x, ok := sel.X.(*syntax.Name); ok && x.Value == "ast" {
-			if _, isVar := sc.get("ast"); !isVar {
-				return sel.Sel.Value
-			}
-		}
-	}
-	path, name, _ := fgoeval.SplitQualified(in.imported(sc, e))
-	if path != fgoeval.NodePackage {
-		return ""
-	}
-	return name
-}
-
-// isNodeType reports whether type expression t is comptime/ast's Node, or a
-// slice of them.
-func (in *Interp) isNodeType(t syntax.Expr) bool {
-	switch t := t.(type) {
-	case *syntax.SliceType:
-		return in.isNodeType(t.Elem)
-	case *syntax.DotsType:
-		return in.isNodeType(t.Elem)
-	case *syntax.Name:
-		if t.Value == "Node" {
+// quote returns the expression evaluating call, a call of Quote in a macro:
+// Quote(func() { ... }) is the function literal's body as a template, in which
+// each Splice(x) is replaced by the value of x (see fgoeval.Template). The
+// expression's arguments are those of the Splice calls.
+func (in *Interp) quote(call *syntax.CallExpr) fgoeval.Expr {
+	h := &fgoeval.Host{Src: at(call)}
+	splices := map[*syntax.CallExpr]int{}
+	syntax.Inspect(call, func(n syntax.Node) bool {
+		c, ok := n.(*syntax.CallExpr)
+		if !ok || spliceCall(c) == nil {
 			return true
 		}
-	}
-	return in.astName(newScope(nil), t) == "Node"
-}
-
-func (in *Interp) nodeArgs(sc *scope, call *syntax.CallExpr) []Value {
-	var args []Value
-	for i, a := range call.ArgList {
-		if n, ok := a.(*syntax.Name); ok && n.Value == "nil" {
-			args = append(args, nil)
-			continue
+		if len(c.ArgList) == 1 {
+			splices[c] = len(h.Args)
+			h.Args = append(h.Args, in.expr(c.ArgList[0]))
 		}
-		v := in.evalExpr(sc, a)
-		if call.HasDots && i == len(call.ArgList)-1 {
-			list, ok := v.(arrayVal)
+		return false
+	})
+	h.Eval = func(arg func(i int) Value) Value {
+		if len(call.ArgList) != 1 {
+			fail("forgo: Quote takes exactly one func literal argument")
+		}
+		lit, ok := call.ArgList[0].(*syntax.FuncLit)
+		if !ok {
+			fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
+		}
+		return fgoeval.Template(toNode{pos: in.TemplatePos}.node(lit.Body), func(splice *node) Value {
+			i, ok := splices[splice.Src.(*syntax.CallExpr)]
 			if !ok {
-				fail("forgo: cannot spread this value: it is not a slice")
+				fail("forgo: Splice takes exactly one argument")
 			}
-			args = append(args, list.Elems...)
-			continue
+			return arg(i)
+		})
+	}
+	return h
+}
+
+// literal returns the expression evaluating call, a call of Literal in a
+// macro.
+func (in *Interp) literal(call *syntax.CallExpr) fgoeval.Expr {
+	h := &fgoeval.Host{Src: at(call)}
+	for _, a := range call.ArgList {
+		h.Args = append(h.Args, in.expr(a))
+	}
+	h.Eval = func(arg func(i int) Value) Value {
+		if len(h.Args) != 1 {
+			fail("forgo: Literal takes exactly one argument")
 		}
-		args = append(args, v)
+		nv, ok := arg(0).(NodeVal)
+		if !ok || nv.Syntax == nil {
+			fail("forgo: Literal's argument must be syntax, such as a macro parameter")
+		}
+		return fgoeval.NodeMethod(nodeHost{in}, nv, "Value", nil)
 	}
-	return args
+	return h
 }
 
-// checkComptimeArg fails if v, argument i of comptime function fn, is
-// syntax, unless that is what the function takes.
-func (in *Interp) checkComptimeArg(fn *syntax.FuncDecl, i int, v Value) {
-	if _, ok := v.(NodeVal); !ok {
-		return
-	}
-	if params := fn.Type.ParamList; len(params) > 0 {
-		if t := params[min(i, len(params)-1)].Type; in.isNodeType(t) {
-			return
+// spliceCall returns e if it is a call of Splice, or else nil.
+func spliceCall(e syntax.Expr) *syntax.CallExpr {
+	if call, ok := e.(*syntax.CallExpr); ok {
+		if name, ok := call.Fun.(*syntax.Name); ok && name.Value == "Splice" {
+			return call
 		}
 	}
-	fail("forgo: cannot pass unevaluated syntax to comptime function %s; use Literal(x) for the value of a literal macro argument", fn.Name.Value)
-}
-
-// evalLiteral implements the Literal(x) builtin available inside
-// //fgo:macro bodies: the value of the literal that x, a syntax tree,
-// consists of. A number may have a sign. Anything else is an error at x's
-// position.
-func (in *Interp) evalLiteral(sc *scope, call *syntax.CallExpr) Value {
-	if len(call.ArgList) != 1 {
-		fail("forgo: Literal takes exactly one argument")
-	}
-	nv, ok := in.evalExpr(sc, call.ArgList[0]).(NodeVal)
-	if !ok || nv.Syntax == nil {
-		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
-	}
-	return fgoeval.NodeMethod(nodeHost{}, nv, "Value", nil)
-}
-
-// typeMethod calls method m of a comptime/ast Type on t.
-func (in *Interp) typeMethod(pos syntax.Pos, t fgoeval.TypeVal, m string, args []Value) Value {
-	if m == "Node" && len(args) == 0 {
-		return NodeVal{Syntax: t.TypeSyntax(in.templatePos(pos))}
-	}
-	return t.TypeMethod(m, args)
+	return nil
 }
 
 // A TypeHost is the type checker in which a typed macro is called. See
@@ -238,25 +152,27 @@ type TypeHost interface {
 	Declared(name string) bool
 }
 
-// typeHost implements fgoeval.TypeHost. The answers depend on where the macro
-// is called, so each is an Effect: comptime functions that ask are not only
-// run once.
-type typeHost struct{ TypeHost }
+// typeHost implements fgoeval.TypeHost.
+type typeHost struct {
+	TypeHost
+}
 
 func (h typeHost) Operand(n *node, probe bool) fgoeval.Operand {
-	Inputs.Effect()
 	return h.TypeHost.Operand(fromExpr(n), probe)
 }
 
-func (h typeHost) Declared(name string) bool {
-	Inputs.Effect()
-	return h.TypeHost.Declared(name)
+// nodeHost implements fgoeval.NodeHost.
+type nodeHost struct{ in *Interp }
+
+func (h nodeHost) NewPos(src any) any {
+	pos := syntax.StartPos(src.(syntax.Node))
+	if h.in.TemplatePos != nil {
+		pos = h.in.TemplatePos(pos)
+	}
+	return pos
 }
 
-// nodeHost implements fgoeval.NodeHost.
-type nodeHost struct{}
-
-func (nodeHost) Position(p any) (file string, line, col int) {
+func (h nodeHost) Position(p any) (file string, line, col int) {
 	pos := posOf(p)
 	if base := pos.Base(); base != nil {
 		file = filepath.Base(pos.RelFilename())
@@ -264,6 +180,69 @@ func (nodeHost) Position(p any) (file string, line, col int) {
 	return file, int(pos.RelLine()), int(pos.RelCol())
 }
 
-func (nodeHost) FailAt(n *node, msg string) {
-	panic(runtimeErr{Err: &PosError{Pos: posOf(n.Start().Pos), Msg: msg}})
+// Replace returns a deep copy of n in which nodes for which replace returns
+// a node are replaced by it.
+func Replace(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {
+	return copyTree(n, replace)
+}
+
+var nodeType = reflect.TypeFor[syntax.Node]()
+
+// copyTree deep copies syntax tree n, except that nodes for which replace
+// returns a node are replaced by it. Pointers between nodes of the tree (such as a branch statement's target) point between the
+// copies.
+func copyTree(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {
+	memo := map[any]reflect.Value{}
+	var cp func(v reflect.Value) reflect.Value
+	cp = func(v reflect.Value) reflect.Value {
+		switch v.Kind() {
+		case reflect.Pointer:
+			if v.IsNil() || !v.Type().Implements(nodeType) || v.Elem().Kind() != reflect.Struct {
+				return v // positions' bases, groups, pragmas: shared
+			}
+			if c, ok := memo[v.Interface()]; ok {
+				return c
+			}
+			if r := replace(v.Interface().(syntax.Node)); r != nil {
+				return reflect.ValueOf(r)
+			}
+			c := reflect.New(v.Type().Elem())
+			memo[v.Interface()] = c
+			c.Elem().Set(v.Elem())
+			for i := 0; i < c.Elem().NumField(); i++ {
+				if f := c.Elem().Field(i); f.CanSet() {
+					f.Set(cp(f))
+				}
+			}
+			return c
+		case reflect.Interface:
+			if v.IsNil() {
+				return v
+			}
+			c := reflect.New(v.Type()).Elem()
+			e := cp(v.Elem())
+			if !e.Type().AssignableTo(v.Type()) {
+				fail("forgo: Splice used where a %s can't be", e.Type())
+			}
+			c.Set(e)
+			return c
+		case reflect.Slice:
+			if v.IsNil() {
+				return v
+			}
+			c := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+			for i := 0; i < v.Len(); i++ {
+				c.Index(i).Set(cp(v.Index(i)))
+			}
+			return c
+		case reflect.Array: // SliceExpr's indexes
+			c := reflect.New(v.Type()).Elem()
+			for i := 0; i < v.Len(); i++ {
+				c.Index(i).Set(cp(v.Index(i)))
+			}
+			return c
+		}
+		return v
+	}
+	return cp(reflect.ValueOf(n)).Interface().(syntax.Node)
 }

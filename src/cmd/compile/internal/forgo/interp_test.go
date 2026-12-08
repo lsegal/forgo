@@ -135,6 +135,10 @@ const result = f()`, "12"},
 func show(v constant.Value) string {
 	if v.Kind() == constant.Composite {
 		var parts []string
+		for _, k := range constant.CompositeKeys(v) {
+			e, _ := constant.CompositeField(v, k)
+			parts = append(parts, show(e))
+		}
 		for _, e := range constant.CompositeElems(v) {
 			parts = append(parts, show(e))
 		}

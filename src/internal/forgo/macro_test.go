@@ -151,6 +151,61 @@ func stmts(c, x Node) Node {
 	return Quote(func() { Splice(s); use(Splice(x)) })
 }
 
+//fgo:macro
+func pick(x Node) Node {
+	switch v := Literal(x); v {
+	case "a", "b":
+		return Quote(func() { early(Splice(v)) })
+	default:
+		return Quote(func() { late2(Splice(x)) })
+	}
+}
+
+// The types in a macro's signature are placeholders, even if they exist.
+type Node interface{ eval() int }
+
+type num int
+
+//fgo:comptime
+func (n num) eval() int { return int(n) }
+
+type sum struct{ l, r Node }
+
+//fgo:comptime
+func (s *sum) eval() int { return s.l.eval() + s.r.eval() }
+
+type parser struct {
+	text string
+	pos  int
+}
+
+//fgo:comptime
+func (p *parser) num() Node {
+	n := 0
+	for p.pos < len(p.text) && p.text[p.pos] != '+' {
+		n = twice(n)*5 + int(p.text[p.pos]-'0')
+		p.pos++
+	}
+	return num(n)
+}
+
+//fgo:comptime
+func (p *parser) sum() Node {
+	x := p.num()
+	for p.pos < len(p.text) {
+		p.pos++
+		x = &sum{x, p.num()}
+	}
+	return x
+}
+
+//fgo:macro
+func calc(s Node) Node {
+	p := &parser{text: Literal(s)}
+	wrap := func(n int) Node { return Quote(func() { result(Splice(n)) }) }
+	return wrap(p.sum().eval())
+}
+
 // The macro call in late's body must be expanded before useLate runs it.
 //
 //fgo:macro
@@ -169,6 +224,9 @@ func useLate(n Node) Node { return Quote(func() { Splice(late(Literal(n))) }) }
 		{`stmts(0, x)`, `x++ use(x)`},
 		{`stmts(1, x)`, `x-- use(x)`},
 		{`useLate(4)`, `8`},
+		{`calc("12+30+1")`, `result(43)`},
+		{`pick("b")`, `early("b")`},
+		{`pick("c")`, `late2("c")`},
 	} {
 		src := decls + "func F() { " + test.body + " }\n" + `
 //fgo:macro
@@ -191,11 +249,11 @@ func TestMacroComptimeErrors(t *testing.T) {
 		{"//fgo:macro\nfunc m(x, y Node) Node { v := Literal(y); return Quote(func() { Splice(v) }) }\nfunc F(s string) { m(1, s) }",
 			"p.go:4:25: macro m: argument must be a literal"},
 		{"//fgo:macro\nfunc m(x Node) Node { return Quote(func() { m(Splice(x)) }) }\nfunc F() { m(1) }",
-			"macro m: expansion does not end"},
+			"macro m: expansion nested too deeply"},
 		{"//fgo:macro\nfunc m(x Node) Node { v := Literal(x) + 1; return Quote(func() { Splice(v) }) }\nfunc F() { m(\"a\") }",
-			`p.go:4:12: macro m: forgo: mismatched operands in comptime evaluation: "a" + 1`},
+			`p.go:4:12: macro m: forgo: mismatched operands in comptime evaluation`},
 		{"//fgo:macro\nfunc m(x Node) Node { v := !Literal(x); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
-			"p.go:4:12: macro m: forgo: invalid operation"},
+			"p.go:4:12: macro m: forgo: unsupported unary operator"},
 		{"//fgo:comptime\nfunc c(n int) int { return n }\n//fgo:macro\nfunc m(x Node) Node { v := c(x); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
 			"p.go:6:12: macro m: forgo: cannot pass unevaluated syntax to comptime function c"},
 		{"//fgo:comptime\nfunc c(n int) int { return m(1) }\n//fgo:macro\nfunc m(x Node) Node { v := c(Literal(x)); return Quote(func() { Splice(v) }) }\nfunc F() { m(1) }",
@@ -242,5 +300,28 @@ func F() (err error) {
 		if got := ImportUsed(imp); got != used {
 			t.Errorf("import %s used by macros: %v, want %v", imp.Path.Value, got, used)
 		}
+	}
+}
+
+func TestExpandMacrosRecursive(t *testing.T) {
+	const src = `package p
+
+//fgo:macro
+func forever(x Node) Node {
+	return Quote(func() {
+		forever(Splice(x))
+	})
+}
+
+func F() { forever(1) }
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ExpandMacros(fset, []*ast.File{f})
+	if err == nil || !strings.Contains(err.Error(), "macro forever: expansion nested too deeply") {
+		t.Errorf("got error %v, want one about nesting", err)
 	}
 }

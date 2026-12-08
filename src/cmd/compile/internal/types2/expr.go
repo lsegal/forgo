@@ -1391,6 +1391,9 @@ func (check *Checker) multiExpr(e syntax.Expr, allowCommaOk bool) (list []*opera
 
 	// exactly one (possibly invalid or comma-ok) value
 	list = []*operand{&x}
+	if allowCommaOk {
+		check.forgoUnfoldMapIndex(&x, e) // forgo
+	}
 	if allowCommaOk && (x.mode() == mapindex || x.mode() == commaok || x.mode() == commaerr) {
 		var what string = "ok value of (comma, ok) expression"
 		var typ Type = Typ[UntypedBool]

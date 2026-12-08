@@ -1,0 +1,198 @@
+# forgo: a constant that is or contains a map can be used as a value, and
+# indexing one with a constant key is a constant, in the compiler and in vet.
+
+[short] skip
+
+go run ./issue
+stderr '^3$'
+go vet ./issue
+
+go run ./ok
+cmp stdout ok/want
+go vet ./ok
+
+# The maps are constants, so modifying one is an error.
+! go build -o $devnull ./assign
+stderr '^assign[/\\]main\.fgo:8:2: cannot assign to n\["B"\] \(element of a constant map\)$'
+stderr '^assign[/\\]main\.fgo:9:2: cannot assign to n\[k\] \(element of a constant map\)$'
+stderr '^assign[/\\]main\.fgo:10:9: invalid argument: delete cannot modify constant n$'
+! stderr 'internal compiler error'
+! go vet ./assign
+stderr 'main\.fgo:8:2: cannot assign to n\["B"\] \(element of a constant map\)'
+
+# Only maps with string keys can be constants.
+! go build -o $devnull ./key
+stderr '^key[/\\]main\.fgo:5:11: compile-time value has type map\[int\]string, but a constant map must have string keys$'
+! stderr 'internal compiler error'
+! go vet ./key
+stderr 'main\.fgo:5:11: compile-time value has type map\[int\]string'
+
+-- go.mod --
+module m
+
+go 1.27
+-- issue/main.fgo --
+package main
+
+import "comptime/json"
+
+const n = json.Unmarshal[map[string]int](`{"Port":8080,"B":3}`)
+
+func main() { println(n["B"]) }
+-- lib/lib.fgo --
+package lib
+
+type inner struct {
+	name string
+	tags map[string][]string
+}
+
+type Key string
+
+type T struct {
+	In  inner
+	M   map[Key]int
+	Nil map[string]int
+	L   []map[string]bool
+	A   [2]map[string]float64
+}
+
+func (t T) Name() string { return t.In.name }
+
+//fgo:comptime
+func build() T {
+	return T{
+		In: inner{"x", map[string][]string{"a": {"b", "c"}}},
+		M:  map[Key]int{"one": 1, "two": 2},
+		L:  []map[string]bool{{"t": true}, {}},
+		A:  [2]map[string]float64{{"h": 0.5}, {"w": 2}},
+	}
+}
+
+const C = build()
+
+// Get can be inlined in other packages.
+func Get(k Key) int { return C.M[k] }
+-- ok/main.fgo --
+package main
+
+import (
+	"comptime/json"
+	"fmt"
+
+	"m/lib"
+)
+
+type P struct {
+	X, Y int
+	S    string
+}
+
+type named map[string]int
+
+const (
+	n    = json.Unmarshal[map[string]int](`{"Port":8080,"B":3}`)
+	m    = n
+	b    = n["B"]
+	none = n["none"]
+	ps   = points(40)
+	e    = json.Unmarshal[map[string]int](`{}`)
+)
+
+//fgo:comptime
+func points(n int) map[string]P {
+	m := map[string]P{}
+	for i := range n {
+		m[fmt.Sprintf("p%d", i)] = P{X: i, S: "s"}
+	}
+	return m
+}
+
+// lookup uses a constant map both at compile time and at run time.
+//
+//fgo:comptime
+func lookup(k string) int { return n[k] }
+
+const port = lookup("Port")
+
+var (
+	_      [b]int = [3]int{}
+	_      [none]int
+	_      [len(n)]int = [2]int{}
+	_      [lib.C.M["two"]]int = [2]int{}
+	global = n
+)
+
+func generic[T any](k string) (T, int) {
+	type local struct{ N int }
+	const c = json.Unmarshal[map[string]local](`{"a":{"N":7}}`)
+	var zero T
+	return zero, c[k].N
+}
+
+func main() {
+	k := "B"
+	fmt.Println(n["B"], n[k], n["none"], n[k+k], b, none, port, lookup(k))
+	fmt.Println(n, m, len(n), n == nil, named(n), global, e, e == nil)
+	v, ok := n["B"]
+	fmt.Println(v, ok)
+	v, ok = (n["none"])
+	fmt.Println(v, ok)
+	if _, ok := n[k]; ok {
+		fmt.Println("ok")
+	}
+	sum := 0
+	for _, v := range n {
+		sum += v
+	}
+	fmt.Println(sum)
+	switch 3 {
+	case n["B"]:
+		fmt.Println("case")
+	}
+
+	// Each use is a new map.
+	x := n
+	x["B"] = 4
+	fmt.Println(x["B"], n[k], global[k])
+
+	fmt.Println(len(ps), ps["p7"], ps["p"+fmt.Sprint(39)], ps["p8"].X, ps["none"], len(ps["p1"].S))
+	fmt.Println(lib.C, lib.C.Name(), lib.Get("two"), lib.C.M["one"], lib.C.Nil == nil)
+	fmt.Println(lib.C.L[0]["t"], lib.C.A[1][k], lib.C.A[1]["w"], lib.C.L[1])
+	fmt.Println(generic[string]("a"))
+}
+-- ok/want --
+3 3 0 0 3 0 8080 3
+map[B:3 Port:8080] map[B:3 Port:8080] 2 false map[B:3 Port:8080] map[B:3 Port:8080] map[] false
+3 true
+0 false
+ok
+8083
+case
+4 3 3
+40 {7 0 s} {39 0 s} 8 {0 0 } 1
+{{x map[a:[b c]]} map[one:1 two:2] map[] [map[t:true] map[]] [map[h:0.5] map[w:2]]} x 2 1 true
+true 0 2 map[]
+ 7
+-- assign/main.fgo --
+package main
+
+import "comptime/json"
+
+const n = json.Unmarshal[map[string]int](`{"B":3}`)
+
+func main() {
+	n["B"] = 1
+	n[k]++
+	delete(n, k)
+}
+
+var k = "B"
+-- key/main.fgo --
+package main
+
+import "comptime/json"
+
+const n = json.Unmarshal[map[int]string](`{"1":"a"}`)
+
+func main() { println(len(n)) }

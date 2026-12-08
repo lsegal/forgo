@@ -26,8 +26,8 @@ var CheckTyped func(conf any, path string, fset *token.FileSet, files []*ast.Fil
 type typedCall struct {
 	macro *ast.FuncDecl
 	file  *ast.File
-	pos   token.Pos // see expander.pos
-	depth int       // see expander.depth
+	at    ast.Node // see expander.at
+	depth int      // see expander.depth
 	state bodyState
 	expr  ast.Expr   // what it expands to
 	stmts []ast.Stmt // what it expands to if it is a statement
@@ -43,19 +43,19 @@ func (ex *expander) typedCallOf(call *ast.CallExpr) *typedCall {
 			return nil
 		}
 		ex.exprs(call.Args)
-		t = &typedCall{macro: macro, file: ex.file, pos: ex.pos, depth: ex.depth}
+		t = &typedCall{macro: macro, file: ex.file, at: ex.at, depth: ex.depth}
 		ex.typed[call] = t
 	}
 	return t
 }
 
 // expandTyped expands the typed macro calls in files, if there are any, with
-// the type checker that conf is the configuration of.
-func (ex *expander) expandTyped(conf any, path string, files []*ast.File) error {
+// the type checker that ex.conf is the configuration of.
+func (ex *expander) expandTyped(files []*ast.File) error {
 	if len(ex.typed) == 0 {
 		return nil
 	}
-	if conf == nil || CheckTyped == nil {
+	if ex.conf == nil || CheckTyped == nil {
 		return errors.New("forgo: cannot expand typed macro calls without type information")
 	}
 	declare := func(f *ast.File) {
@@ -66,7 +66,7 @@ func (ex *expander) expandTyped(conf any, path string, files []*ast.File) error 
 		declare(f)
 	}
 	var first, firstProbe error
-	CheckTyped(conf, path, ex.fset, files, ex, func(err error, probe bool) {
+	CheckTyped(ex.conf, ex.pkgPath, ex.fset, files, ex, func(err error, probe bool) {
 		if probe {
 			firstProbe = cmp.Or(firstProbe, err)
 		} else {
@@ -117,9 +117,9 @@ type TypedMacros interface {
 	// replaced.
 	Expanded(e ast.Expr) ast.Expr
 
-	// BeforeCall readies a comptime function to be run. It fails if it has
+	// Prepare readies a comptime function to be run. It fails if it has
 	// typed macro calls that have not been expanded.
-	BeforeCall(fd *ast.FuncDecl)
+	Prepare(fd *ast.FuncDecl)
 }
 
 var _ TypedMacros = (*expander)(nil)
@@ -132,9 +132,10 @@ func (ex *expander) ExpandExpr(call *ast.CallExpr, host TypeHost, check func(ast
 	t := ex.typed[call]
 	decls := ex.expandTypedCall(t, call, host, check, func(n ast.Node) {
 		if e, ok := n.(ast.Expr); ok {
+			ex.depth++
 			t.expr = ex.expr(e)
 		} else {
-			ex.notExpr(call, t.macro)
+			ex.misused(call, "macro %s expands to statements, so it can't be used as an expression", t.macro.Name.Name)
 		}
 	})
 	return t.expr, decls
@@ -174,10 +175,10 @@ func (ex *expander) expandTypedCall(t *typedCall, call *ast.CallExpr, host TypeH
 	}
 
 	// The checker may get here while another macro asks it something.
-	defer func(file *ast.File, pos token.Pos, depth int, declared, decls []ast.Decl, types TypeHost) {
-		ex.file, ex.pos, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types = file, pos, depth, declared, decls, types
-	}(ex.file, ex.pos, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types)
-	ex.file, ex.pos, ex.depth, ex.typedDecls = t.file, t.pos, t.depth, nil
+	defer func(file *ast.File, at ast.Node, depth int, declared, decls []ast.Decl, types TypeHost) {
+		ex.file, ex.at, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types = file, at, depth, declared, decls, types
+	}(ex.file, ex.at, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types)
+	ex.file, ex.at, ex.depth, ex.typedDecls = t.file, t.at, t.depth, nil
 
 	defer func() {
 		// Don't let an error end the type checking.
@@ -194,7 +195,6 @@ func (ex *expander) expandTypedCall(t *typedCall, call *ast.CallExpr, host TypeH
 	ex.interp.Types = host
 	n := ex.evalMacroCall(t.macro, call)
 	ex.interp.Types = nil
-	ex.depth++
 	use(n)
 	return ex.typedDecls
 }
@@ -246,8 +246,8 @@ func (ex *expander) Expanded(e ast.Expr) ast.Expr {
 	return ex.expr(e)
 }
 
-// BeforeCall implements TypedMacros.
-func (ex *expander) BeforeCall(fd *ast.FuncDecl) {
+// Prepare implements TypedMacros.
+func (ex *expander) Prepare(fd *ast.FuncDecl) {
 	if fd.Body == nil || ex.hasTyped(fd.Body) == nil {
 		return
 	}

@@ -27,7 +27,7 @@ type TypedMacros interface {
 	// replaced.
 	Expanded(e syntax.Expr) syntax.Expr
 
-	// BeforeCall readies a comptime function to be run. It fails if it has
+	// Prepare readies a comptime function to be run. It fails if it has
 	// typed macro calls that have not been expanded.
-	BeforeCall(fd *syntax.FuncDecl)
+	Prepare(fd *syntax.FuncDecl)
 }

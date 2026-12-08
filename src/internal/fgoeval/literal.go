@@ -5,6 +5,7 @@
 package fgoeval
 
 import (
+	"errors"
 	"go/constant"
 	"go/token"
 	"math"
@@ -12,13 +13,26 @@ import (
 	"strings"
 )
 
-// A SyntaxTree is a macro's value that stands for unevaluated syntax: each
-// interpreter's NodeVal.
-type SyntaxTree interface{ IsSyntaxTree() }
+// An ArgError is an error about Node, a node of the host's tree that is
+// part of a macro's arguments.
+type ArgError struct {
+	Node any
+	Msg  string
+}
 
-// MaxMacroDepth bounds how deeply macro calls may expand into further
-// macro calls, so that a macro that never stops is an error.
+func (e *ArgError) Error() string { return e.Msg }
+
+// MaxMacroDepth limits how deeply macro expansions may nest, so that a
+// macro expanding to a call to itself is an error, ErrMacroDepth.
 const MaxMacroDepth = 1000
+
+var ErrMacroDepth = errors.New("expansion nested too deeply (does the macro expand to itself?)")
+
+// MaxMacroNodes limits the size of what a macro call expands to: it can grow
+// exponentially, and exceeding it is an error, ErrMacroSize.
+const MaxMacroNodes = 1 << 22
+
+var ErrMacroSize = errors.New("expansion is too large")
 
 // LiteralText returns the source text of v, a value a macro splices into
 // its expansion. Its kind is token.INT, FLOAT or STRING for a basic

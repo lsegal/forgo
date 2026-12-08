@@ -226,6 +226,10 @@ func (check *Checker) lhsVar(lhs syntax.Expr) Type {
 		return Typ[Invalid]
 	}
 
+	if check.forgoAssignsConstMap(&x, lhs) { // forgo
+		return Typ[Invalid]
+	}
+
 	// spec: "Each left-hand side operand must be addressable, a map index
 	// expression, or the blank identifier. Operands may be parenthesized."
 	switch x.mode() {

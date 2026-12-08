@@ -28,9 +28,9 @@ stderr 'invalid recursive type: T refers to itself'
 ! go vet ./errs/typecycle
 stderr 'invalid recursive type: T refers to itself'
 ! go build -o $devnull ./errs/endless
-stderr 'macro again: expansion does not end'
+stderr 'macro again: expansion nested too deeply'
 ! go vet ./errs/endless
-stderr 'macro again: expansion does not end'
+stderr 'macro again: expansion nested too deeply'
 ! go build -o $devnull ./errs/undefined
 stderr 'main.fgo:9:11: undefined: nope'
 stderr 'main.fgo:11:20: invalid operation'

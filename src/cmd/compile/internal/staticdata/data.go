@@ -366,11 +366,10 @@ func initConstAt(s *obj.LSym, pos src.XPos, noff int64, c ir.Node, wid int) {
 // written into a freshly synthesized backing-array symbol (see
 // compositeBackingSym), then a {ptr, len, cap} slice header pointing at
 // it is written at the field's offset -- the same shape InitSlice
-// writes for a []byte string conversion. Map-typed composite constants
-// still aren't materializable this way (Go doesn't statically lay out
-// map data at all); using one directly as a value (rather than only
-// folding a field/index access off of it, which types2 already resolves
-// to a plain scalar constant before this ever runs) isn't supported.
+// writes for a []byte string conversion. Constants that are or contain
+// maps never get here, since Go doesn't statically lay out map data at
+// all: the noder writes them as composite literals (see
+// noder/forgo_mapconst.go).
 func initConstComposite(s *obj.LSym, pos src.XPos, noff int64, c ir.Node) {
 	val := c.Val()
 	typ := c.Type()
@@ -416,7 +415,7 @@ func initConstComposite(s *obj.LSym, pos src.XPos, noff int64, c ir.Node) {
 		InitSliceAt(s, noff, backing, int64(len(elems)))
 
 	default:
-		base.Fatalf("forgo: a compile-time struct/map/slice/array constant of type %v can't be used directly as a value here -- only field/index access on it (e.g. x.Field, x[i]) is supported", typ)
+		base.Fatalf("InitConst: composite constant of unexpected type %v", typ)
 	}
 }
 

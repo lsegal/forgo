@@ -130,7 +130,7 @@ func (check *Checker) indexExpr(x *operand, e *indexedExpr) (isFuncInst bool) {
 		check.genericExpr(&key, index, nil)
 		check.assignment(&key, typ.key, "map index")
 		// ok to continue even if indexing failed - map element type is known
-		x.mode_ = mapindex
+		check.forgoMapIndex(x, typ, &key) // forgo: sets x.mode_, folds for a constant map
 		x.typ_ = typ.elem
 		x.expr = e.orig
 		return false

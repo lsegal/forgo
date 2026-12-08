@@ -213,7 +213,7 @@ L:
 	}
 	want := print(body)
 	n := toNode(body)
-	if got := print(fromStmt(n)); got != want {
+	if got := print(fromNode{new(Interp)}.stmt(n)); got != want {
 		t.Errorf("round trip:\n got %s\nwant %s", got, want)
 	}
 
@@ -234,7 +234,7 @@ L:
 		}
 	}
 	check(n)
-	if got := print(fromStmt(n)); got != want {
+	if got := print(fromNode{new(Interp)}.stmt(n)); got != want {
 		t.Errorf("rebuilt:\n got %s\nwant %s", got, want)
 	}
 }
@@ -276,6 +276,93 @@ var F = m(1,
 		t.Fatal(err)
 	}
 	if want := `var F = f(3, "+", "x", 2, "p.go", 32, 2, true, 2)`; !strings.Contains(got, want) {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// Comptime code can keep nodes in variables, structs and closures.
+func TestNodeValues(t *testing.T) {
+	got, err := expandAll(t, `
+type builder struct {
+	stmts []ast.Node
+	last  ast.Node
+}
+
+//fgo:comptime
+func (b *builder) add(list ...ast.Node) {
+	b.stmts = append(b.stmts, list...)
+	b.last = list[len(list)-1]
+}
+
+//fgo:comptime
+func each(list []ast.Node, f func(ast.Node) ast.Node) []ast.Node {
+	out := make([]ast.Node, len(list))
+	for i, n := range list {
+		out[i] = f(n)
+	}
+	return out
+}
+
+//fgo:macro
+func m(list ...Node) Node {
+	b := &builder{}
+	empty := b.last.Kind()
+	f, calls := ast.Ident("f"), 0
+	b.add(each(list, func(n ast.Node) ast.Node {
+		calls++
+		return ast.Call(f, n, ast.Lit(calls))
+	})...)
+	b.add(ast.Return(b.last, ast.Lit(empty)))
+	return ast.Block(b.stmts...)
+}
+
+func F() { m(x, y) }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `func F() { f(x, 1) f(y, 2) return f(y, 2), "None" }`; !strings.Contains(got, want) {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// Comptime functions can tell literals, and kinds of nodes, apart.
+func TestNodeSwitch(t *testing.T) {
+	got, err := expandAll(t, `
+//fgo:comptime
+func describe(n ast.Node) string {
+	switch n.Kind() {
+	case ast.KindLiteral, ast.KindUnary:
+		v := n.Value()
+		switch v := v.(type) {
+		case string:
+			return "string " + v
+		case int:
+			return "int"
+		}
+		_, ok := n.Value().(float64)
+		return "float" if ok
+	case ast.KindIdent:
+		return n.Name()
+	}
+	return "other"
+}
+
+//fgo:macro
+func m(list ...Node) Node {
+	var out []ast.Node
+	for _, n := range list {
+		out = append(out, ast.Lit(describe(n)))
+	}
+	return ast.Call(ast.Ident("f"), out...)
+}
+
+var F = m("a", -1, 2.5, x, f())
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `var F = f("string a", "int", "float", "x", "other")`; !strings.Contains(got, want) {
 		t.Errorf("got %s, want %s", got, want)
 	}
 }
