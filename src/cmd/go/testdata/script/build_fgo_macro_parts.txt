@@ -32,10 +32,11 @@ stderr 'syntax[/\\]syntax\.fgo:16:24: syntax error: '
 stderr 'syntax[/\\]syntax\.fgo:17:15: macro join: argument must be a string literal$'
 
 ! go build ./types
-stderr -count=3 '\.fgo:'
+stderr -count=4 '\.fgo:'
 stderr '^types[/\\]types\.fgo:10:5: undefined: multi$'
 stderr '^types[/\\]types\.fgo:11:24: undefined: escaped$'
 stderr '^types[/\\]types\.fgo:12:20: .*mismatched types'
+stderr '^types[/\\]types\.fgo:13:22: undefined: nested$'
 
 # Vet stops at the first type error.
 ! go vet ./types
@@ -52,6 +53,24 @@ stderr -count=3 '\.fgo:'
 stderr 'text[/\\]text\.fgo:14:19: bad$'
 stderr 'text[/\\]text\.fgo:15:15: bad$'
 stderr 'text[/\\]text\.fgo:16:21: bad$'
+
+# So are errors in literals in the holes, whichever macro finds them.
+! go build ./nested
+stderr -count=6 '\.fgo:'
+stderr '^nested[/\\]nested\.fgo:23:29: bad a$'
+stderr '^nested[/\\]nested\.fgo:24:36: bad c$'
+stderr '^nested[/\\]nested\.fgo:25:26: bad d$'
+stderr '^nested[/\\]nested\.fgo:27:14: bad e$'
+stderr '^nested[/\\]nested\.fgo:28:43: bad f$'
+stderr '^nested[/\\]nested\.fgo:29:38: syntax error: '
+! go vet ./nested
+stderr -count=6 '\.fgo:'
+stderr 'nested[/\\]nested\.fgo:23:29: bad a$'
+stderr 'nested[/\\]nested\.fgo:24:36: bad c$'
+stderr 'nested[/\\]nested\.fgo:25:26: bad d$'
+stderr 'nested[/\\]nested\.fgo:27:14: bad e$'
+stderr 'nested[/\\]nested\.fgo:28:43: bad f$'
+stderr 'nested[/\\]nested\.fgo:29:38: syntax error: '
 
 -- go.mod --
 module m
@@ -247,6 +266,7 @@ func g(n int) {
 		${multi}`)
 	join("\"\x41\u00e9\n${escaped}")
 	join(`text ${n} ${n + "a"}`)
+	join("${join(\"\\t${nested}\")}")
 }
 
 func f(...any) int { return 0 }
@@ -275,4 +295,35 @@ func find(p ast.Node) {
 	for i := 0; i < len(s); i++ {
 		if s[i] == '!' { p.ErrorAt(i, "bad") }
 	}
+}
+-- nested/nested.fgo --
+package nested
+
+import "comptime/ast"
+
+//fgo:macro
+func outer(text ast.Node) ast.Node { return text.Parts()[1] }
+
+// inner reports what is after each ! in the literal, and takes it apart.
+//
+//fgo:macro
+func inner(text ast.Node) ast.Node {
+	s := text.StringValue()
+	for i := 0; i < len(s); i++ {
+		if s[i] == '!' { text.ErrorAt(i, "bad "+s[i+1:i+2]) }
+	}
+	for i, p := range text.Parts() {
+		if i%2 == 1 { return p }
+	}
+	return text
+}
+
+func g() {
+	_ = outer("${inner(\"\\tab !a\")}")
+	_ = outer("\t${inner(\"\\\"\\u00e9!c\")}")
+	_ = outer("${inner(`\n\"!d`)}")
+	_ = outer(`
+		${inner("\t!e")}`)
+	_ = outer("${outer(\"\\t${inner(\\\"\\\\t!f\\\")}\")}")
+	_ = outer("${inner(\"\\t${1 \\x2b 2 3}\")}")
 }

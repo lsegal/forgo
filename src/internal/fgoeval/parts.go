@@ -8,6 +8,7 @@ import (
 	"go/constant"
 	"go/scanner"
 	"go/token"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -17,10 +18,51 @@ import (
 // a string literal with ${expr} holes apart. Only that method gives ${ a
 // meaning. To everything else such a literal is an ordinary one.
 
-// An Origin tells where the text between the holes of a literal comes from.
+// An Origin tells where a literal that is a part of another comes from: the
+// text between the holes of that one, or a literal in a hole.
 type Origin struct {
-	lit     *Syntax // the literal it is a part of
-	offsets []int   // of each of its bytes, and of its end, in the value of lit
+	lit *Syntax // the literal it is a part of
+
+	// starts has where each byte of its value, and the end of it, is in the
+	// value of lit, and ends where the bytes before that end. They are nil if
+	// all that is known is the position of lit.
+	starts, ends []int
+}
+
+// located returns string literal n with its Origin set, if it is in a hole of
+// another literal.
+func (e *Expansion) located(n *Syntax) *Syntax {
+	if o := e.Names.nested[n.Pos]; o != nil && !n.Made {
+		c := *n
+		c.Origin = o
+		return &c
+	}
+	return n
+}
+
+// nest records that there is a string literal at offset of val, the value of
+// n, in a hole. It can be an argument of another macro call, and the tree
+// that the call is in has nothing but the literal's position to recognize it
+// by. pos returns where a byte of val is.
+func (e *Expansion) nest(n *Syntax, val string, offset int, pos func(offset int) any) {
+	// The text that the parser returns may lack carriage returns.
+	text, err := strconv.QuotedPrefix(val[offset:])
+	if err != nil {
+		return // the parser reports it
+	}
+	o := &Origin{lit: n}
+	at := pos(offset)
+	if at != n.Pos { // or else a macro made n, and everything in it is there
+		o.starts, o.ends = literalOffsets(text)
+		for i := range o.starts {
+			o.starts[i] += offset
+			o.ends[i] += offset
+		}
+	}
+	if e.Names.nested == nil {
+		e.Names.nested = map[any]*Origin{}
+	}
+	e.Names.nested[at] = o
 }
 
 // nodeParts calls the method Parts of n.
@@ -36,9 +78,11 @@ func nodeParts(e *Expansion, h NodeHost, n *Syntax) Value {
 		failAt(n, "argument must be a string literal")
 	}
 	val := constant.StringVal(v)
-	pos := valuePositions(h, n)
+	n = e.located(n)
+	at := valuePositions(h, n)
+	pos := func(offset int) any { return at(offset, false) }
 	source := n
-	for source.Origin != nil {
+	for source.Made && source.Origin != nil {
 		source = source.Origin.lit
 	}
 
@@ -48,14 +92,17 @@ func nodeParts(e *Expansion, h NodeHost, n *Syntax) Value {
 	var offsets []int
 	endText := func(end int) {
 		offsets = append(offsets, end)
-		start := offsets[0]
+		ends := []int{offsets[0]}
+		for _, offset := range offsets[:len(offsets)-1] {
+			ends = append(ends, offset+1)
+		}
 		parts = append(parts, NodeVal{&Syntax{
 			Kind:   KindLiteral,
 			Text:   strconv.Quote(string(text)),
 			Lit:    token.STRING,
 			Made:   true,
-			Origin: &Origin{n, offsets},
-			Pos:    pos(start),
+			Origin: &Origin{n, offsets, ends},
+			Pos:    pos(offsets[0]),
 		}})
 		text, offsets = nil, nil
 	}
@@ -87,11 +134,14 @@ func nodeParts(e *Expansion, h NodeHost, n *Syntax) Value {
 		}
 		endText(i)
 		start := i + len("${")
-		size, errOffset, msg := holeSize(val[start:])
+		size, lits, errOffset, msg := holeSize(val[start:])
 		if msg != "" {
 			e.report(Diag{Pos: pos(start + errOffset), Msg: "syntax error: " + msg})
 			failed = true
 			break // what follows may be in the hole or not
+		}
+		for _, offset := range lits {
+			e.nest(n, val, start+offset, pos)
 		}
 		hole, err := h.ParseExpr(source, val[start:start+size], func(offset int) any { return pos(start + offset) })
 		if err != nil {
@@ -109,9 +159,9 @@ func nodeParts(e *Expansion, h NodeHost, n *Syntax) Value {
 }
 
 // holeSize returns the size of the expression that src starts with and a
-// closing brace follows, or else what is wrong, and where. An offset of
-// -len("${") is the start of the hole.
-func holeSize(src string) (size, errOffset int, msg string) {
+// closing brace follows, and where the string literals in it start, or else
+// what is wrong, and where. An offset of -len("${") is the start of the hole.
+func holeSize(src string) (size int, lits []int, errOffset int, msg string) {
 	fset := token.NewFileSet()
 	file := fset.AddFile("", -1, len(src))
 	var s scanner.Scanner
@@ -124,88 +174,91 @@ func holeSize(src string) (size, errOffset int, msg string) {
 	for depth := 0; ; {
 		pos, tok, _ := s.Scan()
 		switch tok {
+		case token.STRING:
+			lits = append(lits, file.Offset(pos))
 		case token.LBRACE:
 			depth++
 		case token.RBRACE:
 			if depth == 0 {
-				return file.Offset(pos), 0, ""
+				return file.Offset(pos), lits, 0, ""
 			}
 			depth--
 		case token.EOF:
 			if msg == "" {
 				errOffset, msg = -len("${"), "${ without a closing }"
 			}
-			return 0, errOffset, msg
+			return 0, nil, errOffset, msg
 		}
 	}
 }
 
 // valuePositions returns a function that returns where a byte of the value
-// of n, a string literal, is. It can be called for many of them.
-func valuePositions(h NodeHost, n *Syntax) func(offset int) any {
-	if n.Origin != nil {
-		at := valuePositions(h, n.Origin.lit)
-		return func(offset int) any { return at(n.Origin.offsets[offset]) }
+// of n, a string literal, is, or if isEnd is set, where the bytes before it
+// end. It can be called for many of them.
+func valuePositions(h NodeHost, n *Syntax) func(offset int, isEnd bool) any {
+	if o := n.Origin; o != nil && o.starts == nil {
+		return func(int, bool) any { return o.lit.Pos }
+	} else if o != nil {
+		at := valuePositions(h, o.lit)
+		return func(offset int, isEnd bool) any {
+			if isEnd {
+				return at(o.ends[offset], true)
+			}
+			return at(o.starts[offset], false)
+		}
 	}
 	if n.Made {
-		return func(int) any { return n.Pos }
+		return func(int, bool) any { return n.Pos }
 	}
-	// This is literalOffset and textPosition, for all offsets at once.
-	type place struct{ line, col int }
-	var places []place
-	if n.Text[0] == '`' {
-		p := place{0, 1}
-		places = append(places, p)
-		for _, c := range []byte(n.Text[1 : len(n.Text)-1]) {
-			p.col++
-			if c == '\n' {
-				p = place{p.line + 1, 0}
-			}
-			if c != '\r' {
-				places = append(places, p)
-			}
+	starts, ends := literalOffsets(n.Text)
+	lines := []int{0} // where each line of n.Text starts
+	for i := range n.Text {
+		if n.Text[i] == '\n' {
+			lines = append(lines, i+1)
 		}
-	} else {
-		rest := n.Text[1 : len(n.Text)-1]
-		for rest != "" {
-			r, multibyte, tail, err := strconv.UnquoteChar(rest, '"')
-			if err != nil {
-				break // not a valid literal, which has no value
-			}
-			size := 1
-			if multibyte {
-				size = utf8.RuneLen(r)
-			}
-			for range size {
-				places = append(places, place{0, len(n.Text) - 1 - len(rest)})
-			}
-			rest = tail
-		}
-		places = append(places, place{0, len(n.Text) - 1})
 	}
-	return func(offset int) any {
-		p := places[offset]
-		return h.Move(n.Pos, p.line, p.col)
+	return func(offset int, isEnd bool) any {
+		i := starts[offset]
+		if isEnd {
+			i = ends[offset]
+		}
+		line, _ := slices.BinarySearch(lines, i+1)
+		line--
+		return h.Move(n.Pos, line, i-lines[line])
 	}
 }
 
-// valuePosition returns where byte offset of the value of n, a string
-// literal, is, or if isEnd is set, where the bytes before it end.
-func valuePosition(h NodeHost, n *Syntax, offset int64, isEnd bool) any {
-	for n.Origin != nil {
-		offsets := n.Origin.offsets
-		if isEnd && offset > 0 {
-			offset = int64(offsets[offset-1]) + 1
-		} else {
-			offset = int64(offsets[offset])
+// literalOffsets returns where each byte of the value of a string literal, and
+// the end of it, is in its text, and where the bytes before that end. The
+// bytes that an escape sequence stands for are all at its start, and all but
+// the first are at its end.
+func literalOffsets(text string) (starts, ends []int) {
+	ends = append(ends, 1)
+	if text[0] == '`' {
+		for i := 1; i < len(text)-1; i++ {
+			if text[i] != '\r' { // not part of the value
+				ends = append(ends, i+1)
+			}
 		}
-		n = n.Origin.lit
+		return slices.Clone(ends), ends
 	}
-	if n.Made {
-		return n.Pos
+	for i := 1; i < len(text)-1; {
+		r, multibyte, tail, err := strconv.UnquoteChar(text[i:len(text)-1], '"')
+		if err != nil {
+			break // not a valid literal, which has no value
+		}
+		size := 1
+		if multibyte {
+			size = utf8.RuneLen(r)
+		}
+		end := len(text) - 1 - len(tail)
+		for range size {
+			starts = append(starts, i)
+			ends = append(ends, end)
+		}
+		i = end
 	}
-	line, col := textPosition(n.Text, literalOffset(n.Text, offset, isEnd))
-	return h.Move(n.Pos, line, col)
+	return append(starts, len(text)-1), ends
 }
 
 // HasHoles reports whether a string literal can have holes, given its source
