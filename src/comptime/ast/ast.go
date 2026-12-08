@@ -113,6 +113,45 @@
 // a raw string in it. In an interpreted one, quotes and backslashes in a hole
 // are escaped like those in the text: "${m[\"key\"]}".
 //
+// # Types
+//
+// Macros expand before the package is type-checked, so they know nothing
+// about types. A macro marked //fgo:macro typed expands during type checking
+// instead, and can ask about any expression, with [Node.Type], [Node.Mode]
+// and [Node.AssignableTo], and about the names in scope, with [Lookup]:
+//
+//	//fgo:macro typed
+//	func text(x ast.Node) ast.Node {
+//		t := x.Type()
+//		if t.Kind() == "string" {
+//			return ast.Call(ast.Ident("string"), x)
+//		}
+//		if t.Kind() == "array" && t.Len() == 16 && t.Elem().Kind() == "uint8" {
+//			return Quote(func() { hex.EncodeToString(Splice(x)[:]) })
+//		}
+//		return Quote(func() { fmt.Sprint(Splice(x)) })
+//	}
+//
+// The macro can ask about its arguments, parts of them, and expressions it
+// makes up. They are type-checked as if they were where the macro is called.
+// What the macro declares itself is not known yet.
+//
+// The call has the type of what it expands to, so x := text(id) works, and a
+// later macro call can ask about x. Calls are expanded in the order in which
+// their types are needed: the typed macro calls in the arguments of a typed
+// macro call before it, the statements of a function in turn, and what a
+// package-level declaration has in it when something first refers to the
+// declaration. It is an error if a call needs to know about something that
+// depends on what the call itself expands to.
+//
+// All other macro calls are expanded before typed ones, including those in
+// their arguments. They see typed macro calls in their own arguments as
+// calls. Macros see the arguments of typed macro calls in which all macro
+// calls are expanded, except for typed ones in function literals.
+//
+// In a generic function, which a macro call in it is expanded for once, types
+// can be type parameters.
+//
 // # Kinds and children
 //
 // [Node.Children] returns the parts of a node in a fixed order. An optional
@@ -270,6 +309,8 @@ func (n Node) Op() string { panic(notInMacro) }
 // of the builtin Literal. Comptime functions are type-checked, so they need a
 // type assertion or type switch to string, int or float64, or
 // [Node.StringValue] or [Node.IntValue].
+//
+// In a typed macro, n can be any constant expression.
 func (n Node) Value() any { panic(notInMacro) }
 
 // StringValue is like [Node.Value] for a string literal.
@@ -312,6 +353,147 @@ func (n Node) ErrorAt(offset int, msg string) { panic(notInMacro) }
 // ErrorRange is like [Node.ErrorAt] for an error about the bytes from start up
 // to end. Compile errors only have the start. Editors can show the range.
 func (n Node) ErrorRange(start, end int, msg string) { panic(notInMacro) }
+
+// Type returns the type of expression n, or the type that n denotes. If n is
+// not valid, the macro call is an error, which is the type checker's. Only
+// typed macros can call it, see Types in the package documentation.
+func (n Node) Type() Type { panic(notInMacro) }
+
+// Mode returns what n denotes where the macro is called:
+//
+//	"type"
+//	"const"    a constant, whose value is n.Value()
+//	"var"      a variable, or something else that is addressable
+//	"value"    any other value, including functions
+//	"nil"      the predeclared nil
+//	"void"     a call without results
+//	"builtin"  a builtin function, which has no type
+//	"package"  the name of an imported package, which has no type
+//	""         nothing: it is not a valid expression, or not one at all
+//
+// Only typed macros can call it.
+func (n Node) Mode() string { panic(notInMacro) }
+
+// AssignableTo reports whether n is a value that can be assigned to a
+// variable of type t. Unlike n.Type().AssignableTo(t), it takes into account
+// the value of a constant. Only typed macros can call it.
+func (n Node) AssignableTo(t Type) bool { panic(notInMacro) }
+
+// Lookup returns the identifier name, as [CallerIdent] does, if it is
+// declared where the macro is called, and [None] if it is not. Only typed
+// macros can call it.
+func Lookup(name string) Node { panic(notInMacro) }
+
+// A Type is a type, as the type checker knows it. Type aliases are not
+// distinct from what they stand for. A Type spliced into a template is the
+// same as its [Type.Node].
+//
+// Calling a method that is not for the type's kind is an error.
+type Type struct{ _ byte }
+
+// Kind returns the kind of t's underlying type: the name of a basic type
+// ("string", "int", "uint8", "unsafe.Pointer", ...), "array", "slice",
+// "struct", "enum", "pointer", "func", "interface", "map" or "chan". It is
+// "typeparam" for a type parameter, and "tuple" for the type of a call with
+// several results. Constants, comparisons and nil can be of the kinds
+// "untyped bool", "untyped int", "untyped rune", "untyped float", "untyped
+// complex", "untyped string" and "untyped nil"; see [Type.Default].
+func (t Type) Kind() string { panic(notInMacro) }
+
+// String returns t as it is written in Go, with the paths of packages for
+// their names, such as "[]example.com/shop.Item".
+func (t Type) String() string { panic(notInMacro) }
+
+// Node returns an expression that denotes t where the macro is called, even
+// if the file does not import t's package. It is an error if there is none,
+// such as if t is declared in a function and something else has its name.
+func (t Type) Node() Node { panic(notInMacro) }
+
+// Name returns the name of t if it is a basic type, a defined type or a type
+// parameter, without its package and type arguments, and "" if not.
+func (t Type) Name() string { panic(notInMacro) }
+
+// PkgPath returns the path of the package that declares t, or "" if t is
+// predeclared or has no name.
+func (t Type) PkgPath() string { panic(notInMacro) }
+
+// PkgName returns the name of the package that declares t, or "" if t is
+// predeclared or has no name.
+func (t Type) PkgName() string { panic(notInMacro) }
+
+// TypeArgs returns the type arguments of t if it is an instance of a generic
+// type.
+func (t Type) TypeArgs() []Type { panic(notInMacro) }
+
+// Identical reports whether t and u are the same type.
+func (t Type) Identical(u Type) bool { panic(notInMacro) }
+
+// AssignableTo reports whether a value of type t can be assigned to a
+// variable of type u.
+func (t Type) AssignableTo(u Type) bool { panic(notInMacro) }
+
+// ConvertibleTo reports whether a value of type t can be converted to u.
+func (t Type) ConvertibleTo(u Type) bool { panic(notInMacro) }
+
+// Implements reports whether t implements u, an interface.
+func (t Type) Implements(u Type) bool { panic(notInMacro) }
+
+// Comparable reports whether values of type t can be compared with ==.
+func (t Type) Comparable() bool { panic(notInMacro) }
+
+// Underlying returns the underlying type of t.
+func (t Type) Underlying() Type { panic(notInMacro) }
+
+// Default returns the type that a variable declared with a value of type t
+// has, which is not t if t is untyped.
+func (t Type) Default() Type { panic(notInMacro) }
+
+// Pointer returns *t.
+func (t Type) Pointer() Type { panic(notInMacro) }
+
+// Elem returns the type of the elements of an array, slice, map or channel,
+// or of what a pointer points to.
+func (t Type) Elem() Type { panic(notInMacro) }
+
+// Key returns the type of a map's keys.
+func (t Type) Key() Type { panic(notInMacro) }
+
+// Len returns the length of an array.
+func (t Type) Len() int { panic(notInMacro) }
+
+// Fields returns the fields of a struct.
+func (t Type) Fields() []StructField { panic(notInMacro) }
+
+// Methods returns the method set of t, sorted by name. It has the methods
+// with a pointer receiver only if t is a pointer; see [Type.Pointer].
+func (t Type) Methods() []Method { panic(notInMacro) }
+
+// Params returns the types of a function's parameters. The last is a slice
+// if the function is variadic.
+func (t Type) Params() []Type { panic(notInMacro) }
+
+// Results returns the types of a function's results, or of the values of a
+// tuple.
+func (t Type) Results() []Type { panic(notInMacro) }
+
+// Variadic reports whether a function is variadic.
+func (t Type) Variadic() bool { panic(notInMacro) }
+
+// A StructField is a field of a struct.
+type StructField struct {
+	Name     string
+	Type     Type
+	Tag      string
+	Embedded bool
+	Exported bool
+}
+
+// A Method is a method of a type.
+type Method struct {
+	Name     string
+	Type     Type // a function type, without the receiver
+	Exported bool
+}
 
 const notInMacro = "comptime/ast: only works while a macro expands"
 

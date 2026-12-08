@@ -354,7 +354,11 @@ func (x *forgoExporter) function(out *strings.Builder, fd *syntax.FuncDecl) {
 	w.funcDecl(fd, forgoIsMacro(fd))
 
 	if forgoIsMacro(fd) {
-		out.WriteString("\n//fgo:macro\nfunc ")
+		directive := "//fgo:macro"
+		if forgoIsTyped(fd) {
+			directive = "//fgo:macro typed"
+		}
+		out.WriteString("\n" + directive + "\nfunc ")
 	} else {
 		out.WriteString("\n//fgo:comptime\nfunc ")
 	}

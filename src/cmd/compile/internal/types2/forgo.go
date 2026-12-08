@@ -29,6 +29,9 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 	}
 	in := &forgo.Interp{Import: check.forgoImported, Const: check.forgoConst, LocalType: check.forgoLocalType}
 	in.DeclareLibrary(&forgo.Imported)
+	if m := check.conf.ForgoMacros; m != nil {
+		in.Prepare = m.Prepare
+	}
 	for _, file := range check.files {
 		for _, d := range file.DeclList {
 			switch d := d.(type) {
@@ -53,6 +56,9 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 // `json.Unmarshal[Config](s).Name`). It reports whether it handled init at
 // all; x is only updated to a constant operand on success.
 func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
+	if m := check.conf.ForgoMacros; m != nil {
+		init = m.Expanded(init) // see forgo_typed.go
+	}
 	if !forgoIsComptimeCall(check, init) {
 		return false
 	}

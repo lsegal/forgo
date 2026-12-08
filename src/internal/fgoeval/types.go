@@ -266,6 +266,9 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 		if d := in.typeDecl(name); d != nil {
 			return in.instance(d, nil)
 		}
+		if t := nodeTypes[name]; t != nil {
+			return t
+		}
 		if in.function(name) != nil {
 			return nil
 		}
@@ -274,6 +277,9 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 	case *Selector: // pkg.T
 		if d := in.typeDecl(in.global(sc, x)); d != nil {
 			return in.instance(d, nil)
+		}
+		if t := nodeTypes[name]; t != nil {
+			return t
 		}
 
 	case *Unary:

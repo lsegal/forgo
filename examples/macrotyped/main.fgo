@@ -1,0 +1,86 @@
+// macrotyped shows macros that expand differently depending on the types of
+// their arguments.
+package main
+
+import (
+	"comptime/ast"
+	"encoding/hex"
+	"fmt"
+	"time"
+)
+
+type UserID [16]byte
+
+type User struct {
+	ID      UserID    `db:"id"`
+	Email   string    `db:"email"`
+	Created time.Time `db:"created_at"`
+	cache   []byte
+}
+
+// text is x as a string. How depends on its type.
+//
+//fgo:macro typed
+func text(x ast.Node) ast.Node {
+	t := x.Type().Default()
+	if t.Kind() == "string" {
+		return ast.Call(ast.Ident("string"), x)
+	}
+	if t.Kind() == "array" && t.Elem().Kind() == "uint8" {
+		return Quote(func() { hexText(Splice(x)[:]) })
+	}
+	if t.Implements(ast.Ident("stringer").Type()) {
+		return Quote(func() { Splice(x).String() })
+	}
+	return Quote(func() { fmt.Sprint(Splice(x)) })
+}
+
+type stringer interface{ String() string }
+
+func hexText(b []byte) string { return hex.EncodeToString(b) }
+
+// record declares a struct with a string field for each column of x, a
+// struct, and returns one with the values from x.
+//
+//fgo:macro typed
+func record(x ast.Node) ast.Node {
+	var fields []ast.Node
+	var values []ast.Node
+	for _, f := range x.Type().Fields() {
+		if f.Tag == "" {
+			continue
+		}
+		name := ast.Ident(f.Name)
+		fields = append(fields, ast.TaggedField(name, ast.Ident("string"), f.Tag))
+		// text is a typed macro too, and is expanded when the result is
+		// type-checked.
+		values = append(values, ast.Call(ast.Ident("text"), ast.Selector(x, name)))
+	}
+	row := ast.Ident("row")
+	ast.Declare(ast.TypeDecl(row, ast.StructType(fields...)))
+	return ast.Composite(row, values...)
+}
+
+// columns is the names and types of the fields of x.
+//
+//fgo:macro typed
+func columns(x ast.Node) ast.Node {
+	s := ""
+	for _, f := range x.Type().Fields() {
+		s += f.Name + " " + f.Type.String() + "; "
+	}
+	return ast.Lit(s)
+}
+
+func main() {
+	u := User{ID: UserID{0xca, 0xfe}, Email: "gopher@example.com", Created: time.Unix(0, 0).UTC()}
+	fmt.Println(text(u.Email))
+	fmt.Println(text(u.ID))
+	fmt.Println(text(90 * time.Second))
+	fmt.Println(text(42))
+
+	// r has the type record declared, which columns then looks at.
+	r := record(u)
+	fmt.Println(r.ID, r.Email, r.Created)
+	fmt.Println(columns(r))
+}

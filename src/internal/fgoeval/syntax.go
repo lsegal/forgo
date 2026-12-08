@@ -313,6 +313,9 @@ func Template(body *Syntax, splice func(call *Syntax) Value) NodeVal {
 				}
 				return nv.Syntax
 			}
+			if t, ok := v.(TypeVal); ok {
+				return t.TypeSyntax(n.Pos)
+			}
 			return LiteralSyntax(n.Pos, v)
 		}
 		n.Template = true

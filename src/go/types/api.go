@@ -40,6 +40,7 @@ import (
 	"go/ast"
 	"go/constant"
 	"go/token"
+	"internal/forgo"
 	. "internal/types/errors"
 	_ "unsafe" // for linkname
 )
@@ -186,6 +187,11 @@ type Config struct {
 	// of an error message. ErrorURL must be a format string containing
 	// exactly one "%s" format, e.g. "[go.dev/e/%s]".
 	_ErrorURL string
+
+	// forgo: If forgoMacros is not nil, it expands the typed macro calls in
+	// the package (see forgo_typed.go). Error must be set, and is called
+	// with fgoeval.ProbeErrors too.
+	forgoMacros forgo.TypedMacros
 }
 
 // Linkname for use from srcimporter.

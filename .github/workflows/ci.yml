@@ -298,6 +298,7 @@ jobs:
           forgo test cmd/compile/internal/syntax/... cmd/compile/internal/forgo/... cmd/compile/internal/fgogpu/... fgo/gpu/... internal/forgo internal/fgoeval
           # Macros that run comptime functions, and both exported to other modules.
           forgo test -count=1 -run 'TestScript/build_fgo_(library|macro)' cmd/go
+          forgo test -count=1 -run 'TestForgo|TestGenerate' go/types
 
       - name: Compiler unit tests (Windows)
         if: runner.os == 'Windows'
@@ -311,6 +312,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Macros that run comptime functions, and both exported to other modules.
           forgo test -count=1 -run 'TestScript/build_fgo_(library|macro)' cmd/go
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          forgo test -count=1 -run 'TestForgo' go/types
 
       # Files read through comptime/embed are tracked build inputs: changing
       # one rebuilds the package, in the compiler and in vet.

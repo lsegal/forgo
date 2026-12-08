@@ -12,6 +12,21 @@ import "go/constant"
 // typeNode is the type ast.Node.
 var typeNode = &Type{name: Qualified(NodePackage, "Node")}
 
+// typeType is the type ast.Type.
+var typeType = &Type{name: Qualified(NodePackage, "Type")}
+
+// nodeTypes has the types of comptime/ast.
+var nodeTypes = map[string]*Type{typeNode.name: typeNode, typeType.name: typeType}
+
+func init() {
+	for _, name := range []string{"StructField", "Method"} {
+		q := Qualified(NodePackage, name)
+		nodeTypes[q] = &Type{name: q}
+	}
+}
+
+func sliceOf(t *Type) *Type { return &Type{kind: sliceType, elem: t} }
+
 // isNodeType reports whether t is ast.Node. Macro bodies need not import the
 // package to call it Node.
 func isNodeType(t *Type) bool {
@@ -23,9 +38,9 @@ func takesNodes(t *Type) bool {
 	return isNodeType(t) || t != nil && t.kind == sliceType && isNodeType(t.elem)
 }
 
-// A nodeMethod is a method of a Node, as in n.Kind.
+// A nodeMethod is a method of a Node or a Type, as in n.Kind.
 type nodeMethod struct {
-	n    NodeVal
+	x    Value // a NodeVal or a TypeVal
 	name string
 }
 
@@ -56,6 +71,9 @@ func (in *Interp) nodeFunc(sc *scope, x *Call, name string) []operand {
 		pos = in.Nodes.NewPos(x.src())
 	}
 	v := NodeCall(in.Expansion, pos, name, args)
+	if name == "Lookup" {
+		in.Inputs.Effect() // see callNodeMethod
+	}
 	if v == nil { // Declare
 		in.Inputs.Effect()
 		return nil
@@ -65,12 +83,30 @@ func (in *Interp) nodeFunc(sc *scope, x *Call, name string) []operand {
 
 // callNodeMethod evaluates x, a call of m.
 func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) []operand {
-	v := NodeMethod(in.Expansion, in.Nodes, m.n, m.name, in.nodeArgs(sc, x))
+	args := in.nodeArgs(sc, x)
+	if t, ok := m.x.(TypeVal); ok {
+		return []operand{in.callTypeMethod(x, t, m.name, args)}
+	}
+	n := m.x.(NodeVal)
+	v, typed := in.Expansion.TypedMethod(n, m.name, args)
+	if typed {
+		// The answer depends on where the macro is called, so a comptime
+		// function that asks must be run each time.
+		in.Inputs.Effect()
+	} else {
+		v = NodeMethod(in.Expansion, in.Nodes, n, m.name, args)
+	}
 	t := (*Type)(nil) // for Value, as if it was written in place of the call
 	switch m.name {
 	case "Error", "ErrorAt", "ErrorRange":
 		in.Inputs.Effect()
 		return nil
+	case "Type":
+		t = typeType
+	case "Mode":
+		t = universe["string"]
+	case "AssignableTo":
+		t = universe["bool"]
 	case "Children", "Parts":
 		t = &Type{kind: sliceType, elem: typeNode}
 	case "Kind", "Name", "Op", "StringValue", "File":
@@ -79,6 +115,35 @@ func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) []operand {
 		t = universe["int"]
 	}
 	return []operand{{v: v, t: t}}
+}
+
+// callTypeMethod evaluates x, a call of method m of t with args.
+func (in *Interp) callTypeMethod(x *Call, t TypeVal, m string, args []Value) operand {
+	if m == "Node" && len(args) == 0 {
+		var pos any
+		if in.Nodes != nil {
+			pos = in.Nodes.NewPos(x.src())
+		}
+		return operand{v: NodeVal{t.TypeSyntax(pos)}, t: typeNode}
+	}
+	v := operand{v: t.TypeMethod(m, args)}
+	switch m {
+	case "Kind", "String", "Name", "PkgPath", "PkgName":
+		v.t = universe["string"]
+	case "Identical", "AssignableTo", "ConvertibleTo", "Implements", "Comparable", "Variadic":
+		v.t = universe["bool"]
+	case "Len":
+		v.t = universe["int"]
+	case "Underlying", "Default", "Pointer", "Elem", "Key":
+		v.t = typeType
+	case "TypeArgs", "Params", "Results":
+		v.t = sliceOf(typeType)
+	case "Fields":
+		v.t = sliceOf(nodeTypes[Qualified(NodePackage, "StructField")])
+	case "Methods":
+		v.t = sliceOf(nodeTypes[Qualified(NodePackage, "Method")])
+	}
+	return v
 }
 
 // nodeValue returns v, the operand of a type assertion or type switch, as an
