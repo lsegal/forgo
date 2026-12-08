@@ -262,59 +262,19 @@ func (h nodeHost) Move(p any, lines, cols int) any {
 	return pos
 }
 
-var nodeType = reflect.TypeFor[ast.Node]()
-
-// literalOf returns the value of literal e, or nil if e is not one.
-func literalOf(e ast.Expr) constant.Value {
-	switch x := e.(type) {
-	case *ast.ParenExpr:
-		return literalOf(x.X)
-	case *ast.BasicLit:
-		if x.Kind != token.IMAG {
-			return constant.MakeFromLiteral(x.Value, x.Kind, 0)
-		}
-	case *ast.UnaryExpr:
-		if x.Op != token.SUB && x.Op != token.ADD {
-			return nil
-		}
-		v := literalOf(x.X)
-		if v == nil || v.Kind() != constant.Int && v.Kind() != constant.Float {
-			return nil
-		}
-		return constant.UnaryOp(x.Op, v, 0)
-	}
-	return nil
-}
-
-// literalNode returns a new literal at pos with scalar value v. true and
-// false are qualified names, whatever the package declares them as.
-func literalNode(pos token.Pos, v Value) ast.Expr {
-	text, kind, neg := fgoeval.LiteralText(v)
-	if kind == token.IDENT {
-		return &ast.Ident{NamePos: pos, Name: fgoeval.Qualified("", text)}
-	}
-	lit := &ast.BasicLit{ValuePos: pos, Kind: kind, Value: text}
-	if !neg {
-		return lit
-	}
-	return &ast.UnaryExpr{OpPos: pos, Op: token.SUB, X: lit}
-}
-
 var (
-	nodeType = reflect.TypeFor[ast.Node]()
-	posType  = reflect.TypeFor[token.Pos]()
+	nodeType     = reflect.TypeFor[ast.Node]()
+	commentsType = reflect.TypeFor[*ast.CommentGroup]()
 )
 
-// copyTree deep copies syntax tree n. If replace is set n is a template:
-// nodes for which replace returns a node are replaced by it, and what the
-// parser resolved identifiers to is dropped, since they are resolved where
-// the template is used. The copies of a template are at in.TemplatePos.
-func (in *Interp) copyTree(n ast.Node, replace func(ast.Node) ast.Node) ast.Node {
+// copyTree deep copies syntax tree n, except for the comments, which the file
+// has too.
+func (in *Interp) copyTree(n ast.Node) ast.Node {
 	var cp func(v reflect.Value) reflect.Value
 	cp = func(v reflect.Value) reflect.Value {
 		switch v.Kind() {
 		case reflect.Pointer:
-			if v.IsNil() || !v.Type().Implements(nodeType) {
+			if v.IsNil() || !v.Type().Implements(nodeType) || v.Type() == commentsType {
 				return v
 			}
 			if replace != nil {

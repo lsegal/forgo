@@ -318,6 +318,11 @@ type (
 		ValueEnd token.Pos   // position immediately after the literal
 		Kind     token.Token // token.INT, token.FLOAT, token.IMAG, token.CHAR, or token.STRING
 		Value    string      // literal string; e.g. 42, 0x7f, 3.14, 1e-9, 2.4i, 'a', '\x7f', "foo" or `\m\n\o`
+
+		// Holes are the expressions in the ${expr} holes of a string that a
+		// forgo macro takes apart, in order. The parser does not know about
+		// holes. Only the trees that forgopls works on have them.
+		Holes []Expr
 	}
 
 	// A FuncLit node represents a function literal.

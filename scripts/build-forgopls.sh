@@ -89,10 +89,42 @@ s = s.replace(
     1,
 )
 
+leaf = "\tcase *ast.BadExpr, *ast.Ident, *ast.BasicLit:\n\t\t// nothing to do\n"
+assert leaf in s, "BasicLit case not found; x/tools/go/ast/inspector/walk.go layout may have changed"
+s = s.replace(
+    leaf,
+    "\tcase *ast.BadExpr, *ast.Ident:\n\t\t// nothing to do\n"
+    + "\n\tcase *ast.BasicLit:\n\t\t// forgo: ${X}\n\t\twalkList(v, edge.Invalid, n.Holes)\n",
+    1,
+)
+
 open(path, "w", encoding="utf-8", newline="").write(s)
 PYEOF
 	echo "patched $WALK_FILE for TryExpr/ThrowStmt/PostfixIfStmt/WithStmt/EnumType"
 fi
+
+# The same for the tokens of a string literal with holes: those around them.
+"$PYTHON" - "$PATCHED/go/ast/astutil/enclosing.go" <<'PYEOF'
+import sys
+path = sys.argv[1]
+s = open(path, encoding="utf-8", newline="").read()
+lit = "\tcase *ast.BasicLit:\n\t\tchildren = append(children,\n\t\t\ttok(n.ValuePos, len(n.Value)))\n"
+assert lit in s, "BasicLit case not found; x/tools/go/ast/astutil/enclosing.go layout may have changed"
+s = s.replace(
+    lit,
+    """\
+	case *ast.BasicLit:
+		pos := n.ValuePos
+		for _, h := range n.Holes {
+			children = append(children, tok(pos, int(h.Pos()-pos)))
+			pos = h.End()
+		}
+		children = append(children, tok(pos, int(n.End()-pos)))
+""",
+    1,
+)
+open(path, "w", encoding="utf-8", newline="").write(s)
+PYEOF
 
 UNREACHABLE_FILE="$PATCHED/go/analysis/passes/unreachable/unreachable.go"
 if ! grep -q 'ast.ThrowStmt' "$UNREACHABLE_FILE"; then
@@ -682,7 +714,7 @@ patch(
 				cgf.Resolve()
 			}
 		}
-		pkg.macros = macros.Expand(cfg, pkg.types.Path(), pkg.fset, files)
+		pkg.macros = macros.Expand(cfg, pkg.types.Path(), pkg.fset, files, true)
 		if pkg.macros != nil {
 			files, info = pkg.macros.Files, pkg.macros.Info
 		}
@@ -693,6 +725,11 @@ patch(
 		}
 		if ph.hasForgoFuncs {
 			setLibraries(pkg.fset, pkg.types, pkg.compiledGoFiles, cfg.Importer)
+		}
+		if pkg.macros != nil {
+			for i, f := range pkg.macros.Source {
+				pkg.compiledGoFiles[i] = pkg.compiledGoFiles[i].WithHoles(f, pkg.macros.Ends)
+			}
 		}
 """,
     ),
@@ -782,6 +819,137 @@ patch(
     ),
 )
 
+# The package's files have the expressions in the holes of string literals that
+# macros take apart (ast.BasicLit.Holes), so most features work there like
+# anywhere else.
+patch(
+    "internal/cache/parsego/file.go",
+    (
+        "\tcursor     inspector.Cursor",
+        "\tends map[*ast.Ident]token.Pos // forgo: see WithHoles\n\n\tcursor     inspector.Cursor",
+    ),
+    (
+        "func (pgf *File) String() string",
+        """\
+// WithHoles returns pgf with syntax tree f, which only differs from pgf's in
+// having the expressions in holes of string literals. ends has the ends of
+// identifiers in them that are longer than their names. pgf must be resolved.
+func (pgf *File) WithHoles(f *ast.File, ends map[*ast.Ident]token.Pos) *File {
+	if f == pgf.File {
+		return pgf
+	}
+	return &File{
+		URI:      pgf.URI,
+		Mode:     pgf.Mode,
+		File:     f,
+		Tok:      pgf.Tok,
+		Src:      pgf.Src,
+		ends:     ends,
+		fixedSrc: pgf.fixedSrc,
+		fixedAST: pgf.fixedAST,
+		Mapper:   pgf.Mapper,
+		ParseErr: pgf.ParseErr,
+	}
+}
+
+// NodeEnd returns the end of node in the source.
+func (pgf *File) NodeEnd(node ast.Node) token.Pos {
+	if id, ok := node.(*ast.Ident); ok {
+		if end, ok := pgf.ends[id]; ok {
+			return end
+		}
+	}
+	return node.End()
+}
+
+// EnclosingLiteral returns the outermost string literal that has the range from
+// start to end in a hole, or nil.
+func (pgf *File) EnclosingLiteral(start, end token.Pos) *ast.BasicLit {
+	var found *ast.BasicLit
+	ast.Inspect(pgf.File, func(n ast.Node) bool {
+		if n == nil || found != nil || end < n.Pos() || n.End() < start {
+			return false
+		}
+		if lit, ok := n.(*ast.BasicLit); ok {
+			for _, h := range lit.Holes {
+				if h.Pos() <= start && end <= h.End() {
+					found = lit
+				}
+			}
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (pgf *File) String() string""",
+    ),
+    ("pgf.Mapper.NodeRange(pgf.Tok, node)", "pgf.Mapper.PosRange(pgf.Tok, node.Pos(), pgf.NodeEnd(node))"),
+    ("safetoken.Offsets(pgf.Tok, node.Pos(), node.End())", "safetoken.Offsets(pgf.Tok, node.Pos(), pgf.NodeEnd(node))"),
+    ("pgf.Mapper.PosLocation(pgf.Tok, node.Pos(), node.End())", "pgf.Mapper.PosLocation(pgf.Tok, node.Pos(), pgf.NodeEnd(node))"),
+    ("pgf.Mapper.NodeText(pgf.Tok, node)", "pgf.Mapper.PosText(pgf.Tok, node.Pos(), pgf.NodeEnd(node))"),
+)
+patch(
+    "internal/golang/rename.go",
+    ("posEdit(pgf.Tok, item.node.Pos(), item.node.End(), r.to)", "posEdit(pgf.Tok, item.node.Pos(), pgf.NodeEnd(item.node), r.to)"),
+)
+# Tokens must not overlap: the whole literal is one.
+patch(
+    "internal/golang/semtok.go",
+    (
+        "\t\t\ttv.token(n.Pos(), len(n.Value), semtok.TokNumber)\n\t\t}\n",
+        "\t\t\ttv.token(n.Pos(), len(n.Value), semtok.TokNumber)\n\t\t}\n\t\treturn false\n",
+    ),
+)
+# Refactorings write code that need not fit in a literal. Offer those for the
+# literal itself.
+patch(
+    "internal/golang/codeaction.go",
+    (
+        "\t\tstart, end, err = pgf.RangePos(loc.Range)\n\t\tif err != nil {\n\t\t\treturn nil, err\n\t\t}\n",
+        "\t\tstart, end, err = pgf.RangePos(loc.Range)\n\t\tif err != nil {\n\t\t\treturn nil, err\n\t\t}\n"
+        "\t\tif lit := pgf.EnclosingLiteral(start, end); lit != nil {\n\t\t\tstart, end = lit.Pos(), lit.Pos()\n\t\t}\n",
+    ),
+)
+patch(
+    "internal/golang/completion/completion.go",
+    (
+        "\t\t// Skip completion inside literals except for ImportSpec\n",
+        """\
+		// An empty hole, or the end of one that is incomplete.
+		if slices.ContainsFunc(n.Holes, func(h ast.Expr) bool { return h.Pos() <= pos && pos <= h.End() }) {
+			break
+		}
+		// Skip completion inside literals except for ImportSpec
+""",
+    ),
+    (
+        "\tsortItems(c.items)\n\treturn",
+        """\
+	// Leave out what would need escapes in the literal around a hole.
+	for _, n := range path {
+		if lit, ok := n.(*ast.BasicLit); ok && len(lit.Holes) > 0 {
+			special := "\\"\\\\\\n"
+			if lit.Value[0] == '`' {
+				special = "`"
+			}
+			c.items = slices.DeleteFunc(c.items, func(item CompletionItem) bool {
+				return strings.ContainsAny(item.InsertText, special) || strings.ContainsAny(item.Snippet(), special)
+			})
+		}
+	}
+
+	sortItems(c.items)
+	return""",
+    ),
+    (
+        "\t\tswitch node := node.(type) {\n\t\tcase *ast.BinaryExpr:\n\t\t\t// Determine if query",
+        "\t\tswitch node := node.(type) {\n\t\tcase *ast.BasicLit:\n\t\t\treturn inf // in a hole, which can have any type\n"
+        "\t\tcase *ast.BinaryExpr:\n\t\t\t// Determine if query",
+    ),
+)
+
 # What a package's declarations refer to, for cache keys: another switch over
 # every kind of expression.
 case = "\tcase *ast.InterfaceType:\n\t\tvisitFieldList(n.Methods, f)\n"
@@ -856,7 +1024,7 @@ patch(
 				pgf.Resolve()
 			}
 		}
-		expanded := macros.Expand(cfg, pkg.Path(), orig.FileSet(), files)
+		expanded := macros.Expand(cfg, pkg.Path(), orig.FileSet(), files, false)
 		if expanded != nil {
 			files, checkInfo = expanded.Files, expanded.Info
 		}
