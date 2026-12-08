@@ -208,6 +208,8 @@ func (h nodeHost) ParseExpr(lit *node, src string, at func(offset int) any) (*no
 	return toNode{}.node(x), nil
 }
 
+func (nodeHost) OpenHole(lit *node, src string, at func(offset int) any) {} // only editors need it
+
 // Replace returns a deep copy of n in which nodes for which replace returns
 // a node are replaced by it.
 func Replace(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {

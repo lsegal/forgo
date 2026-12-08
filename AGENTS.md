@@ -819,7 +819,9 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `go vet` both use.
 - For the holes of string literals, `ExpandCopy` returns copies of the source
   files (`Expansion.Source`) whose literals have the expressions in
-  `ast.BasicLit.Holes`. Nothing else sets that field. The gopls package uses
+  `ast.BasicLit.Holes`. Nothing else sets that field. A hole that is
+  incomplete, or has no closing brace yet (`NodeHost.OpenHole`), has what can
+  be parsed, for completion. The gopls package uses
   those files, so features that walk its trees find what is in holes.
   `parsego.File.NodeEnd`, which the script adds, has the ends of identifiers
   with escapes in them. `forgopls/holes_test.go` tests this.
