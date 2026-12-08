@@ -100,12 +100,7 @@ func (h nodeHost) ParseExpr(lit *node, src string, at func(offset int) any) (*no
 		locals, resolve = h.in.HoleScope(posOf(lit.Pos))
 	}
 	if _, err := parser.ParseExprFrom(token.NewFileSet(), "", src, parser.SkipObjectResolution); err != nil {
-		if h.in.Hole != nil {
-			// Completion needs what there is.
-			if x, _, _ := parseHole(src, locals); x != nil {
-				h.placeHole(lit, x, src, at)
-			}
-		}
+		h.incompleteHole(lit, src, locals, at)
 		return nil, diag(err, 0)
 	}
 	x, start, err := parseHole(src, locals)
@@ -117,6 +112,26 @@ func (h nodeHost) ParseExpr(lit *node, src string, at func(offset int) any) (*no
 		resolve(x)
 	}
 	return toNode(x), nil
+}
+
+// OpenHole implements fgoeval.NodeHost.
+func (h nodeHost) OpenHole(lit *node, src string, at func(offset int) any) {
+	var locals []string
+	if h.in.HoleScope != nil {
+		locals, _ = h.in.HoleScope(posOf(lit.Pos))
+	}
+	h.incompleteHole(lit, src, locals, at)
+}
+
+// incompleteHole calls h.in.Hole, if it is set, with the expression that src
+// starts with, as completion needs what there is.
+func (h nodeHost) incompleteHole(lit *node, src string, locals []string, at func(offset int) any) {
+	if h.in.Hole == nil {
+		return
+	}
+	if x, _, _ := parseHole(src, locals); x != nil {
+		h.placeHole(lit, x, src, at)
+	}
 }
 
 // parseHole parses src in a function that declares locals, the names that the

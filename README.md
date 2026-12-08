@@ -494,7 +494,8 @@ join(`${user.Name} has ${len(items)} items`)
   and in arguments of macros that don't call it, it is text. That is why
   `forgofmt` leaves holes as they are, and editors color them as text.
 - In forgopls, holes are code: hover, go to definition, references, rename and
-  completion work in them.
+  completion work in them. Completion also works before the closing `}` is
+  there, on the line that the hole starts on.
 
 See [examples/macroparts](examples/macroparts/main.fgo) for a runnable example.
 
