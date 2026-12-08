@@ -103,7 +103,7 @@ const (
 func points(n int) map[string]P {
 	m := map[string]P{}
 	for i := range n {
-		m[fmt.Sprint("p", i)] = P{X: i, S: "s"}
+		m[fmt.Sprintf("p%d", i)] = P{X: i, S: "s"}
 	}
 	return m
 }

@@ -378,7 +378,9 @@ Constraints:
   (or struct or map): `const table = build(n)` puts the table in the
   binary's data, so prefer it over building lookup tables in `init()`.
   The result can't hold pointers, functions or non-nil interface values
-  (`json.Unmarshal[map[string]int]`, not `map[string]any`).
+  (`json.Unmarshal[map[string]int]`, not `map[string]any`). A map constant
+  is rebuilt at each use other than `m["constant key"]` and `len(m)`: copy
+  it to a package-level `var` for run-time lookups.
   **No `defer`, `goto`, goroutines, channels, enums or package-level
   variables** inside a comptime function body: use parameters, or compute
   the value at runtime (`var`, `init()`) instead.
@@ -697,7 +699,8 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `TestComptimeRun` (`cmd/compile/internal/forgo`) compares with the same
   code at run time; also `cmd/compile/internal/forgo/interp_test.go` and
   `go/types/forgo_test.go`. Composite constants fold through field
-  selection, indexing and `len` in both checkers (`go/types`' generated
+  selection, indexing and `len` in both checkers; `noder/forgo_mapconst.go`
+  writes other uses of those with maps as composite literals (`go/types`' generated
   files come from `go test -run=Generate -write=all go/types`).
   `go/types` also treats `throw "..."` as a use of the file's `"errors"`
   import. `types2/forgo.go` caches folded values by initializer node
