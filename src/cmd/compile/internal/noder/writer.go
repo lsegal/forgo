@@ -1924,6 +1924,10 @@ func (w *writer) expr(expr syntax.Expr) {
 			w.p.fatalf(expr, "unexpected type expression %v", syntax.String(expr))
 		}
 
+		if tv.Value != nil && w.forgoMapConst(expr, tv.Type, tv.Value) { // forgo
+			return
+		}
+
 		if tv.Value != nil {
 			w.Code(exprConst)
 			w.pos(expr)

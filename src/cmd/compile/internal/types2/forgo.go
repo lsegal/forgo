@@ -104,7 +104,8 @@ func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
 // forgoInterfaceValue looks for a part of val, a compile-time value of type
 // typ, that is held in an interface (or has a type parameter's type). Go has
 // no constants of such types, and val doesn't record the dynamic type that
-// the interface would need. It returns the path from val to the first such
+// the interface would need. It also finds maps whose keys aren't strings,
+// since val only records strings; for those, v is nil. It returns the path from val to the first such
 // part (such as ".Ports[0]", or "" for val itself), its type and its value,
 // or a nil type if there is none. Nil interfaces are not part of val: the
 // interpreter leaves nil fields out, and rejects other nils.
@@ -123,6 +124,9 @@ func forgoInterfaceValue(typ Type, val constant.Value) (path string, t Type, v c
 		}
 		return "", nil, nil
 	case *Map:
+		if len(constant.CompositeKeys(val)) > 0 && !isString(u.key) {
+			return "", typ, nil
+		}
 		for _, key := range constant.CompositeKeys(val) {
 			kv, _ := constant.CompositeField(val, key)
 			if path, t, v := forgoInterfaceValue(u.elem, kv); t != nil {
@@ -147,7 +151,7 @@ func forgoInterfaceValue(typ Type, val constant.Value) (path string, t Type, v c
 
 // forgoReportInterfaceConst reports an error at init, a const initializer of
 // type typ that evaluated to val, if val can't be a constant because of a
-// value in an interface. It reports whether it did.
+// value in an interface or a map key. It reports whether it did.
 func forgoReportInterfaceConst(check *Checker, init syntax.Expr, typ Type, val constant.Value) bool {
 	path, t, v := forgoInterfaceValue(typ, val)
 	if t == nil {
@@ -156,6 +160,10 @@ func forgoReportInterfaceConst(check *Checker, init syntax.Expr, typ Type, val c
 	what := "compile-time value"
 	if path != "" {
 		what = path + " in compile-time value"
+	}
+	if v == nil {
+		check.errorf(init, InvalidConstInit, "%s has type %s, but a constant map must have string keys", what, t)
+		return true
 	}
 	if isTypeParam(t) {
 		check.errorf(init, InvalidConstInit, "%s has type parameter type %s, which a constant can't have", what, t)
@@ -176,6 +184,91 @@ func forgoReportInterfaceConst(check *Checker, init syntax.Expr, typ Type, val c
 		}
 	}
 	check.errorf(init, InvalidConstInit, "%s has interface type %s, which a constant can't have (use %s instead)", what, t, hint)
+	return true
+}
+
+// forgoMapIndex sets the mode and value of x, a map of type typ, to those of
+// x[key]. Indexing a constant map with a constant key is a constant, the
+// element's zero value if the map doesn't have the key. Any other element is
+// looked up at run time, and x.val is the map if it is constant, or nil.
+func (check *Checker) forgoMapIndex(x *operand, typ *Map, key *operand) {
+	isConst := x.mode() == constant_
+	x.mode_ = mapindex
+	if !isConst {
+		x.val = nil
+		return
+	}
+	if key.mode() != constant_ || key.val.Kind() != constant.String {
+		return
+	}
+	elem, ok := constant.CompositeField(x.val, constant.StringVal(key.val))
+	if !ok {
+		b, _ := typ.elem.Underlying().(*Basic)
+		switch {
+		case b == nil:
+			return
+		case b.info&IsBoolean != 0:
+			elem = constant.MakeBool(false)
+		case b.info&IsString != 0:
+			elem = constant.MakeString("")
+		case b.info&IsNumeric != 0:
+			elem = constant.MakeInt64(0)
+		default:
+			return
+		}
+	}
+	x.mode_ = constant_
+	x.val = elem
+}
+
+// forgoUnfoldMapIndex undoes what forgoMapIndex did to x, the result of
+// checking e, if e indexes a constant map, for uses of e that aren't of its
+// value: v, ok = m[k] and m[k] = v.
+func (check *Checker) forgoUnfoldMapIndex(x *operand, e syntax.Expr) {
+	ix, _ := syntax.Unparen(e).(*syntax.IndexExpr)
+	if ix == nil || x.mode() != constant_ {
+		return
+	}
+	var m operand
+	check.expr(nil, &m, ix.X)
+	if !m.isValid() {
+		return
+	}
+	if _, ok := m.typ().Underlying().(*Map); !ok {
+		return
+	}
+	x.mode_ = mapindex
+	x.val = m.val
+	for {
+		check.recordTypeAndValue(e, mapindex, x.typ(), nil)
+		p, _ := e.(*syntax.ParenExpr)
+		if p == nil {
+			return
+		}
+		e = p.X
+	}
+}
+
+// forgoAssignsConstMap reports an error if x, the result of checking the
+// left side lhs of an assignment, is an element of a constant map. It reports
+// whether it did.
+func (check *Checker) forgoAssignsConstMap(x *operand, lhs syntax.Expr) bool {
+	check.forgoUnfoldMapIndex(x, lhs)
+	if x.mode() != mapindex || x.val == nil {
+		return false
+	}
+	check.errorf(x, UnassignableOperand, "cannot assign to %s (element of a constant map)", x.expr)
+	return true
+}
+
+// forgoModifiesConst reports an error if x, the first argument of the
+// builtin called name, which modifies it, is a constant. It reports whether
+// it did.
+func (check *Checker) forgoModifiesConst(x *operand, name string, code Code) bool {
+	if x.mode() != constant_ {
+		return false
+	}
+	check.errorf(x, code, invalidArg+"%s cannot modify constant %s", name, x.expr)
 	return true
 }
 
