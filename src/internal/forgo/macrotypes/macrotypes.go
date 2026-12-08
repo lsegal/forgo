@@ -18,9 +18,9 @@
 // learns to expand is handled here as well.
 //
 // forgopls is the main user of this package. go vet, which works on the
-// expansion, only uses [PackageImporter]. scripts/build-forgopls.sh copies it,
-// internal/forgo and internal/fgoeval into gopls, which as a module outside
-// the standard library can't import them.
+// expansion, only uses [PackageImporter]. As a module outside the standard
+// library, gopls can't import this package: scripts/build-forgopls.sh builds it
+// with an overlay that makes what it needs available.
 package macrotypes
 
 import (
@@ -30,6 +30,7 @@ import (
 	"internal/fgoeval"
 	"internal/forgo"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -96,10 +97,11 @@ func DeclareMacros(files []*ast.File) {
 
 // Expand expands the macro calls in a copy of files, which are not modified.
 // It returns nil if there are no macros they could call: they can then be
-// type checked directly. As with ExpandMacrosImporting in internal/forgo, identifiers must
-// be resolved to objects for variables that shadow macros to be recognized.
-func Expand(fset *token.FileSet, files []*ast.File, imp types.Importer) *Package {
-	x := forgo.ExpandCopy(fset, files, PackageImporter(imp))
+// type checked directly, as path with conf. As with ExpandMacrosImporting in
+// internal/forgo, identifiers must be resolved to objects for variables that
+// shadow macros to be recognized.
+func Expand(conf *types.Config, path string, fset *token.FileSet, files []*ast.File) *Package {
+	x := forgo.ExpandCopy(conf, path, fset, files, PackageImporter(conf.Importer))
 	if x == nil {
 		return nil
 	}
@@ -260,6 +262,18 @@ func (p *Package) checkMacros(conf *types.Config, pkg *types.Package, info *type
 			macroInfo.Uses[id] = orig
 		}
 	}
+	// ast.Ident("name") refers to name too.
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				name, _ := strconv.Unquote(lit.Value)
+				if obj := pkg.Scope().Lookup(name); obj != nil {
+					p.used = append(p.used, obj.Pos())
+				}
+			}
+			return true
+		})
+	}
 	for n, scope := range macroInfo.Scopes {
 		if typ, ok := funcTypes[n]; ok {
 			info.Scopes[typ] = scope
@@ -368,19 +382,27 @@ func (p *Package) checkUnusedArgs(pkg *types.Package, info *types.Info) {
 // the source.
 func (p *Package) errors(errs []types.Error) []types.Error {
 	var out []types.Error
-	for _, e := range p.x.Errors {
-		out = append(out, types.Error{Fset: p.fset, Pos: e.Pos, Msg: e.Msg})
-	}
-	out = append(out, p.uncalled()...)
 	// An argument that a macro uses several times has its errors reported
-	// as often. Errors starting with a tab continue the one before.
+	// as often, and those that kept a typed macro from being expanded are found
+	// again. Errors starting with a tab continue the one before.
 	type key struct {
 		pos token.Pos
 		msg string
 	}
 	seen := map[key]bool{}
+	for _, e := range p.x.Errors {
+		out = append(out, types.Error{Fset: p.fset, Pos: e.Pos, Msg: e.Msg})
+		seen[key{e.Pos, e.Msg}] = true
+	}
+	out = append(out, p.uncalled()...)
 	drop := false
 	for _, e := range errs {
+		if e.Soft && len(p.x.Errors) > 0 {
+			// Something is unused. A macro call that could not be expanded
+			// may have used it, such as in a hole of a string.
+			drop = true
+			continue
+		}
 		if call := p.calls[e.Pos]; call != nil {
 			e.Msg += " (in expansion of macro " + macroName(call) + ")"
 		}

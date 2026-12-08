@@ -1,0 +1,55 @@
+// embeddedlang uses two small languages that are checked at compile time: SQL
+// and URL patterns. They are ordinary libraries, in the modules in sql and
+// route. This module has no generated files, and nothing to run before
+// forgo build.
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"example.com/embeddedlang/fakedb"
+	"example.com/route"
+	"example.com/sql"
+	"example.com/sql/uuid"
+)
+
+// printUser prints the user with the given ID. The columns and their types are
+// from the files in migrations. If userID were a string, or there were no
+// column email, this would not compile.
+func printUser(ctx context.Context, db sql.DB, userID uuid.UUID) (err error) {
+	users := sql.Query(ctx, db, `
+		SELECT id, email, created_at FROM users
+		WHERE id = ${userID} AND deleted_at IS NULL
+	`)?
+	for _, u := range users {
+		fmt.Println(u.ID, u.Email, u.CreatedAt.Format(time.DateOnly))
+	}
+	return nil
+}
+
+// serve shows a language that has nothing in common with SQL.
+func serve(path string) string {
+	var name string
+	var post int
+	switch {
+	case route.Match(path, "/users/${name}"):
+		return "user " + name
+	case route.Match(path, "/users/${name}/posts/${post}"):
+		return fmt.Sprintf("post %d of %s", post, name)
+	}
+	return "not found"
+}
+
+func main() {
+	id := uuid.UUID{0xca, 0xfe}
+	db := &fakedb.DB{Rows: [][]any{{id, "gopher@example.com", time.Unix(0, 0).UTC()}}}
+	if err := printUser(context.Background(), db, id); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(serve("/users/gopher"))
+	fmt.Println(serve("/users/gopher/posts/42"))
+	fmt.Println(serve("/users/gopher/posts/last"))
+}

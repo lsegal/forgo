@@ -461,6 +461,11 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   its call has the type of the expansion. The type of an unconverted literal
   is `untyped ...`: use `x.Type().Default()`. Use an ordinary macro when the
   expansion does not depend on types. See `examples/macrotyped`.
+- To check a language in strings (SQL, routes, ...), write a library with a
+  typed macro that calls `text.Parts()`, parses the text with comptime
+  functions, checks each hole with `hole.AssignableTo(t)`, and reports errors
+  with `ErrorRange`. Don't add a code generator. See README.md's "Writing an
+  embedded language as a library" and `examples/embeddedlang`.
 
 ## Rule 4: mark allocation-heavy code `//fgo:nogc`
 
@@ -609,6 +614,7 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
 | A value that is exactly one of a fixed set of cases, some carrying data | `enum` + exhaustive `switch v := x.(type)` |
 | Compute a constant from literal inputs (hash, table, formatted str) | `//fgo:comptime` + `const`|
 | Generate/duplicate syntax at a call site                           | `//fgo:macro`              |
+| Check SQL, routes or another language in strings at compile time   | a library with a `//fgo:macro typed` |
 | Close a resource when a block (often a loop body) is done with it | `with x := open()? { ... }` |
 | A hot, allocation-heavy tree/DAG that's causing measurable GC pressure | `//fgo:nogc` on the function building it |
 | nogc code that must never hand objects to the GC                    | `//fgo:nogc strict`        |
@@ -763,9 +769,8 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `types2/forgo_query.go` implements `comptime/ast`'s `Type`;
   `go/types/forgo_query.go` is generated from it. `go/types/forgo_typed.go`
   and `internal/forgo/typed.go` mirror the rest. Tools call
-  `forgo.ExpandTypedMacros` with their `types.Config`; `ExpandCopy`, and so
-  forgopls, can't yet, and makes the calls invalid expressions, which cause
-  no errors. Tests:
+  `forgo.ExpandTypedMacros` with their `types.Config`, or `ExpandCopy`, as
+  forgopls does. Tests:
   `go/types/forgo_typed_test.go` and
   `cmd/go/testdata/script/build_fgo_macro_typed.txt`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
@@ -805,8 +810,11 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   gopls keeps working on the source trees.
   `src/internal/forgo/macrotypes` transfers the types and objects back to
   the source nodes and errors to the call or argument.
-  Analyzers run on the expanded files. `scripts/build-forgopls.sh` copies
-  these packages into gopls and patches it to call them. New macro
+  Analyzers run on the expanded files. `scripts/build-forgopls.sh` patches
+  gopls to call these packages. It builds it with an overlay that adds the
+  package `forgopls/macros` to the standard library, since gopls can't import
+  internal packages. They can't be copied into gopls: typed macros need the
+  `internal/forgo` that `go/types` uses. New macro
   abilities belong in `internal/forgo`'s expander, which forgopls and
   `go vet` both use.
 - forgopls type checks dependencies from source, so it can't read macros and
@@ -817,6 +825,10 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   compares the two, so add new syntax to its `everything` package. gopls keeps the result with its own export data, and its cache
   keys cover everything that a package with such functions depends on
   (`libraryDeps` in the script). `forgopls/library_test.go` tests this.
+- `examples/embeddedlang` is the end-to-end test of embedded languages. The
+  errors in its `testdata/*/want` files are what the compiler, vet and forgopls
+  (`forgopls/embeddedlang_test.go`) all have to report. Nothing in forgo may be
+  specific to the languages in it.
 - After changing `go/types`, `internal/forgo` or `internal/fgoeval`,
   rebuild forgopls with `scripts/build-forgopls.sh`, and test it with
   `cd forgopls && FORGOPLS=$GOROOT/bin/forgopls forgo test ./...`.
