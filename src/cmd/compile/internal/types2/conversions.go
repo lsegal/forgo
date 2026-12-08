@@ -18,7 +18,9 @@ func (check *Checker) conversion(x *operand, T Type) {
 	if check.forgoEnumConversion(x, T) { // forgo
 		return
 	}
-	constArg := x.mode() == constant_
+	// forgo: composite constants convert like other values of their type,
+	// such as []byte to string, and the result is not a constant.
+	constArg := x.mode() == constant_ && x.val.Kind() != constant.Composite
 
 	constConvertibleTo := func(T Type, val *constant.Value) bool {
 		switch t, _ := T.Underlying().(*Basic); {

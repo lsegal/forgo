@@ -1,0 +1,184 @@
+# forgo: composite constants convert like other values of their type, in the
+# compiler and in vet.
+
+[short] skip
+
+go run ./issue
+stderr '^hi$'
+go vet ./issue
+
+go run ./ok
+cmp stdout ok/want
+go vet ./ok
+
+# Invalid conversions are ordinary errors, and the results aren't constants.
+! go build -o $devnull ./bad
+stderr '^bad[/\\]main\.fgo:11:16: cannot convert ints \(constant \[1, 2\] of type \[\]int\) to type string$'
+stderr '^bad[/\\]main\.fgo:12:13: cannot convert ints \(constant \[1, 2\] of type \[\]int\) to type int$'
+stderr '^bad[/\\]main\.fgo:8:11: string\(bytes\(\)\) \(value of type string\) is not constant$'
+! stderr 'internal compiler error'
+! go vet ./bad
+stderr 'main\.fgo:.*(cannot convert|is not constant)'
+
+# So is a slice that is too short for an array, at run time.
+! go run ./short
+stderr 'cannot convert slice with length 2 to array or pointer to array with length 3'
+
+-- go.mod --
+module m
+
+go 1.27
+-- issue/main.fgo --
+package main
+
+//fgo:comptime
+func f() []byte { return []byte{104, 105} }
+
+const b = f()
+
+func main() { println(string(b)) }
+-- lib/lib.fgo --
+package lib
+
+//fgo:comptime
+func build() []byte { return []byte("lib") }
+
+const B = build()
+
+// Get can be inlined in other packages.
+func Get() string { return string(B) }
+-- ok/main.fgo --
+package main
+
+import (
+	"comptime/json"
+	"fmt"
+
+	"m/lib"
+)
+
+type (
+	char  byte
+	point rune
+	bytes []byte
+	str   string
+
+	C struct {
+		Data []byte
+		N    int
+	}
+	D struct {
+		Data []byte
+		N    int
+	}
+	inner struct{ M map[string]int }
+	outer struct{ M map[string]int }
+)
+
+//fgo:comptime
+func text(s string) []byte { return []byte(s) }
+
+//fgo:comptime
+func runes(s string) []rune { return []rune(s) }
+
+//fgo:comptime
+func chars() []char { return []char{'a', 'b'} }
+
+//fgo:comptime
+func points() []point { return []point{'é', '世'} }
+
+const (
+	b     = text("hi")
+	empty = text("")
+	long  = text("a constant that is longer than the buffer for small strings")
+	r     = runes("h€y")
+	cs    = chars()
+	ps    = points()
+	c     = json.Unmarshal[C](`{"Data":"aGVsbG8=","N":3}`)
+	m     = json.Unmarshal[inner](`{"M":{"a":1}}`)
+)
+
+var (
+	global      = string(b)
+	globalRunes = string(r)
+	globalArr   = [2]byte(b)
+	globalNamed = bytes(b)
+	globalD     = D(c)
+)
+
+func generic[T string | []byte]() T { return T(b) }
+
+func array[T ~[2]byte | ~[1]byte]() T { return T(b) }
+
+func main() {
+	fmt.Println(string(b), str(b), string(empty) == "", string(long), len(string(b)))
+	fmt.Println(string(r), string(cs), string(ps), string(c.Data), string(bytes(b)))
+	fmt.Println([2]byte(b), [1]rune(r), *(*[2]byte)(b), bytes(b), []byte(bytes(b)), [0]byte(empty))
+	fmt.Println(D(c), outer(m), any(b))
+	fmt.Println(global, globalRunes, globalArr, globalNamed, globalD)
+	fmt.Println(generic[string](), generic[[]byte](), array[[2]byte](), array[[1]byte]())
+	fmt.Println(string(lib.B), lib.Get())
+
+	// Conversions that the compiler does without a copy.
+	fmt.Println(string(b) == "hi", string(b) < string(long), "<"+string(b)+">")
+	fmt.Println(map[string]int{"hi": 5}[string(b)])
+	switch string(b) {
+	case "hi":
+		fmt.Println("case")
+	}
+	for i, x := range string(b) {
+		fmt.Print(i, x, " ")
+	}
+	for i, x := range []byte(string(b)) {
+		fmt.Print(i, x, " ")
+	}
+	fmt.Println()
+
+	// An array is a copy.
+	a := [2]byte(b)
+	a[0] = 'H'
+	fmt.Println(string(a[:]), string(b))
+}
+-- ok/want --
+hi hi true a constant that is longer than the buffer for small strings 2
+h€y ab é世 hello hi
+[104 105] [104] [104 105] [104 105] [104 105] []
+{[104 101 108 108 111] 3} {map[a:1]} [104 105]
+hi h€y [104 105] [104 105] {[104 101 108 108 111] 3}
+hi [104 105] [104 105] [104]
+lib lib
+true false <hi>
+5
+case
+0 104 1 105 0 104 1 105 
+Hi hi
+-- bad/main.fgo --
+package main
+
+//fgo:comptime
+func list() []int { return []int{1, 2} }
+
+const (
+	ints = list()
+	s    = string(bytes())
+)
+
+var _ = string(ints)
+var _ = int(ints)
+
+//fgo:comptime
+func bytes() []byte { return []byte{1} }
+
+func main() {}
+-- short/main.fgo --
+package main
+
+//fgo:comptime
+func f() []byte { return []byte{104, 105} }
+
+const b = f()
+
+func main() {
+	a := [3]byte(b)
+	println(a[0])
+}
