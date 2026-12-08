@@ -59,6 +59,10 @@ type Interp struct {
 	// calls in its body. It may fail with fgoeval.Fail.
 	Prepare func(*syntax.FuncDecl)
 
+	// PrepareConst is like Prepare for declarations of the constants that
+	// DeclareConsts added.
+	PrepareConst func(*syntax.ConstDecl)
+
 	// TemplatePos, if set, returns the position for the copy of a node of a
 	// macro's template at pos.
 	TemplatePos func(pos syntax.Pos) syntax.Pos
@@ -74,6 +78,7 @@ type Interp struct {
 
 	methods map[methodKey]method
 	types   map[string]*syntax.TypeDecl
+	consts  map[string]*constDecl
 
 	// Declare adds a declaration a macro makes to the package.
 	Declare func(syntax.Decl)
@@ -125,6 +130,63 @@ func (in *Interp) DeclareType(d *syntax.TypeDecl) {
 		in.types = map[string]*syntax.TypeDecl{}
 	}
 	in.types[d.Name.Value] = d
+}
+
+// A constDecl is a declaration of package-level constants.
+type constDecl struct {
+	decl    *syntax.ConstDecl
+	init    *syntax.ConstDecl // has its type and values: decl, or one before it in its group
+	iota    int
+	lowered *fgoeval.Const // nil until it is used
+}
+
+// DeclareConsts adds the package-level constants in decls, the declarations
+// of a file, to be evaluated when they are used instead of with Const.
+func (in *Interp) DeclareConsts(decls []syntax.Decl) {
+	if in.consts == nil {
+		in.consts = map[string]*constDecl{}
+	}
+	var last *constDecl
+	for _, d := range decls {
+		d, ok := d.(*syntax.ConstDecl)
+		if !ok {
+			last = nil
+			continue
+		}
+		c := &constDecl{decl: d, init: d}
+		if last != nil && d.Group != nil && d.Group == last.decl.Group {
+			c.iota = last.iota + 1
+			if d.Type == nil && d.Values == nil {
+				c.init = last.init
+			}
+		}
+		last = c
+		for _, n := range d.NameList {
+			in.consts[n.Value] = c
+		}
+	}
+}
+
+// constDecl returns the declaration of the constant called name translated,
+// or nil if DeclareConsts did not add one.
+func (in *Interp) constDecl(name string) *fgoeval.Const {
+	c := in.consts[name]
+	if c == nil {
+		return nil
+	}
+	if c.lowered == nil {
+		if in.PrepareConst != nil {
+			in.PrepareConst(c.init)
+		}
+		c.lowered = &fgoeval.Const{
+			Src:    at(c.decl),
+			Names:  names(c.decl.NameList),
+			Type:   in.optExpr(c.init.Type),
+			Values: in.exprs(c.init.Values),
+			Iota:   c.iota,
+		}
+	}
+	return c.lowered
 }
 
 // DeclareLibrary adds the comptime functions of other packages.
@@ -202,8 +264,9 @@ func (in *Interp) interp() *fgoeval.Interp {
 				}
 				return fgoeval.UsualImport(pkg, name)
 			},
-			Const:  in.Const,
-			Inputs: &Inputs,
+			ConstDecl: in.constDecl,
+			Const:     in.Const,
+			Inputs:    &Inputs,
 			FileDir: func(at any) string {
 				if n, ok := at.(syntax.Node); ok {
 					return fileDir(n.Pos())

@@ -39,8 +39,9 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"internal/fgoeval" // forgo
-	"internal/forgo"   // forgo
+	"internal/fgoeval"          // forgo
+	"internal/forgo"            // forgo
+	"internal/forgo/macrotypes" // forgo
 	"io"
 	"log"
 	"os"
@@ -358,13 +359,7 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 	// forgo: expand //fgo:macro calls before type checking, as the
 	// compiler does. go/types folds //fgo:comptime constants itself.
 	imp := makeTypesImporter(cfg, fset)
-	importPkg := func(path string) forgo.Package {
-		if pkg, err := imp.Import(path); err == nil {
-			return pkg
-		}
-		return nil // type checking reports it
-	}
-	if err := forgo.ExpandMacrosImporting(fset, files, importPkg); err != nil {
+	if err := forgo.ExpandMacrosImporting(fset, files, macrotypes.PackageImporter(imp)); err != nil {
 		if cfg.SucceedOnTypecheckFailure {
 			err = nil
 		}
