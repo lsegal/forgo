@@ -384,6 +384,12 @@ func (p *Package) errors(errs []types.Error) []types.Error {
 	out = append(out, p.uncalled()...)
 	drop := false
 	for _, e := range errs {
+		if e.Soft && len(p.x.Errors) > 0 {
+			// Something is unused. A macro call that could not be expanded
+			// may have used it, such as in a hole of a string.
+			drop = true
+			continue
+		}
 		if call := p.calls[e.Pos]; call != nil {
 			e.Msg += " (in expansion of macro " + macroName(call) + ")"
 		}

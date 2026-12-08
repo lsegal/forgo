@@ -471,6 +471,14 @@ func (s *server) at(name, text string) map[string]any {
 // analyzers.
 func (s *server) wantDiagnostics(name string, want ...string) {
 	s.t.Helper()
+	if got := s.diagnostics(name); !slices.Equal(got, want) {
+		s.t.Errorf("diagnostics for %s:\n\t%s\nwant:\n\t%s", name, strings.Join(got, "\n\t"), strings.Join(want, "\n\t"))
+	}
+}
+
+// diagnostics returns the file's diagnostics, sorted by position.
+func (s *server) diagnostics(name string) []string {
+	s.t.Helper()
 	uri := s.uri(name)
 	raw := s.call("textDocument/diagnostic", map[string]any{"textDocument": map[string]any{"uri": uri}})
 	var report struct {
@@ -491,9 +499,7 @@ func (s *server) wantDiagnostics(name string, want ...string) {
 		got = append(got, fmt.Sprintf("%d:%d-%d:%d: %s",
 			r.Start.Line+1, r.Start.Character+1, r.End.Line+1, r.End.Character+1, d.Message))
 	}
-	if !slices.Equal(got, want) {
-		s.t.Errorf("diagnostics for %s:\n\t%s\nwant:\n\t%s", name, strings.Join(got, "\n\t"), strings.Join(want, "\n\t"))
-	}
+	return got
 }
 
 func (s *server) hover(name, text string) string {

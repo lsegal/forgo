@@ -427,7 +427,6 @@ import (
 type (
 	Package    = macrotypes.Package
 	SourceFile = forgo.SourceFile
-	Library    = fgoeval.Library
 )
 
 var (

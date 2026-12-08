@@ -106,10 +106,10 @@ func f(s []string) (string, int) {
 func TestTypedMacroErrors(t *testing.T) {
 	c := check(t, typedMacros+`
 func f(n int) {
-	x := text(n)
+	used := 1; x := text(n)
 	_ = x.Field + text(nope)
 	show(double(undefined))
-	_ = hole("a\n b${n}")
+	_ = hole("a\n b${used}")
 	_ = pair(n).Nope
 	_ = text(text(n))
 	var s string = n
@@ -118,15 +118,14 @@ func f(n int) {
 var loop = pair(loop)
 `)
 	c.wantErrors(
-		"45:12-45:13: want a string, not int",
-		"48:19-48:20: not a string",
+		"45:23-45:24: want a string, not int",
+		"48:19-48:23: not a string",
 		"48:12-48:17: unexpected a\n b",
 		"50:16-50:17: want a string, not int",
 		"46:21-46:21: undefined: nope",
 		"47:14-47:14: undefined: undefined",
 		"49:14-49:14: _row_1{…}.Nope undefined (type _row_1 has no field or method Nope)",
 		"51:17-51:17: cannot use n (variable of type int) as string value in variable declaration",
-		"51:6-51:6: declared and not used: s",
 		"54:5-54:5: initialization cycle: loop refers to itself",
 	)
 }
