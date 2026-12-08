@@ -259,6 +259,9 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 			}
 			return v.typ
 		}
+		if sc.fold && in.LocalType != nil && in.LocalType(x.Name) {
+			return nil
+		}
 		name := in.global(sc, x)
 		if d := in.typeDecl(name); d != nil {
 			return in.instance(d, nil)
