@@ -347,6 +347,8 @@ func (in *Interp) expr(e ast.Expr) fgoeval.Expr {
 		return &fgoeval.TypeAssert{Src: at(x), X: in.expr(x.X), Type: in.optExpr(x.Type)}
 	case *ast.TryExpr:
 		return bad(x, fgoeval.BadTry)
+	case *ast.BadExpr:
+		return bad(x, fgoeval.BadMacro)
 	case *ast.EnumType:
 		return bad(x, fgoeval.BadEnum)
 	case *ast.ChanType:

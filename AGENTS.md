@@ -423,13 +423,26 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   literal; anything else is a compile error at that argument.
 - Macro bodies can use the control flow and locals comptime functions can,
   and call the package's `//fgo:comptime` functions and the native helpers
-  (`fmt.Sprintf`, `strconv.Itoa`, `comptime/embed`, `comptime/json`). Put
-  parsing and other logic in comptime functions, and pass them
-  `Literal(x)`, never `x` itself. Nothing a macro runs can use package-level
-  constants, which are evaluated later.
-- Macro parameter/return types (`Node` above) are placeholders — macro
-  signatures are never type-checked, only their expansion is. Don't try to
-  give macro parameters real Go types.
+  (`fmt.Sprintf`, `strconv.Itoa`, `comptime/embed`, `comptime/json`), and use
+  package-level constants. Put parsing and other logic in comptime functions,
+  and pass them `Literal(x)`, not `x` itself, unless their parameter is an
+  `ast.Node` or `[]ast.Node`.
+- Macro parameters and results are `Node`s (`comptime/ast`'s `ast.Node`; the
+  last can be `...Node`). Macro signatures are never type-checked, only their
+  expansion is. Don't give macro parameters other Go types.
+- For anything a template can't express (a computed field list, looking into
+  an argument), import `comptime/ast`: `n.Kind()`, `n.Children()`,
+  `n.Value()`, and constructors such as `ast.StructType(fields...)` and
+  `ast.Call(f, args...)`. `ast.Declare(decls...)` adds package-level types,
+  functions, variables and constants. See `examples/macronodes`.
+- Macros are hygienic: what a macro declares is renamed in each expansion, so
+  don't invent unlikely names, and don't expect the caller to see them. Take
+  the name as an argument, or use `ast.CallerIdent("name")`, to declare
+  something for the caller. Struct fields and methods keep their names.
+- Report mistakes in arguments with `n.Error(msg)`, and those inside a string
+  literal with `n.ErrorAt(offset, msg)` or `n.ErrorRange(start, end, msg)`
+  (byte offsets into its value), so that the compile error is at the exact
+  line and column. Report every mistake, then return anything.
 - Macros are called as `name(...)`, or as `pkg.Name(...)` if another
   package exports them. Names in an exported macro's template resolve in the
   macro's own file, including unexported declarations and its imports, so a
@@ -693,6 +706,14 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `ExpandMacrosImporting` and `go/types` read it from there. Tests:
   `cmd/go/testdata/script/build_fgo_library*.txt` and
   `internal/forgo/library_test.go`.
+- `fgoeval/diag.go` implements the errors macros report. `EvalMacro` returns
+  them as `fgoeval.Diags`. Both expanders replace a macro call that fails with
+  a bad expression, which nothing reports another error for
+  (lowered to `fgoeval.BadMacro`, which fails with `fgoeval.ErrReported`), and the package
+  is still type checked. `internal/types/errors.MayFollowMacro` has the codes of type errors that
+  are left out then, by `noder/irgen.go` and vet's `unitchecker`.
+  Errors have their ends for editors, in `internal/forgo`'s `ExpandError` for
+  forgopls (`macrotypes.Range`) and `MacroError`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
 - Comptime code is evaluated by `src/internal/fgoeval`, which both the

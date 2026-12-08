@@ -89,6 +89,9 @@ recheck:
 	}
 	conf.Error = func(err error) {
 		terr := err.(types2.Error)
+		if forgoMacroFailed && errors.MayFollowMacro(terr.Code) {
+			return // forgo: likely due to a missing expansion
+		}
 		msg := terr.Msg
 		if versionErrorRx.MatchString(msg) {
 			fileBase := terr.Pos.FileBase()

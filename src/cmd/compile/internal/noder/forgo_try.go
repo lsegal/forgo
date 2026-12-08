@@ -28,6 +28,7 @@ import (
 // wrap a call returning (value, error). Use `_ = foo()?` to discard a value
 // explicitly in statement position.
 func forgoLowerTry(m posMap, noders []*noder) {
+	errs := base.Errors() // of macro calls, which don't get in the way
 	tl := &forgoTryLowerer{m: m}
 	for _, p := range noders {
 		if p.file == nil {
@@ -39,7 +40,7 @@ func forgoLowerTry(m posMap, noders []*noder) {
 			}
 		}
 	}
-	if base.Errors() > 0 {
+	if base.Errors() > errs {
 		base.ErrorExit()
 	}
 }

@@ -5,6 +5,7 @@
 package forgo
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -13,11 +14,84 @@ import (
 	"internal/fgoeval"
 	"maps"
 	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 )
 
-// quote returns the expression evaluating call, a call of Quote in a macro.
-// Its arguments are those of the Splice calls in the template.
+// NodeVal is a syntax tree that a macro works on.
+type NodeVal = fgoeval.NodeVal
+
+// EvalMacro runs a //fgo:macro function, binding its parameters to the
+// unevaluated argument syntax trees, and returns the syntax tree the macro
+// expands to. It calls in.Declare with the package-level declarations the
+// macro adds. None of it shares nodes with the arguments or the macro. It
+// reads files for the file containing node at. If the macro reports errors, err
+// is a fgoeval.Diags.
+func (in *Interp) EvalMacro(fn *ast.FuncDecl, at ast.Node, argNodes []ast.Node) (result ast.Node, err error) {
+	expansion := new(fgoeval.Expansion)
+	// Nothing has type-checked the macro, or the comptime functions it
+	// calls, so evaluating them can apply an operation to values it is not
+	// defined for. That is the program's error, not the compiler's.
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			if r == errTooLarge {
+				err = errTooLarge
+			} else if e, ok := r.(fgoeval.Error); ok {
+				err = e.Err
+			} else {
+				err = fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
+			}
+			err = expansion.Err(err)
+		}
+	}()
+	if in.Names == nil {
+		in.Names = new(fgoeval.Names)
+	}
+	interp := in.interp()
+	// The macro may use a comptime function whose body has macro calls to
+	// expand first, in the middle of this.
+	defer func(outer *fgoeval.Expansion) { interp.Expansion = outer }(interp.Expansion)
+	expansion.Names, expansion.Pkg, expansion.Macro, expansion.MaxNodes = in.Names, in.MacroPkg, in.Macro, in.MaxNodes
+	interp.Expansion = expansion
+
+	vargs := make([]Value, len(argNodes))
+	for i, n := range argNodes {
+		vargs[i] = NodeVal{Syntax: toNode(n)}
+	}
+	v, err := interp.Call(in.macroFn(fn), at, vargs)
+	if err := expansion.Err(err); err != nil {
+		return nil, err
+	}
+	nv, ok := v.(NodeVal)
+	if !ok || nv.Syntax == nil {
+		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Name)
+	}
+	n, declNodes := expansion.Finish(nv.Syntax)
+	c := fromNode{in}
+	var decls []ast.Decl
+	for _, d := range declNodes {
+		decls = append(decls, c.decl(d))
+	}
+	if n.IsExpr() {
+		result = c.expr(n)
+	} else {
+		result = c.stmt(n)
+	}
+	for _, d := range decls {
+		if in.Declare == nil {
+			return nil, fmt.Errorf("forgo: ast.Declare cannot be used here")
+		}
+		in.Declare(d)
+	}
+	return result, nil
+}
+
+// quote returns the expression evaluating call, a call of Quote in a macro:
+// Quote(func() { ... }) is the function literal's body as a template, in which
+// each Splice(x) is replaced by the value of x (see fgoeval.Template). The
+// expression's arguments are those of the Splice calls.
 func (in *Interp) quote(call *ast.CallExpr) fgoeval.Expr {
 	h := &fgoeval.Host{Src: at(call)}
 	splices := map[*ast.CallExpr]int{}
@@ -55,7 +129,11 @@ func (in *Interp) literal(call *ast.CallExpr) fgoeval.Expr {
 		if len(h.Args) != 1 {
 			fail("forgo: Literal takes exactly one argument")
 		}
-		return evalLiteral(arg(0))
+		nv, ok := arg(0).(NodeVal)
+		if !ok || nv.Syntax == nil {
+			fail("forgo: Literal's argument must be syntax, such as a macro parameter")
+		}
+		return fgoeval.NodeMethod(in.interp().Expansion, nodeHost{in}, nv, "Value", nil)
 	}
 	return h
 }
@@ -134,21 +212,31 @@ func (in *Interp) splice(call *ast.CallExpr, v Value) ast.Node {
 	return literalNode(pos, v)
 }
 
-// evalLiteral implements the Literal(x) builtin available inside
-// //fgo:macro bodies: the value of the literal that x, a syntax tree,
-// consists of. A number may have a sign. Anything else is an error at x's
-// position.
-func evalLiteral(x Value) Value {
-	nv, ok := x.(NodeVal)
-	if !ok {
-		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
+func (nodeHost) End(n *node) any {
+	if src, ok := n.Src.(ast.Node); ok {
+		return src.End()
 	}
-	e, _ := nv.Node.(ast.Expr)
-	if v := literalOf(e); v != nil {
-		return v
-	}
-	panic(fgoeval.Error{Err: &fgoeval.ArgError{Node: nv.Node, Msg: "argument must be a literal"}})
+	return nil
 }
+
+func (h nodeHost) Move(p any, lines, cols int) any {
+	pos := posOf(p)
+	if lines == 0 {
+		return pos + token.Pos(cols)
+	}
+	// The parser removes carriage returns from raw strings, so their
+	// length is no use here.
+	if h.in.Fset != nil {
+		if f := h.in.Fset.File(pos); f != nil {
+			if line := f.PositionFor(pos, false).Line + lines; line <= f.LineCount() {
+				return f.LineStart(line) + token.Pos(cols)
+			}
+		}
+	}
+	return pos
+}
+
+var nodeType = reflect.TypeFor[ast.Node]()
 
 // literalOf returns the value of literal e, or nil if e is not one.
 func literalOf(e ast.Expr) constant.Value {
@@ -268,20 +356,12 @@ func ExpandMacros(fset *token.FileSet, files []*ast.File) error {
 // importPkg returns the package with the given import path (a
 // *types.Package), or nil. The type checker will import the same ones, so
 // it should remember them.
-func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg func(path string) Package) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			switch r := r.(type) {
-			case expandError:
-				err = r.err
-			case fgoeval.Error:
-				err = r.Err
-			default:
-				panic(r)
-			}
-		}
-	}()
-
+//
+// If macro calls cannot be expanded, the error is a MacroErrors. The files
+// can still be type checked then, to report what else is wrong with them. Bad
+// expressions are in the place of those calls, and type errors with codes that
+// MayFollowMacro in internal/types/errors reports should be ignored.
+func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg func(path string) Package) error {
 	return newExpander(fset).expand(files, importPkg)
 }
 
@@ -387,7 +467,48 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 			}
 		}
 	}
+	for _, f := range files {
+		ex.file = f
+		for _, d := range f.Decls {
+			if ex.cp != nil && !ex.cp.owns(d) {
+				continue // shared with the source: it has no macro calls
+			}
+			ex.at = d
+			ex.decl(d)
+		}
+	}
+	for _, f := range files {
+		f.Decls = append(f.Decls, ex.added[f]...)
+	}
+	if len(ex.errs) > 0 {
+		slices.SortStableFunc(ex.errs, func(x, y *MacroError) int { return cmp.Compare(x.Pos, y.Pos) })
+		return ex.errs
+	}
 	return nil
+}
+
+// A MacroError is an error in a macro call: one that the macro reports, or
+// the reason why the call cannot be expanded.
+type MacroError struct {
+	Fset *token.FileSet
+	Pos  token.Pos
+	End  token.Pos // of what the macro reports an error about, if valid
+	Msg  string
+}
+
+func (e *MacroError) Error() string {
+	return fmt.Sprintf("%v: %s", e.Fset.Position(e.Pos), e.Msg)
+}
+
+// MacroErrors has the errors in a package's macro calls, sorted by position.
+type MacroErrors []*MacroError
+
+func (errs MacroErrors) Error() string {
+	msgs := make([]string, len(errs))
+	for i, e := range errs {
+		msgs[i] = e.Error()
+	}
+	return strings.Join(msgs, "\n")
 }
 
 // resolve gives the calls of other packages' macros in n their qualified
@@ -463,8 +584,11 @@ type expander struct {
 	// something else as, anywhere.
 	shadowed map[string]bool
 
-	bodies map[*ast.FuncDecl]bodyState
-	consts map[string]bool // the package's constants
+	states map[ast.Node]expandState // of functions and constants (*ast.ValueSpec)
+	errs   MacroErrors
+
+	outermost token.Pos // of the macro call in the source being expanded
+	aborted   bool      // an expansion does not end; stop
 
 	fileImports map[*token.File][]*fileImport
 }
@@ -490,12 +614,61 @@ func (ex *expander) funcBody(fd *ast.FuncDecl) {
 		}
 		defer func(outer int) { ex.cp.nodes = outer }(ex.cp.nodes)
 	}
-	ex.bodies[fd] = bodyExpanding
-	depth := ex.depth
-	ex.depth = 0
-	ex.block(fd.Body)
-	ex.depth = depth
-	ex.bodies[fd] = bodyExpanded
+	ex.states[n] = expanding
+	depth, file, outermost := ex.depth, ex.file, ex.outermost
+	if f := ex.files[n]; f != nil {
+		// Not one that a macro added, whose own expansion may not end.
+		ex.depth, ex.file = 0, f
+	}
+	expand()
+	ex.depth, ex.file, ex.outermost = depth, file, outermost
+	ex.states[n] = expanded
+}
+
+// funcBody expands the macro calls in fd's body.
+func (ex *expander) funcBody(fd *ast.FuncDecl) {
+	ex.once(fd, func() { ex.block(fd.Body) })
+}
+
+// valueSpec expands the macro calls in spec.
+func (ex *expander) valueSpec(spec *ast.ValueSpec) {
+	spec.Type = ex.exprOrNil(spec.Type)
+	ex.exprs(spec.Values)
+}
+
+// decl expands the macro calls in d.
+func (ex *expander) decl(d ast.Decl) {
+	switch d := d.(type) {
+	case *ast.GenDecl:
+		for _, spec := range d.Specs {
+			switch spec := spec.(type) {
+			case *ast.ValueSpec:
+				if d.Tok == token.CONST {
+					ex.once(spec, func() { ex.valueSpec(spec) })
+				} else {
+					ex.valueSpec(spec)
+				}
+			case *ast.TypeSpec:
+				ex.fields(spec.TypeParams)
+				spec.Type = ex.exprOrNil(spec.Type)
+			}
+		}
+	case *ast.FuncDecl:
+		ex.fields(d.Recv)
+		ex.expr(d.Type)
+		if d.Body != nil {
+			ex.funcBody(d)
+		}
+	}
+}
+
+// fields expands the macro calls in the types of fields.
+func (ex *expander) fields(list *ast.FieldList) {
+	if list != nil {
+		for _, f := range list.List {
+			f.Type = ex.exprOrNil(f.Type)
+		}
+	}
 }
 
 // prepare readies comptime function fd to be run by a macro: the macro
@@ -544,29 +717,96 @@ func (ex *expander) imported(pos token.Pos, pkg, name string) string {
 	return ""
 }
 
-// fail stops the expansion with an error at pos.
-func (ex *expander) fail(pos token.Pos, format string, args ...any) {
-	panic(expandError{fmt.Errorf("%v: %s", ex.fset.Position(pos), fmt.Sprintf(format, args...))})
+// evalMacroCall runs the macro and returns the (not yet further-expanded)
+// node it produced. If that fails, it records why and returns a bad
+// expression.
+func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.Node {
+	if ex.depth == 0 {
+		ex.outermost = call.Pos()
+	}
+	if ex.aborted {
+		return ex.bad(call)
+	}
+	node, err := ex.runMacro(fdecl, call)
+	if err != nil {
+		return ex.failed(fdecl, call, err)
+	}
+	decls := ex.declared
+	ex.unqualify(node)
+	for _, d := range decls {
+		ex.unqualify(d)
+	}
+	ex.added[ex.file] = append(ex.added[ex.file], decls...)
+	ex.depth++
+	for _, d := range decls {
+		ex.decl(d)
+	}
+	ex.depth--
+	return node
 }
 
-// An expandError is a positioned error ending the expansion. It is not an
-// fgoeval.Error, so that it passes through the evaluation of a macro that
-// needed a comptime function's body expanded.
-type expandError struct{ err error }
-
-// evalMacroCall runs the macro and returns the (not yet further-expanded)
-// node it produced.
-func (ex *expander) evalMacroCall(fdecl *ast.FuncDecl, call *ast.CallExpr) ast.Node {
-	node, err := ex.runMacro(fdecl, call)
-	if err != nil && ex.cp != nil {
-		return ex.cp.failed(call, errorPos(err, call), "macro %s: %v", fdecl.Name.Name, err)
-	}
-	if err != nil {
+// failed records err, the error running the macro in call, and returns what
+// to use instead of the call.
+func (ex *expander) failed(fdecl *ast.FuncDecl, call *ast.CallExpr, err error) ast.Expr {
+	var diags fgoeval.Diags
+	switch {
+	case errors.Is(err, fgoeval.ErrReported):
+		// nothing new
+	case errors.As(err, &diags):
+		for _, d := range diags {
+			pos, end := posOf(d.Pos), posOf(d.End)
+			if !pos.IsValid() {
+				pos, end = call.Pos(), call.End()
+			}
+			ex.report(pos, end, d.Msg)
+		}
+	case err == fgoeval.ErrMacroDepth && ex.cp == nil:
+		ex.aborted = true // the expansion may be exponentially large
+		ex.fail(ex.outermost, "macro %s: %v", fdecl.Name.Name, err)
+	default:
 		ex.fail(errorPos(err, call), "macro %s: %v", fdecl.Name.Name, err)
 	}
-	// The library's predeclared identifiers are ordinary names again,
-	// unless they mean something else here.
-	ast.Inspect(node, func(n ast.Node) bool {
+	return ex.bad(call)
+}
+
+// fail records an error at pos.
+func (ex *expander) fail(pos token.Pos, format string, args ...any) {
+	ex.report(pos, token.NoPos, fmt.Sprintf(format, args...))
+}
+
+// report records an error about what is from pos to end, if that is valid.
+func (ex *expander) report(pos, end token.Pos, msg string) {
+	if ex.cp != nil {
+		ex.cp.report(ExpandError{pos, end, msg})
+		return
+	}
+	ex.errs = append(ex.errs, &MacroError{Fset: ex.fset, Pos: pos, End: end, Msg: msg})
+}
+
+// bad returns what is left of a macro call that could not be expanded. The
+// type checker does not report another error for it.
+func (ex *expander) bad(call *ast.CallExpr) ast.Expr {
+	if ex.cp != nil {
+		return badCall(call, call.Args) // for the types of the arguments
+	}
+	// The arguments need not make sense outside the macro.
+	return &ast.BadExpr{From: call.Pos(), To: call.End()}
+}
+
+// badCall returns an invalid call with args in place of call.
+func badCall(call *ast.CallExpr, args []ast.Expr) *ast.CallExpr {
+	return &ast.CallExpr{
+		Fun:    &ast.BadExpr{From: call.Pos(), To: call.Lparen},
+		Lparen: call.Lparen,
+		Args:   args,
+		Rparen: call.Rparen,
+	}
+}
+
+// unqualify makes the library's predeclared identifiers in n ordinary names
+// again, unless they mean something else here.
+func (ex *expander) unqualify(n ast.Node) {
+	ast.Inspect(n, func(n ast.Node) bool {
 		if n, ok := n.(*ast.Ident); ok {
 			if path, name, ok := fgoeval.SplitQualified(n.Name); ok && path == "" && !ex.shadowed[name] {
 				n.Name = name
@@ -607,11 +847,9 @@ func (ex *expander) runMacro(fdecl *ast.FuncDecl, call *ast.CallExpr) (_ ast.Nod
 
 // misused reports a call of a macro whose expansion does not fit where the
 // call is. It returns what to use instead of the call.
-func (ex *expander) misused(call *ast.CallExpr, format string, args ...any) *ast.CallExpr {
-	if ex.cp == nil {
-		ex.fail(call.Pos(), format, args...)
-	}
-	return ex.cp.failed(call, call.Pos(), format, args...)
+func (ex *expander) misused(call *ast.CallExpr, format string, args ...any) ast.Expr {
+	ex.fail(call.Pos(), format, args...)
+	return ex.bad(call)
 }
 
 func (ex *expander) block(b *ast.BlockStmt) {
@@ -639,8 +877,7 @@ func nodeToStmts(n ast.Node) []ast.Stmt {
 	case ast.Expr:
 		return []ast.Stmt{&ast.ExprStmt{X: x}}
 	}
-	fail("forgo: macro expansion produced unsupported node %T", n)
-	return nil
+	panic(fmt.Sprintf("forgo: macro expansion produced unsupported node %T", n))
 }
 
 func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
@@ -788,11 +1025,17 @@ func (ex *expander) clauses(body *ast.BlockStmt) {
 
 // callStmt expands macros in the call of a go or defer statement.
 func (ex *expander) callStmt(call *ast.CallExpr) *ast.CallExpr {
-	c, ok := ast.Unparen(ex.expr(call)).(*ast.CallExpr)
-	if !ok {
-		return ex.misused(call, "macro call in go or defer statement does not expand to a call")
+	switch x := ast.Unparen(ex.expr(call)).(type) {
+	case *ast.CallExpr:
+		return x
+	case *ast.BadExpr:
+		return badCall(call, nil)
 	}
-	return c
+	const msg = "macro call in go or defer statement does not expand to a call"
+	if c, ok := ex.misused(call, msg).(*ast.CallExpr); ok {
+		return c
+	}
+	return badCall(call, nil)
 }
 
 // expandProduced recursively expands a freshly produced macro-expansion
@@ -816,15 +1059,19 @@ func (ex *expander) simpleStmt(s ast.Stmt) ast.Stmt {
 	if s == nil {
 		return nil
 	}
-	if out := ex.stmt(s); len(out) == 1 {
+	pos, end := s.Pos(), s.End()
+	out := ex.stmt(s)
+	if len(out) == 1 && isSimple(out[0]) {
 		return out[0]
 	}
-	if es, ok := s.(*ast.ExprStmt); ok && ex.cp != nil {
+	const msg = "macro call does not expand to a simple statement"
+	if es, ok := s.(*ast.ExprStmt); ok {
 		if call, ok := es.X.(*ast.CallExpr); ok {
-			return &ast.ExprStmt{X: ex.misused(call, "macro call does not expand to a single statement")}
+			return &ast.ExprStmt{X: ex.misused(call, msg)}
 		}
 	}
-	return s
+	ex.fail(pos, msg)
+	return &ast.ExprStmt{X: &ast.BadExpr{From: pos, To: end}}
 }
 
 func (ex *expander) exprOrNil(e ast.Expr) ast.Expr {
