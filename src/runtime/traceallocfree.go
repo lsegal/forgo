@@ -152,7 +152,7 @@ func (tl traceLocker) GoroutineStackFree(base uintptr) {
 
 // traceGoroutineStackID creates a trace ID for the goroutine stack from its base address.
 func traceGoroutineStackID(base uintptr) traceArg {
-	return traceArg(uint64(base)-trace.minPageHeapAddr) / fixedStack
+	return traceArg(uint64(base)-trace.minPageHeapAddr) / traceArg(fixedStack)
 }
 
 // traceCompressStackSize assumes size is a power of 2 and returns log2(size).

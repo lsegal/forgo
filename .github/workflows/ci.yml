@@ -414,6 +414,20 @@ jobs:
           forgo test -count=1 -v -run TestMultiRuntime cmd/cgo/internal/testcshared
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # Windows writes the exception frame on the faulting goroutine's stack,
+      # and its size depends on the runner's CPU. The log shows the sizes.
+      - name: Exception stack tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:GOROOT = "$env:GITHUB_WORKSPACE"
+          $env:GOTOOLCHAIN = "local"
+          $env:PATH = "$env:GITHUB_WORKSPACE\bin;$env:PATH"
+          (Get-CimInstance Win32_Processor).Name
+          forgo test -count=1 -v -run '^TestException' runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # The same multi-runtime cases in a real plugin host: pluginval
       # validates pure-Go VST3 modules, alone and with four Go runtimes in
       # one process. See pluginval/README.md.
