@@ -377,7 +377,8 @@ Constraints:
   `fmt.Sprintf`/`strconv.Itoa`. A comptime function may return a slice
   (or struct or map): `const table = build(n)` puts the table in the
   binary's data, so prefer it over building lookup tables in `init()`.
-  The result can't hold pointers or functions.
+  The result can't hold pointers, functions or non-nil interface values
+  (`json.Unmarshal[map[string]int]`, not `map[string]any`).
   **No `defer`, `goto`, goroutines, channels, enums or package-level
   variables** inside a comptime function body: use parameters, or compute
   the value at runtime (`var`, `init()`) instead.
