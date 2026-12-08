@@ -32,7 +32,8 @@ type Syntax struct {
 	Made bool
 
 	// Origin is set for a literal that is the text between the holes of
-	// another, so that errors in it are reported there.
+	// another, so that errors in it are reported there. For one in a hole,
+	// see Expansion.located.
 	Origin *Origin
 
 	// Template marks a node of a template of the macro.
