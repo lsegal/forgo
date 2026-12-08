@@ -27,6 +27,20 @@ func exampleFiles(t *testing.T, name string) map[string]string {
 	return files
 }
 
+func TestTypedMacros(t *testing.T) {
+	s := start(t, exampleFiles(t, "macrotyped"))
+	s.wantDiagnostics("main.fgo")
+	for _, test := range []struct{ at, want string }{
+		{"r := record", "struct {"},
+		{"r.Email", "var r "},
+		{"Email, r.Created", "field Email string"},
+	} {
+		if got := s.hover("main.fgo", test.at); !strings.Contains(got, test.want) {
+			t.Errorf("hover at %q: got %q, want %q", test.at, got, test.want)
+		}
+	}
+}
+
 // The languages in examples/embeddedlang are libraries. forgopls knows the
 // types of what they return, and reports their errors as the compiler does.
 func TestEmbeddedLanguages(t *testing.T) {
