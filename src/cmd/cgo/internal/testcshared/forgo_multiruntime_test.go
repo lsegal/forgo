@@ -111,6 +111,12 @@ func TestMultiRuntime(t *testing.T) {
 				})
 			}
 		}
+		// Unload A while a thread of the host is in A's signal handler.
+		if GOOS != "windows" {
+			t.Run("UnloadSignal", func(t *testing.T) {
+				runMultiRuntimeHost(t, nil, host, "unloadsignal", liba, libb)
+			})
+		}
 		t.Run("UnloadBlocked", func(t *testing.T) {
 			out, err := exec.Command(host, "unloadblocked", liba, libb).CombinedOutput()
 			const want = "unloading a Go library while goroutines are blocked in system calls or C code"
