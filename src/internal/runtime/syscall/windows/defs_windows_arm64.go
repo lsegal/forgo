@@ -15,7 +15,11 @@ import (
 // Without LR, we skip over the next-to-bottom function in profiles
 // when the bottom function is frameless.
 // So we set both here, to make a working CONTEXT_CONTROL.
-const CONTEXT_CONTROL = 0x400003
+const (
+	CONTEXT_CONTROL = 0x400003
+	CONTEXT_ALL     = 0x40001f // CONTROL | INTEGER | FLOATING_POINT | DEBUG_REGISTERS | X18
+	CONTEXT_XSTATE  = 0x400020 // CONTEXT_ARM64_XSTATE: SVE/SME state. Defined since the 10.0.26100 SDK (Windows 11 24H2); older kernels reject it.
+)
 
 type Neon128 struct {
 	Low  uint64
