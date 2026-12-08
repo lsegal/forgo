@@ -94,53 +94,100 @@ func (h nodeHost) ParseExpr(lit *node, src string, at func(offset int) any) (*no
 		}
 		return d
 	}
-	if _, err := parser.ParseExprFrom(token.NewFileSet(), "", src, parser.SkipObjectResolution); err != nil {
-		return nil, diag(err, 0)
-	}
-
-	// Parse it again in a function that declares the same names as the one
-	// around the literal, so that the parser resolves the identifiers.
 	var locals []string
 	var resolve func(ast.Expr)
 	if h.in.HoleScope != nil {
 		locals, resolve = h.in.HoleScope(posOf(lit.Pos))
 	}
+	if _, err := parser.ParseExprFrom(token.NewFileSet(), "", src, parser.SkipObjectResolution); err != nil {
+		if h.in.Hole != nil {
+			// Completion needs what there is.
+			if x, _, _ := parseHole(src, locals); x != nil {
+				h.placeHole(lit, x, src, at)
+			}
+		}
+		return nil, diag(err, 0)
+	}
+	x, start, err := parseHole(src, locals)
+	if err != nil {
+		return nil, diag(err, start)
+	}
+	h.placeHole(lit, x, src, at)
+	if resolve != nil {
+		resolve(x)
+	}
+	return toNode(x), nil
+}
+
+// parseHole parses src in a function that declares locals, the names that the
+// function around the literal declares, so that the parser resolves the
+// identifiers. Positions in the result are offsets in src plus 1. If there is
+// an error, which is at an offset from start, it may still return an
+// expression.
+func parseHole(src string, locals []string) (x ast.Expr, start int, err error) {
 	var prefix strings.Builder
 	prefix.WriteString("package p; func _() { ")
 	for _, name := range locals {
 		prefix.WriteString("{ var " + name + " int; ")
 	}
 	prefix.WriteString("_ = ")
-	start := prefix.Len()
+	start = prefix.Len()
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "", prefix.String()+src+"\n"+strings.Repeat("}", len(locals)+1), 0)
-	if err != nil {
-		return nil, diag(err, start)
+	file := fset.File(f.Package)
+	ast.Inspect(f, func(n ast.Node) bool {
+		if s, ok := n.(*ast.AssignStmt); ok && x == nil && len(s.Rhs) > 0 && file.Offset(s.TokPos) == start-len("= ") {
+			x = s.Rhs[0]
+		}
+		return x == nil
+	})
+	if x != nil {
+		movePositions(x, func(pos token.Pos) token.Pos {
+			return token.Pos(min(file.Offset(pos)-start, len(src)) + 1)
+		})
 	}
-	body := f.Decls[0].(*ast.FuncDecl).Body
-	for range locals {
-		body = body.List[len(body.List)-1].(*ast.BlockStmt)
-	}
-	x := body.List[len(body.List)-1].(*ast.AssignStmt).Rhs[0]
+	return x, start, err
+}
 
-	// Give it the positions of what it is in the literal.
-	file := fset.File(x.Pos())
+// placeHole gives x, which parseHole returned for src in lit, the positions of
+// what it is in the literal, and calls h.in.Hole.
+func (h nodeHost) placeHole(lit *node, x ast.Expr, src string, at func(offset int) any) {
+	if bad, ok := x.(*ast.BadExpr); ok {
+		bad.From, bad.To = 1, token.Pos(len(src)+1)
+	}
+	place := func(pos token.Pos) token.Pos { return posOf(at(int(pos) - 1)) }
+	ends := map[*ast.Ident]token.Pos{}
+	if h.in.Hole != nil {
+		ast.Inspect(x, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && int(id.End())-1 <= len(src) { // it can be missing
+				if end := place(id.End()); end != place(id.Pos())+token.Pos(len(id.Name)) {
+					ends[id] = end
+				}
+			}
+			return true
+		})
+	}
+	movePositions(x, place)
+	if h.in.Hole != nil && !lit.Template {
+		if lit, ok := lit.Src.(*ast.BasicLit); ok {
+			h.in.Hole(lit, x, ends)
+		}
+	}
+}
+
+// movePositions replaces the valid positions in n by what move returns.
+func movePositions(n ast.Node, move func(token.Pos) token.Pos) {
 	posType := reflect.TypeFor[token.Pos]()
-	ast.Inspect(x, func(n ast.Node) bool {
+	ast.Inspect(n, func(n ast.Node) bool {
 		if n == nil {
 			return false
 		}
 		v := reflect.ValueOf(n).Elem()
 		for i := range v.NumField() {
 			if f := v.Field(i); f.Type() == posType && f.Int() != 0 {
-				offset := file.Offset(token.Pos(f.Int())) - start
-				f.SetInt(int64(posOf(at(min(offset, len(src))))))
+				f.SetInt(int64(move(token.Pos(f.Int()))))
 			}
 		}
 		return true
 	})
-	if resolve != nil {
-		resolve(x)
-	}
-	return toNode(x), nil
 }

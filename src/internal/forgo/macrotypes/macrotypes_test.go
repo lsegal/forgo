@@ -121,7 +121,7 @@ func checkSource(t *testing.T, fset *token.FileSet, imp types.Importer, incomple
 		Importer: imp,
 		Error:    func(err error) { errs = append(errs, err.(types.Error)) },
 	}
-	c.m = Expand(conf, "p", c.fset, c.files)
+	c.m = Expand(conf, "p", c.fset, c.files, true)
 	if c.m == nil {
 		t.Fatal("Expand found no macros")
 	}
@@ -135,6 +135,7 @@ func checkSource(t *testing.T, fset *token.FileSet, imp types.Importer, incomple
 	if after := print(); after != before {
 		t.Errorf("source changed to:\n%s", after)
 	}
+	c.files = c.m.Source
 	return c
 }
 
@@ -170,7 +171,7 @@ func TestNoMacros(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if Expand(&types.Config{Importer: importer.Default()}, "p", fset, []*ast.File{f}) != nil {
+	if Expand(&types.Config{Importer: importer.Default()}, "p", fset, []*ast.File{f}, true) != nil {
 		t.Error("Expand did not return nil for a package without macros")
 	}
 }

@@ -106,6 +106,12 @@ type Interp struct {
 	types   map[string]*ast.TypeSpec
 	consts  map[string]*constDecl
 
+	// Hole, if set, is called for each hole of a string literal lit that is
+	// not from a macro. X is the expression in it, or what could be parsed of
+	// it. Ends has the ends of the identifiers with escapes in them, which are
+	// longer than their names.
+	Hole func(lit *ast.BasicLit, x ast.Expr, ends map[*ast.Ident]token.Pos)
+
 	// HoleScope returns the names that are declared in the function around
 	// the string literal at lit, and a function that gives the macro calls
 	// in an expression in a hole of it their qualified names. It may be nil.

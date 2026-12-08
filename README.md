@@ -492,7 +492,9 @@ join(`${user.Name} has ${len(items)} items`)
 - There is no new kind of literal. `${` only has a meaning in the literals
   that a macro calls `Parts` on. In every other string, such as a shell script,
   and in arguments of macros that don't call it, it is text. That is why
-  `forgofmt` leaves holes as they are, and editors show them as text.
+  `forgofmt` leaves holes as they are, and editors color them as text.
+- In forgopls, holes are code: hover, go to definition, references, rename and
+  completion work in them.
 
 See [examples/macroparts](examples/macroparts/main.fgo) for a runnable example.
 

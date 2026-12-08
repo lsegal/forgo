@@ -65,8 +65,11 @@ func Walk(v Visitor, node Node) {
 		walkList(v, n.List)
 
 	// Expressions
-	case *BadExpr, *Ident, *BasicLit:
+	case *BadExpr, *Ident:
 		// nothing to do
+
+	case *BasicLit:
+		walkList(v, n.Holes)
 
 	case *Ellipsis:
 		if n.Elt != nil {

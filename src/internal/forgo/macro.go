@@ -216,15 +216,19 @@ func (h nodeHost) Move(p any, lines, cols int) any {
 	return pos
 }
 
-var nodeType = reflect.TypeFor[ast.Node]()
+var (
+	nodeType     = reflect.TypeFor[ast.Node]()
+	commentsType = reflect.TypeFor[*ast.CommentGroup]()
+)
 
-// copyTree deep copies syntax tree n.
+// copyTree deep copies syntax tree n, except for the comments, which the file
+// has too.
 func (in *Interp) copyTree(n ast.Node) ast.Node {
 	var cp func(v reflect.Value) reflect.Value
 	cp = func(v reflect.Value) reflect.Value {
 		switch v.Kind() {
 		case reflect.Pointer:
-			if v.IsNil() || !v.Type().Implements(nodeType) {
+			if v.IsNil() || !v.Type().Implements(nodeType) || v.Type() == commentsType {
 				return v
 			}
 			c := reflect.New(v.Type().Elem())
