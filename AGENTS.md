@@ -401,8 +401,7 @@ Reach for a macro only when you need to generate or transform *syntax* at
 the call site — e.g. duplicating an argument expression, building
 boilerplate control flow around a caller-supplied expression. If a regular
 function, method, or generic would work, use that instead; macros are a
-last resort because they have no hygiene and are harder to read/debug than
-ordinary Go.
+last resort because they are harder to read/debug than ordinary Go.
 
 ```go
 //fgo:macro
@@ -427,17 +426,27 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   and call the package's `//fgo:comptime` functions and the native helpers
   (`fmt.Sprintf`, `strconv.Itoa`, `comptime/embed`, `comptime/json`). Put
   parsing and other logic in comptime functions, and pass them
-  `Literal(x)`, never `x` itself. Nothing a macro runs can use package-level
-  constants, which are evaluated later.
-- Macro parameter/return types (`Node` above) are placeholders — macro
-  signatures are never type-checked, only their expansion is. Don't try to
-  give macro parameters real Go types.
+  `Literal(x)`, not `x` itself, unless their parameter is an `ast.Node` or
+  `[]ast.Node`. Nothing a macro runs can use package-level constants, which
+  are evaluated later.
+- Macro parameters and results are `Node`s (`comptime/ast`'s `ast.Node`; the
+  last can be `...Node`). Macro signatures are never type-checked, only their
+  expansion is. Don't give macro parameters other Go types.
+- For anything a template can't express (a computed field list, looking into
+  an argument), import `comptime/ast`: `n.Kind()`, `n.Children()`,
+  `n.Value()`, and constructors such as `ast.StructType(fields...)` and
+  `ast.Call(f, args...)`. `ast.Declare(decls...)` adds package-level types,
+  functions, variables and constants. See `examples/macronodes`.
+- Macros are hygienic: what a macro declares is renamed in each expansion, so
+  don't invent unlikely names, and don't expect the caller to see them. Take
+  the name as an argument, or use `ast.CallerIdent("name")`, to declare
+  something for the caller. Struct fields and methods keep their names.
 - Macros are called as `name(...)`, or as `pkg.Name(...)` if another
   package exports them. Names in an exported macro's template resolve in the
   macro's own file, including unexported declarations and its imports, so a
   caller needs neither.
-- Macro calls are expanded before type-checking, anywhere within function
-  bodies but not in a package-level `var`/`const` initializer.
+- Macro calls are expanded before type-checking, in function bodies and in
+  package-level declarations.
 
 ## Rule 4: mark allocation-heavy code `//fgo:nogc`
 
@@ -677,6 +686,14 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   no values yet, so using one there is an error. `Quote`, with the arguments
   of the `Splice` calls in it, and `Literal` are `fgoeval.Host` expressions;
   `fgoeval.LiteralText` spells the literals computed values become.
+- Macros work on `fgoeval.Syntax` trees, which both sides share.
+  `cmd/compile/internal/forgo/node.go` and `internal/forgo/node.go` convert
+  each side's trees to them and back: a new syntax node needs a case in both,
+  in both directions, and in both expanders. `fgoeval/syntaxapi.go`
+  implements `src/comptime/ast` (whose own functions only panic) from a table
+  of constructors, which `fgoeval/syntaxinterp.go` makes available to the
+  code being evaluated; `fgoeval/hygiene.go` renames what a macro declares and
+  must follow the scoping rules of any new statement.
 - Macros and comptime functions of other packages:
   `src/internal/fgoeval/library.go` documents the format (`Library`) and
   qualified names. `noder/forgo_library.go` writes the source of a package's

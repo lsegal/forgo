@@ -303,8 +303,8 @@ func add[K comparable, V any](to, from map[K]V) {
 	}
 }
 
-// anyFunc returns the type of a macro with signature typ, where Node is only
-// a placeholder.
+// anyFunc returns the type of a macro with signature typ, where Node may
+// only be a placeholder.
 func anyFunc(typ *ast.FuncType) *ast.FuncType {
 	return &ast.FuncType{
 		Func:    typ.Func,
@@ -313,14 +313,25 @@ func anyFunc(typ *ast.FuncType) *ast.FuncType {
 	}
 }
 
-// anyFields returns fields with every type replaced by any.
+// anyFields returns fields with every type that is just a name, or ... and a
+// name, replaced by any. It leaves ast.Node.
 func anyFields(fields *ast.FieldList) *ast.FieldList {
 	if fields == nil {
 		return nil
 	}
 	list := make([]*ast.Field, len(fields.List))
 	for i, f := range fields.List {
-		list[i] = &ast.Field{Names: f.Names, Type: &ast.Ident{NamePos: f.Type.Pos(), Name: "any"}}
+		var typ ast.Expr = &ast.Ident{NamePos: f.Type.Pos(), Name: "any"}
+		switch t := f.Type.(type) {
+		case *ast.SelectorExpr:
+			typ = t
+		case *ast.Ellipsis:
+			if sel, ok := t.Elt.(*ast.SelectorExpr); ok {
+				typ = sel
+			}
+			typ = &ast.Ellipsis{Ellipsis: t.Ellipsis, Elt: typ}
+		}
+		list[i] = &ast.Field{Names: f.Names, Type: typ}
 	}
 	return &ast.FieldList{Opening: fields.Opening, List: list, Closing: fields.Closing}
 }
@@ -386,7 +397,7 @@ func (p *Package) uncalled() []types.Error {
 	for id, obj := range p.Info.Uses {
 		if fn, ok := obj.(*types.Func); ok && fn.Pkg() != nil && fn.Signature().Recv() == nil &&
 			p.x.Macros[fgoeval.Qualified(fn.Pkg().Path(), fn.Name())] != nil {
-			msg := "macro " + fn.Name() + " can only be called, in a function"
+			msg := "macro " + fn.Name() + " can only be called"
 			errs = append(errs, types.Error{Fset: p.fset, Pos: id.Pos(), Msg: msg})
 		}
 	}

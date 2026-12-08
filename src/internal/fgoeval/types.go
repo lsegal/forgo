@@ -263,14 +263,21 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 		if d := in.typeDecl(name); d != nil {
 			return in.instance(d, nil)
 		}
+		if name == typeNode.name {
+			return typeNode
+		}
 		if in.function(name) != nil {
 			return nil
 		}
 		return universe[predeclaredName(name)]
 
 	case *Selector: // pkg.T
-		if d := in.typeDecl(in.global(sc, x)); d != nil {
+		name := in.global(sc, x)
+		if d := in.typeDecl(name); d != nil {
 			return in.instance(d, nil)
+		}
+		if name == typeNode.name {
+			return typeNode
 		}
 
 	case *Unary:
@@ -487,6 +494,9 @@ func (in *Interp) zero(t *Type) Value {
 		return s
 	case pointerType, mapType, funcType, interfaceType:
 		return Nil{}
+	}
+	if isNodeType(u) {
+		return NodeVal{}
 	}
 	return Unset{}
 }

@@ -26,7 +26,6 @@ package forgo
 import (
 	"cmd/compile/internal/syntax"
 	"errors"
-	"fmt"
 	"go/constant"
 	"internal/fgoeval"
 	"maps"
@@ -44,14 +43,6 @@ func (in *Interp) HasNative(pkg, fn string) bool { return fgoeval.HasNative(pkg,
 
 // ToConstant converts a Value EvalExprValue produced into a constant.
 func ToConstant(v Value) (constant.Value, bool) { return fgoeval.ToConstant(v) }
-
-// NodeVal wraps a syntax tree produced or manipulated by a macro.
-type NodeVal struct {
-	Node syntax.Node
-}
-
-// IsSyntaxTree implements fgoeval.SyntaxTree.
-func (NodeVal) IsSyntaxTree() {}
 
 // Interp evaluates //fgo:comptime and //fgo:macro function bodies. It
 // translates them to fgoeval's trees (see lower.go), which fgoeval.Interp
@@ -83,6 +74,20 @@ type Interp struct {
 
 	methods map[methodKey]method
 	types   map[string]*syntax.TypeDecl
+
+	// Declare adds a declaration a macro makes to the package.
+	Declare func(syntax.Decl)
+
+	// Names makes up names for what macros declare. EvalMacro sets it if
+	// it is nil.
+	Names *fgoeval.Names
+
+	// MacroPkg is the path of the package that the macro EvalMacro runs is
+	// from, or "" if that is the package being compiled. Macro returns the
+	// name to call that package's macro called name by, or "" if it has no
+	// such macro. It may be nil.
+	MacroPkg string
+	Macro    func(name string) string
 
 	macro   bool // translating a macro, where Quote and Literal are builtins
 	eval    *fgoeval.Interp
@@ -205,6 +210,7 @@ func (in *Interp) interp() *fgoeval.Interp {
 				}
 				return ""
 			},
+			Nodes: nodeHost{in},
 		}
 	}
 	return in.eval
@@ -240,34 +246,6 @@ func (in *Interp) macroFn(fd *syntax.FuncDecl) *fgoeval.Func {
 	}
 	in.lowered[fd] = fn
 	return fn
-}
-
-// EvalMacro runs a //fgo:macro function, binding its parameters to the
-// unevaluated argument syntax trees, and returns the syntax tree the macro
-// expands to. It reads files for the file containing node at.
-func (in *Interp) EvalMacro(fn *syntax.FuncDecl, at syntax.Node, argNodes []syntax.Node) (node syntax.Node, err error) {
-	// Nothing has type-checked the macro, or the comptime functions it
-	// calls, so evaluating them can apply an operation to values it is not
-	// defined for. That is the program's error, not the compiler's.
-	defer func() {
-		if r := recover(); r != nil {
-			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
-		}
-	}()
-	vargs := make([]Value, len(argNodes))
-	for i, n := range argNodes {
-		vargs[i] = NodeVal{Node: n}
-	}
-	interp := in.interp()
-	v, err := interp.Call(in.macroFn(fn), at, vargs)
-	if err != nil {
-		return nil, err
-	}
-	nv, ok := v.(NodeVal)
-	if !ok {
-		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Value)
-	}
-	return nv.Node, nil
 }
 
 // EvalExprValue evaluates a self-contained expression (literals,

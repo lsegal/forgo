@@ -44,6 +44,20 @@ func checkBranches(body *BlockStmt, errh ErrorHandler) {
 	}
 }
 
+// ForgoCheckBranches checks the branches in the function bodies in n, and
+// sets their targets, after macro expansion has changed n.
+func ForgoCheckBranches(n Node, errh ErrorHandler) {
+	Inspect(n, func(n Node) bool {
+		switch n := n.(type) {
+		case *FuncDecl:
+			checkBranches(n.Body, errh)
+		case *FuncLit:
+			checkBranches(n.Body, errh)
+		}
+		return true
+	})
+}
+
 type labelScope struct {
 	errh   ErrorHandler
 	labels map[string]*label // all label declarations inside the function; allocated lazily

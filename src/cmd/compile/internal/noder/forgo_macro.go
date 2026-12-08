@@ -38,10 +38,14 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		shadowed: map[string]bool{},
 		bodies:   map[*syntax.FuncDecl]forgoBodyState{},
 		consts:   map[string]bool{},
+		files:    map[*syntax.FuncDecl]*syntax.File{},
+		added:    map[*syntax.File][]syntax.Decl{},
 	}
 	ex.interp = &forgo.Interp{
 		Prepare: ex.prepare,
 		Const:   ex.constant,
+		Names:   new(fgoeval.Names),
+		Declare: func(d syntax.Decl) { ex.declared = append(ex.declared, d) },
 		Import: func(pos syntax.Pos, pkg, name string) string {
 			for _, p := range noders {
 				if p.file.Pos().FileBase() == pos.FileBase() {
@@ -87,12 +91,32 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		ex.resolve(p.file, macros[p.file], imports[p.file])
 	}
 	for _, p := range noders {
+		syntax.Inspect(p.file, func(n syntax.Node) bool {
+			if n, ok := n.(*syntax.Name); ok {
+				ex.interp.Names.Use(n.Value)
+			}
+			return true
+		})
 		for _, d := range p.file.DeclList {
-			if fd, ok := d.(*syntax.FuncDecl); ok && fd.Body != nil {
-				ex.fn = fd
-				ex.funcBody(fd)
+			if fd, ok := d.(*syntax.FuncDecl); ok {
+				ex.files[fd] = p.file
 			}
 		}
+	}
+	for _, p := range noders {
+		ex.file = p.file
+		for _, d := range p.file.DeclList {
+			ex.at = d
+			ex.decl(d)
+		}
+	}
+	base.ExitIfErrors()
+	for _, p := range noders {
+		p.file.DeclList = append(p.file.DeclList, ex.added[p.file]...)
+		syntax.ForgoCheckBranches(p.file, func(err error) {
+			e := err.(syntax.Error)
+			ex.errorf(e.Pos, "%s", e.Msg)
+		})
 	}
 	base.ExitIfErrors()
 }
@@ -121,8 +145,8 @@ type forgoExpander struct {
 	interp *forgo.Interp
 	depth  int // nesting of macro calls produced by other macro calls
 
-	outermost syntax.Pos       // start of the macro call in the source being expanded
-	fn        *syntax.FuncDecl // the function of this package being expanded
+	outermost syntax.Pos  // start of the macro call in the source being expanded
+	at        syntax.Node // the declaration of this package being expanded
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.
@@ -130,6 +154,11 @@ type forgoExpander struct {
 
 	bodies map[*syntax.FuncDecl]forgoBodyState
 	consts map[string]bool // the package's constants
+
+	files    map[*syntax.FuncDecl]*syntax.File
+	file     *syntax.File                   // being expanded
+	declared []syntax.Decl                  // by the macro call just evaluated
+	added    map[*syntax.File][]syntax.Decl // by macro calls in each file
 }
 
 // forgoBodyState tells how far the macro calls in a function's body are
@@ -193,12 +222,20 @@ func (ex *forgoExpander) resolve(file *syntax.File, macros []*syntax.FuncDecl, i
 			for _, n := range d.NameList {
 				declare(n)
 			}
+			w.expr(d.Type)
+			w.expr(d.Values)
 		case *syntax.VarDecl:
 			for _, n := range d.NameList {
 				declare(n)
 			}
+			w.expr(d.Type)
+			w.expr(d.Values)
 		case *syntax.TypeDecl:
 			declare(d.Name)
+			w.push()
+			w.tparams(d.TParamList)
+			w.expr(d.Type)
+			w.pop()
 		case *syntax.FuncDecl:
 			if d.Recv == nil {
 				declare(d.Name)
@@ -227,11 +264,50 @@ func (ex *forgoExpander) funcBody(fd *syntax.FuncDecl) {
 		return
 	}
 	ex.bodies[fd] = forgoBodyExpanding
-	depth, outermost := ex.depth, ex.outermost
-	ex.depth = 0
+	depth, outermost, file := ex.depth, ex.outermost, ex.file
+	if f := ex.files[fd]; f != nil {
+		// Not one that a macro added, whose own expansion may not end.
+		ex.depth, ex.file = 0, f
+	}
 	ex.block(fd.Body)
-	ex.depth, ex.outermost = depth, outermost
+	ex.depth, ex.outermost, ex.file = depth, outermost, file
 	ex.bodies[fd] = forgoBodyExpanded
+}
+
+// decl expands the macro calls in d.
+func (ex *forgoExpander) decl(d syntax.Decl) {
+	switch d := d.(type) {
+	case *syntax.VarDecl:
+		d.Type = ex.exprOrNil(d.Type)
+		d.Values = ex.exprOrNil(d.Values)
+	case *syntax.ConstDecl:
+		d.Type = ex.exprOrNil(d.Type)
+		d.Values = ex.exprOrNil(d.Values)
+	case *syntax.TypeDecl:
+		ex.fields(d.TParamList)
+		d.Type = ex.exprOrNil(d.Type)
+	case *syntax.FuncDecl:
+		if d.Recv != nil {
+			d.Recv.Type = ex.expr(d.Recv.Type)
+		}
+		ex.fields(d.TParamList)
+		ex.expr(d.Type)
+		if d.Body != nil {
+			ex.funcBody(d)
+		}
+	}
+}
+
+// fields expands the macro calls in the types of fields.
+func (ex *forgoExpander) fields(list []*syntax.Field) {
+	var from, to syntax.Expr
+	for _, f := range list {
+		// Names declared together share their type.
+		if f.Type != from || from == nil {
+			from, to = f.Type, ex.exprOrNil(f.Type)
+		}
+		f.Type = to
+	}
 }
 
 // prepare readies comptime function fd to be run by a macro: the macro
@@ -262,7 +338,7 @@ func (ex *forgoExpander) hasFunc(q string) bool {
 		return true
 	}
 	path, name, _ := fgoeval.SplitQualified(q)
-	return fgoeval.HasNative(fgoeval.NativePackage(path), name)
+	return fgoeval.HasNative(fgoeval.NativePackage(path), name) || path == fgoeval.NodePackage && fgoeval.HasNode(name)
 }
 
 // imported returns the qualified name of pkg.name, or of dot-imported name
@@ -308,7 +384,22 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		}
 		return syntax.MakePos(b, pos.Line(), pos.Col())
 	}
-	node, err := ex.interp.EvalMacro(fdecl, ex.fn, argNodes)
+	path, _, _ := fgoeval.SplitQualified(call.Fun.(*syntax.Name).Value)
+	defer func(pkg string, macro func(string) string) {
+		ex.interp.MacroPkg, ex.interp.Macro = pkg, macro
+	}(ex.interp.MacroPkg, ex.interp.Macro)
+	ex.interp.MacroPkg = path
+	if path == base.Ctxt.Pkgpath {
+		ex.interp.MacroPkg = ""
+	}
+	ex.interp.Macro = func(name string) string {
+		if q := fgoeval.Qualified(path, name); ex.macros[q] != nil {
+			return q
+		}
+		return ""
+	}
+	ex.declared = nil
+	node, err := ex.interp.EvalMacro(fdecl, ex.at, argNodes)
 	if err != nil {
 		pos := syntax.StartPos(call)
 		var ae *fgoeval.ArgError
@@ -318,9 +409,24 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		ex.errorf(pos, "macro %s: %v", fdecl.Name.Value, err)
 		return nil
 	}
-	// The library's predeclared identifiers are ordinary names again,
-	// unless they mean something else here.
-	syntax.Inspect(node, func(n syntax.Node) bool {
+	decls := ex.declared
+	ex.unqualify(node)
+	for _, d := range decls {
+		ex.unqualify(d)
+	}
+	ex.added[ex.file] = append(ex.added[ex.file], decls...)
+	ex.depth++
+	for _, d := range decls {
+		ex.decl(d)
+	}
+	ex.depth--
+	return node
+}
+
+// unqualify makes the library's predeclared identifiers in n ordinary names
+// again, unless they mean something else here.
+func (ex *forgoExpander) unqualify(n syntax.Node) {
+	syntax.Inspect(n, func(n syntax.Node) bool {
 		if n, ok := n.(*syntax.Name); ok {
 			if path, name, ok := fgoeval.SplitQualified(n.Value); ok && path == "" && !ex.shadowed[name] {
 				n.Value = name
@@ -328,7 +434,6 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		}
 		return true
 	})
-	return node
 }
 
 func (ex *forgoExpander) block(b *syntax.BlockStmt) {
@@ -474,12 +579,7 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 
 	case *syntax.DeclStmt:
 		for _, d := range x.DeclList {
-			switch dd := d.(type) {
-			case *syntax.VarDecl:
-				dd.Values = ex.exprOrNil(dd.Values)
-			case *syntax.ConstDecl:
-				dd.Values = ex.exprOrNil(dd.Values)
-			}
+			ex.decl(d)
 		}
 		return []syntax.Stmt{x}
 
@@ -509,11 +609,15 @@ func (ex *forgoExpander) simpleStmt(s syntax.SimpleStmt) syntax.SimpleStmt {
 	if s == nil {
 		return nil
 	}
+	errs := base.Errors()
 	out := ex.stmt(s)
 	if len(out) == 1 {
 		if simp, ok := out[0].(syntax.SimpleStmt); ok {
 			return simp
 		}
+	}
+	if base.Errors() == errs {
+		ex.errorf(syntax.StartPos(s), "macro call does not expand to a simple statement")
 	}
 	return s
 }
@@ -559,6 +663,7 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 		return x
 
 	case *syntax.CompositeLit:
+		x.Type = ex.exprOrNil(x.Type)
 		for i, e := range x.ElemList {
 			x.ElemList[i] = ex.expr(e)
 		}
@@ -570,6 +675,7 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 		return x
 
 	case *syntax.FuncLit:
+		ex.expr(x.Type)
 		ex.block(x.Body)
 		return x
 
@@ -582,6 +688,48 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 
 	case *syntax.AssertExpr:
 		x.X = ex.expr(x.X)
+		x.Type = ex.expr(x.Type)
+		return x
+
+	case *syntax.ArrayType:
+		x.Len = ex.exprOrNil(x.Len)
+		x.Elem = ex.expr(x.Elem)
+		return x
+
+	case *syntax.SliceType:
+		x.Elem = ex.expr(x.Elem)
+		return x
+
+	case *syntax.DotsType:
+		x.Elem = ex.expr(x.Elem)
+		return x
+
+	case *syntax.MapType:
+		x.Key = ex.expr(x.Key)
+		x.Value = ex.expr(x.Value)
+		return x
+
+	case *syntax.ChanType:
+		x.Elem = ex.expr(x.Elem)
+		return x
+
+	case *syntax.StructType:
+		ex.fields(x.FieldList)
+		return x
+
+	case *syntax.InterfaceType:
+		ex.fields(x.MethodList)
+		return x
+
+	case *syntax.FuncType:
+		ex.fields(x.ParamList)
+		ex.fields(x.ResultList)
+		return x
+
+	case *syntax.EnumType:
+		for _, v := range x.VariantList {
+			ex.fields(v.ParamList)
+		}
 		return x
 
 	case *syntax.SelectorExpr:
@@ -602,7 +750,7 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 				return ex.expr(expr)
 			}
 			if node != nil {
-				ex.errorf(x.Pos(), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Value)
+				ex.errorf(syntax.StartPos(x), "macro %s expands to statements, so it can't be used as an expression", fdecl.Name.Value)
 			}
 			return x
 		}

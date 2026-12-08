@@ -38,10 +38,10 @@ func inc(x Node) Node {
 }
 
 //fgo:macro
-func declare(x Node) Node {
+func declare(name, x Node) Node {
 	return Quote(func() {
 		tmp := Splice(x)
-		tmp = helper(tmp)
+		Splice(name) := helper(tmp)
 	})
 }
 
@@ -168,7 +168,7 @@ func TestInfo(t *testing.T) {
 func F(s string, n int) (string, int) {
 	res := double(s)
 	inc(n)
-	declare(n)
+	declare(tmp, n)
 	nested := double(double(n))
 	fn := double(func(a int) int { b := a; return b }(n))
 	return res, nested + tmp + fn
@@ -267,14 +267,78 @@ func TestExpansionErrors(t *testing.T) {
 	c := check(t, `
 func F(b bool, s string) {
 	_ = double(b)
-	declare(s)
+	declare(r, s)
+	_ = r
 }
 `)
 	c.wantErrors(
 		`4:13-4:13: invalid operation: operator + not defined on b (variable of type bool)`,
-		`5:2-5:12: cannot use tmp (variable of type string) as int value in argument to helper (in expansion of macro declare)`,
-		`5:2-5:12: cannot use helper(tmp) (value of type int) as string value in assignment (in expansion of macro declare)`,
+		`5:2-5:15: cannot use _tmp_1 (variable of type string) as int value in argument to helper (in expansion of macro declare)`,
 	)
+}
+
+// Macros can be called in package-level declarations, add some, and build
+// syntax instead of copying a template.
+func TestPackageLevel(t *testing.T) {
+	c := check(t, `
+import "comptime/ast"
+
+//fgo:macro
+func record(x ast.Node, names ...ast.Node) ast.Node {
+	var fields []ast.Node
+	for _, n := range names {
+		fields = append(fields, ast.Field(ast.Ident(n.Value()), ast.Ident("int")))
+	}
+	row := ast.Ident("row")
+	ast.Declare(
+		ast.TypeDecl(row, ast.StructType(fields...)),
+		ast.FuncDecl(ast.Ident("make"), ast.FuncType([]ast.Node{ast.Field(ast.Ident("n"), ast.Ident("int"))}, []ast.Node{ast.Field(ast.None(), row)}),
+			ast.Return(ast.Composite(row, ast.Call(ast.Ident("helper"), ast.Ident("n"))))),
+	)
+	return ast.Call(ast.Ident("make"), x)
+}
+
+var count = 1
+var pkg = record(count, "ID")
+type array [double(2)]int
+
+func F() (int, array) {
+	local := record(undefined1 + count, "ID")
+	return pkg.ID + local.ID + local.Missing, array{}
+}
+`)
+	c.wantErrors(
+		`25:18-25:18: undefined: undefined1`,
+		`26:35-26:35: local.Missing undefined (type _row_2 has no field or method Missing)`,
+	)
+	if got := c.info.TypeOf(c.ident(0, "pkg", 0)); got == nil || !strings.HasPrefix(got.Underlying().String(), "struct{ID int") {
+		t.Errorf("type of pkg is %v", got)
+	}
+	def := c.info.Defs[c.ident(0, "count", 0)]
+	if use := c.info.Uses[c.ident(0, "count", 1)]; def == nil || use != def {
+		t.Errorf("argument count resolves to %v, want %v", use, def)
+	}
+	if got, want := c.info.TypeOf(c.ident(0, "array", 0)).Underlying().String(), "[4]int"; got != want {
+		t.Errorf("array is %s, want %s", got, want)
+	}
+}
+
+// The size of an expansion is limited even if nothing is copied to make it.
+func TestTooLarge(t *testing.T) {
+	c := check(t, `
+import "comptime/ast"
+
+//fgo:macro
+func grow(x ast.Node) ast.Node {
+	for i := 0; i < 100; i++ {
+		x = ast.Binary("+", x, x)
+	}
+	return x
+}
+
+func F() int { return grow(1) }
+`)
+	c.wantErrors(`13:23-13:30: macro grow: expansion is too large`)
 }
 
 func TestFailedExpansion(t *testing.T) {

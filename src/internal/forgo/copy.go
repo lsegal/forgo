@@ -105,9 +105,10 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File, importPkg func(path stri
 	}
 	ex.cp = cp
 	ex.interp.Copied = cp.copied
+	ex.interp.MaxNodes = maxCopiedNodes
 
 	// Copy what the expander writes to: files, imports, which it marks as
-	// used, and functions with macro calls.
+	// used, and declarations with macro calls.
 	for i, f := range files {
 		nf := &ast.File{
 			Doc:       f.Doc,
@@ -119,19 +120,16 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File, importPkg func(path stri
 			GoVersion: f.GoVersion,
 		}
 		for _, d := range f.Decls {
-			switch fd, _ := d.(*ast.FuncDecl); {
-			case fd != nil && (isMacroDecl(d) || cp.findCalls(ex, fd, imports[i])):
-				d = ex.interp.copyTree(d, nil).(ast.Decl)
-			case fd == nil:
-				if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
-					gd = ex.interp.copyTree(gd, nil).(*ast.GenDecl)
-					for _, spec := range gd.Specs {
-						if spec, ok := spec.(*ast.ImportSpec); ok {
-							nf.Imports = append(nf.Imports, spec)
-						}
+			if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
+				gd = ex.interp.copyTree(gd).(*ast.GenDecl)
+				for _, spec := range gd.Specs {
+					if spec, ok := spec.(*ast.ImportSpec); ok {
+						nf.Imports = append(nf.Imports, spec)
 					}
-					d = gd
 				}
+				d = gd
+			} else if isMacroDecl(d) || cp.findCalls(ex, d, imports[i]) {
+				d = ex.interp.copyTree(d).(ast.Decl)
 			}
 			nf.Decls = append(nf.Decls, d)
 		}
@@ -150,7 +148,7 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File, importPkg func(path stri
 // exponentially: forgopls must survive whatever is being typed.
 const maxCopiedNodes = 1 << 16
 
-var errTooLarge = errors.New("expansion is too large")
+var errTooLarge = fgoeval.ErrMacroSize
 
 // copyExpand is the part of an expander specific to ExpandCopy.
 type copyExpand struct {
@@ -162,13 +160,10 @@ type copyExpand struct {
 	seen    map[ExpandError]bool
 }
 
-// findCalls records the macro calls in fd and reports whether it has any.
-func (cp *copyExpand) findCalls(ex *expander, fd *ast.FuncDecl, imports []*fileImport) bool {
-	if fd.Body == nil {
-		return false
-	}
+// findCalls records the macro calls in d and reports whether it has any.
+func (cp *copyExpand) findCalls(ex *expander, d ast.Decl, imports []*fileImport) bool {
 	n := len(cp.x.Calls)
-	ast.Inspect(fd.Body, func(n ast.Node) bool {
+	ast.Inspect(d, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok {
 			_, ok := macroFor(cp.x.Macros, call)
 			if !ok {
