@@ -135,6 +135,7 @@ func checkSource(t *testing.T, fset *token.FileSet, imp types.Importer, incomple
 	if after := print(); after != before {
 		t.Errorf("source changed to:\n%s", after)
 	}
+	c.files = c.m.Source
 	return c
 }
 

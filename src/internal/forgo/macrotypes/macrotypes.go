@@ -37,6 +37,15 @@ import (
 // A Package is a package that declares or imports macros, with its macro
 // calls expanded.
 type Package struct {
+	// Source are the source files, or copies of them where string literals
+	// that macros take apart have the expressions in their holes. What Finish
+	// returns is for these.
+	Source []*ast.File
+
+	// Ends has the ends of the identifiers in holes that are longer than their
+	// names, because they have escapes in them.
+	Ends map[*ast.Ident]token.Pos
+
 	Files []*ast.File // expanded files, to be type checked
 	Info  *types.Info // to be filled in by type checking Files
 
@@ -106,12 +115,14 @@ func Expand(conf *types.Config, path string, fset *token.FileSet, files []*ast.F
 		return nil
 	}
 	p := &Package{
-		Files: x.Files,
-		Info:  newInfo(),
-		fset:  fset,
-		x:     x,
-		calls: map[token.Pos]*ast.CallExpr{},
-		ends:  map[token.Pos]token.Pos{},
+		Source: x.Source,
+		Ends:   x.Ends,
+		Files:  x.Files,
+		Info:   newInfo(),
+		fset:   fset,
+		x:      x,
+		calls:  map[token.Pos]*ast.CallExpr{},
+		ends:   map[token.Pos]token.Pos{},
 	}
 	for _, e := range x.Errors {
 		p.ends[e.Pos] = max(p.ends[e.Pos], e.End)
@@ -136,7 +147,7 @@ func newInfo() *types.Info {
 }
 
 // Finish completes the type checking of p.Files as pkg. It fills in info,
-// whose maps must not be nil, for the source files, and declares the macros
+// whose maps must not be nil, for p.Source, and declares the macros
 // in pkg as functions so that tools find them by name. It returns errs, the
 // errors reported for p.Files, as errors in the source, along with those of
 // macro calls that could not be expanded. conf is the configuration p.Files
@@ -144,7 +155,7 @@ func newInfo() *types.Info {
 func (p *Package) Finish(conf *types.Config, pkg *types.Package, info *types.Info, errs []types.Error) []types.Error {
 	p.transfer(info)
 	p.checkMacros(conf, pkg, info)
-	p.checkUnusedArgs(pkg, info)
+	p.checkUnused(pkg, info)
 	return p.errors(errs)
 }
 
@@ -356,25 +367,32 @@ func anyFields(fields *ast.FieldList) *ast.FieldList {
 	return &ast.FieldList{Opening: fields.Opening, List: list, Closing: fields.Closing}
 }
 
-// checkUnusedArgs type checks the arguments that are not part of their
+// checkUnused type checks the arguments and holes that are not part of their
 // macro's expansion, as far as that is possible.
-func (p *Package) checkUnusedArgs(pkg *types.Package, info *types.Info) {
+func (p *Package) checkUnused(pkg *types.Package, info *types.Info) {
+	check := func(x ast.Expr) {
+		if _, ok := info.Types[x]; ok {
+			return
+		}
+		used := false
+		ast.Inspect(x, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				used = used || info.Defs[id] != nil || info.Uses[id] != nil
+			}
+			_, isLit := n.(*ast.BasicLit) // with its own holes
+			return !used && !isLit
+		})
+		if !used {
+			types.CheckExpr(p.fset, pkg, x.Pos(), x, info) // ignore errors
+		}
+	}
 	for _, call := range p.x.Calls {
 		for _, arg := range call.Args {
-			if _, ok := info.Types[arg]; ok {
-				continue
-			}
-			used := false
-			ast.Inspect(arg, func(n ast.Node) bool {
-				if id, ok := n.(*ast.Ident); ok {
-					used = used || info.Defs[id] != nil || info.Uses[id] != nil
-				}
-				return !used
-			})
-			if !used {
-				types.CheckExpr(p.fset, pkg, arg.Pos(), arg, info) // ignore errors
-			}
+			check(arg)
 		}
+	}
+	for _, x := range p.x.Holes {
+		check(x)
 	}
 }
 
