@@ -275,6 +275,70 @@ func (*Custom) UnmarshalJSON([]byte) error { return nil }
 	}
 }
 
+// TestForgoConvertConst checks that composite constants convert like other
+// values of their type. go/types and types2 have the same test.
+func TestForgoConvertConst(t *testing.T) {
+	testenv.MustHaveGoBuild(t) // for importing comptime/json
+
+	const header = `package p
+
+import "comptime/json"
+
+type (
+	B  byte
+	Bs []byte
+	S  string
+	C  struct{ By []byte; N int }
+	D  struct{ By []byte; N int }
+	M  map[string]int
+)
+
+const (
+	b  = json.Unmarshal[[]byte]("\"aGk=\"")
+	nb = json.Unmarshal[[]B]("[104,105]")
+	r  = json.Unmarshal[[]rune]("[104,105]")
+	i  = json.Unmarshal[[]int]("[1,2]")
+	a  = json.Unmarshal[[2]byte]("[1,2]")
+	c  = json.Unmarshal[C]("{\"By\":\"aGk=\",\"N\":1}")
+	m  = json.Unmarshal[map[string]int]("{\"a\":1}")
+)
+
+`
+	for _, test := range []struct {
+		src  string
+		want string // error, or "" if src is valid
+	}{
+		{"var _ string = string(b)", ""},
+		{"var _ S = S(b)", ""},
+		{"var _ string = string((c.By))", ""},
+		{"var _ string = string(nb)", ""},
+		{"var _ string = string(r)", ""},
+		{"var _ [2]byte = [2]byte(b)", ""},
+		{"var _ *[2]byte = (*[2]byte)(b)", ""},
+		{"var _ Bs = Bs(b)", ""},
+		{"var _ string = string(Bs(b))", ""},
+		{"var _ D = D(c)", ""},
+		{"var _ M = M(m)", ""},
+		{"var _ any = any(b)", ""},
+		{"func _[T string | []byte]() { var _ T = T(b) }", ""},
+		{"func _[T ~[]byte | ~[2]byte]() { var _ T = T(b) }", ""},
+
+		{"var _ = string(i)", "cannot convert i (constant [1, 2] of type []int) to type string"},
+		{"var _ = string(a)", "cannot convert a (constant [1, 2] of type [2]byte) to type string"},
+		{"var _ = int(b)", "cannot convert b (constant [104, 105] of type []byte) to type int"},
+		{"var _ = [2]int(b)", "cannot convert b (constant [104, 105] of type []byte) to type [2]int"},
+		{"var _ = []rune(b)", "cannot convert b (constant [104, 105] of type []byte) to type []rune"},
+		{"var _ = M(c)", "to type M"},
+		{"func _[T string | int]() { _ = T(b) }", "to type T: cannot convert []byte to type int (in T)"},
+		{"const _ = string(b)", "string(b) (value of type string) is not constant"},
+	} {
+		got := forgoErrors(header + test.src)
+		if test.want == "" && len(got) != 0 || test.want != "" && (len(got) != 1 || !strings.Contains(got[0], test.want)) {
+			t.Errorf("%s:\ngot  %q\nwant %q", test.src, got, test.want)
+		}
+	}
+}
+
 // forgoErrors returns the errors from type checking src.
 func forgoErrors(src string) (errs []string) {
 	conf := &Config{

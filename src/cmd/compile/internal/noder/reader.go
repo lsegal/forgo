@@ -2610,7 +2610,8 @@ func (r *reader) expr() (res ir.Node) {
 
 		// spec: "If the type is a type parameter, the constant is converted
 		// into a non-constant value of the type parameter."
-		if dstTypeParam && ir.IsConstNode(x) {
+		// forgo: composite constants are converted like other values below.
+		if dstTypeParam && ir.IsConstNode(x) && x.Val().Kind() != constant.Composite {
 			// ConvertVal only handles conversions to constant types.
 			if v := typecheck.ConvertVal(x.Val(), typ, false); v.Kind() != constant.Unknown {
 				x = ir.NewBasicLit(x.Pos(), typ, v)
