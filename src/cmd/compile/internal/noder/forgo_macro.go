@@ -13,8 +13,10 @@ import (
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/forgo"
+	"cmd/compile/internal/importer"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types"
+	"cmd/compile/internal/types2"
 	"cmd/internal/src"
 )
 
@@ -38,17 +40,18 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		m:        m,
 		macros:   maps.Clone(forgoLibraryMacros),
 		shadowed: map[string]bool{},
-		bodies:   map[*syntax.FuncDecl]forgoBodyState{},
-		consts:   map[string]bool{},
+		states:   map[syntax.Decl]forgoExpandState{},
+		imports:  imports,
+		files:    map[syntax.Decl]*syntax.File{},
 		holes:    map[syntax.Pos]forgoHoleScope{},
-		files:    map[*syntax.FuncDecl]*syntax.File{},
 		added:    map[*syntax.File][]syntax.Decl{},
 	}
 	ex.interp = &forgo.Interp{
-		Prepare: ex.prepare,
-		Const:   ex.constant,
-		Names:   new(fgoeval.Names),
-		Declare: func(d syntax.Decl) { ex.declared = append(ex.declared, d) },
+		Prepare:      ex.prepare,
+		PrepareConst: ex.prepareConst,
+		Const:        ex.constant,
+		Names:        new(fgoeval.Names),
+		Declare:      func(d syntax.Decl) { ex.declared = append(ex.declared, d) },
 		Import: func(pos syntax.Pos, pkg, name string) string {
 			for _, p := range noders {
 				if p.file.Pos().FileBase() == pos.FileBase() {
@@ -71,13 +74,10 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 	ex.interp.DeclareLibrary(&forgo.Imported)
 	macros := map[*syntax.File][]*syntax.FuncDecl{}
 	for _, p := range noders {
+		ex.interp.DeclareConsts(p.file.DeclList)
 		kept := p.file.DeclList[:0]
 		for _, d := range p.file.DeclList {
 			switch d := d.(type) {
-			case *syntax.ConstDecl:
-				for _, n := range d.NameList {
-					ex.consts[n.Value] = true
-				}
 			case *syntax.FuncDecl:
 				if forgoIsMacro(d) {
 					macros[p.file] = append(macros[p.file], d)
@@ -116,8 +116,9 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 			return true
 		})
 		for _, d := range p.file.DeclList {
-			if fd, ok := d.(*syntax.FuncDecl); ok {
-				ex.files[fd] = p.file
+			switch d.(type) {
+			case *syntax.FuncDecl, *syntax.ConstDecl:
+				ex.files[d] = p.file
 			}
 		}
 	}
@@ -184,23 +185,25 @@ type forgoExpander struct {
 	// something else as, anywhere.
 	shadowed map[string]bool
 
-	bodies map[*syntax.FuncDecl]forgoBodyState
-	consts map[string]bool // the package's constants
+	states map[syntax.Decl]forgoExpandState // of functions and constants
 
-	files    map[*syntax.FuncDecl]*syntax.File
+	files    map[syntax.Decl]*syntax.File   // of functions and constants
 	file     *syntax.File                   // being expanded
 	declared []syntax.Decl                  // by the macro call just evaluated
 	added    map[*syntax.File][]syntax.Decl // by macro calls in each file
+
+	imports  map[*syntax.File][]*forgoImport
+	packages map[string]*types2.Package // see importedConst
 }
 
-// forgoBodyState tells how far the macro calls in a function's body are
-// expanded.
-type forgoBodyState int
+// forgoExpandState tells how far the macro calls in a function's body or a
+// constant declaration are expanded.
+type forgoExpandState int
 
 const (
-	forgoBodyUnexpanded forgoBodyState = iota
-	forgoBodyExpanding
-	forgoBodyExpanded
+	forgoUnexpanded forgoExpandState = iota
+	forgoExpanding
+	forgoExpanded
 )
 
 // A forgoHoleScope is what is in scope at a string literal.
@@ -315,20 +318,26 @@ func (ex *forgoExpander) resolve(file *syntax.File, macros []*syntax.FuncDecl, i
 	}
 }
 
-// funcBody expands the macro calls in fd's body, once.
-func (ex *forgoExpander) funcBody(fd *syntax.FuncDecl) {
-	if ex.bodies[fd] != forgoBodyUnexpanded {
+// once expands the macro calls in d by calling expand, unless that was done
+// before. It may be in the middle of expanding something else.
+func (ex *forgoExpander) once(d syntax.Decl, expand func()) {
+	if ex.states[d] != forgoUnexpanded {
 		return
 	}
-	ex.bodies[fd] = forgoBodyExpanding
+	ex.states[d] = forgoExpanding
 	depth, outermost, file := ex.depth, ex.outermost, ex.file
-	if f := ex.files[fd]; f != nil {
+	if f := ex.files[d]; f != nil {
 		// Not one that a macro added, whose own expansion may not end.
 		ex.depth, ex.file = 0, f
 	}
-	ex.block(fd.Body)
+	expand()
 	ex.depth, ex.outermost, ex.file = depth, outermost, file
-	ex.bodies[fd] = forgoBodyExpanded
+	ex.states[d] = forgoExpanded
+}
+
+// funcBody expands the macro calls in fd's body.
+func (ex *forgoExpander) funcBody(fd *syntax.FuncDecl) {
+	ex.once(fd, func() { ex.block(fd.Body) })
 }
 
 // decl expands the macro calls in d.
@@ -338,8 +347,10 @@ func (ex *forgoExpander) decl(d syntax.Decl) {
 		d.Type = ex.exprOrNil(d.Type)
 		d.Values = ex.exprOrNil(d.Values)
 	case *syntax.ConstDecl:
-		d.Type = ex.exprOrNil(d.Type)
-		d.Values = ex.exprOrNil(d.Values)
+		ex.once(d, func() {
+			d.Type = ex.exprOrNil(d.Type)
+			d.Values = ex.exprOrNil(d.Values)
+		})
 	case *syntax.TypeDecl:
 		ex.fields(d.TParamList)
 		d.Type = ex.exprOrNil(d.Type)
@@ -374,24 +385,61 @@ func (ex *forgoExpander) prepare(fd *syntax.FuncDecl) {
 		return
 	}
 	ex.funcBody(fd)
-	if ex.bodies[fd] == forgoBodyExpanding {
+	if ex.states[fd] == forgoExpanding {
 		fgoeval.Fail("forgo: cannot call %s while expanding a macro call in its own body", fd.Name.Value)
 	}
 }
 
-// constant implements Interp's Const. The values of constants are not known
-// yet, so using one is an error.
+// prepareConst is prepare for constants.
+func (ex *forgoExpander) prepareConst(d *syntax.ConstDecl) {
+	ex.decl(d)
+	if ex.states[d] == forgoExpanding {
+		fgoeval.Fail("forgo: cannot use constant %s while expanding a macro call in its own declaration", d.NameList[0].Value)
+	}
+}
+
+// constant implements Interp's Const for the constants of other packages.
+// The interpreter evaluates those of this package itself.
 func (ex *forgoExpander) constant(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
-	if path, _, ok := fgoeval.SplitQualified(name); ok && path != "" || !ok && ex.consts[name] {
-		fgoeval.Fail("forgo: cannot use %s in a macro, or in a comptime function it calls: macros are expanded before constants are evaluated", name)
+	if c := ex.importedConst(name); c != nil {
+		return types2.ForgoConst(c, nil, ex.interp.HasType)
 	}
 	return nil, nil, false
 }
 
-// hasFunc reports whether macros can use the function or type with qualified
-// name q.
-func (ex *forgoExpander) hasFunc(q string) bool {
-	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) {
+// importedConst returns the constant of another package with qualified name
+// q, or nil. The export data of this package's imports has those that the
+// libraries in it refer to, of whatever package and exported or not.
+func (ex *forgoExpander) importedConst(q string) *types2.Const {
+	path, name, ok := fgoeval.SplitQualified(q)
+	if !ok || path == "" {
+		return nil
+	}
+	if ex.packages == nil {
+		// The type checker imports the packages again, into a context of
+		// its own.
+		ex.packages = map[string]*types2.Package{}
+		ctxt := types2.NewContext()
+		for _, imps := range ex.imports {
+			for _, imp := range imps {
+				if pkg := ex.packages[imp.path]; imp.pr != nil && (pkg == nil || !pkg.Complete()) {
+					importer.ReadPackage(ctxt, ex.packages, *imp.pr)
+				}
+			}
+		}
+	}
+	pkg := ex.packages[path]
+	if pkg == nil {
+		return nil
+	}
+	c, _ := pkg.Scope().Lookup(name).(*types2.Const)
+	return c
+}
+
+// hasDecl reports whether macros can use the function, type or constant with
+// qualified name q.
+func (ex *forgoExpander) hasDecl(q string) bool {
+	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) || ex.importedConst(q) != nil {
 		return true
 	}
 	path, name, _ := fgoeval.SplitQualified(q)
@@ -403,7 +451,13 @@ func (ex *forgoExpander) hasFunc(q string) bool {
 func (ex *forgoExpander) imported(imports []*forgoImport, pkg, name string) string {
 	for _, imp := range imports {
 		q := fgoeval.Qualified(imp.path, name)
-		if pkg != "" && imp.name == pkg || pkg == "" && imp.name == "." && types.IsExported(name) && ex.hasFunc(q) {
+		if pkg != "" && imp.name == pkg {
+			if !types.IsExported(name) { // the type checker doesn't see macros
+				fgoeval.Fail("forgo: name %s not exported by package %s", name, pkg)
+			}
+			return q
+		}
+		if pkg == "" && imp.name == "." && types.IsExported(name) && ex.hasDecl(q) {
 			return q
 		}
 	}

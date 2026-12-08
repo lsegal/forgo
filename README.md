@@ -288,11 +288,14 @@ column(x)       // compile error at x: argument must be a literal
 ```
 
 A comptime function only takes syntax if its parameter is an `ast.Node` or
-`[]ast.Node`: otherwise pass it `Literal(x)`, not `x`. Macros are expanded
-before constants are evaluated, so neither a macro body nor a comptime
-function it calls can use a package-level constant (templates can). A macro
-that fails, or whose expansion never ends, is an ordinary
-compile error at the macro call. See
+`[]ast.Node`: otherwise pass it `Literal(x)`, not `x`. A macro that fails, or
+whose expansion never ends, is an ordinary compile error at the macro call.
+
+Macro bodies and the comptime functions they call can use package-level
+constants, including those of imported packages. Two kinds are compile errors:
+a constant whose value depends on the macro using it, and one of the package
+being compiled whose value needs something comptime functions can't use, such
+as `unsafe.Sizeof`. See
 [examples/macrocomptime](examples/macrocomptime/main.fgo) for a runnable
 version.
 
@@ -411,8 +414,7 @@ const n = sql.Columns("a, b")
 - `comptime/embed` paths in a macro or comptime function are relative to the
   directory of the package calling it, so a library can read its caller's
   files. A library's own files can be read into a constant of the library,
-  which the templates of its macros and its comptime functions can use,
-  except in a comptime function that a macro calls (see
+  which its macros and its comptime functions can use (see
   [Build inputs](#build-inputs)).
 
 The source of these functions travels in the package's export data, next to
@@ -1020,10 +1022,9 @@ nothing is fetched from the network.
   caller, so one that is given `"migrations"` reads the calling package's
   `migrations` directory. A library reads its own files by folding them
   into a package-level `const` of its own, which its comptime functions and
-  the templates of its macros can use, but not code that a macro runs while
-  it expands. (Tools that check source files without
-  `cmd/go`, such as forgopls, use the directory of the file containing the
-  `const`, which is the same directory.)
+  its macros can use. (Tools that check source files without `cmd/go`, such
+  as forgopls, use the directory of the file containing the `const`, which is
+  the same directory.)
 - **Repeated reads.** A package reads each file and directory once however
   many calls use it, and all of them see the same contents. A call to a
   comptime function that reads files is also evaluated once for the same

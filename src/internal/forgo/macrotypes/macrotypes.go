@@ -17,7 +17,8 @@
 // Macros are only ever expanded by internal/forgo, so whatever that package
 // learns to expand is handled here as well.
 //
-// forgopls is the user of this package. scripts/build-forgopls.sh copies it,
+// forgopls is the main user of this package. go vet, which works on the
+// expansion, only uses [PackageImporter]. scripts/build-forgopls.sh copies it,
 // internal/forgo and internal/fgoeval into gopls, which as a module outside
 // the standard library can't import them.
 package macrotypes
@@ -48,11 +49,11 @@ type Package struct {
 // HasMacros reports whether files declare macros or import packages that do,
 // so that they need Expand.
 func HasMacros(files []*ast.File, imp types.Importer) bool {
-	return forgo.HasMacros(files, packageImporter(imp))
+	return forgo.HasMacros(files, PackageImporter(imp))
 }
 
-// packageImporter returns imp as internal/forgo, which go/types imports, needs it.
-func packageImporter(imp types.Importer) func(path string) forgo.Package {
+// PackageImporter returns imp as internal/forgo, which go/types imports, needs it.
+func PackageImporter(imp types.Importer) func(path string) forgo.Package {
 	return func(path string) forgo.Package {
 		if pkg, err := imp.Import(path); err == nil && pkg != nil {
 			return pkg
@@ -98,7 +99,7 @@ func DeclareMacros(files []*ast.File) {
 // type checked directly. As with ExpandMacrosImporting in internal/forgo, identifiers must
 // be resolved to objects for variables that shadow macros to be recognized.
 func Expand(fset *token.FileSet, files []*ast.File, imp types.Importer) *Package {
-	x := forgo.ExpandCopy(fset, files, packageImporter(imp))
+	x := forgo.ExpandCopy(fset, files, PackageImporter(imp))
 	if x == nil {
 		return nil
 	}

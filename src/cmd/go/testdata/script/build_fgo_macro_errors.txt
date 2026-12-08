@@ -131,6 +131,11 @@ func declare(text, name ast.Node) ast.Node {
 //fgo:macro
 func useSize() ast.Node { return ast.Lit(size(1)) }
 
+// useConst uses a constant in which a macro call fails.
+//
+//fgo:macro
+func useConst() ast.Node { return ast.Lit(C) }
+
 // outer passes its argument on to another macro.
 //
 //fgo:macro
@@ -195,6 +200,8 @@ var _ = outer("!outer")
 
 // Comptime calls are only run once, unless they report errors.
 var _, _ = check("!same"), check("!same")
+
+var _ = useConst()
 -- lib/lib.fgo --
 package lib
 
