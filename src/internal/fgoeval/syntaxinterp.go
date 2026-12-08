@@ -82,10 +82,10 @@ func (in *Interp) nodeFunc(sc *scope, x *Call, name string) []operand {
 }
 
 // callNodeMethod evaluates x, a call of m.
-func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) operand {
+func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) []operand {
 	args := in.nodeArgs(sc, x)
 	if t, ok := m.x.(TypeVal); ok {
-		return in.callTypeMethod(x, t, m.name, args)
+		return []operand{in.callTypeMethod(x, t, m.name, args)}
 	}
 	n := m.x.(NodeVal)
 	v, typed := in.Expansion.TypedMethod(n, m.name, args)
@@ -94,23 +94,27 @@ func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) operand {
 		// function that asks must be run each time.
 		in.Inputs.Effect()
 	} else {
-		v = NodeMethod(in.Nodes, n, m.name, args)
+		v = NodeMethod(in.Expansion, in.Nodes, n, m.name, args)
 	}
+	t := (*Type)(nil) // for Value, as if it was written in place of the call
 	switch m.name {
+	case "Error", "ErrorAt", "ErrorRange":
+		in.Inputs.Effect()
+		return nil
 	case "Type":
-		return operand{v: v, t: typeType}
+		t = typeType
 	case "Mode":
-		return operand{v: v, t: universe["string"]}
+		t = universe["string"]
 	case "AssignableTo":
-		return operand{v: v, t: universe["bool"]}
+		t = universe["bool"]
 	case "Children":
-		return operand{v: v, t: &Type{kind: sliceType, elem: typeNode}}
+		t = &Type{kind: sliceType, elem: typeNode}
 	case "Kind", "Name", "Op", "StringValue", "File":
-		return operand{v: v, t: universe["string"]}
+		t = universe["string"]
 	case "IntValue", "Line", "Column":
-		return operand{v: v, t: universe["int"]}
+		t = universe["int"]
 	}
-	return operand{v: v} // Value, as if it was written in place of the call
+	return []operand{{v: v, t: t}}
 }
 
 // callTypeMethod evaluates x, a call of method m of t with args.

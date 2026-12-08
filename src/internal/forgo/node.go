@@ -44,6 +44,7 @@ func toNode(n ast.Node) *node {
 	case *ast.BasicLit:
 		n := newNode(x, fgoeval.KindLiteral, x.Value)
 		n.Lit = x.Kind
+		n.Made = x.ValueEnd == x.ValuePos // see fromExpr
 		return n
 	case *ast.CompositeLit:
 		return newNode(x, fgoeval.KindComposite, "", append([]*node{toNode(x.Type)}, toNodes(x.Elts)...)...)

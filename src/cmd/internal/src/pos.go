@@ -393,6 +393,9 @@ func makeBogusLico() lico {
 	return makeLicoRaw(bogusLine, 0).withIsStmt()
 }
 
+// MaxColumn is the largest column that an XPos can represent. (forgo)
+const MaxColumn = colMax - 1
+
 func makeLico(line, col uint) lico {
 	if line >= lineMax {
 		// cannot represent line, use max. line so we have some information

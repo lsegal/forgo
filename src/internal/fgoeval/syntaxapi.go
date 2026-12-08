@@ -359,6 +359,14 @@ type NodeHost interface {
 	// Position returns where pos is. The file has no directory, so that
 	// what macros do does not depend on where the source is.
 	Position(pos any) (file string, line, col int)
+
+	// End returns where the source text of n ends, or nil if that is not
+	// known.
+	End(n *Syntax) any
+
+	// Move returns the position that is cols bytes after pos, or if lines
+	// is not 0, after the start of the line that many lines below.
+	Move(pos any, lines, cols int) any
 }
 
 // failAt fails with an error at n, if it is part of the macro's arguments.
@@ -369,9 +377,10 @@ func failAt(n *Syntax, msg string) {
 	panic(Error{Err: &ArgError{Node: n.Src, Msg: msg}})
 }
 
-// NodeMethod calls method m of comptime/ast's Node on n.
-func NodeMethod(h NodeHost, v NodeVal, m string, args []Value) Value {
-	if len(args) != 0 {
+// NodeMethod calls method m of comptime/ast's Node on v.
+func NodeMethod(e *Expansion, h NodeHost, v NodeVal, m string, args []Value) Value {
+	isError := m == "Error" || m == "ErrorAt" || m == "ErrorRange"
+	if len(args) != 0 && !isError {
 		Fail("forgo: ast.Node's method %s takes no arguments", m)
 	}
 	n := v.Syntax
@@ -383,6 +392,10 @@ func NodeMethod(h NodeHost, v NodeVal, m string, args []Value) Value {
 			return ArrayVal{}
 		}
 		Fail("forgo: cannot call %s on None", m)
+	}
+	if isError {
+		nodeError(e, h, n, m, args)
+		return nil
 	}
 	switch m {
 	case "Kind":

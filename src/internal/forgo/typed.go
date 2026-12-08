@@ -5,8 +5,6 @@
 package forgo
 
 import (
-	"cmp"
-	"errors"
 	"go/ast"
 	"go/token"
 	"internal/fgoeval"
@@ -17,20 +15,29 @@ import (
 
 // CheckTyped type-checks files as package path, and calls macros for the
 // typed macro calls in it. It calls report with the errors it finds, except
-// for things that are only unused. Probe is set for those that are only
-// errors if what a macro asked about is part of an expansion. Conf is a
-// *types.Config. Package go/types sets CheckTyped.
-var CheckTyped func(conf any, path string, fset *token.FileSet, files []*ast.File, macros TypedMacros, report func(err error, probe bool))
+// for things that are only unused. Conf is a *types.Config. Package go/types
+// sets CheckTyped.
+var CheckTyped func(conf any, path string, fset *token.FileSet, files []*ast.File, macros TypedMacros, report func(TypedError))
+
+// A TypedError is an error that CheckTyped finds.
+type TypedError struct {
+	Pos       token.Pos
+	Msg       string
+	Asked     bool // it is in an expression that a typed macro asked about
+	Needed    bool // and which had to be valid
+	MayFollow bool // see ExpandMacrosImporting
+}
 
 // A typedCall is a call of a typed macro.
 type typedCall struct {
-	macro *ast.FuncDecl
-	file  *ast.File
-	at    ast.Node // see expander.at
-	depth int      // see expander.depth
-	state bodyState
-	expr  ast.Expr   // what it expands to
-	stmts []ast.Stmt // what it expands to if it is a statement
+	macro     *ast.FuncDecl
+	file      *ast.File
+	at        ast.Node // see expander.at
+	depth     int      // see expander.depth
+	outermost token.Pos
+	state     expandState
+	expr      ast.Expr   // what it expands to
+	stmts     []ast.Stmt // what it expands to if it is a statement
 }
 
 // typedCallOf returns the state of call if it is a call of a typed macro,
@@ -43,7 +50,7 @@ func (ex *expander) typedCallOf(call *ast.CallExpr) *typedCall {
 			return nil
 		}
 		ex.exprs(call.Args)
-		t = &typedCall{macro: macro, file: ex.file, at: ex.at, depth: ex.depth}
+		t = &typedCall{macro: macro, file: ex.file, at: ex.at, depth: ex.depth, outermost: ex.outermost}
 		ex.typed[call] = t
 	}
 	return t
@@ -51,12 +58,9 @@ func (ex *expander) typedCallOf(call *ast.CallExpr) *typedCall {
 
 // expandTyped expands the typed macro calls in files, if there are any, with
 // the type checker that ex.conf is the configuration of.
-func (ex *expander) expandTyped(files []*ast.File) error {
+func (ex *expander) expandTyped(files []*ast.File) {
 	if len(ex.typed) == 0 {
-		return nil
-	}
-	if ex.conf == nil || CheckTyped == nil {
-		return errors.New("forgo: cannot expand typed macro calls without type information")
+		return
 	}
 	declare := func(f *ast.File) {
 		f.Decls = append(f.Decls, ex.added[f]...)
@@ -65,36 +69,66 @@ func (ex *expander) expandTyped(files []*ast.File) error {
 	for _, f := range files {
 		declare(f)
 	}
-	var first, firstProbe error
-	CheckTyped(ex.conf, ex.pkgPath, ex.fset, files, ex, func(err error, probe bool) {
-		if probe {
-			firstProbe = cmp.Or(firstProbe, err)
-		} else {
-			first = cmp.Or(first, err)
-		}
-	})
 
-	if !ex.typedFailed {
-		ex.finishing = true
-		clear(ex.bodies)
-		for _, f := range files {
-			ex.file = f
-			declare(f)
-			for _, d := range f.Decls {
-				ex.decl(d)
+	var needed, errs, probeErrs []TypedError
+	if ex.conf != nil && CheckTyped != nil {
+		otherFailed := len(ex.errs) > 0
+		CheckTyped(ex.conf, ex.pkgPath, ex.fset, files, ex, func(e TypedError) {
+			switch {
+			case !e.Asked:
+				errs = append(errs, e)
+			case !e.Needed:
+				probeErrs = append(probeErrs, e)
+			case !otherFailed || !e.MayFollow:
+				needed = append(needed, e)
 			}
-		}
-		ex.finishing = false
-		for _, f := range files {
-			if call := ex.hasTyped(f); call != nil {
-				ex.failTyped(call, fgoeval.ErrReported) // the checker never got there
-			}
-		}
-		if !ex.typedFailed {
-			return nil // the caller finds any errors again
+		})
+	}
+
+	ex.finishing, ex.final = true, true
+	clear(ex.states)
+	for _, f := range files {
+		ex.file = f
+		declare(f) // what expansions added, which the checker has checked too
+		for _, d := range f.Decls {
+			ex.decl(d)
 		}
 	}
-	return cmp.Or(ex.typedErr, first, firstProbe, ex.errorAt(ex.typedCall0.Pos(), "%v", fgoeval.ErrReported))
+	ex.finishing, ex.final = false, false
+	if ex.typedFailed == 0 {
+		return // the caller finds any errors again
+	}
+	if ex.conf == nil || CheckTyped == nil {
+		ex.fail(ex.typedPos, "cannot expand typed macro calls without type information")
+		return
+	}
+
+	seen := map[TypedError]bool{}
+	report := func(list []TypedError) {
+		for _, e := range list {
+			if !seen[e] {
+				seen[e] = true
+				ex.report(e.Pos, token.NoPos, e.Msg)
+			}
+		}
+	}
+	report(needed)
+	if len(ex.errs) == 0 {
+		report(errs) // a type may be unknown because of one of those
+	}
+	if len(ex.errs) == 0 {
+		report(probeErrs)
+	}
+	if len(ex.errs) == 0 {
+		ex.fail(ex.typedPos, "cannot expand macro call: types it depends on are not known")
+	}
+}
+
+// unreached returns what to use instead of call, a typed macro call that the
+// type checker did not get to.
+func (ex *expander) unreached(call *ast.CallExpr) ast.Expr {
+	ex.failTyped(call)
+	return ex.bad(call)
 }
 
 // TypedMacros expands the calls of //fgo:macro typed functions. See
@@ -131,12 +165,14 @@ func (ex *expander) IsTyped(call *ast.CallExpr) bool { return ex.typed[call] != 
 func (ex *expander) ExpandExpr(call *ast.CallExpr, host TypeHost, check func(ast.Expr)) (ast.Expr, []ast.Decl) {
 	t := ex.typed[call]
 	decls := ex.expandTypedCall(t, call, host, check, func(n ast.Node) {
-		if e, ok := n.(ast.Expr); ok {
-			ex.depth++
-			t.expr = ex.expr(e)
-		} else {
-			ex.misused(call, "macro %s expands to statements, so it can't be used as an expression", t.macro.Name.Name)
+		e, ok := n.(ast.Expr)
+		if !ok {
+			ex.fail(call.Pos(), "macro %s expands to statements, so it can't be used as an expression", t.macro.Name.Name)
+			ex.failTyped(call)
+			e = ex.bad(call)
 		}
+		ex.depth++
+		t.expr = ex.expr(e)
 	})
 	return t.expr, decls
 }
@@ -145,69 +181,60 @@ func (ex *expander) ExpandExpr(call *ast.CallExpr, host TypeHost, check func(ast
 func (ex *expander) ExpandStmt(call *ast.CallExpr, host TypeHost, check func(ast.Expr)) ([]ast.Stmt, []ast.Decl) {
 	t := ex.typed[call]
 	decls := ex.expandTypedCall(t, call, host, check, func(n ast.Node) {
-		t.stmts = ex.expandProduced(n)
+		t.stmts = append([]ast.Stmt{}, ex.expandProduced(n)...)
 	})
 	return t.stmts, decls
 }
 
 // expandTypedCall runs the macro that call is a call of, unless it has run
-// already, and calls use with the result. It returns the declarations to
-// add to the package.
-func (ex *expander) expandTypedCall(t *typedCall, call *ast.CallExpr, host TypeHost, check func(ast.Expr), use func(ast.Node)) (added []ast.Decl) {
+// already, and calls use with the result, which is a bad expression if it
+// failed. It returns the declarations to add to the package.
+func (ex *expander) expandTypedCall(t *typedCall, call *ast.CallExpr, host TypeHost, check func(ast.Expr), use func(ast.Node)) []ast.Decl {
 	switch t.state {
-	case bodyExpanded:
+	case expanded:
 		return nil
-	case bodyExpanding:
-		ex.failTyped(call, ex.errorAt(call.Pos(), "macro %s: cyclic dependency: the types this call needs depend on what it expands to", t.macro.Name.Name))
+	case expanding:
+		ex.fail(call.Pos(), "macro %s: cyclic dependency: the types this call needs depend on what it expands to", t.macro.Name.Name)
+		ex.failTyped(call)
 		return nil
 	}
-	t.state = bodyExpanding
+	t.state = expanding
+	defer func() { t.state = expanded }()
 
+	// The checker may get here while another macro asks it something.
+	defer func(file *ast.File, at ast.Node, depth int, outermost token.Pos, declared, added []ast.Decl, types TypeHost) {
+		ex.file, ex.at, ex.depth, ex.outermost, ex.declared, ex.typedDecls, ex.interp.Types = file, at, depth, outermost, declared, added, types
+	}(ex.file, ex.at, ex.depth, ex.outermost, ex.declared, ex.typedDecls, ex.interp.Types)
+
+	failed := ex.typedFailed
 	for i, arg := range call.Args {
 		if ex.hasTyped(arg) != nil {
 			check(arg)
 			call.Args[i] = ex.Expanded(arg)
-			if ex.hasFailed(call.Args[i]) {
-				t.state = bodyExpanded
-				return nil
-			}
 		}
 	}
+	ex.file, ex.at, ex.depth, ex.outermost, ex.typedDecls = t.file, t.at, t.depth, t.outermost, nil
+	if ex.typedFailed > failed {
+		use(ex.bad(call)) // because of one in its arguments
+		return nil
+	}
 
-	// The checker may get here while another macro asks it something.
-	defer func(file *ast.File, at ast.Node, depth int, declared, decls []ast.Decl, types TypeHost) {
-		ex.file, ex.at, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types = file, at, depth, declared, decls, types
-	}(ex.file, ex.at, ex.depth, ex.declared, ex.typedDecls, ex.interp.Types)
-	ex.file, ex.at, ex.depth, ex.typedDecls = t.file, t.at, t.depth, nil
-
-	defer func() {
-		// Don't let an error end the type checking.
-		t.state = bodyExpanded
-		if r := recover(); r != nil {
-			e, ok := r.(expandError)
-			if !ok {
-				panic(r)
-			}
-			ex.failTyped(call, e.err)
-			added = ex.typedDecls
-		}
-	}()
 	ex.interp.Types = host
 	n := ex.evalMacroCall(t.macro, call)
 	ex.interp.Types = nil
+	if _, bad := n.(*ast.BadExpr); bad {
+		ex.failTyped(call)
+	}
 	use(n)
 	return ex.typedDecls
 }
 
-// failTyped records that call could not be expanded, because of err.
-func (ex *expander) failTyped(call *ast.CallExpr, err error) {
-	if !ex.typedFailed {
-		ex.typedFailed = true
-		ex.typedCall0 = call
+// failTyped records that call could not be expanded.
+func (ex *expander) failTyped(call *ast.CallExpr) {
+	if ex.typedFailed == 0 {
+		ex.typedPos = call.Pos()
 	}
-	if ex.typedErr == nil && !errors.Is(err, fgoeval.ErrReported) {
-		ex.typedErr = err
-	}
+	ex.typedFailed++
 }
 
 // hasTyped returns a typed macro call in n, or nil if there is none.
@@ -219,21 +246,6 @@ func (ex *expander) hasTyped(n ast.Node) (found *ast.CallExpr) {
 		return found == nil
 	})
 	return found
-}
-
-// hasFailed reports whether n has typed macro calls that could not be
-// expanded.
-func (ex *expander) hasFailed(n ast.Node) bool {
-	failed := false
-	ast.Inspect(n, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			if t := ex.typed[call]; t != nil && t.state == bodyExpanded {
-				failed = true
-			}
-		}
-		return !failed
-	})
-	return failed
 }
 
 // Expanded implements TypedMacros.

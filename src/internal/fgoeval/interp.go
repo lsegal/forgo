@@ -5,8 +5,10 @@
 package fgoeval
 
 import (
+	"encoding/base64"
 	"go/constant"
 	"go/token"
+	"strconv"
 )
 
 // Interp evaluates //fgo:comptime and //fgo:macro functions. Its fields
@@ -22,12 +24,23 @@ type Interp struct {
 	// returns "" if pkg is not an imported package, or name not imported.
 	Import func(at any, pkg, name string) string
 
+	// ConstDecl returns the declaration of the package-level constant
+	// called name, which is evaluated when it is first used, or nil.
+	// Macro expansion uses it, since it runs before the type checker
+	// evaluates constants. It may be nil.
+	ConstDecl func(name string) *Const
+
 	// Const returns the value and type (nil if untyped) of the constant
 	// called name. If local is set name is part of the expression being
 	// folded, which may be in a function that declares constants;
 	// otherwise it is in a comptime function, and declared outside of it.
 	// It may be nil.
 	Const func(name string, local bool) (constant.Value, Expr, bool)
+
+	// LocalType reports whether name, part of the expression being folded,
+	// is a type declared in the function the expression is in, which Type
+	// doesn't know. It may be nil.
+	LocalType func(name string) bool
 
 	// Inputs is how the native calls read files.
 	Inputs *Inputs
@@ -47,8 +60,9 @@ type Interp struct {
 	instances map[*TypeDecl][]*Type
 	funcs     map[*Func]*FuncVal
 	consts    map[string]operand
-	at        any // what is being evaluated, for errors
-	depth     int // of calls
+	pending   map[string]bool // constants being evaluated
+	at        any             // what is being evaluated, for errors
+	depth     int             // of calls
 }
 
 const (
@@ -433,6 +447,24 @@ func (in *Interp) assignable(x operand, t *Type) Value {
 // decoded is assignable for v, which is (part of) what was decoded from
 // JSON. An interface holds the same types as with the encoding/json package.
 func (in *Interp) decoded(v Value, t *Type) Value {
+	u := in.underlying(t)
+	switch cv, _ := v.(constant.Value); {
+	case cv == nil || cv.Kind() == constant.Unknown || u == nil:
+	case u.kind == pointerType:
+		cell := new(Value)
+		*cell = in.decoded(v, u.elem)
+		return Pointer{cell}
+	case in.isBytes(u) && cv.Kind() == constant.String:
+		if data, err := base64.StdEncoding.DecodeString(constant.StringVal(cv)); err == nil {
+			elems := make([]Value, len(data))
+			for i, b := range data {
+				elems[i] = constant.MakeInt64(int64(b))
+			}
+			return ArrayVal{elems}
+		}
+	case u.kind == basicType && IsFloatType(u.name) && isNumeric(cv.Kind()):
+		return roundFloat(cv, u.name)
+	}
 	if in.kindOf(t) == interfaceType {
 		switch v := v.(type) {
 		case ObjectVal:
@@ -444,11 +476,120 @@ func (in *Interp) decoded(v Value, t *Type) Value {
 			case v.Kind() == constant.Unknown: // null
 				return Nil{}
 			case isNumeric(v.Kind()):
-				return Iface{universe["float64"], constant.ToFloat(v)}
+				return Iface{universe["float64"], roundFloat(v, "float64")}
 			}
 		}
 	}
 	return in.assignable(operand{v: v}, t)
+}
+
+// isBytes reports whether t, an underlying type, is a slice of bytes, which
+// JSON has as a base64 string.
+func (in *Interp) isBytes(t *Type) bool {
+	return t.kind == sliceType && in.basicName(t.elem) == "uint8"
+}
+
+// roundFloat returns number v as a value of floating-point type t, which is
+// infinite, and so an Unknown constant, if v overflows t.
+func roundFloat(v constant.Value, t string) constant.Value {
+	if t == "float32" {
+		f, _ := constant.Float32Val(v)
+		return constant.MakeFloat64(float64(f))
+	}
+	f, _ := constant.Float64Val(v)
+	return constant.MakeFloat64(f)
+}
+
+// mismatch looks for a part of v, decoded from JSON, that doesn't fit its
+// type in t. It returns the path from v to the first such part (such as
+// ".Ports[0]", or "" for v itself), its type and what it is in JSON, or a nil
+// type if there is none. Parts whose type isn't known, or has a method that
+// decodes it, are left to the type checker.
+func (in *Interp) mismatch(v Value, t *Type) (path string, bad *Type, what string) {
+	u := in.underlying(t)
+	if u == nil || u.kind == opaqueType || u.kind == interfaceType {
+		return "", nil, ""
+	}
+	cv, _ := v.(constant.Value)
+	if cv != nil && cv.Kind() == constant.Unknown { // null
+		return "", nil, ""
+	}
+	if t.kind == namedType {
+		for _, name := range []string{"UnmarshalJSON", "UnmarshalText"} {
+			if m := in.member(pointerTo(t), name); m != nil && m.fn != nil {
+				return "", nil, ""
+			}
+		}
+	}
+	if u.kind == pointerType {
+		return in.mismatch(v, u.elem)
+	}
+	switch v := v.(type) {
+	case ObjectVal:
+		switch u.kind {
+		case structType:
+			for _, f := range u.fields {
+				if fv, ok := v.Fields[f.name]; ok {
+					if path, bad, what := in.mismatch(fv, f.typ); bad != nil {
+						return "." + f.name + path, bad, what
+					}
+				}
+			}
+			return "", nil, ""
+		case mapType:
+			for _, k := range v.Keys {
+				if path, bad, what := in.mismatch(v.Fields[k], u.elem); bad != nil {
+					return "[" + strconv.Quote(k) + "]" + path, bad, what
+				}
+			}
+			return "", nil, ""
+		}
+		return "", t, "object"
+	case ArrayVal:
+		if u.kind != sliceType && u.kind != arrayType {
+			return "", t, "array"
+		}
+		for i, e := range v.Elems {
+			if u.kind == arrayType && int64(i) >= u.len {
+				break // dropped, as by the encoding/json package
+			}
+			if path, bad, what := in.mismatch(e, u.elem); bad != nil {
+				return "[" + strconv.Itoa(i) + "]" + path, bad, what
+			}
+		}
+		return "", nil, ""
+	}
+	fits := false
+	switch cv.Kind() {
+	case constant.Bool:
+		what = "bool"
+		fits = u.kind == basicType && u.name == "bool"
+	case constant.String:
+		what = "string"
+		fits = u.kind == basicType && u.name == "string"
+		if in.isBytes(u) {
+			_, err := base64.StdEncoding.DecodeString(constant.StringVal(cv))
+			what, fits = "string that isn't base64", err == nil
+		}
+	default:
+		what = "number"
+		if u.kind != basicType {
+			break
+		}
+		switch {
+		case IsIntType(u.name):
+			what += " " + cv.String()
+			i := constant.ToInt(cv)
+			fits = i.Kind() == constant.Int && constant.Compare(i, token.EQL, Convert(i, u.name))
+		case IsFloatType(u.name):
+			what += " " + cv.String()
+			fits = roundFloat(cv, u.name).Kind() != constant.Unknown
+		}
+	}
+	if fits {
+		return "", nil, ""
+	}
+	return "", t, what
 }
 
 // typed gives v, an ObjectVal or ArrayVal of unknown type that a native

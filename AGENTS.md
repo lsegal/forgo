@@ -424,11 +424,10 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   literal; anything else is a compile error at that argument.
 - Macro bodies can use the control flow and locals comptime functions can,
   and call the package's `//fgo:comptime` functions and the native helpers
-  (`fmt.Sprintf`, `strconv.Itoa`, `comptime/embed`, `comptime/json`). Put
-  parsing and other logic in comptime functions, and pass them
-  `Literal(x)`, not `x` itself, unless their parameter is an `ast.Node` or
-  `[]ast.Node`. Nothing a macro runs can use package-level constants, which
-  are evaluated later.
+  (`fmt.Sprintf`, `strconv.Itoa`, `comptime/embed`, `comptime/json`), and use
+  package-level constants. Put parsing and other logic in comptime functions,
+  and pass them `Literal(x)`, not `x` itself, unless their parameter is an
+  `ast.Node` or `[]ast.Node`.
 - Macro parameters and results are `Node`s (`comptime/ast`'s `ast.Node`; the
   last can be `...Node`). Macro signatures are never type-checked, only their
   expansion is. Don't give macro parameters other Go types.
@@ -441,6 +440,10 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   don't invent unlikely names, and don't expect the caller to see them. Take
   the name as an argument, or use `ast.CallerIdent("name")`, to declare
   something for the caller. Struct fields and methods keep their names.
+- Report mistakes in arguments with `n.Error(msg)`, and those inside a string
+  literal with `n.ErrorAt(offset, msg)` or `n.ErrorRange(start, end, msg)`
+  (byte offsets into its value), so that the compile error is at the exact
+  line and column. Report every mistake, then return anything.
 - Macros are called as `name(...)`, or as `pkg.Name(...)` if another
   package exports them. Names in an exported macro's template resolve in the
   macro's own file, including unexported declarations and its imports, so a
@@ -688,8 +691,13 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `internal/forgo/macro.go` mirrors it. Both run before anything is type
   checked, so `EvalMacro` turns panics on ill-typed code into errors, and
   before anything is lowered, so a comptime function's own macro calls are
-  expanded before a macro first uses it (`Interp.Prepare`). Constants have
-  no values yet, so using one there is an error. `Quote`, with the arguments
+  expanded before a macro first uses it (`Interp.Prepare`). The type checker
+  has not evaluated constants yet, so `fgoeval.Interp` evaluates the package's
+  own when they are used (`ConstDecl`), after expanding the macro calls in
+  their declaration (`PrepareConst`). Those of imported packages come from
+  export data: the compiler imports the packages with types2 for it
+  (`importedConst`), and `internal/forgo/macrotypes/const.go` looks them up in
+  `*types.Package` for vet and forgopls. `Quote`, with the arguments
   of the `Splice` calls in it, and `Literal` are `fgoeval.Host` expressions;
   `fgoeval.LiteralText` spells the literals computed values become.
 - Macros work on `fgoeval.Syntax` trees, which both sides share.
@@ -718,6 +726,14 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `ExpandMacrosImporting` and `go/types` read it from there. Tests:
   `cmd/go/testdata/script/build_fgo_library*.txt` and
   `internal/forgo/library_test.go`.
+- `fgoeval/diag.go` implements the errors macros report. `EvalMacro` returns
+  them as `fgoeval.Diags`. Both expanders replace a macro call that fails with
+  a bad expression, which nothing reports another error for
+  (lowered to `fgoeval.BadMacro`, which fails with `fgoeval.ErrReported`), and the package
+  is still type checked. `internal/types/errors.MayFollowMacro` has the codes of type errors that
+  are left out then, by `noder/irgen.go` and vet's `unitchecker`.
+  Errors have their ends for editors, in `internal/forgo`'s `ExpandError` for
+  forgopls (`macrotypes.Range`) and `MacroError`.
 - Typed macros (`//fgo:macro typed`): `noder/forgo_typed.go` is the
   expander's side. The expansion pass leaves their calls alone. If there are
   any, it type checks the package with `types2.Config.ForgoMacros` set,
@@ -727,7 +743,9 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   declarations from `ast.Declare`. The checker's own order and cycle
   detection are what orders the expansions. The expander then puts the
   expansions into the trees, and the package is checked again as usual.
-  Errors of the first check are only reported if an expansion failed.
+  Of the first check, only errors in what a macro had to know the type of are
+  reported; all others are found again. A call that fails becomes a bad
+  expression, as for other macros.
   `types2/forgo_query.go` implements `comptime/ast`'s `Type`;
   `go/types/forgo_query.go` is generated from it. `go/types/forgo_typed.go`
   and `internal/forgo/typed.go` mirror the rest. Tools call

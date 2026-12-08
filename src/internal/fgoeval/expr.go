@@ -94,6 +94,10 @@ func (in *Interp) eval(sc *scope, e Expr, hint *Type) operand {
 		})}
 
 	case *Bad:
+		if x.What == BadMacro {
+			in.at = x.src()
+			panic(Error{Err: ErrReported})
+		}
 		in.fail(x, "%s are not supported in comptime functions", x.What)
 	}
 	in.fail(e, "a type cannot be used as a value in comptime functions")
@@ -115,13 +119,21 @@ func (in *Interp) constant(sc *scope, name string) (operand, bool) {
 			return operand{v: c}, true
 		}
 	}
-	if in.Const == nil {
-		return operand{}, false
-	}
 	if x, ok := in.consts[name]; ok && !sc.fold {
 		return x, true
 	}
 	at := in.at
+	if in.ConstDecl != nil {
+		if d := in.ConstDecl(name); d != nil {
+			x := in.packageConst(name, d)
+			in.at = at
+			in.keepConst(name, x)
+			return x, true
+		}
+	}
+	if in.Const == nil {
+		return operand{}, false
+	}
 	cv, typ, ok := in.Const(name, sc.fold)
 	in.at = at
 	if !ok {
@@ -133,12 +145,59 @@ func (in *Interp) constant(sc *scope, name string) (operand, bool) {
 		x.v = in.assignable(operand{v: x.v}, x.t)
 	}
 	if !sc.fold {
-		if in.consts == nil {
-			in.consts = map[string]operand{}
-		}
-		in.consts[name] = x
+		in.keepConst(name, x)
 	}
 	return x, true
+}
+
+func (in *Interp) keepConst(name string, x operand) {
+	if in.consts == nil {
+		in.consts = map[string]operand{}
+	}
+	in.consts[name] = x
+}
+
+// packageConst evaluates the constant called name, which d declares. Its
+// value is the one the type checker will give it: one that a constant can
+// have, read from the files of this package.
+func (in *Interp) packageConst(name string, d *Const) operand {
+	if in.pending[name] {
+		Fail("forgo: constant %s depends on itself", name)
+	}
+	if in.pending == nil {
+		in.pending = map[string]bool{}
+	}
+	in.pending[name] = true
+	defer func(dir string, expansion *Expansion) {
+		in.dir, in.Expansion = dir, expansion
+		delete(in.pending, name)
+	}(in.dir, in.Expansion)
+	in.dir, in.Expansion = in.FileDir(d.src()), nil // it can't add declarations
+
+	i := slices.Index(d.Names, name)
+	if i < 0 || i >= len(d.Values) {
+		in.fail(d, "missing init expr for constant %s", name)
+	}
+	sc := newScope(nil)
+	sc.iota = constant.MakeInt64(int64(d.Iota))
+	var t *Type
+	if d.Type != nil {
+		t = in.resolve(sc, d.Type)
+	}
+	x := in.eval(sc, d.Values[i], t)
+	in.at = d.Values[i].src()
+	cv, ok := ToConstant(Plain(x.v))
+	if !ok {
+		in.fail(d.Values[i], "the value of %s is not a constant", name)
+	}
+	x.v = FromConstant(cv)
+	if t != nil {
+		x.t, x.rune = t, false
+	}
+	if x.t != nil {
+		x.v = in.assignable(operand{v: x.v}, x.t)
+	}
+	return x
 }
 
 // evalRef evaluates e and returns the variable it denotes, if any. With
@@ -1016,7 +1075,7 @@ func (in *Interp) evalCall(sc *scope, x *Call) []operand {
 	f := in.eval(sc, x.Fun, nil)
 	in.at = x.src()
 	if m, ok := f.v.(nodeMethod); ok {
-		return []operand{in.callNodeMethod(sc, x, m)}
+		return in.callNodeMethod(sc, x, m)
 	}
 	fv, ok := f.v.(*FuncVal)
 	if !ok {
@@ -1056,6 +1115,12 @@ func (in *Interp) native(sc *scope, x *Call, pkg, fn string, targs []Expr) opera
 	var t *Type
 	if len(targs) == 1 { // json.Unmarshal[T]
 		t = in.resolve(sc, targs[0])
+		if path, bad, what := in.mismatch(v, t); bad != nil {
+			if path != "" {
+				path += " of type "
+			}
+			in.fail(x, "json.Unmarshal: cannot decode JSON %s into %s%s", what, path, bad)
+		}
 		return operand{v: in.decoded(v, t), t: t}
 	}
 	if cv, ok := v.(constant.Value); ok {

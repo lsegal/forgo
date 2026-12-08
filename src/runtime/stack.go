@@ -68,30 +68,44 @@ functions to make sure that this limit cannot be violated.
 */
 
 const (
-	// stackSystem is a number of additional bytes to add
-	// to each stack below the usual guard area for OS-specific
-	// purposes like signal handling. Used on Windows, Plan 9,
-	// and iOS because they do not use a separate stack.
-	stackSystem = goos.IsWindows*4096 + goos.IsPlan9*512 + goos.IsIos*goarch.IsArm64*1024
+	// stackSystemStatic is the part of stackSystem known at compile time.
+	// On Windows it is a floor: osinit may raise stackSystem above it.
+	stackSystemStatic = goos.IsWindows*4096 + goos.IsPlan9*512 + goos.IsIos*goarch.IsArm64*1024
 
 	// The minimum size of stack used by Go code
 	stackMin = 2048
 
-	// The minimum stack size to allocate.
+	// The initial fixedStack.
 	// The hackery here rounds fixedStack0 up to a power of 2.
-	fixedStack0 = stackMin + stackSystem
+	fixedStack0 = stackMin + stackSystemStatic
 	fixedStack1 = fixedStack0 - 1
 	fixedStack2 = fixedStack1 | (fixedStack1 >> 1)
 	fixedStack3 = fixedStack2 | (fixedStack2 >> 2)
 	fixedStack4 = fixedStack3 | (fixedStack3 >> 4)
 	fixedStack5 = fixedStack4 | (fixedStack4 >> 8)
 	fixedStack6 = fixedStack5 | (fixedStack5 >> 16)
-	fixedStack  = fixedStack6 + 1
 
 	// stackNosplit is the maximum number of bytes that a chain of NOSPLIT
 	// functions can use.
 	// This arithmetic must match that in cmd/internal/objabi/stack.go:StackNosplit.
 	stackNosplit = abi.StackNosplitBase * sys.StackGuardMultiplier
+
+	// stackGuardStatic is stackGuard for stackSystemStatic. Assembly that
+	// sets up g0 uses it until mstart0 or minit sets the guard.
+	stackGuardStatic = stackNosplit + stackSystemStatic + abi.StackSmall
+)
+
+var (
+	// stackSystem is a number of additional bytes to add
+	// to each stack below the usual guard area for OS-specific
+	// purposes like signal handling. Used on Windows, Plan 9,
+	// and iOS because they do not use a separate stack.
+	// On Windows, osinit sets it.
+	stackSystem uintptr = stackSystemStatic
+
+	// The minimum stack size to allocate: stackMin + stackSystem,
+	// rounded up to a power of 2.
+	fixedStack uint32 = fixedStack6 + 1
 
 	// The stack guard is a pointer this many bytes above the
 	// bottom of the stack.
@@ -99,8 +113,17 @@ const (
 	// The guard leaves enough room for a stackNosplit chain of NOSPLIT calls
 	// plus one stackSmall frame plus stackSystem bytes for the OS.
 	// This arithmetic must match that in cmd/internal/objabi/stack.go:StackLimit.
-	stackGuard = stackNosplit + stackSystem + abi.StackSmall
+	stackGuard uintptr = stackGuardStatic
 )
+
+// setStackSystem sets stackSystem, and stackGuard and fixedStack with it.
+// It must be called before any goroutine stack is allocated.
+func setStackSystem(n uintptr) {
+	stackSystem = n
+	stackGuard = stackNosplit + n + abi.StackSmall
+	fixedStack = uint32(round2(int32(stackMin + n)))
+	startingStackSize = fixedStack
+}
 
 const (
 	// stackDebug == 0: no logging
@@ -208,7 +231,7 @@ func stackpoolalloc(order uint8) gclinkptr {
 			throw("bad manualFreeList")
 		}
 		osStackAlloc(s)
-		s.elemsize = fixedStack << order
+		s.elemsize = uintptr(fixedStack) << order
 		for i := uintptr(0); i < _StackCacheSize; i += s.elemsize {
 			x := gclinkptr(s.base() + i)
 			if valgrindenabled {
@@ -290,7 +313,7 @@ func stackcacherefill(c *mcache, order uint8) {
 		x := stackpoolalloc(order)
 		x.ptr().next = list
 		list = x
-		size += fixedStack << order
+		size += uintptr(fixedStack) << order
 	}
 	unlock(&stackpool[order].item.mu)
 	c.stackcache[order].list = list
@@ -309,7 +332,7 @@ func stackcacherelease(c *mcache, order uint8) {
 		y := x.ptr().next
 		stackpoolfree(x, order)
 		x = y
-		size -= fixedStack << order
+		size -= uintptr(fixedStack) << order
 	}
 	unlock(&stackpool[order].item.mu)
 	c.stackcache[order].list = x
@@ -498,10 +521,10 @@ func stackfree(stk stack) {
 	if valgrindenabled {
 		valgrindFree(v)
 	}
-	if n < fixedStack<<_NumStackOrders && n < _StackCacheSize {
+	if n < uintptr(fixedStack)<<_NumStackOrders && n < _StackCacheSize {
 		order := uint8(0)
 		n2 := n
-		for n2 > fixedStack {
+		for n2 > uintptr(fixedStack) {
 			order++
 			n2 >>= 1
 		}
@@ -1314,7 +1337,7 @@ func shrinkstack(gp *g) {
 	newsize := oldsize / 2
 	// Don't shrink the allocation below the minimum-sized stack
 	// allocation.
-	if newsize < fixedStack {
+	if newsize < uintptr(fixedStack) {
 		return
 	}
 	// Compute how much of the stack is currently in use and only
@@ -1323,7 +1346,13 @@ func shrinkstack(gp *g) {
 	// down to the SP plus the stack guard space that ensures
 	// there's room for nosplit functions.
 	avail := gp.stack.hi - gp.stack.lo
-	if used := gp.stack.hi - gp.sched.sp + stackNosplit; used >= avail/4 {
+	used := gp.stack.hi - gp.sched.sp
+	if used+stackNosplit >= avail/4 {
+		return
+	}
+	// The OS may also write stackSystem bytes below SP before the
+	// goroutine's next stack check. See issue 81238.
+	if newsize-used < stackNosplit+stackSystem {
 		return
 	}
 
@@ -1416,7 +1445,7 @@ func morestackc() {
 // It is a power of 2, and between fixedStack and maxstacksize, inclusive.
 // startingStackSize is updated every GC by tracking the average size of
 // stacks scanned during the GC.
-var startingStackSize uint32 = fixedStack
+var startingStackSize uint32 = fixedStack6 + 1
 
 func gcComputeStartingStackSize() {
 	if debug.adaptivestackstart == 0 {
@@ -1445,14 +1474,14 @@ func gcComputeStartingStackSize() {
 		startingStackSize = fixedStack
 		return
 	}
-	avg := scannedStackSize/scannedStacks + stackGuard
+	avg := scannedStackSize/scannedStacks + uint64(stackGuard)
 	// Note: we add stackGuard to ensure that a goroutine that
 	// uses the average space will not trigger a growth.
 	if avg > uint64(maxstacksize) {
 		avg = uint64(maxstacksize)
 	}
-	if avg < fixedStack {
-		avg = fixedStack
+	if avg < uint64(fixedStack) {
+		avg = uint64(fixedStack)
 	}
 	// Note: maxstacksize fits in 30 bits, so avg also does.
 	startingStackSize = uint32(round2(int32(avg)))

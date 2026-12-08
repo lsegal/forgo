@@ -51,12 +51,13 @@ func (check *Checker) forgoIsTyped(e *syntax.CallExpr) bool {
 	return m != nil && m.IsTyped(e)
 }
 
-// forgoProbe calls f, in which errors are not errors of the package.
-func (check *Checker) forgoProbe(f func()) {
+// forgoProbe calls f to check something for a typed macro. Errors are not
+// errors of the package then. If needed is set, they make the macro call fail.
+func (check *Checker) forgoProbe(needed bool, f func()) {
 	report := check.conf.Error
 	check.conf.Error = func(err error) {
 		if _, ok := err.(fgoeval.ProbeError); !ok {
-			err = fgoeval.ProbeError{Err: err}
+			err = fgoeval.ProbeError{Err: err, Needed: needed}
 		}
 		report(err)
 	}
@@ -68,7 +69,7 @@ func (check *Checker) forgoProbe(f func()) {
 // the typed macro calls in it.
 func (check *Checker) forgoExpandArg(e syntax.Expr) {
 	defer func(env environment) { check.environment = env }(check.environment)
-	check.forgoProbe(func() {
+	check.forgoProbe(false, func() {
 		var x operand
 		check.rawExpr(nil, &x, e, nil, true)
 	})
@@ -161,11 +162,7 @@ func (h forgoHost) Operand(e syntax.Expr, probe bool) fgoeval.Operand {
 	defer func(env environment) { check.environment = env }(check.environment)
 	check.forgoQuery = true
 	var x operand
-	if probe {
-		check.forgoProbe(func() { check.rawExpr(nil, &x, e, nil, true) })
-	} else {
-		check.rawExpr(nil, &x, e, nil, true)
-	}
+	check.forgoProbe(!probe, func() { check.rawExpr(nil, &x, e, nil, true) })
 
 	var op fgoeval.Operand
 	switch {

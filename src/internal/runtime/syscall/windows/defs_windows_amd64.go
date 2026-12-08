@@ -9,7 +9,11 @@ import (
 	"unsafe"
 )
 
-const CONTEXT_CONTROL = 0x100001
+const (
+	CONTEXT_CONTROL = 0x100001
+	CONTEXT_ALL     = 0x10001f // CONTROL | INTEGER | SEGMENTS | FLOATING_POINT | DEBUG_REGISTERS
+	CONTEXT_XSTATE  = 0x100040
+)
 
 type M128 struct {
 	Low  uint64

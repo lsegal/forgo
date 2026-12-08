@@ -51,6 +51,7 @@ type Expansion struct {
 	MaxNodes int
 
 	decls []*Syntax // from ast.Declare
+	diags Diags     // from Node.Error and the like
 }
 
 // Finish returns the syntax the macro call expands to, given the macro's

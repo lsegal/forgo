@@ -4,10 +4,7 @@
 
 package fgoeval
 
-import (
-	"errors"
-	"go/constant"
-)
+import "go/constant"
 
 // This file implements what comptime/ast offers to //fgo:macro typed
 // functions, which expand while the package is type-checked. The type
@@ -44,10 +41,6 @@ type TypeVal interface {
 	// the macro is called.
 	TypeSyntax(pos any) *Syntax
 }
-
-// ErrReported is the error of a macro that needs the type of an expression
-// that is not valid, for which the type checker has reported an error.
-var ErrReported = errors.New("forgo: the type of an expression it needs is not known")
 
 // typed returns the type checker that answers for what.
 func (e *Expansion) typed(what string) TypeHost {
@@ -150,7 +143,10 @@ func (e *Expansion) lookup(pos any, name string) Value {
 }
 
 // A ProbeError is what a type checker reports instead of an error Err that
-// is only one if the macro expands to what has it.
-type ProbeError struct{ Err error }
+// is in an expression that a typed macro asks about.
+type ProbeError struct {
+	Err    error
+	Needed bool // the expression must be valid, so the macro call fails
+}
 
 func (e ProbeError) Error() string { return e.Err.Error() }

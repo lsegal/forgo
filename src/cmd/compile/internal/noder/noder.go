@@ -22,6 +22,7 @@ import (
 	"cmd/compile/internal/typecheck"
 	"cmd/compile/internal/types"
 	"cmd/internal/objabi"
+	"cmd/internal/src"
 )
 
 func LoadPackage(filenames []string) {
@@ -61,7 +62,8 @@ func LoadPackage(filenames []string) {
 	}()
 
 	var lines uint
-	var m posMap
+	// forgo: copies of m share bases, so that all errors in a file are sorted.
+	m := posMap{bases: make(map[*syntax.PosBase]*src.PosBase)}
 	for _, p := range noders {
 		for e := range p.err {
 			base.ErrorfAt(m.makeXPos(e.Pos), 0, "%s", e.Msg)

@@ -19,8 +19,10 @@ type NodeVal = fgoeval.NodeVal
 // unevaluated argument syntax trees, and returns the syntax tree the macro
 // expands to. It calls in.Declare with the package-level declarations the
 // macro adds. None of it shares nodes with the arguments or the macro. It
-// reads files for the file containing node at.
+// reads files for the file containing node at. If the macro reports errors, err
+// is a fgoeval.Diags.
 func (in *Interp) EvalMacro(fn *syntax.FuncDecl, at syntax.Node, argNodes []syntax.Node) (result syntax.Node, err error) {
+	expansion := new(fgoeval.Expansion)
 	// Nothing has type-checked the macro, or the comptime functions it
 	// calls, so evaluating them can apply an operation to values it is not
 	// defined for. That is the program's error, not the compiler's.
@@ -32,6 +34,7 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, at syntax.Node, argNodes []synt
 			} else {
 				err = fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
 			}
+			err = expansion.Err(err)
 		}
 	}()
 	if in.Names == nil {
@@ -41,7 +44,7 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, at syntax.Node, argNodes []synt
 	// The macro may use a comptime function whose body has macro calls to
 	// expand first, in the middle of this.
 	defer func(outer *fgoeval.Expansion) { interp.Expansion = outer }(interp.Expansion)
-	expansion := &fgoeval.Expansion{Names: in.Names, Pkg: in.MacroPkg, Macro: in.Macro}
+	expansion.Names, expansion.Pkg, expansion.Macro = in.Names, in.MacroPkg, in.Macro
 	interp.Expansion = expansion
 	if in.Types != nil {
 		expansion.Types = typeHost{in.Types}
@@ -52,7 +55,7 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, at syntax.Node, argNodes []synt
 		vargs[i] = NodeVal{Syntax: toNode{}.node(n)}
 	}
 	v, err := interp.Call(in.macroFn(fn), at, vargs)
-	if err != nil {
+	if err := expansion.Err(err); err != nil {
 		return nil, err
 	}
 	nv, ok := v.(NodeVal)
@@ -130,7 +133,7 @@ func (in *Interp) literal(call *syntax.CallExpr) fgoeval.Expr {
 		if !ok || nv.Syntax == nil {
 			fail("forgo: Literal's argument must be syntax, such as a macro parameter")
 		}
-		return fgoeval.NodeMethod(nodeHost{in}, nv, "Value", nil)
+		return fgoeval.NodeMethod(in.interp().Expansion, nodeHost{in}, nv, "Value", nil)
 	}
 	return h
 }
@@ -178,6 +181,16 @@ func (h nodeHost) Position(p any) (file string, line, col int) {
 		file = filepath.Base(pos.RelFilename())
 	}
 	return file, int(pos.RelLine()), int(pos.RelCol())
+}
+
+func (nodeHost) End(n *node) any { return nil } // compile errors don't have it
+
+func (nodeHost) Move(p any, lines, cols int) any {
+	pos := posOf(p)
+	if lines == 0 {
+		return syntax.MakePos(pos.Base(), pos.Line(), pos.Col()+uint(cols))
+	}
+	return syntax.MakePos(pos.Base(), pos.Line()+uint(lines), 1+uint(cols))
 }
 
 // Replace returns a deep copy of n in which nodes for which replace returns

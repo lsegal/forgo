@@ -47,6 +47,17 @@ stderr 'main.fgo:20:10: macro elem: .*cannot call Elem on type untyped string'
 stderr 'main.fgo:21:10: macro stmt expands to statements'
 stderr 'main.fgo:23:26: macro str: .*len \(a builtin\) has no type'
 
+# A typed macro can report an error about a type. The rest of the package is
+# still checked, and calls that depend on that one cause no more errors.
+! go build -o $devnull ./errs/reported
+stderr -count=1 'main.fgo:17:15: want a string, not int$'
+stderr -count=1 'main.fgo:19:14: cannot use "a"'
+! stderr 'main.fgo:18'
+! go vet ./errs/reported
+stderr -count=1 'main.fgo:17:15: want a string, not int$'
+stderr -count=1 'main.fgo:19:14: cannot use "a"'
+! stderr 'main.fgo:18'
+
 # Errors that have nothing to do with a macro are reported as usual, once.
 ! go build -o $devnull ./errs/other
 stderr -count=1 'cannot use "a"'
@@ -415,6 +426,28 @@ func main() {
 	unused := 1
 	println(i, str(2), undefined)
 	return 1
+}
+-- errs/reported/main.fgo --
+package main
+
+import "comptime/ast"
+
+//fgo:macro typed
+func str(x ast.Node) ast.Node {
+	t := x.Type().Default()
+	if t.Kind() != "string" {
+		x.Error("want a string, not " + t.String())
+	}
+	return x
+}
+
+func main() {
+	n := 1
+	_ = str("a")
+	s := str(str(n))
+	_ = str(s)
+	var i int = "a"
+	println(i)
 }
 -- errs/selfvar/main.fgo --
 package main

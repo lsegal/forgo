@@ -27,6 +27,10 @@ type Syntax struct {
 	// name; see Expansion.Finish.
 	Fresh bool
 
+	// Made marks a literal that a macro made out of a value, whose text is
+	// not in the source.
+	Made bool
+
 	// Template marks a node of a template of the macro.
 	Template bool
 
@@ -280,7 +284,7 @@ func LiteralSyntax(pos any, v Value) *Syntax {
 		// true or false, whatever the package declares those as.
 		return &Syntax{Kind: KindIdent, Text: Qualified("", text), Pos: pos}
 	}
-	n := &Syntax{Kind: KindLiteral, Text: text, Lit: kind, Pos: pos}
+	n := &Syntax{Kind: KindLiteral, Text: text, Lit: kind, Made: true, Pos: pos}
 	if neg {
 		n = &Syntax{Kind: KindUnary, Text: "-", Kids: []*Syntax{n}, Pos: pos}
 	}

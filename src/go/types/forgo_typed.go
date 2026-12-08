@@ -9,7 +9,9 @@ import (
 	"go/token"
 	"internal/fgoeval"
 	"internal/forgo"
+	. "internal/types/errors"
 	"slices"
+	"strings"
 )
 
 // This file expands the calls of //fgo:macro typed functions while the
@@ -27,18 +29,21 @@ import (
 func init() { forgo.CheckTyped = forgoCheckTyped }
 
 // forgoCheckTyped implements forgo.CheckTyped.
-func forgoCheckTyped(conf any, path string, fset *token.FileSet, files []*ast.File, macros forgo.TypedMacros, report func(err error, probe bool)) {
+func forgoCheckTyped(conf any, path string, fset *token.FileSet, files []*ast.File, macros forgo.TypedMacros, report func(forgo.TypedError)) {
 	c := *conf.(*Config)
 	c.forgoMacros = macros
 	c.Error = func(err error) {
-		p, probe := err.(fgoeval.ProbeError)
-		if probe {
+		p, asked := err.(fgoeval.ProbeError)
+		if asked {
 			err = p.Err
 		}
-		if err, ok := err.(Error); ok && err.Soft {
-			return // such as an unused variable, which an expansion may use
+		e := err.(Error)
+		if e.Soft || e.go116code == MissingReturn || strings.HasPrefix(e.Msg, "\t") {
+			// Something is only unused, or may not be missing once all
+			// calls are expanded, or these are details of the last error.
+			return
 		}
-		report(err, probe)
+		report(forgo.TypedError{Pos: e.Pos, Msg: e.Msg, Asked: asked, Needed: p.Needed, MayFollow: MayFollowMacro(e.go116code)})
 	}
 	c.Check(path, fset, files, nil)
 }
@@ -72,12 +77,13 @@ func (check *Checker) forgoIsTyped(e *ast.CallExpr) bool {
 	return m != nil && m.IsTyped(e)
 }
 
-// forgoProbe calls f, in which errors are not errors of the package.
-func (check *Checker) forgoProbe(f func()) {
+// forgoProbe calls f to check something for a typed macro. Errors are not
+// errors of the package then. If needed is set, they make the macro call fail.
+func (check *Checker) forgoProbe(needed bool, f func()) {
 	report := check.conf.Error
 	check.conf.Error = func(err error) {
 		if _, ok := err.(fgoeval.ProbeError); !ok {
-			err = fgoeval.ProbeError{Err: err}
+			err = fgoeval.ProbeError{Err: err, Needed: needed}
 		}
 		report(err)
 	}
@@ -89,7 +95,7 @@ func (check *Checker) forgoProbe(f func()) {
 // the typed macro calls in it.
 func (check *Checker) forgoExpandArg(e ast.Expr) {
 	defer func(env environment) { check.environment = env }(check.environment)
-	check.forgoProbe(func() {
+	check.forgoProbe(false, func() {
 		var x operand
 		check.rawExpr(nil, &x, e, nil, true)
 	})
@@ -181,11 +187,7 @@ func (h forgoHost) Operand(e ast.Expr, probe bool) fgoeval.Operand {
 	defer func(env environment) { check.environment = env }(check.environment)
 	check.forgoQuery = true
 	var x operand
-	if probe {
-		check.forgoProbe(func() { check.rawExpr(nil, &x, e, nil, true) })
-	} else {
-		check.rawExpr(nil, &x, e, nil, true)
-	}
+	check.forgoProbe(!probe, func() { check.rawExpr(nil, &x, e, nil, true) })
 
 	var op fgoeval.Operand
 	switch {

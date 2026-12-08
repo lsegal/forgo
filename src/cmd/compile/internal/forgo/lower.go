@@ -358,6 +358,8 @@ func (in *Interp) expr(e syntax.Expr) fgoeval.Expr {
 		return &fgoeval.TypeAssert{Src: at(x), X: in.expr(x.X), Type: in.expr(x.Type)}
 	case *syntax.TryExpr:
 		return bad(x, fgoeval.BadTry)
+	case *syntax.BadExpr:
+		return bad(x, fgoeval.BadMacro)
 	case *syntax.EnumType:
 		return bad(x, fgoeval.BadEnum)
 	case *syntax.ChanType:

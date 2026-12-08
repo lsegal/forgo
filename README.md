@@ -288,11 +288,14 @@ column(x)       // compile error at x: argument must be a literal
 ```
 
 A comptime function only takes syntax if its parameter is an `ast.Node` or
-`[]ast.Node`: otherwise pass it `Literal(x)`, not `x`. Macros are expanded
-before constants are evaluated, so neither a macro body nor a comptime
-function it calls can use a package-level constant (templates can). A macro
-that fails, or whose expansion never ends, is an ordinary
-compile error at the macro call. See
+`[]ast.Node`: otherwise pass it `Literal(x)`, not `x`. A macro that fails, or
+whose expansion never ends, is an ordinary compile error at the macro call.
+
+Macro bodies and the comptime functions they call can use package-level
+constants, including those of imported packages. Two kinds are compile errors:
+a constant whose value depends on the macro using it, and one of the package
+being compiled whose value needs something comptime functions can't use, such
+as `unsafe.Sizeof`. See
 [examples/macrocomptime](examples/macrocomptime/main.fgo) for a runnable
 version.
 
@@ -411,13 +414,46 @@ const n = sql.Columns("a, b")
 - `comptime/embed` paths in a macro or comptime function are relative to the
   directory of the package calling it, so a library can read its caller's
   files. A library's own files can be read into a constant of the library,
-  which the templates of its macros and its comptime functions can use,
-  except in a comptime function that a macro calls (see
+  which its macros and its comptime functions can use (see
   [Build inputs](#build-inputs)).
 
 The source of these functions travels in the package's export data, next to
 its types, so it works with the build cache, and changing only the body of a
 macro, or of something it uses at compile time, rebuilds the importers.
+
+#### Reporting errors in arguments
+
+With `comptime/ast`, a macro, or a comptime function it passes a node to, can
+report errors exactly where they are, even inside a string literal:
+
+```go
+//fgo:macro
+func words(text ast.Node) ast.Node {
+	s := text.StringValue()
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == ' ' || s[i] == '\n' {
+			if i-start > 8 {
+				text.ErrorRange(start, i, "word is too long: "+s[start:i])
+			}
+			start = i + 1
+		}
+	}
+	return text
+}
+```
+
+- `n.Error(msg)` reports an error at node `n`, `n.ErrorAt(offset, msg)` at a
+  byte offset into the value of string literal `n`, and
+  `n.ErrorRange(start, end, msg)` about a range of it. Offsets are mapped back
+  to the line and column in the source, through newlines in raw strings and
+  escape sequences in interpreted ones.
+- The message is reported as it is. The macro goes on after it, so one call
+  can report several errors. What the macro returns is ignored then.
+- The rest of the package is still checked. Errors that the missing expansion
+  could have caused, such as unused variables and undefined names, are left
+  out until the macro calls expand.
+- `forgo vet` reports the same errors at the same positions.
 
 #### Typed macros
 
@@ -998,10 +1034,9 @@ nothing is fetched from the network.
   caller, so one that is given `"migrations"` reads the calling package's
   `migrations` directory. A library reads its own files by folding them
   into a package-level `const` of its own, which its comptime functions and
-  the templates of its macros can use, but not code that a macro runs while
-  it expands. (Tools that check source files without
-  `cmd/go`, such as forgopls, use the directory of the file containing the
-  `const`, which is the same directory.)
+  its macros can use. (Tools that check source files without `cmd/go`, such
+  as forgopls, use the directory of the file containing the `const`, which is
+  the same directory.)
 - **Repeated reads.** A package reads each file and directory once however
   many calls use it, and all of them see the same contents. A call to a
   comptime function that reads files is also evaluated once for the same
@@ -1112,6 +1147,11 @@ diagnostic rather than a crash:
   as a `const` initializer is an error. Use a concrete type
   (`json.Unmarshal[map[string]int](s)["port"]`). An interface field that is
   nil, or that the JSON doesn't have, is fine.
+- JSON that doesn't fit the type given to `json.Unmarshal` is an error that
+  names the part: a string for an `int` field, an object for a slice, `300`
+  for an `int8`. The whole value is checked, also in a comptime function, as
+  at run time. Types with their own `UnmarshalJSON` or `UnmarshalText` method
+  can't be decoded at compile time, though other fields can be selected.
 
 ### `//fgo:nogc` — reference counted memory, no GC
 

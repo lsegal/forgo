@@ -156,6 +156,25 @@ func Value(n int) int { return inc(n) }
 	)
 }
 
+// Errors that a macro reports inside a literal have the range they are about.
+func TestMacroReportedErrors(t *testing.T) {
+	s := start(t, map[string]string{"macros.fgo": `package p
+
+import "comptime/ast"
+
+//fgo:macro
+func check(text ast.Node) ast.Node {
+	text.ErrorRange(4, 8, "bad word")
+	return text
+}
+`, "use.fgo": "package p\n\nvar A = check(\"a\\tb word\")\n\nvar B = check(`a\nb\nword and more`)\n"})
+	s.wantDiagnostics("macros.fgo")
+	s.wantDiagnostics("use.fgo",
+		"3:21-3:25: bad word",
+		"7:1-7:5: bad word",
+	)
+}
+
 // The example has a macro call everywhere a function body has room for one.
 func TestMacroExample(t *testing.T) {
 	src, err := os.ReadFile("../examples/macros/main.fgo")

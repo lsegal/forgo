@@ -1196,7 +1196,10 @@ func (check *Checker) exprInternal(T *target, x *operand, e ast.Expr, hint Type)
 		list, _ := check.multiExpr(e.X, false)
 		switch len(list) {
 		case 1:
-			if list[0].mode() != invalid && !AssignableTo(list[0].typ(), universeError) {
+			if list[0].mode() == invalid {
+				goto Error
+			}
+			if !AssignableTo(list[0].typ(), universeError) {
 				check.errorf(e, InvalidSyntaxTree, "forgo: ?'s operand must return (value, error) or a bare error, not %s", list[0].typ())
 				goto Error
 			}

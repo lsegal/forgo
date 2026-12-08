@@ -477,3 +477,36 @@ func number(s string) int {
 		}
 	}
 }
+
+// Errors that macros report have the range they are about.
+func TestReportedErrors(t *testing.T) {
+	c := check(t, "\n"+`import "comptime/ast"
+
+//fgo:macro
+func words(text ast.Node) ast.Node {
+	text.ErrorRange(4, 8, "bad word")
+	text.ErrorAt(2, "bad byte")
+	return text
+}
+
+//fgo:macro
+func outer() ast.Node { return Quote(func() { words("a template") }) }
+
+func F(n int) {
+	_ = words("a\tb word")
+	_ = words(`+"`a\nb\nword`"+`)
+	_ = outer()
+	var s string = n
+	_ = s
+}
+`)
+	c.wantErrors(
+		"16:18-16:22: bad word",
+		"16:16-16:16: bad byte",
+		"19:1-19:5: bad word",
+		"18:1-18:1: bad byte",
+		"20:6-20:13: bad word",
+		"20:6-20:13: bad byte",
+		"21:17-21:17: cannot use n (variable of type int) as string value in variable declaration",
+	)
+}
