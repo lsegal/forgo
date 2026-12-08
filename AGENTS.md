@@ -699,9 +699,10 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `TestComptimeRun` (`cmd/compile/internal/forgo`) compares with the same
   code at run time; also `cmd/compile/internal/forgo/interp_test.go` and
   `go/types/forgo_test.go`. Composite constants fold through field
-  selection, indexing and `len` in both checkers; `noder/forgo_mapconst.go`
-  writes other uses of those with maps as composite literals (`go/types`' generated
+  selection, indexing and `len` in both checkers (`go/types`' generated
   files come from `go test -run=Generate -write=all go/types`).
+  `noder/forgo_mapconst.go` writes other uses of constants that are or
+  contain maps as composite literals.
   `go/types` also treats `throw "..."` as a use of the file's `"errors"`
   import. `types2/forgo.go` caches folded values by initializer node
   (`forgoConstCache`), since the noder type checks a package twice when it
