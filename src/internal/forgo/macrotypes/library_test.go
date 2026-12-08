@@ -569,3 +569,59 @@ func F(s string) {
 		}
 	}
 }
+
+// The code that an imported macro runs can use constants of its package.
+func TestImportedMacroConstants(t *testing.T) {
+	c := checkLibrary(t, `package lib
+
+type kind int
+
+const (
+	short kind = iota
+	long
+)
+
+type rule struct {
+	Name string
+	Max  int
+}
+
+const rules = load()
+
+//fgo:comptime
+func load() []rule { return []rule{{"a", 1}, {"b", limit}} }
+
+const limit = 4
+
+//fgo:comptime
+func kindOf(s string) kind {
+	for _, r := range rules {
+		if len(s) <= r.Max {
+			return short
+		}
+	}
+	return long
+}
+
+//fgo:macro
+func Parse(s Node) Node {
+	if kindOf(Literal(s)) == long {
+		return Quote(func() { Splice(Literal(s)) })
+	}
+	return Quote(func() { Splice(limit) })
+}
+`, `package p
+import "example.com/lib"
+func F() {
+	a := lib.Parse("abc")
+	b := lib.Parse("abcde")
+	_, _ = a, b
+}
+`)
+	c.wantErrors()
+	for name, want := range map[string]string{"a": "int", "b": "string"} {
+		if got := c.info.TypeOf(c.ident(0, name, 0)); got == nil || got.String() != want {
+			t.Errorf("%s has type %v, want %s", name, got, want)
+		}
+	}
+}

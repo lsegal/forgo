@@ -128,6 +128,46 @@ func Radius() string {
 	}
 }
 
+// The code that a library's macro runs can use its unexported constants and
+// those of packages that the caller doesn't import.
+func TestLibraryConstants(t *testing.T) {
+	files := libraryFiles()
+	files["lib/limit.fgo"] = `package lib
+
+import "example.com/p/size"
+
+const limit = size.Max * 2
+
+//fgo:macro
+func Short(s Node) Node {
+	if len(Literal(s)) <= limit {
+		return Quote(func() { true })
+	}
+	return Quote(func() { "too long" })
+}
+`
+	files["size/size.go"] = "package size\n\nconst Max = 2\n"
+	files["app/limit.go"] = `package app
+
+import "example.com/p/lib"
+
+func Limits() (bool, bool) {
+	return lib.Short("abcd"), lib.Short("abcde")
+}
+`
+	const long = `6:28-6:46: cannot use "too long" (untyped string constant) as bool value in return statement`
+	cache := t.TempDir()
+	for _, name := range []string{"source", "cached"} {
+		t.Run(name, func(t *testing.T) {
+			s := startIn(t, ".", cache, files, "app/limit.go")
+			s.wantDiagnostics("lib/limit.fgo")
+			s.wantDiagnostics("app/limit.go", long)
+			s.replace("size/size.go", "Max = 2", "Max = 3")
+			s.wantDiagnostics("app/limit.go")
+		})
+	}
+}
+
 // libraryFiles is a module where app uses macros and comptime functions of
 // lib, which uses base.
 func libraryFiles() map[string]string {
