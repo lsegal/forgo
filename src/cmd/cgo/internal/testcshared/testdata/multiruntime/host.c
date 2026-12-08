@@ -578,6 +578,62 @@ static void run_unload_below(void) {
 	}
 }
 
+static volatile sig_atomic_t urg_entered, urg_left;
+static __thread int urg_sent;
+
+static void host_urg(int sig, siginfo_t* info, void* ctx) {
+	struct timespec ts = {0, 200 * 1000 * 1000};
+
+	if (!urg_sent) {
+		// The library preempting one of its own threads.
+		return;
+	}
+	urg_entered++;
+	nanosleep(&ts, NULL);
+	urg_left++;
+}
+
+static void urg_thread(long id) {
+	urg_sent = 1;
+	pthread_kill(pthread_self(), SIGURG);
+}
+
+// run_unload_signal unloads a library while another thread is in its signal
+// handler: the library gets SIGURG, which Go runtimes send to their threads
+// to preempt them, on a thread of the host and forwards it to the host's
+// handler, which is slow. The thread must not return from there into the
+// unloaded library.
+static void run_unload_signal(void) {
+	struct sigaction sa;
+	struct timespec ms = {0, 1000 * 1000};
+	hthread_t t;
+	int round;
+
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = host_urg;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	sigemptyset(&sa.sa_mask);
+	if (sigaction(SIGURG, &sa, NULL) != 0) {
+		fail("sigaction", NULL);
+	}
+	for (round = 1; round <= 5; round++) {
+		load(&libs[0]);
+		libs[0].work(1);
+		start_thread(&t, urg_thread, 0);
+		while (urg_entered < round) {
+			nanosleep(&ms, NULL);
+		}
+		unload(&libs[0]);
+		if (is_loaded(libs[0].path)) {
+			fail("library is still loaded after unloading it", libs[0].path);
+		}
+		if (urg_left != round) {
+			fail("unloaded a library while a thread was in its signal handler", NULL);
+		}
+		join_thread(t);
+	}
+}
+
 static void sleep_ms(int ms) {
 	struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
 
@@ -837,6 +893,11 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
 	if (strcmp(mode, "unloadbelow") == 0) {
 		run_unload_below();
+		printf("PASS\n");
+		return 0;
+	}
+	if (strcmp(mode, "unloadsignal") == 0) {
+		run_unload_signal();
 		printf("PASS\n");
 		return 0;
 	}
