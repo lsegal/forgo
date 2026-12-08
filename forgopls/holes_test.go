@@ -143,6 +143,8 @@ func TestHoleCompletion(t *testing.T) {
 		{`"\t${pt.\n b"`, `\n b`, "left"},
 		{"`a ${count\ncou`", "`)", ""},
 		{"`a $${cou`", "`)", ""},
+		{"`a ${cou`", ")\n}", ""},
+		{"`a ${pt.`", ")\n}", ""},
 		{"`a ${count} cou`", "`)", ""},
 		{"`a $${cou} b`", "} b", ""},
 	} {
