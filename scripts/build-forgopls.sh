@@ -459,6 +459,13 @@ import (
 type (
 	Package    = macrotypes.Package
 	SourceFile = forgo.SourceFile
+	Inputs     = fgoeval.Inputs
+	Input      = fgoeval.Input
+)
+
+const (
+	OpDir        = fgoeval.OpDir
+	StateMissing = fgoeval.StateMissing
 )
 
 var (
@@ -467,6 +474,7 @@ var (
 	Libraries     = macrotypes.Libraries
 	DeclareMacros = macrotypes.DeclareMacros
 	LibraryErrors = macrotypes.LibraryErrors
+	TrackInputs   = macrotypes.TrackInputs
 
 	DecodeLibraries = fgoeval.DecodeLibraries
 	SplitQualified  = fgoeval.SplitQualified
@@ -823,6 +831,369 @@ func checkHoles(pkg *cache.Package, pgf *parsego.File, contents map[protocol.Doc
 	return err
 }
 GOEOF
+cat >"$PATCHED_GOPLS/internal/cache/comptime.go" <<'GOEOF'
+package cache
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"forgopls/macros"
+	"go/types"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/filecache"
+	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/util/pathutil"
+	"golang.org/x/tools/internal/event"
+)
+
+// What comptime code reads with comptime/embed is an input of type checking,
+// like the source files. But which files that are is only known afterwards, so
+// they can't be part of a package handle's key. Instead, each type checked
+// package has a list of the inputs that it and the packages it imports used,
+// with the state each was in. The list is in the file cache under the
+// package's key. The package's results are there under a key made from that
+// key and the list. To find them, get the list, replace the states by the
+// current ones, and make the key from that (see lookup).
+//
+// So no result is found unless every input that it depends on is as it was. A
+// package without a list is type checked. One that can't reach comptime/embed
+// reads no files, and has no list: its results are under its own key.
+const (
+	inputsKind       = "comptimeinputs" // lists of checkPackage
+	importInputsKind = "comptimeimport" // lists of checkPackageForImport, which ignores function bodies
+)
+
+type comptimeInput = macros.Input
+
+func comptimeHash(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+
+// withInputs returns the key for what was computed from inputs and what key
+// covers.
+func withInputs(key file.Hash, inputs []comptimeInput) file.Hash {
+	if len(inputs) == 0 {
+		return key
+	}
+	h := sha256.New()
+	h.Write(key[:])
+	for _, in := range inputs {
+		fmt.Fprintf(h, "%s %q %q\n", in.Op, in.Path, in.State)
+	}
+	var hash file.Hash
+	h.Sum(hash[:0])
+	return hash
+}
+
+// sortInputs returns inputs in the order withInputs needs.
+func sortInputs(inputs []comptimeInput) []comptimeInput {
+	slices.SortFunc(inputs, func(a, b comptimeInput) int {
+		return cmp.Or(cmp.Compare(a.Path, b.Path), cmp.Compare(a.Op, b.Op), cmp.Compare(a.State, b.State))
+	})
+	return slices.Compact(inputs)
+}
+
+func decodeInputs(data []byte) []comptimeInput {
+	var inputs []comptimeInput
+	if err := json.Unmarshal(data, &inputs); err != nil {
+		// Impossible: the file cache verifies its contents. This is not a
+		// state anything has.
+		return []comptimeInput{{Op: "invalid"}}
+	}
+	return inputs
+}
+
+// storeInputs stores the list for ph, if it needs one. The results must be in
+// the file cache already.
+func storeInputs(ctx context.Context, kind string, ph *packageHandle, inputs []comptimeInput) {
+	if !ph.mayReadFiles {
+		return
+	}
+	data, err := json.Marshal(inputs)
+	if err == nil {
+		err = filecache.Set(kind, ph.key, data)
+	}
+	if err != nil {
+		event.Error(ctx, fmt.Sprintf("storing comptime inputs for %s", ph.mp.ID), err)
+	}
+}
+
+// A comptimeTracker knows the inputs of packages. Each snapshot has its own,
+// which looks at each input once.
+type comptimeTracker struct {
+	known *knownInputs // shared by the snapshots of a view
+
+	mu     sync.Mutex
+	states map[comptimeInput]string // by Op and Path
+}
+
+// knownInputs has the last known inputs of each package that may have any, by
+// the kind of list.
+type knownInputs struct {
+	mu       sync.Mutex
+	packages map[PackageID]map[string][]comptimeInput
+}
+
+func newComptimeTracker() *comptimeTracker {
+	return &comptimeTracker{known: &knownInputs{packages: make(map[PackageID]map[string][]comptimeInput)}}
+}
+
+// next returns the tracker for the next snapshot.
+func (t *comptimeTracker) next() *comptimeTracker { return &comptimeTracker{known: t.known} }
+
+func (t *comptimeTracker) setState(in comptimeInput) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.states == nil {
+		t.states = make(map[comptimeInput]string)
+	}
+	t.states[comptimeInput{Op: in.Op, Path: in.Path}] = in.State
+}
+
+// current returns inputs with the states they are in now.
+func (t *comptimeTracker) current(inputs []comptimeInput) []comptimeInput {
+	if len(inputs) == 0 {
+		return nil
+	}
+	list := make([]comptimeInput, len(inputs))
+	for i, in := range inputs {
+		t.mu.Lock()
+		state, ok := t.states[comptimeInput{Op: in.Op, Path: in.Path}]
+		t.mu.Unlock()
+		if ok {
+			in.State = state
+		} else {
+			cwd, _ := os.Getwd()
+			in = in.Current("", cwd, comptimeHash)
+			t.setState(in)
+		}
+		list[i] = in
+	}
+	return sortInputs(list)
+}
+
+// lookup returns ph's list of the given kind, with the current states. It
+// reports whether there is one, or ph needs none.
+func (t *comptimeTracker) lookup(ph *packageHandle, kind string) ([]comptimeInput, bool) {
+	if !ph.mayReadFiles {
+		return nil, true
+	}
+	inputs, ok := filecache.GetOrFatal(kind, ph.key, decodeInputs)
+	if !ok {
+		return nil, false
+	}
+	inputs = t.current(inputs)
+	t.known.set(ph.mp.ID, kind, inputs)
+	return inputs, true
+}
+
+// cachedResult is filecache.GetOrFatal for the results of type checking ph.
+func cachedResult[T any](t *comptimeTracker, kind string, ph *packageHandle, decode func([]byte) T) (T, bool) {
+	inputs, ok := t.lookup(ph, inputsKind)
+	if !ok {
+		return *new(T), false
+	}
+	return filecache.GetOrFatal(kind, withInputs(ph.key, inputs), decode)
+}
+
+// track has cfg record what comptime code reads while ph is type checked with
+// it. It returns nil if that can't be anything.
+func track(ph *packageHandle, cfg *types.Config) *macros.Inputs {
+	if !ph.mayReadFiles {
+		return nil
+	}
+	return macros.TrackInputs(cfg, comptimeHash)
+}
+
+// finish returns ph's list of the given kind, after type checking it. Own is
+// what track returned, and imported has the inputs of its imports.
+func (t *comptimeTracker) finish(ph *packageHandle, kind string, own *macros.Inputs, imported []comptimeInput) []comptimeInput {
+	if own == nil {
+		return nil
+	}
+	for _, in := range own.List() {
+		t.setState(in)
+	}
+	inputs := sortInputs(slices.Concat(own.List(), imported))
+	t.known.set(ph.mp.ID, kind, inputs)
+	return inputs
+}
+
+// cachedExport returns the export data of ph from the file cache, if it is
+// there.
+func (b *typeCheckBatch) cachedExport(ph *packageHandle) ([]byte, bool) {
+	kinds := []string{inputsKind, importInputsKind}
+	if !ph.mayReadFiles {
+		kinds = kinds[:1]
+	}
+	for _, kind := range kinds {
+		if inputs, ok := b.comptime.lookup(ph, kind); ok {
+			if data, ok := filecache.GetOrFatal(exportDataKind, withInputs(ph.key, inputs), filecache.Bytes); ok {
+				b.importInputs.Store(ph.mp.ID, inputs)
+				return data, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// inputsOfImports returns the inputs of the packages ph imports, which the
+// batch must have imported.
+func (b *typeCheckBatch) inputsOfImports(ph *packageHandle) []comptimeInput {
+	var inputs []comptimeInput
+	if ph.mayReadFiles {
+		for _, id := range ph.mp.DepsByPkgPath {
+			if list, ok := b.importInputs.Load(id); ok {
+				inputs = append(inputs, list.([]comptimeInput)...)
+			}
+		}
+	}
+	return sortInputs(inputs)
+}
+
+func (k *knownInputs) set(id PackageID, kind string, inputs []comptimeInput) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.packages[id] == nil {
+		k.packages[id] = make(map[string][]comptimeInput)
+	}
+	k.packages[id][kind] = inputs
+}
+
+// all returns the inputs of each package that may have any.
+func (k *knownInputs) all() map[PackageID][]comptimeInput {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	all := make(map[PackageID][]comptimeInput, len(k.packages))
+	for id, lists := range k.packages {
+		for _, list := range lists {
+			all[id] = append(all[id], list...)
+		}
+	}
+	return all
+}
+
+func inputPath(in comptimeInput) string {
+	if in.Path == "" {
+		return "" // the working directory, which doesn't change
+	}
+	return filepath.FromSlash(in.Path)
+}
+
+// affectsInput reports whether a change to the file or directory called name
+// can be one to in. Editors may only report a directory that came or went, or
+// only the files in it.
+func affectsInput(name string, in comptimeInput) bool {
+	p := inputPath(in)
+	return p != "" && (pathutil.InDir(name, p) || pathutil.InDir(p, name))
+}
+
+// readsIn reports whether a change to uri can be one to an input.
+func (t *comptimeTracker) readsIn(uri protocol.DocumentURI) bool {
+	for _, inputs := range t.known.all() {
+		if slices.ContainsFunc(inputs, func(in comptimeInput) bool { return affectsInput(uri.Path(), in) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// inputs returns the inputs of what d still has.
+func (d *packageData) inputs() []comptimeInput {
+	if d == nil {
+		return nil
+	}
+	if d.pkg != nil {
+		return d.pkg.pkg.inputs
+	}
+	return d.importInputs
+}
+
+// affectedByInputs returns the packages with inputs that a change to the files
+// and directories in changed can affect. The caller must hold s.mu.
+func (s *Snapshot) affectedByInputs(changed map[protocol.DocumentURI]file.Handle) (ids []PackageID) {
+	if len(changed) == 0 {
+		return nil
+	}
+	for id, inputs := range s.comptime.known.all() {
+		if s.meta.Packages[id] == nil {
+			continue
+		}
+		if ph, ok := s.packages.Get(id); ok {
+			inputs = append(inputs, ph.pkgData.inputs()...)
+		}
+		if slices.ContainsFunc(inputs, func(in comptimeInput) bool {
+			for uri := range changed {
+				if affectsInput(uri.Path(), in) {
+					return true
+				}
+			}
+			return false
+		}) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// isCurrent reports whether all inputs are in the states they have now.
+func (t *comptimeTracker) isCurrent(inputs []comptimeInput) bool {
+	return slices.Equal(t.current(inputs), inputs)
+}
+
+// ReadsFiles reports whether comptime code in one of the packages reads files.
+func (s *Snapshot) ReadsFiles() bool {
+	for _, inputs := range s.comptime.known.all() {
+		if len(inputs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// watchInputs adds patterns for the inputs of the snapshot's packages.
+func (s *Snapshot) watchInputs(patterns map[protocol.RelativePattern]unit) {
+	meta := s.MetadataGraph()
+	env := s.view.folder.Env
+	root := s.view.folder.Dir.Path()
+	watch := func(dir, name string) {
+		if strings.ContainsAny(name, `*?[]{}\`) {
+			name = "*" // there is no portable way to quote these
+		}
+		patterns[protocol.RelativePattern{BaseURI: protocol.URIFromPath(dir), Pattern: name}] = unit{}
+	}
+	for id, inputs := range s.comptime.known.all() {
+		if meta.Packages[id] == nil {
+			continue
+		}
+		for _, in := range inputs {
+			p := inputPath(in)
+			if p == "" || env.GOMODCACHE != "" && pathutil.InDir(env.GOMODCACHE, p) || env.GOROOT != "" && pathutil.InDir(env.GOROOT, p) {
+				continue // never changes
+			}
+			if in.Op == macros.OpDir || in.State == macros.StateMissing {
+				watch(p, "*")
+			}
+			// See affectsInput for why the directories it is in matter.
+			for first := true; first || p != root && pathutil.InDir(root, p); first = false {
+				dir := filepath.Dir(p)
+				if dir == p {
+					break
+				}
+				watch(dir, filepath.Base(p))
+				p = dir
+			}
+		}
+	}
+}
+GOEOF
 "$PYTHON" - "$PATCHED_GOPLS" <<'PYEOF'
 import os, sys
 root = sys.argv[1]
@@ -844,7 +1215,9 @@ patch(
     (
         "\ttypesInfo       *types.Info\n",
         "\ttypesInfo       *types.Info\n"
-        "\tmacros          *macros.Package // forgo: expanded files; nil if the package can call no macros\n",
+        "\tmacros          *macros.Package // forgo: expanded files; nil if the package can call no macros\n"
+        "\tinputs          []comptimeInput // forgo: what comptime code read, here and in imports; see comptime.go\n"
+        "\timportInputs    []comptimeInput // forgo: the part of inputs that is from imports\n",
     ),
 )
 
@@ -852,7 +1225,7 @@ patch(
     "internal/cache/check.go",
     add_import,
     # checkPackage
-    ("\t\tcheck := types.NewChecker(cfg, pkg.fset, pkg.types, pkg.typesInfo)\n", ""),
+    ("\t\tcheck := types.NewChecker(cfg, pkg.fset, pkg.types, pkg.typesInfo)\n", "\t\town := track(ph, cfg)\n"),
     (
         "\t\t_ = check.Files(files) // 50us-15ms, depending on size of package\n",
         """\
@@ -874,6 +1247,14 @@ patch(
 		if ph.hasForgoFuncs {
 			setLibraries(pkg.fset, pkg.types, pkg.compiledGoFiles, cfg.Importer)
 		}
+		if ph.state >= validImports {
+			pkg.importInputs = ph.pkgData.importInputs
+		} else {
+			pkg.importInputs = b.inputsOfImports(ph)
+		}
+		if ctx.Err() == nil {
+			pkg.inputs = b.comptime.finish(ph, inputsKind, own, pkg.importInputs)
+		}
 		if pkg.macros != nil {
 			for i, f := range pkg.macros.Source {
 				pkg.compiledGoFiles[i] = pkg.compiledGoFiles[i].WithHoles(f, pkg.macros.Ends)
@@ -882,6 +1263,13 @@ patch(
 """,
     ),
     # storePackageResults
+    (
+        "\t\tif err := filecache.Set(kind, ph.key, data); err != nil {\n"
+        "\t\t\tevent.Error(ctx, fmt.Sprintf(\"storing %s data for %s\", kind, ph.mp.ID), err)\n\t\t}\n\t}\n",
+        "\t\tif err := filecache.Set(kind, withInputs(ph.key, p.pkg.inputs), data); err != nil {\n"
+        "\t\t\tevent.Error(ctx, fmt.Sprintf(\"storing %s data for %s\", kind, ph.mp.ID), err)\n\t\t}\n\t}\n"
+        "\tstoreInputs(ctx, inputsKind, ph, p.pkg.inputs)\n",
+    ),
     ("gcimporter.IExportShallow(p.pkg.fset, p.pkg.types, bug.Reportf)", "exportPackage(p.pkg.fset, p.pkg.types)"),
     # importPackage
     (
@@ -902,7 +1290,26 @@ patch(
 	return imported, nil
 """,
     ),
+    # getImportPackage
+    ("filecache.GetOrFatal(exportDataKind, ph.key, filecache.Bytes)", "b.cachedExport(ph)"),
     # checkPackageForImport
+    ("\tcfg.IgnoreFuncBodies = true\n", "\tcfg.IgnoreFuncBodies = true\n\town := track(ph, cfg)\n"),
+    (
+        "\t// Asynchronously record export data.\n",
+        """\
+	inputs := b.comptime.finish(ph, importInputsKind, own, b.inputsOfImports(ph))
+	b.importInputs.Store(ph.mp.ID, inputs)
+
+	// Asynchronously record export data.
+""",
+    ),
+    (
+        "\t\tif err := filecache.Set(exportDataKind, ph.key, exportData); err != nil {\n"
+        "\t\t\tevent.Error(ctx, fmt.Sprintf(\"storing export data for %s\", ph.mp.ID), err)\n\t\t}\n",
+        "\t\tif err := filecache.Set(exportDataKind, withInputs(ph.key, inputs), exportData); err != nil {\n"
+        "\t\t\tevent.Error(ctx, fmt.Sprintf(\"storing export data for %s\", ph.mp.ID), err)\n\t\t}\n"
+        "\t\tstoreInputs(ctx, importInputsKind, ph, inputs)\n",
+    ),
     (
         "\t\t\t\tpgf, err := parseGoImpl(ctx, b.fset, fh, parser.SkipObjectResolution, false)\n",
         """\
@@ -929,7 +1336,41 @@ patch(
         "\tisOpen bool\n"
         "\t// hasForgoFuncs reports whether the package may have macros or comptime\n"
         "\t// functions. Derived from localInputs.\n"
-        "\thasForgoFuncs bool\n",
+        "\thasForgoFuncs bool\n"
+        "\t// mayReadFiles reports whether the package may run comptime code that\n"
+        "\t// reads files: it or a dependency imports comptime/embed. See comptime.go.\n"
+        "\tmayReadFiles bool\n",
+    ),
+    (
+        "\t// Check if any dependencies have actually changed.\n",
+        """\
+	ph.mayReadFiles = n.mp.PkgPath == "comptime/embed"
+	for _, succ := range n.succs {
+		ph.mayReadFiles = ph.mayReadFiles || succ.ph.mayReadFiles
+	}
+
+	// Check if any dependencies have actually changed.
+""",
+    ),
+    # forEachPackage
+    (
+        "\t\t\t\timports: pkg.Types().Imports(),\n",
+        "\t\t\t\timports: pkg.Types().Imports(),\n\t\t\t\timportInputs: pkg.pkg.importInputs,\n",
+    ),
+    (
+        "\timports []*types.Package // pkg.Types().Imports()\n",
+        "\timports []*types.Package // pkg.Types().Imports()\n\timportInputs []comptimeInput // forgo: of imports\n",
+    ),
+    (
+        "\tgopackagesdriver bool                                    // for bug reporting: were packages loaded with a driver?\n",
+        "\tgopackagesdriver bool                                    // for bug reporting: were packages loaded with a driver?\n"
+        "\tcomptime *comptimeTracker // the snapshot's\n"
+        "\timportInputs sync.Map // PackageID -> []comptimeInput, of importPackages\n",
+    ),
+    (
+        "\t\ts.batch = newTypeCheckBatch(s.view.parseCache, s.view.typ == GoPackagesDriverView)\n",
+        "\t\ts.batch = newTypeCheckBatch(s.view.parseCache, s.view.typ == GoPackagesDriverView)\n"
+        "\t\ts.batch.comptime = s.comptime\n",
     ),
     (
         "\t\ttransitiveRefs: make(map[typerefs.IndexID]*partialRefs),\n",
@@ -963,6 +1404,78 @@ patch(
 				start, end, _ = pkg.macros.Range(e.Pos, start, end)
 			}
 			if !start.IsValid() {
+""",
+    ),
+)
+
+# Results depend on what comptime code read. See comptime.go.
+patch(
+    "internal/cache/snapshot.go",
+    ('\t"golang.org/x/tools/gopls/internal/filecache"\n', ""),
+    ("filecache.GetOrFatal(diagnosticsKind, ph.key, ", "cachedResult(s.comptime, diagnosticsKind, ph, "),
+    ("filecache.GetOrFatal(xrefsKind, ph.key, ", "cachedResult(s.comptime, xrefsKind, ph, "),
+    ("filecache.GetOrFatal(methodSetsKind, ph.key, ", "cachedResult(s.comptime, methodSetsKind, ph, "),
+    ("filecache.GetOrFatal(testsKind, ph.key, ", "cachedResult(s.comptime, testsKind, ph, "),
+    (
+        "\tpackages *persistent.Map[PackageID, *packageHandle]\n",
+        "\tpackages *persistent.Map[PackageID, *packageHandle]\n\n\tcomptime *comptimeTracker // forgo: see comptime.go\n",
+    ),
+    ("\t\ts.addKnownSubdirs(patterns, dirs)\n\t}\n", "\t\ts.addKnownSubdirs(patterns, dirs)\n\t}\n\ts.watchInputs(patterns)\n"),
+    (
+        "\t\tpackages:          s.packages.Clone(),\n",
+        "\t\tpackages:          s.packages.Clone(),\n\t\tcomptime:          s.comptime.next(),\n",
+    ),
+    (
+        "\t// Invalidate reverse dependencies too.\n",
+        """\
+	// What comptime code read may have changed. The keys of these packages stay
+	// the same, but not those of their results.
+	for _, id := range s.affectedByInputs(changedFiles) {
+		directIDs[id] = directIDs[id] || false // may insert 'false'
+		needsDiagnosis = true
+	}
+
+	// Invalidate reverse dependencies too.
+""",
+    ),
+    (
+        "\t\t\t\tph = ph.clone()\n",
+        """\
+				ph = ph.clone()
+				if !result.comptime.isCurrent(ph.pkgData.inputs()) {
+					ph.pkgData = nil
+				}
+""",
+    ),
+)
+patch(
+    "internal/cache/session.go",
+    (
+        "\t\tpackages:          new(persistent.Map[PackageID, *packageHandle]),\n",
+        "\t\tpackages:          new(persistent.Map[PackageID, *packageHandle]),\n\t\tcomptime:          newComptimeTracker(),\n",
+    ),
+    # A directory stands for the files in it that were read, but those that
+    # comptime code read are not among them.
+    (
+        "\t\tif len(expanded) == 0 {\n",
+        "\t\tif len(expanded) == 0 || slices.ContainsFunc(snapshots, func(s *Snapshot) bool { return s.comptime.readsIn(c.URI) }) {\n",
+    ),
+    ("\t\t\tresult = append(result, c)\n\t\t} else {\n", "\t\t\tresult = append(result, c)\n\t\t}\n\t\tif len(expanded) > 0 {\n"),
+)
+# What to watch is only known once packages have been type checked.
+patch(
+    "internal/server/diagnostics.go",
+    (
+        "\ts.updateDiagnostics(ctx, snapshot, diagnostics, true)\n}\n",
+        """\
+	s.updateDiagnostics(ctx, snapshot, diagnostics, true)
+
+	if ctx.Err() == nil && snapshot.ReadsFiles() {
+		if err := s.updateWatchedDirectories(context.WithoutCancel(ctx)); err != nil {
+			event.Error(ctx, "warning: while watching the files that comptime code reads", err)
+		}
+	}
+}
 """,
     ),
 )
@@ -1123,7 +1636,8 @@ patch(
 # Dependencies can have .fgo files too.
 patch("internal/cache/parse.go", ('ext != ".go" && ext != ""', 'ext != ".go" && ext != ".fgo" && ext != ""'))
 
-# Analyzers see the expanded files.
+# Analyzers see the expanded files, and their results depend on what comptime
+# code read too.
 lookup = "\t// The fact decoder needs a means to look up a Package by path.\n"
 patch(
     "internal/cache/analysis.go",
@@ -1148,6 +1662,42 @@ patch(
 """,
     ),
     ("\t\tTypesInfo:    apkg.pkg.TypesInfo(),\n", "\t\tTypesInfo:    info,\n"),
+    (
+        "\tsummaryHashOnce sync.Once\n",
+        "\tinputs []comptimeInput // forgo: of the package that typeCheck returned\n\n\tsummaryHashOnce sync.Once\n",
+    ),
+    ("\tcompiles := len(an.ph.mp.Errors) == 0 &&", "\tan.inputs = ppkg.pkg.inputs\n\n\tcompiles := len(an.ph.mp.Errors) == 0 &&"),
+    (
+        "\tif summary, ok := filecache.GetOrFatal(cacheKind, key, analyzeSummaryCodec.Decode); ok {\n\t\treturn summary, nil // cache hit\n\t}\n",
+        """\
+	base := key
+	inputs, known := an.batch.comptime.lookup(an.ph, inputsKind)
+	if known {
+		key = withInputs(base, inputs)
+		if summary, ok := filecache.GetOrFatal(cacheKind, key, analyzeSummaryCodec.Decode); ok {
+			return summary, nil // cache hit
+		}
+	}
+""",
+    ),
+    (
+        "\treturn inFlightAnalyses.get(ctx, key, func(ctx context.Context) (*analyzeSummary, error) {\n",
+        "\trun := func(ctx context.Context) (*analyzeSummary, error) {\n",
+    ),
+    ("filecache.Set(cacheKind, key, data)", "filecache.Set(cacheKind, withInputs(base, an.inputs), data)"),
+    (
+        "\t\t}()\n\t\treturn summary, nil\n\t})\n",
+        """\
+		}()
+		return summary, nil
+	}
+	if !known {
+		// Another snapshot's analysis may be for other inputs.
+		return run(ctx)
+	}
+	return inFlightAnalyses.get(ctx, key, run)
+""",
+    ),
     (
         "\t\tReport: func(d analysis.Diagnostic) {\n",
         """\

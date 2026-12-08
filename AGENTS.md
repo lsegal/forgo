@@ -836,6 +836,14 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   compares the two, so add new syntax to its `everything` package. gopls keeps the result with its own export data, and its cache
   keys cover everything that a package with such functions depends on
   (`libraryDeps` in the script). `forgopls/library_test.go` tests this.
+- What comptime code reads is an input of forgopls' cached results.
+  `macrotypes.TrackInputs` has a `types.Config` record it, for the expander and
+  the checker. `internal/cache/comptime.go` in the script explains how the cache
+  keys cover it: each type-checked package has a list of the files that it and
+  its imports read. forgopls asks the editor to watch those, and drops the
+  packages in memory that used one that changed. A new kind of result in the
+  file cache must use `cachedResult` or `withInputs`.
+  `forgopls/inputs_test.go` tests this.
 - `examples/embeddedlang` is the end-to-end test of embedded languages. The
   errors in its `testdata/*/want` files are what the compiler, vet and forgopls
   (`forgopls/embeddedlang_test.go`) all have to report. Nothing in forgo may be
