@@ -423,16 +423,14 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 	for _, f := range files {
 		ex.file = f
 		for _, d := range f.Decls {
-			if ex.cp != nil && !ex.cp.owns(d) {
-				continue // shared with the source: it has no macro calls
+			if ex.cp != nil && ex.cp.shared[d] {
+				continue // it has no macro calls
 			}
 			ex.at = d
 			ex.decl(d)
 		}
 	}
-	if ex.cp == nil {
-		ex.expandTyped(files)
-	}
+	ex.expandTyped(files)
 	for _, f := range files {
 		f.Decls = append(f.Decls, ex.added[f]...)
 	}
@@ -549,6 +547,8 @@ type expander struct {
 
 	states map[ast.Node]expandState // of functions and constants (*ast.ValueSpec)
 	errs   MacroErrors
+
+	reported int // number of errors, in errs or cp
 
 	outermost token.Pos // of the macro call in the source being expanded
 	aborted   bool      // an expansion does not end; stop
@@ -792,6 +792,7 @@ func (ex *expander) fail(pos token.Pos, format string, args ...any) {
 
 // report records an error about what is from pos to end, if that is valid.
 func (ex *expander) report(pos, end token.Pos, msg string) {
+	ex.reported++
 	if ex.cp != nil {
 		ex.cp.report(ExpandError{pos, end, msg})
 		return
@@ -807,6 +808,15 @@ func (ex *expander) bad(call *ast.CallExpr) ast.Expr {
 	}
 	// The arguments need not make sense outside the macro.
 	return &ast.BadExpr{From: call.Pos(), To: call.End()}
+}
+
+// isBad reports whether n is from bad.
+func isBad(n ast.Node) bool {
+	if call, ok := n.(*ast.CallExpr); ok {
+		n = call.Fun
+	}
+	_, bad := n.(*ast.BadExpr)
+	return bad
 }
 
 // badCall returns an invalid call with args in place of call.
@@ -919,9 +929,6 @@ func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
 	case *ast.ExprStmt:
 		if call, ok := x.X.(*ast.CallExpr); ok {
 			if t := ex.typedCallOf(call); t != nil {
-				if ex.cp != nil {
-					x.X = ex.bad(call)
-				}
 				if !ex.finishing || t.state != expanded && !ex.final {
 					return []ast.Stmt{x}
 				}
@@ -1245,9 +1252,6 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 
 	case *ast.CallExpr:
 		if t := ex.typedCallOf(x); t != nil {
-			if ex.cp != nil {
-				return ex.bad(x)
-			}
 			if t.expr == nil && ex.final {
 				return ex.unreached(x)
 			}
@@ -1255,6 +1259,9 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 				return x
 			}
 			t.expr = ex.expr(t.expr)
+			if ex.cp != nil {
+				ex.cp.expanded(x, t.expr)
+			}
 			return t.expr
 		}
 		if fdecl, ok := ex.macroFor(x); ok {

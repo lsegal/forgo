@@ -400,17 +400,55 @@ fi
 # //fgo:macro: gopls type checks an expanded copy of a package's files, then
 # src/internal/forgo/macrotypes transfers the types, objects and errors to the
 # source files, which every editing feature keeps using. Analyzers run on the
-# expanded files, as in go vet. gopls can't import the standard library's
-# internal packages, so copy them into it.
+# expanded files, as in go vet.
+#
+# gopls can't import the standard library's internal packages, and a copy of
+# them would not do: typed macros expand while go/types type checks, and
+# go/types only knows its own internal/forgo. So build gopls with an overlay
+# that adds a package to the standard library, forgopls/macros, which has what
+# gopls needs of them. The overlay changes no files in GOROOT.
 #
 # The macros and comptime functions importers can run (internal/fgoeval's
 # Library) are in a field of *types.Package, where go/types looks for them.
 # gopls gets them from the source of a package, and keeps them along with its
 # export data.
-FORGO_PKGS="$PATCHED_GOPLS/internal/forgo"
-mkdir -p "$FORGO_PKGS"
-cp -R "$REPO_ROOT/src/internal/fgoeval" "$FORGO_PKGS/fgoeval"
-cp -R "$REPO_ROOT/src/internal/forgo" "$FORGO_PKGS/forgo"
+cat >"$WORK/macros.go" <<'GOEOF'
+// Package macros has the parts of the standard library's internal packages
+// that forgopls uses.
+package macros
+
+import (
+	"go/types"
+	"internal/fgoeval"
+	"internal/forgo"
+	"internal/forgo/macrotypes"
+)
+
+type (
+	Package    = macrotypes.Package
+	SourceFile = forgo.SourceFile
+	Library    = fgoeval.Library
+)
+
+var (
+	HasMacros     = macrotypes.HasMacros
+	Expand        = macrotypes.Expand
+	Libraries     = macrotypes.Libraries
+	DeclareMacros = macrotypes.DeclareMacros
+	LibraryErrors = macrotypes.LibraryErrors
+
+	DecodeLibraries = fgoeval.DecodeLibraries
+	SplitQualified  = fgoeval.SplitQualified
+)
+
+func SetPackageLibraries(pkg *types.Package, data string) { forgo.SetPackageLibraries(pkg, data) }
+
+func PackageLibraries(pkg *types.Package) string { return forgo.PackageLibraries(pkg) }
+GOEOF
+"$PYTHON" - "$GOROOT/src/forgopls/macros/macros.go" "$WORK/macros.go" >"$WORK/overlay.json" <<'PYEOF'
+import json, sys
+print(json.dumps({"Replace": {sys.argv[1]: sys.argv[2]}}))
+PYEOF
 cat >"$PATCHED_GOPLS/internal/cache/macros.go" <<'GOEOF'
 package cache
 
@@ -419,18 +457,15 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"forgopls/macros"
 	"go/ast"
 	"go/token"
 	"go/types"
-	"reflect"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/cache/typerefs"
 	"golang.org/x/tools/gopls/internal/file"
-	"golang.org/x/tools/gopls/internal/forgo/fgoeval"
-	"golang.org/x/tools/gopls/internal/forgo/forgo"
-	"golang.org/x/tools/gopls/internal/forgo/forgo/macrotypes"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/settings"
 	"golang.org/x/tools/gopls/internal/util/bug"
@@ -438,21 +473,13 @@ import (
 )
 
 func init() {
-	// go/types does the same for the standard library's internal/forgo.
-	libraries := func(pkg forgo.Package) *string {
-		f := reflect.ValueOf(pkg.(*types.Package)).Elem().FieldByName("forgoLibs")
-		return (*string)(f.Addr().UnsafePointer())
-	}
-	forgo.SetPackageLibraries = func(pkg forgo.Package, data string) { *libraries(pkg) = data }
-	forgo.PackageLibraries = func(pkg forgo.Package) string { return *libraries(pkg) }
-
 	// Packages that pass a library on refer to the package it is from, so
 	// each package only has to export its own declarations.
 	gcimporter.ForgoRefs = func(pkg *types.Package) (names []string) {
-		libs, _ := fgoeval.DecodeLibraries(forgo.PackageLibraries(pkg))
+		libs, _ := macros.DecodeLibraries(macros.PackageLibraries(pkg))
 		for _, lib := range libs {
 			for _, ref := range lib.Refs {
-				if path, name, _ := fgoeval.SplitQualified(ref); path == pkg.Path() {
+				if path, name, _ := macros.SplitQualified(ref); path == pkg.Path() {
 					names = append(names, name)
 				}
 			}
@@ -475,18 +502,18 @@ func hasForgoFuncs(fhs ...file.Handle) bool {
 // setLibraries makes the macros and comptime functions in pgfs, the files of
 // pkg, available to its importers.
 func setLibraries(fset *token.FileSet, pkg *types.Package, pgfs []*parsego.File, imp types.Importer) {
-	files := make([]forgo.SourceFile, len(pgfs))
+	files := make([]macros.SourceFile, len(pgfs))
 	for i, pgf := range pgfs {
-		files[i] = forgo.SourceFile{File: pgf.File, Src: pgf.Src}
+		files[i] = macros.SourceFile{File: pgf.File, Src: pgf.Src}
 	}
-	forgo.SetPackageLibraries(pkg, macrotypes.Libraries(fset, pkg.Path(), files, imp))
+	macros.SetPackageLibraries(pkg, macros.Libraries(fset, pkg.Path(), files, imp))
 }
 
 // declareMacros calls [setLibraries] and makes files, the syntax trees of
 // pgfs, ready for type checking for import.
 func declareMacros(fset *token.FileSet, pkg *types.Package, pgfs []*parsego.File, files []*ast.File, imp types.Importer) {
 	setLibraries(fset, pkg, pgfs, imp)
-	macrotypes.DeclareMacros(files)
+	macros.DeclareMacros(files)
 }
 
 // exportPackage returns the export data of pkg, followed by its libraries and
@@ -496,7 +523,7 @@ func exportPackage(fset *token.FileSet, pkg *types.Package) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	libs := forgo.PackageLibraries(pkg)
+	libs := macros.PackageLibraries(pkg)
 	data = append(data, libs...)
 	return binary.LittleEndian.AppendUint64(data, uint64(len(libs))), nil
 }
@@ -522,7 +549,7 @@ func (b *typeCheckBatch) importLibraries(ctx context.Context, pkg *types.Package
 	if libs == "" {
 		return nil
 	}
-	decoded, err := fgoeval.DecodeLibraries(libs)
+	decoded, err := macros.DecodeLibraries(libs)
 	if err != nil {
 		return err
 	}
@@ -549,7 +576,7 @@ func (b *typeCheckBatch) importLibraries(ctx context.Context, pkg *types.Package
 		}
 	}
 	pkg.SetImports(imports)
-	forgo.SetPackageLibraries(pkg, libs)
+	macros.SetPackageLibraries(pkg, libs)
 	return nil
 }
 
@@ -588,12 +615,12 @@ func (b *packageHandleBuilder) libraryDepsLocked(n *handleNode) *typerefs.Packag
 // hint about a macro's own code is of no use to its callers, and neither is
 // anything about the code of another package's macro, which go vet leaves out
 // too.
-func adjustMacroDiagnostic(macros *macrotypes.Package, a *analysis.Analyzer, d *analysis.Diagnostic) bool {
-	if macros.InLibrary(d.Pos) || a.Name == "unusedfunc" && macros.UsedByMacro(d.Pos, d.End) {
+func adjustMacroDiagnostic(expanded *macros.Package, a *analysis.Analyzer, d *analysis.Diagnostic) bool {
+	if expanded.InLibrary(d.Pos) || a.Name == "unusedfunc" && expanded.UsedByMacro(d.Pos, d.End) {
 		return false
 	}
 	var inMacro bool
-	d.Pos, d.End, inMacro = macros.Range(d.Pos, d.Pos, max(d.Pos, d.End))
+	d.Pos, d.End, inMacro = expanded.Range(d.Pos, d.Pos, max(d.Pos, d.End))
 	if inMacro {
 		for _, sa := range settings.AllAnalyzers {
 			if sa.Analyzer() == a && sa.Severity() > protocol.SeverityWarning {
@@ -603,12 +630,12 @@ func adjustMacroDiagnostic(macros *macrotypes.Package, a *analysis.Analyzer, d *
 	}
 	for i := range d.Related {
 		r := &d.Related[i]
-		r.Pos, r.End, _ = macros.Range(r.Pos, r.Pos, max(r.Pos, r.End))
+		r.Pos, r.End, _ = expanded.Range(r.Pos, r.Pos, max(r.Pos, r.End))
 	}
 	// Edits computed from the expansion can't be applied to a macro call.
 	for _, fix := range d.SuggestedFixes {
 		for _, edit := range fix.TextEdits {
-			if macros.Overlaps(edit.Pos, edit.End) {
+			if expanded.Overlaps(edit.Pos, edit.End) {
 				d.SuggestedFixes = nil
 				return true
 			}
@@ -621,17 +648,6 @@ GOEOF
 import os, sys
 root = sys.argv[1]
 
-for dir, _, names in os.walk(os.path.join(root, "internal", "forgo")):
-    for name in names:
-        path = os.path.join(dir, name)
-        if name.endswith("_test.go"):
-            os.remove(path)
-            continue
-        s = open(path, encoding="utf-8", newline="").read()
-        for pkg in ("fgoeval", "forgo"):
-            s = s.replace('"internal/%s"' % pkg, '"golang.org/x/tools/gopls/internal/forgo/%s"' % pkg)
-        open(path, "w", encoding="utf-8", newline="").write(s)
-
 def patch(file, *edits):
     path = os.path.join(root, *file.split("/"))
     s = open(path, encoding="utf-8", newline="").read()
@@ -641,7 +657,7 @@ def patch(file, *edits):
     open(path, "w", encoding="utf-8", newline="").write(s)
 
 protocol = '\t"golang.org/x/tools/gopls/internal/protocol"\n'
-add_import = (protocol, '\t"golang.org/x/tools/gopls/internal/forgo/forgo/macrotypes"\n' + protocol)
+add_import = (protocol, '\t"forgopls/macros"\n' + protocol)
 
 patch(
     "internal/cache/package.go",
@@ -649,7 +665,7 @@ patch(
     (
         "\ttypesInfo       *types.Info\n",
         "\ttypesInfo       *types.Info\n"
-        "\tmacros          *macrotypes.Package // forgo: expanded files; nil if the package can call no macros\n",
+        "\tmacros          *macros.Package // forgo: expanded files; nil if the package can call no macros\n",
     ),
 )
 
@@ -662,17 +678,17 @@ patch(
         "\t\t_ = check.Files(files) // 50us-15ms, depending on size of package\n",
         """\
 		info := pkg.typesInfo
-		if macrotypes.HasMacros(files, cfg.Importer) {
+		if macros.HasMacros(files, cfg.Importer) {
 			for _, cgf := range pkg.compiledGoFiles {
 				cgf.Resolve()
 			}
 		}
-		pkg.macros = macrotypes.Expand(pkg.fset, files, cfg.Importer)
+		pkg.macros = macros.Expand(cfg, pkg.types.Path(), pkg.fset, files)
 		if pkg.macros != nil {
 			files, info = pkg.macros.Files, pkg.macros.Info
 		}
 		_ = types.NewChecker(cfg, pkg.fset, pkg.types, info).Files(files)
-		pkg.typeErrors = macrotypes.LibraryErrors(pkg.fset, pkg.typeErrors)
+		pkg.typeErrors = macros.LibraryErrors(pkg.fset, pkg.typeErrors)
 		if pkg.macros != nil {
 			pkg.typeErrors = pkg.macros.Finish(cfg, pkg.types, pkg.typesInfo, pkg.typeErrors)
 		}
@@ -836,14 +852,14 @@ patch(
         "\t\tchecker := types.NewChecker(cfg, orig.FileSet(), pkg, info)\n",
         """\
 		checkInfo := info
-		if macrotypes.HasMacros(files, cfg.Importer) {
+		if macros.HasMacros(files, cfg.Importer) {
 			for _, pgf := range orig.CompiledGoFiles() {
 				pgf.Resolve()
 			}
 		}
-		macros := macrotypes.Expand(orig.FileSet(), files, cfg.Importer)
-		if macros != nil {
-			files, checkInfo = macros.Files, macros.Info
+		expanded := macros.Expand(cfg, pkg.Path(), orig.FileSet(), files)
+		if expanded != nil {
+			files, checkInfo = expanded.Files, expanded.Info
 		}
 		checker := types.NewChecker(cfg, orig.FileSet(), pkg, checkInfo)
 """,
@@ -853,8 +869,8 @@ patch(
         """\
 fmt.Errorf("type checking rewritten package: %v", err)
 		}
-		if macros != nil {
-			macros.Finish(cfg, pkg, info, nil)
+		if expanded != nil {
+			expanded.Finish(cfg, pkg, info, nil)
 		}
 """,
     ),
@@ -865,6 +881,6 @@ echo "patched gopls to expand //fgo:macro calls and pass macros to importing pac
 "$FORGO" mod edit -replace "golang.org/x/tools/gopls@${GOPLS_VERSION}=${PATCHED_GOPLS}"
 
 mkdir -p "$(dirname "$OUT")"
-GOBIN="$WORK/bin" "$FORGO" install golang.org/x/tools/gopls
+GOBIN="$WORK/bin" "$FORGO" install -overlay "$WORK/overlay.json" golang.org/x/tools/gopls
 mv "$WORK/bin/gopls" "$OUT"
 echo "built $OUT"

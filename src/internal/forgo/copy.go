@@ -76,8 +76,11 @@ func isMacroDecl(d ast.Decl) bool {
 // ExpandCopy expands the macro calls in files the way
 // [ExpandMacrosImporting] does, but leaves files alone and keeps going after
 // errors. It returns nil if there are no macros files could call.
-func ExpandCopy(fset *token.FileSet, files []*ast.File, importPkg func(path string) Package) *Expansion {
+//
+// Conf and path are as for [ExpandTypedMacros].
+func ExpandCopy(conf any, path string, fset *token.FileSet, files []*ast.File, importPkg func(path string) Package) *Expansion {
 	ex := newExpander(fset)
+	ex.conf, ex.pkgPath = conf, path
 	imports, err := ex.imports(files, importPkg)
 	if err != nil {
 		return nil // can't happen: forgopls only has libraries that parse
@@ -99,6 +102,8 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File, importPkg func(path stri
 	cp := &copyExpand{
 		x:       x,
 		source:  map[ast.Node]ast.Node{},
+		shared:  map[ast.Decl]bool{},
+		results: map[ast.Node]*ast.CallExpr{},
 		copying: true,
 		failing: map[*ast.FuncDecl]bool{},
 		seen:    map[ExpandError]bool{},
@@ -130,6 +135,8 @@ func ExpandCopy(fset *token.FileSet, files []*ast.File, importPkg func(path stri
 				d = gd
 			} else if isMacroDecl(d) || cp.findCalls(ex, d, imports[i]) {
 				d = ex.interp.copyTree(d).(ast.Decl)
+			} else {
+				cp.shared[d] = true
 			}
 			nf.Decls = append(nf.Decls, d)
 		}
@@ -153,10 +160,12 @@ var errTooLarge = fgoeval.ErrMacroSize
 // copyExpand is the part of an expander specific to ExpandCopy.
 type copyExpand struct {
 	x       *Expansion
-	source  map[ast.Node]ast.Node  // copy -> source node
-	copying bool                   // copying the source, before expanding anything
-	nodes   int                    // nodes copied for the current call in the source
-	failing map[*ast.FuncDecl]bool // macros found to nest too deeply
+	source  map[ast.Node]ast.Node      // copy -> source node
+	shared  map[ast.Decl]bool          // declarations that are the source's own
+	results map[ast.Node]*ast.CallExpr // see Expansion.Results
+	copying bool                       // copying the source, before expanding anything
+	nodes   int                        // nodes copied for the current call in the source
+	failing map[*ast.FuncDecl]bool     // macros found to nest too deeply
 	seen    map[ExpandError]bool
 }
 
@@ -191,6 +200,10 @@ func (cp *copyExpand) copied(node, orig ast.Node, template bool) {
 	}
 	if cp.nodes++; cp.nodes > maxCopiedNodes {
 		panic(errTooLarge)
+	}
+	// A typed macro's arguments have the typed macro calls in them expanded.
+	if call := cp.results[orig]; call != nil {
+		cp.result(call, node.(ast.Expr))
 	}
 	// An argument can have code from another macro's template in it.
 	if src, ok := cp.source[orig]; ok && !template {
@@ -240,6 +253,13 @@ func (cp *copyExpand) report(e ExpandError) {
 // expanded records that call expanded to e.
 func (cp *copyExpand) expanded(call *ast.CallExpr, e ast.Expr) {
 	if src, ok := cp.source[call].(*ast.CallExpr); ok {
+		cp.result(src, e)
+	}
+}
+
+func (cp *copyExpand) result(src *ast.CallExpr, e ast.Expr) {
+	if cp.results[e] != src {
+		cp.results[e] = src
 		cp.x.Results = append(cp.x.Results, Result{src, e})
 	}
 }

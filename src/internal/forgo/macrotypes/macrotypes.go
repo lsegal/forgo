@@ -96,10 +96,11 @@ func DeclareMacros(files []*ast.File) {
 
 // Expand expands the macro calls in a copy of files, which are not modified.
 // It returns nil if there are no macros they could call: they can then be
-// type checked directly. As with ExpandMacrosImporting in internal/forgo, identifiers must
-// be resolved to objects for variables that shadow macros to be recognized.
-func Expand(fset *token.FileSet, files []*ast.File, imp types.Importer) *Package {
-	x := forgo.ExpandCopy(fset, files, PackageImporter(imp))
+// type checked directly, as path with conf. As with ExpandMacrosImporting in
+// internal/forgo, identifiers must be resolved to objects for variables that
+// shadow macros to be recognized.
+func Expand(conf *types.Config, path string, fset *token.FileSet, files []*ast.File) *Package {
+	x := forgo.ExpandCopy(conf, path, fset, files, PackageImporter(conf.Importer))
 	if x == nil {
 		return nil
 	}
@@ -368,17 +369,19 @@ func (p *Package) checkUnusedArgs(pkg *types.Package, info *types.Info) {
 // the source.
 func (p *Package) errors(errs []types.Error) []types.Error {
 	var out []types.Error
-	for _, e := range p.x.Errors {
-		out = append(out, types.Error{Fset: p.fset, Pos: e.Pos, Msg: e.Msg})
-	}
-	out = append(out, p.uncalled()...)
 	// An argument that a macro uses several times has its errors reported
-	// as often. Errors starting with a tab continue the one before.
+	// as often, and those that kept a typed macro from being expanded are found
+	// again. Errors starting with a tab continue the one before.
 	type key struct {
 		pos token.Pos
 		msg string
 	}
 	seen := map[key]bool{}
+	for _, e := range p.x.Errors {
+		out = append(out, types.Error{Fset: p.fset, Pos: e.Pos, Msg: e.Msg})
+		seen[key{e.Pos, e.Msg}] = true
+	}
+	out = append(out, p.uncalled()...)
 	drop := false
 	for _, e := range errs {
 		if call := p.calls[e.Pos]; call != nil {
