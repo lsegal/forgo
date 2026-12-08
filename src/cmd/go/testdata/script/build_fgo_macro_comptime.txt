@@ -6,11 +6,16 @@ stdout '^number 42\nword "abc" of 3\nhello, world\nzero\n$'
 go vet ./ok
 ! stderr .
 
+# A file a macro reads is a build input: changing it rebuilds the package.
+cp changed.txt ok/hello.txt
+go run ./ok
+stdout '^changed$'
+
 # An exported macro runs its package's unexported comptime functions, those
 # of packages it imports and the native helpers, whatever its caller imports
 # or declares.
 go run ./uselib
-stdout '^4 2 "q:a,b" true\n9\n$'
+stdout '^4 2 "q:a,b" true\n9\nuselib data\n$'
 go vet ./uselib
 ! stderr .
 ! go build ./badlib
@@ -22,7 +27,7 @@ stderr 'badlib\.fgo:7:2: macro Const: forgo: cannot use m/lib\.limit in a macro'
 ! go build ./bad
 stderr 'bad\.fgo:20:11: macro value: argument must be a literal'
 stderr 'bad\.fgo:21:2: macro missing: forgo: embed\.ReadFile\("missing\.txt"\)'
-stderr 'bad\.fgo:17:\d+: macro forever: expansion does not end'
+stderr 'bad\.fgo:22:2: macro forever: expansion nested too deeply'
 ! stderr 'internal compiler error'
 ! stderr 'undefined'
 ! go vet ./bad
@@ -69,6 +74,8 @@ func main() {
 	file("hello.txt")
 	fmt.Println(sign(0))
 }
+-- changed.txt --
+changed
 -- ok/hello.txt --
 hello, world
 -- ok/parse.fgo --
@@ -125,6 +132,7 @@ func Count(s string, sep byte) int {
 package lib
 
 import (
+	"comptime/embed"
 	"fmt"
 	"strconv"
 
@@ -132,6 +140,15 @@ import (
 )
 
 const limit = 10
+
+// A type, with methods, that only code a macro runs uses.
+type counter struct{ n int }
+
+//fgo:comptime
+func (c *counter) add(n int) { c.n = sumOf(c.n, n) }
+
+//fgo:macro
+func sumOf(x, y Node) Node { return Quote(func() { Splice(x) + Splice(y) }) }
 
 //fgo:comptime
 func label(s string) string { return fmt.Sprintf("q:%s", s) }
@@ -144,7 +161,9 @@ func product(x, y Node) Node { return Quote(func() { Splice(x) * Splice(y) }) }
 
 //fgo:macro
 func Split(s Node) Node {
-	n := p.Count(Literal(s), ',')
+	c := &counter{}
+	c.add(p.Count(Literal(s), ','))
+	n := c.n
 	return Quote(func() {
 		show(Splice(square(n)), Splice(strconv.Itoa(n)), Splice(label(Literal(s))), Splice(n == 2))
 	})
@@ -152,6 +171,14 @@ func Split(s Node) Node {
 
 //fgo:macro
 func Square(n Node) Node { return Quote(func() { Splice(square(Literal(n))) }) }
+
+// File reads a file of the calling package.
+//
+//fgo:macro
+func File(name Node) Node {
+	text := embed.ReadFile(Literal(name))
+	return Quote(func() { fmt.Print(Splice(text)) })
+}
 
 //fgo:macro
 func Const() Node {
@@ -176,7 +203,10 @@ func main() {
 	_ = true
 	lib.Split("a,b")
 	println2(lib.Square(3))
+	lib.File("data.txt")
 }
+-- uselib/data.txt --
+uselib data
 -- uselib/print.fgo --
 package main
 

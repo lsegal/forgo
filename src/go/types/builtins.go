@@ -190,6 +190,11 @@ func (check *Checker) builtin(x *operand, call *ast.CallExpr, id builtinId) (_ b
 		case *Map:
 			if id == _Len {
 				mode = value
+				// forgo: so is the number of keys of a constant map.
+				if x.mode() == constant_ {
+					mode = constant_
+					val = constant.MakeInt64(int64(len(constant.CompositeKeys(x.val))))
+				}
 			}
 
 		case *Interface:
@@ -248,6 +253,9 @@ func (check *Checker) builtin(x *operand, call *ast.CallExpr, id builtinId) (_ b
 			check.errorf(x, InvalidClear, invalidArg+"cannot clear %s: argument must be (or constrained by) map or slice", x)
 			return false
 		}) {
+			return
+		}
+		if check.forgoModifiesConst(x, "clear", InvalidClear) { // forgo
 			return
 		}
 
@@ -447,6 +455,9 @@ func (check *Checker) builtin(x *operand, call *ast.CallExpr, id builtinId) (_ b
 			key = map_.key
 			return true
 		}) {
+			return
+		}
+		if check.forgoModifiesConst(x, "delete", InvalidDelete) { // forgo
 			return
 		}
 

@@ -106,10 +106,10 @@ var nodeOps = map[string][]string{
 // NodePackage is the path of the package this file implements.
 const NodePackage = "comptime/ast"
 
-// HasNode reports whether comptime/ast has a function or constant called name.
+// HasNode reports whether comptime/ast declares name.
 func HasNode(name string) bool {
 	_, isConst := NodeConst(name)
-	return isConst || slices.Contains(NodeFuncs(), name)
+	return isConst || name == "Node" || slices.Contains(NodeFuncs(), name)
 }
 
 // NodeFuncs returns the names of comptime/ast's functions, in order.
@@ -283,10 +283,9 @@ func nodeArg(fn string, v Value) *Syntax {
 	switch v := v.(type) {
 	case NodeVal:
 		return v.Syntax
+	case Unset:
+		return nil // the zero value of a variable of type Node
 	case constant.Value:
-		if v.Kind() == constant.Unknown {
-			return nil // the zero value of a variable of type Node
-		}
 		Fail("forgo: ast.%s: %s is not a node; use ast.Lit for a literal", fn, v)
 	}
 	Fail("forgo: ast.%s: argument is not a node", fn)
@@ -297,12 +296,8 @@ func nodeList(fn string, v Value) []Value {
 	switch v := v.(type) {
 	case ArrayVal:
 		return v.Elems
-	case nil:
+	case Nil:
 		return nil
-	case constant.Value:
-		if v.Kind() == constant.Unknown {
-			return nil
-		}
 	}
 	Fail("forgo: ast.%s: argument is not a []ast.Node", fn)
 	panic("unreachable")
@@ -350,14 +345,15 @@ func nodePart(fn, what string, n *Syntax) *Syntax {
 	return n
 }
 
-// A NodeHost knows the positions of the tree that nodes come from.
+// A NodeHost knows the positions in the host's tree.
 type NodeHost interface {
+	// NewPos returns the position of a node made by the call src of the
+	// host's tree.
+	NewPos(src any) any
+
 	// Position returns where pos is. The file has no directory, so that
 	// what macros do does not depend on where the source is.
 	Position(pos any) (file string, line, col int)
-
-	// FailAt fails with an error at n.
-	FailAt(n *Syntax, msg string)
 
 	// End returns where the source text of n ends, or nil if that is not
 	// known.
@@ -370,6 +366,14 @@ type NodeHost interface {
 	// ParseExpr parses src, the expression in a hole of string literal lit.
 	// Function at returns where a byte of it is, or the one after it.
 	ParseExpr(lit *Syntax, src string, at func(offset int) any) (*Syntax, *Diag)
+}
+
+// failAt fails with an error at n, if it is part of the macro's arguments.
+func failAt(n *Syntax, msg string) {
+	if n.Src == nil {
+		Fail("forgo: %s", msg)
+	}
+	panic(Error{Err: &ArgError{Node: n.Src, Msg: msg}})
 }
 
 // NodeMethod calls method m of comptime/ast's Node on v.
@@ -414,11 +418,11 @@ func NodeMethod(e *Expansion, h NodeHost, v NodeVal, m string, args []Value) Val
 		lit := n.LiteralValue()
 		switch {
 		case lit == nil && m == "Value":
-			h.FailAt(n, "argument must be a literal")
+			failAt(n, "argument must be a literal")
 		case m == "StringValue" && (lit == nil || lit.Kind() != constant.String):
-			h.FailAt(n, "argument must be a string literal")
+			failAt(n, "argument must be a string literal")
 		case m == "IntValue" && (lit == nil || lit.Kind() != constant.Int):
-			h.FailAt(n, "argument must be an integer literal")
+			failAt(n, "argument must be an integer literal")
 		}
 		return lit
 	case "File", "Line", "Column":

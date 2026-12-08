@@ -33,7 +33,7 @@ func nodeParts(e *Expansion, h NodeHost, n *Syntax) Value {
 	}
 	v := n.LiteralValue()
 	if v == nil || v.Kind() != constant.String {
-		h.FailAt(n, "argument must be a string literal")
+		failAt(n, "argument must be a string literal")
 	}
 	val := constant.StringVal(v)
 	pos := valuePositions(h, n)

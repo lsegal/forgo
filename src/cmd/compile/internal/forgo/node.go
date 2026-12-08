@@ -6,7 +6,6 @@ package forgo
 
 import (
 	"cmd/compile/internal/syntax"
-	"go/token"
 	"internal/fgoeval"
 )
 
@@ -15,15 +14,7 @@ import (
 
 type node = fgoeval.Syntax
 
-var litKinds = map[syntax.LitKind]token.Token{
-	syntax.IntLit:    token.INT,
-	syntax.FloatLit:  token.FLOAT,
-	syntax.ImagLit:   token.IMAG,
-	syntax.RuneLit:   token.CHAR,
-	syntax.StringLit: token.STRING,
-}
-
-var operators = func() map[string]syntax.Operator {
+var operatorsByName = func() map[string]syntax.Operator {
 	m := map[string]syntax.Operator{}
 	for op := syntax.Not; op <= syntax.Shr; op++ {
 		m[op.String()] = op
@@ -152,7 +143,7 @@ func (c toNode) node(n syntax.Node) *node {
 		return c.new(x, fgoeval.KindIdent, x.Value)
 	case *syntax.BasicLit:
 		n := c.new(x, fgoeval.KindLiteral, x.Value)
-		n.Lit, n.Made = litKinds[x.Kind], x.Made
+		n.Lit, n.Made = literals[x.Kind], x.Made
 		return n
 	case *syntax.CompositeLit:
 		n := c.new(x, fgoeval.KindComposite, "", append([]*node{c.expr(x.Type)}, c.each(x.ElemList)...)...)
@@ -360,7 +351,7 @@ func fromExpr(n *node) syntax.Expr {
 	case fgoeval.KindLiteral:
 		d := from(n, new(syntax.BasicLit))
 		d.Value, d.Made = n.Text, n.Made
-		for k, tok := range litKinds {
+		for k, tok := range literals {
 			if tok == n.Lit {
 				d.Kind = k
 			}
@@ -413,11 +404,11 @@ func fromExpr(n *node) syntax.Expr {
 		return d
 	case fgoeval.KindUnary:
 		d := from(n, new(syntax.Operation))
-		d.Op, d.X = operators[n.Text], fromExpr(n.Kids[0])
+		d.Op, d.X = operatorsByName[n.Text], fromExpr(n.Kids[0])
 		return d
 	case fgoeval.KindBinary:
 		d := from(n, new(syntax.Operation))
-		d.Op, d.X, d.Y = operators[n.Text], fromExpr(n.Kids[0]), fromExpr(n.Kids[1])
+		d.Op, d.X, d.Y = operatorsByName[n.Text], fromExpr(n.Kids[0]), fromExpr(n.Kids[1])
 		return d
 	case fgoeval.KindCall:
 		d := from(n, new(syntax.CallExpr))
@@ -601,11 +592,11 @@ func fromStmt(n *node) syntax.Stmt {
 		return d
 	case fgoeval.KindIncDec:
 		d := from(n, new(syntax.AssignStmt))
-		d.Op, d.Lhs = operators[n.Text[:1]], fromExpr(n.Kids[0])
+		d.Op, d.Lhs = operatorsByName[n.Text[:1]], fromExpr(n.Kids[0])
 		return d
 	case fgoeval.KindAssign:
 		d := from(n, new(syntax.AssignStmt))
-		d.Op, d.Lhs, d.Rhs = operators[n.Text[:len(n.Text)-1]], fromListNode(n.Kids[0]), fromListNode(n.Kids[1])
+		d.Op, d.Lhs, d.Rhs = operatorsByName[n.Text[:len(n.Text)-1]], fromListNode(n.Kids[0]), fromListNode(n.Kids[1])
 		if n.Text == ":=" {
 			d.Op = syntax.Def
 		}

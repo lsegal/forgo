@@ -10,7 +10,8 @@ import "cmd/compile/internal/syntax"
 // names that are declared inside them from the ones that come from the
 // package, its imports or the universe. Macro calls are resolved with it,
 // and so are the functions a package makes available to importing packages
-// (see forgo_library.go).
+// (see forgo_library.go). internal/forgo/names.go is a port to go/ast; keep
+// the two in sync.
 //
 // The hooks may be nil. They are not called for labels, for the names of
 // declared fields and methods, or for anything declared in the function.
@@ -50,6 +51,9 @@ func (w *forgoNames) funcDecl(fd *syntax.FuncDecl, macro bool) {
 	w.push()
 	defer w.pop()
 	if fd.Recv != nil {
+		for _, n := range forgoRecvTParams(fd.Recv.Type) {
+			w.def(n)
+		}
 		w.fields([]*syntax.Field{fd.Recv}, true)
 	}
 	w.tparams(fd.TParamList)
@@ -57,6 +61,24 @@ func (w *forgoNames) funcDecl(fd *syntax.FuncDecl, macro bool) {
 	if fd.Body != nil {
 		w.stmts(fd.Body.List)
 	}
+}
+
+// forgoRecvTParams returns the type parameters that receiver type t
+// declares.
+func forgoRecvTParams(t syntax.Expr) []*syntax.Name {
+	t = syntax.Unparen(t)
+	if op, ok := t.(*syntax.Operation); ok && op.Op == syntax.Mul && op.Y == nil {
+		t = syntax.Unparen(op.X)
+	}
+	var names []*syntax.Name
+	if ix, ok := t.(*syntax.IndexExpr); ok {
+		for _, e := range syntax.UnpackListExpr(ix.Index) {
+			if n, ok := e.(*syntax.Name); ok {
+				names = append(names, n)
+			}
+		}
+	}
+	return names
 }
 
 func (w *forgoNames) push() { w.scopes = append(w.scopes, map[string]bool{}) }

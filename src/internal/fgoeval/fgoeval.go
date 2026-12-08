@@ -3,13 +3,13 @@
 // license that can be found in the LICENSE file.
 
 // Package fgoeval holds what forgo's //fgo:comptime interpreters share,
-// independent of the syntax trees they walk: the values they compute,
-// Go's semantics for operations on them, the natively evaluated library
+// independent of the syntax trees they start from: the evaluation itself
+// (Interp, over the trees in tree.go), the natively evaluated library
 // calls (fmt.Sprintf, strconv.Itoa, comptime/embed, comptime/json), and
 // the conversion of a result to a go/constant.Value. The compiler's
-// interpreter (cmd/compile/internal/forgo) walks its syntax package's
-// trees; go/types walks go/ast's, so that tools built on it (forgopls)
-// fold the same constants.
+// interpreter (cmd/compile/internal/forgo) translates its syntax package's
+// trees; go/types' (internal/forgo) translates go/ast's, so that tools
+// built on it (forgopls) fold the same constants.
 package fgoeval
 
 import (
@@ -18,16 +18,15 @@ import (
 	"go/constant"
 	"go/token"
 	"math"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 )
 
 // Value is a go/constant.Value (scalar comptime evaluation), an ObjectVal
-// or ArrayVal (composite comptime evaluation, e.g. a struct/map or
-// slice/array literal, or the result of json.Unmarshal), or a NodeVal
-// (macro evaluation).
+// or ArrayVal (a composite whose type is not known, such as the result of
+// a native call), a NodeVal (macro evaluation), or one of the values
+// interp.go describes. A slice of known type is an ArrayVal too.
 type Value interface{}
 
 // ObjectVal is a struct- or map[string]T-shaped composite value: a struct
@@ -58,7 +57,6 @@ func Fail(format string, a ...any) {
 // type t ("" for untyped constants): integer division truncates, shifts
 // shift, and integer results wrap around to t's size.
 func BinaryOp(x constant.Value, op token.Token, y constant.Value, t string) constant.Value {
-	checkKinds(x, op, y)
 	switch op {
 	case token.SHL, token.SHR:
 		n, ok := constant.Uint64Val(constant.ToInt(y))
@@ -80,28 +78,6 @@ func BinaryOp(x constant.Value, op token.Token, y constant.Value, t string) cons
 		}
 	}
 	return Convert(constant.BinaryOp(x, op, y), t)
-}
-
-// Compare reports whether x op y holds.
-func Compare(x constant.Value, op token.Token, y constant.Value) bool {
-	checkKinds(x, op, y)
-	return constant.Compare(x, op, y)
-}
-
-// checkKinds fails if x and y cannot be the operands of one operation.
-// Macro bodies are not type-checked, and go/constant does not reject
-// mismatched operands.
-func checkKinds(x constant.Value, op token.Token, y constant.Value) {
-	class := func(v constant.Value) constant.Kind {
-		if k := v.Kind(); k != constant.Float && k != constant.Complex {
-			return k
-		}
-		return constant.Int
-	}
-	cx, cy := class(x), class(y)
-	if cx != cy && cx != constant.Unknown && cy != constant.Unknown {
-		Fail("forgo: mismatched operands in comptime evaluation: %s %s %s", x, op, y)
-	}
 }
 
 // basicInts gives the size in bits and signedness of each integer type.
@@ -200,13 +176,15 @@ func HasNative(pkg, fn string) bool {
 	return false
 }
 
-// nativeCall implements the fixed allow-list of package-qualified
+// NativeCall implements the fixed allow-list of package-qualified
 // functions forgo evaluates natively at compile time, either as calls
 // inside a //fgo:comptime function body (see evalStdlibCall) or, via a
 // chain of field/index access, written directly as a const initializer
-// (see types2's forgoEvalConstCall). pos is the call site, used by the
-// "embed" (comptime/embed) helpers to resolve relative file paths.
-func NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
+// (see types2's forgoEvalConstCall). dir is the directory of the file
+// containing the expression being evaluated, which the "embed"
+// (comptime/embed) helpers resolve relative paths against if in.Dir is not
+// set.
+func (in *Inputs) NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 	switch pkg + "." + fn {
 	case "fmt.Sprintf":
 		if len(args) == 0 {
@@ -215,6 +193,10 @@ func NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 		format := ScalarString(args[0], "fmt.Sprintf")
 		rest := make([]any, len(args)-1)
 		for i, a := range args[1:] {
+			if f, ok := a.(fmt.Formatter); ok {
+				rest[i] = f
+				continue
+			}
 			rest[i] = Native(Scalar(a, "fmt.Sprintf"))
 		}
 		return constant.MakeString(fmt.Sprintf(format, rest...)), true
@@ -227,11 +209,11 @@ func NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 
 	case "embed.ReadFile":
 		path := ScalarString(args[0], "embed.ReadFile")
-		data, err := os.ReadFile(resolveEmbedPath(dir, path))
+		data, err := in.readFile(dir, path)
 		if err != nil {
 			Fail("forgo: embed.ReadFile(%q): %s", path, err)
 		}
-		return constant.MakeString(string(data)), true
+		return constant.MakeString(data), true
 
 	case "embed.ReadFileRange":
 		if len(args) != 3 {
@@ -240,23 +222,23 @@ func NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 		path := ScalarString(args[0], "embed.ReadFileRange")
 		offset := ScalarInt(args[1], "embed.ReadFileRange")
 		length := ScalarInt(args[2], "embed.ReadFileRange")
-		data, err := os.ReadFile(resolveEmbedPath(dir, path))
+		data, err := in.readFile(dir, path)
 		if err != nil {
 			Fail("forgo: embed.ReadFileRange(%q): %s", path, err)
 		}
 		if offset < 0 || length < 0 || offset+length > int64(len(data)) {
 			Fail("forgo: embed.ReadFileRange(%q): range [%d:%d] out of bounds for %d-byte file", path, offset, offset+length, len(data))
 		}
-		return constant.MakeString(string(data[offset : offset+length])), true
+		return constant.MakeString(data[offset : offset+length]), true
 
 	case "embed.Exists":
 		path := ScalarString(args[0], "embed.Exists")
-		_, err := os.Stat(resolveEmbedPath(dir, path))
+		_, err := in.stat(dir, path)
 		return constant.MakeBool(err == nil), true
 
 	case "embed.IsDir":
 		path := ScalarString(args[0], "embed.IsDir")
-		info, err := os.Stat(resolveEmbedPath(dir, path))
+		info, err := in.stat(dir, path)
 		if err != nil {
 			Fail("forgo: embed.IsDir(%q): %s", path, err)
 		}
@@ -264,7 +246,7 @@ func NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 
 	case "embed.ReadDir":
 		path := ScalarString(args[0], "embed.ReadDir")
-		entries, err := os.ReadDir(resolveEmbedPath(dir, path))
+		entries, err := in.readDir(dir, path)
 		if err != nil {
 			Fail("forgo: embed.ReadDir(%q): %s", path, err)
 		}
@@ -278,7 +260,7 @@ func NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 		if len(args) != 0 {
 			Fail("forgo: embed.Getwd takes no arguments")
 		}
-		wd, err := os.Getwd()
+		wd, err := in.getwd()
 		if err != nil {
 			Fail("forgo: embed.Getwd: %s", err)
 		}
@@ -292,7 +274,7 @@ func NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 		for i, a := range args {
 			patterns[i] = ScalarString(a, "embed.Load")
 		}
-		return loadEmbedFS(dir, patterns), true
+		return in.loadEmbedFS(dir, patterns), true
 
 	case "json.Marshal":
 		if len(args) != 1 {
@@ -309,33 +291,18 @@ func NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 			Fail("forgo: json.Unmarshal takes exactly one argument")
 		}
 		s := ScalarString(args[0], "json.Unmarshal")
-		var raw any
-		if err := stdjson.Unmarshal([]byte(s), &raw); err != nil {
+		v, err := in.unmarshalJSON(s)
+		if err != nil {
 			Fail("forgo: json.Unmarshal: %s", err)
 		}
-		return fromJSON(raw), true
+		return v, true
 	}
 	return nil, false
 }
 
-// resolveEmbedPath resolves a relative path passed to one of the "embed"
-// (comptime/embed) helpers against the directory of the source file
-// containing the call, so `embed.ReadFile("data.txt")` reads the file next
-// to the .go/.fgo file it's written in, not relative to whatever directory
-// the compiler happens to be invoked from.
-func resolveEmbedPath(dir, path string) string {
-	if filepath.IsAbs(path) {
-		return path
-	}
-	if dir == "" {
-		dir = "."
-	}
-	return filepath.Join(dir, path)
-}
-
 // loadEmbedFS implements embed.Load: it walks patterns (each either a
-// plain file path or a directory, resolved against the call site's
-// source directory the same way resolveEmbedPath does) and builds an
+// plain file path or a directory, resolved like any other path, see
+// Inputs.resolve) and builds an
 // ObjectVal shaped like comptime/embed's FS{files []file{name, data}}
 // struct -- an unexported "files" field holding an ArrayVal of
 // name/data objectVals, sorted by (dir, elem) exactly as
@@ -346,7 +313,7 @@ func resolveEmbedPath(dir, path string) string {
 // A directory pattern embeds every file in its subtree, skipping names
 // beginning with '.' or '_', matching the `//go:embed` directive's
 // rules; a plain path embeds exactly that file.
-func loadEmbedFS(dir string, patterns []string) Value {
+func (in *Inputs) loadEmbedFS(dir string, patterns []string) Value {
 	type embedFile struct{ name, data string }
 	var files []embedFile
 	seen := map[string]bool{}
@@ -357,15 +324,15 @@ func loadEmbedFS(dir string, patterns []string) Value {
 			return
 		}
 		seen[fsPath] = true
-		data, err := os.ReadFile(diskPath)
+		data, err := in.readFile(dir, diskPath)
 		if err != nil {
 			Fail("forgo: embed.Load: %s", err)
 		}
-		files = append(files, embedFile{name: fsPath, data: string(data)})
+		files = append(files, embedFile{name: fsPath, data: data})
 	}
 	var walkDir func(diskDir, fsDir string)
 	walkDir = func(diskDir, fsDir string) {
-		entries, err := os.ReadDir(diskDir)
+		entries, err := in.readDir(dir, diskDir)
 		if err != nil {
 			Fail("forgo: embed.Load: %s", err)
 		}
@@ -385,15 +352,14 @@ func loadEmbedFS(dir string, patterns []string) Value {
 	}
 
 	for _, p := range patterns {
-		diskPath := resolveEmbedPath(dir, p)
-		info, err := os.Stat(diskPath)
+		info, err := in.stat(dir, p)
 		if err != nil {
 			Fail("forgo: embed.Load(%q): %s", p, err)
 		}
 		if info.IsDir() {
-			walkDir(diskPath, p)
+			walkDir(p, p)
 		} else {
-			addFile(p, diskPath)
+			addFile(p, p)
 		}
 	}
 
@@ -508,6 +474,14 @@ func marshalJSON(v Value) (string, error) {
 	return "", fmt.Errorf("unsupported value of type %T", v)
 }
 
+func parseJSON(s string) (Value, error) {
+	var raw any
+	if err := stdjson.Unmarshal([]byte(s), &raw); err != nil {
+		return nil, err
+	}
+	return fromJSON(raw), nil
+}
+
 // fromJSON converts a value decoded by encoding/json (into `any`)
 // into the interpreter's own Value representation. Object keys are
 // sorted, since Go map iteration order (and so encoding/json's decoded
@@ -557,10 +531,10 @@ func fromJSON(x any) Value {
 // value, failing with a message naming ctx (the argument, operand, or
 // variable it came from) otherwise.
 func Scalar(v Value, ctx string) constant.Value {
-	cv, ok := v.(constant.Value)
-	if _, isTree := v.(SyntaxTree); isTree {
+	if _, ok := v.(NodeVal); ok {
 		Fail("forgo: %s is unevaluated syntax, not a value; use Literal(x) for the value of a literal macro argument", ctx)
 	}
+	cv, ok := v.(constant.Value)
 	if !ok {
 		Fail("forgo: %s must be a scalar (int/float/string/bool) value in comptime evaluation, not a struct/slice/map", ctx)
 	}

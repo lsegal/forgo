@@ -11,6 +11,8 @@ cd app
 go run .
 cmp stdout ../want.txt
 go vet . example.com/lib/...
+go run -trimpath .
+cmp stdout ../want.txt
 go run -gcflags=all='-N -l' .
 cmp stdout ../want.txt
 
@@ -20,11 +22,13 @@ cmp stdout ../want.txt
 K 2 q 1 z 8
 J 3 q 1 z 8
 circle 4
-create table users|create table users|sub x 3 9
+create table users|create table app|create table app|sub x 3 9
 local 1
 local 2
 local 2
 local 3
+7 7 num num add 3 true
+8
 <nil>
 -- lib/go.mod --
 module example.com/lib
@@ -96,13 +100,16 @@ func Shape(n Node) Node {
 func Schema(v Node) Node {
 	return Quote(func() {
 		const s = embed.ReadFile("schema.sql")
-		const t = Table()
-		Splice(v) = TrimSpace(s) + "|" + TrimSpace(t) + "|" + sub.Name
+		const t = Table("schema.sql")
+		Splice(v) = TrimSpace(own) + "|" + TrimSpace(s) + "|" + TrimSpace(t) + "|" + sub.Name
 	})
 }
 
+// own is the library's schema. Table and Schema read their caller's.
+const own = embed.ReadFile("schema.sql")
+
 //fgo:comptime
-func Table() string { return embed.ReadFile("schema.sql") }
+func Table(name string) string { return embed.ReadFile(name) }
 
 type Conf struct {
 	Name string
@@ -137,15 +144,125 @@ func local(x Node) Node {
 }
 
 func Local() { local(1); local(2) }
+-- lib/parser.go --
+package lib
+
+import (
+	"fmt"
+
+	"example.com/lib/sub"
+)
+
+type kind uint8
+
+const (
+	num kind = iota + 1
+	add
+)
+
+// name is also the name of a package-level constant in package main.
+//
+//fgo:comptime
+func (k kind) name() string {
+	if k == add {
+		return "add"
+	}
+	return "num"
+}
+
+// notComptime does not prevent kind from being used at compile time.
+func (k kind) notComptime() string { return fmt.Sprint(uint8(k)) }
+
+type tree struct {
+	kind
+	n           int
+	left, right *tree
+}
+
+type Parser struct {
+	src string
+	sub.Cursor
+	nodes sub.List[*tree]
+}
+
+//fgo:comptime
+func NewParser(src string) *Parser {
+	p := &Parser{src: src}
+	p.sum(func() *tree { return p.new(&tree{kind: num, n: int(p.src[p.Next()] - '0')}) })
+	return p
+}
+
+//fgo:comptime
+func (p *Parser) new(t *tree) *tree {
+	p.nodes.Add(t)
+	return t
+}
+
+//fgo:comptime
+func (p *Parser) sum(operand func() *tree) {
+	t := operand()
+	for p.Pos < len(p.src) && p.src[p.Pos] == '+' {
+		p.Next()
+		t = p.new(&tree{kind: add, left: t, right: operand()})
+	}
+}
+
+//fgo:comptime
+func (t *tree) value() int {
+	if t.kind == add {
+		return t.left.value() + t.right.value()
+	}
+	return t.n
+}
+
+//fgo:comptime
+func (p *Parser) Value() int { return p.nodes.Last().value() }
+
+//fgo:comptime
+func (p *Parser) Kinds() string {
+	s := ""
+	for _, t := range p.nodes.Items {
+		s += t.name() + " "
+	}
+	return s
+}
+
+// Sum expands to a constant that a comptime method computes.
+//
+//fgo:macro
+func Sum(v, src Node) Node {
+	return Quote(func() {
+		const n = NewParser(Splice(src)).Value()
+		Splice(v) = n
+	})
+}
 -- lib/sub/sub.go --
 package sub
 
 const Name = "sub"
+
+type Cursor struct{ Pos int }
+
+//fgo:comptime
+func (c *Cursor) Next() int {
+	c.Pos++
+	return c.Pos - 1
+}
+
+type List[T any] struct{ Items []T }
+
+//fgo:comptime
+func (l *List[T]) Add(x T) { l.Items = append(l.Items, x) }
+
+//fgo:comptime
+func (l *List[T]) Last() T { return l.Items[len(l.Items)-1] }
 -- app/go.mod --
 module example.com/app
 go 1.27
 require example.com/lib v0.0.0
 replace example.com/lib => ../lib
+-- app/schema.sql --
+create table app
 -- app/main.go --
 package main
 
@@ -162,6 +279,16 @@ func f(s string) (n int, err error) {
 const conf = lib.Load(`{"Name":"x","N":3}`)
 const sq = lib.Square(3)
 
+const name, num = "unrelated", "unrelated"
+const value = lib.NewParser("1+2+4").Value()
+const kinds = describe("1+2")
+
+//fgo:comptime
+func describe(src string) string {
+	var p *lib.Parser = lib.NewParser(src)
+	return fmt.Sprintf("%s%d", p.Kinds(), p.Value())
+}
+
 func main() {
 	fmt.Println(f("abc"))
 	fmt.Println(f(""))
@@ -174,5 +301,10 @@ func main() {
 	lib.Schema(str)
 	fmt.Println(str, conf.Name, conf.N, sq)
 	lib.Local()
+	src := "1+2"
+	fmt.Println(value, lib.NewParser("1+2+4").Value(), kinds, kinds == describe(src))
+	var total int
+	lib.Sum(total, "3+5")
+	fmt.Println(total)
 	defer func() { fmt.Println(recover()) }()
 }

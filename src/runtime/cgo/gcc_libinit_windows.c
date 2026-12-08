@@ -212,6 +212,7 @@ struct forgo_unload_arg {
 	uintptr_t nregions;
 	uintptr_t regionsSize;
 	uintptr_t tlsKey;
+	uintptr_t sigstub;	// unused on Windows
 };
 
 static void (*forgo_unload_fn)(void*);

@@ -16,10 +16,13 @@
 package types
 
 import (
+	"errors"
 	"go/ast"
+	"go/constant"
 	"internal/fgoeval"
 	"internal/forgo"
 	. "internal/types/errors"
+	"strconv"
 	"sync"
 )
 
@@ -31,25 +34,23 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 	if in, ok := forgoInterpByChecker.Load(check); ok {
 		return in.(*forgo.Interp)
 	}
-	funcs, err := forgo.LibraryFuncs(check.fset, check.pkg.imports)
-	if err != nil {
+	in := &forgo.Interp{Fset: check.fset, Import: check.forgoImported, Const: check.forgoConst}
+	if lib, err := forgo.ImportedLibrary(check.fset, check.pkg.imports); err != nil {
 		check.errorf(atPos(nopos), InvalidConstInit, "%s", err)
-		funcs = map[string]*ast.FuncDecl{}
-	}
-	in := &forgo.Interp{
-		Funcs:  funcs,
-		Fset:   check.fset,
-		Import: check.forgoImported,
-		Const:  check.forgoConst,
+	} else {
+		in.DeclareLibrary(lib)
 	}
 	for _, file := range check.files {
 		for _, d := range file.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Recv != nil {
-				continue
-			}
-			if forgo.IsComptime(fd) {
-				in.Funcs[fd.Name.Name] = fd
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				in.DeclareFunc(d, forgo.IsComptime(d))
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok {
+						in.DeclareType(ts)
+					}
+				}
 			}
 		}
 	}
@@ -64,63 +65,32 @@ func forgoForgetChecker(check *Checker) {
 }
 
 // forgoEvalConstCall tries to evaluate init as a compile-time expression:
-// a call to a //fgo:comptime function declared in this package (e.g.
-// `f(...)`), a call to one of forgo's native compile-time helpers (a
+// a call to a //fgo:comptime function or method declared in this package
+// (e.g. `f(...)` or `T{}.m(...)`), a call to one of forgo's native compile-time helpers (a
 // package-qualified call, e.g. `embed.ReadFile(...)`, optionally
 // generic-instantiated like `json.Unmarshal[Config](...)`), or a chain of
 // field selection/indexing on top of one of those (e.g.
 // `json.Unmarshal[Config](s).Name`). It reports whether it handled init at
 // all; x is only updated to a constant operand on success.
 func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
-	call := forgoRootCall(init)
-	if call == nil {
-		return false
-	}
-	fun := ast.Unparen(call.Fun)
-	switch ix := fun.(type) {
-	case *ast.IndexExpr:
-		fun = ix.X // generic instantiation, e.g. json.Unmarshal[Config]
-	case *ast.IndexListExpr:
-		fun = ix.X
-	}
-
-	// The function must be declared in a package, not a local variable.
-	// (check.expr has marked the imports used.)
-	var obj Object
-	switch f := fun.(type) {
-	case *ast.Ident:
-		obj = check.lookup(f.Name)
-	case *ast.SelectorExpr:
-		pkg, ok := f.X.(*ast.Ident)
-		if !ok {
-			return false
-		}
-		pname, ok := check.lookup(pkg.Name).(*PkgName)
-		if !ok {
-			return false
-		}
-		obj = pname.imported.scope.Lookup(f.Sel.Name)
-	}
-	fn, ok := obj.(*Func)
-	if !ok || fn.pkg == nil {
+	if !forgoIsComptimeCall(check, init) {
 		return false
 	}
 	in := forgoInterpreter(check)
-	if fn.pkg == check.pkg {
-		if _, ok := in.Funcs[fn.name]; !ok {
-			return false
-		}
-	} else if _, ok := in.Funcs[fgoeval.Qualified(fn.pkg.path, fn.name)]; !ok {
-		if pkg := fgoeval.NativePackage(fn.pkg.path); pkg == "" || !in.HasNative(pkg, fn.name) {
-			return false
-		}
-	}
 
 	v, err := in.EvalExprValue(init)
 	if err != nil {
-		if err != fgoeval.ErrReported {
-			check.errorf(init, InvalidConstInit, "compile-time evaluation failed: %s", err)
+		if errors.Is(err, fgoeval.ErrReported) {
+			x.mode_ = invalid
+			return true
 		}
+		at := forgo.ErrorNode(err, init)
+		e := check.newError(InvalidConstInit)
+		e.addf(at, "compile-time evaluation failed: %s", err)
+		if at.Pos() != init.Pos() {
+			e.addf(init, "evaluating this constant initializer")
+		}
+		e.report()
 		x.mode_ = invalid
 		return true
 	}
@@ -135,33 +105,237 @@ func forgoEvalConstCall(check *Checker, x *operand, init ast.Expr) bool {
 		x.mode_ = invalid
 		return true
 	}
+	if forgoReportInterfaceConst(check, init, x.typ(), cv) {
+		x.mode_ = invalid
+		return true
+	}
 
 	x.mode_ = constant_
 	x.val = cv
 	return true
 }
 
-// forgoRootCall walks down through chained field selection (.Field) and
-// indexing ([i] / ["key"]) to find the call expression underneath, e.g.
-// returning the CallExpr for `f(...).Field[0]`. It returns nil if init
-// isn't (a chain rooted at) a call at all, so forgoEvalConstCall can
-// quickly decline anything that couldn't possibly be a forgo comptime
-// expression and let normal type-checking report its own error.
-func forgoRootCall(e ast.Expr) *ast.CallExpr {
-	for {
-		switch x := e.(type) {
-		case *ast.CallExpr:
-			return x
-		case *ast.SelectorExpr:
-			e = x.X
-		case *ast.IndexExpr:
-			e = x.X
-		case *ast.ParenExpr:
-			e = x.X
-		default:
-			return nil
+// forgoInterfaceValue looks for a part of val, a compile-time value of type
+// typ, that is held in an interface (or has a type parameter's type). Go has
+// no constants of such types, and val doesn't record the dynamic type that
+// the interface would need. It also finds maps whose keys aren't strings,
+// since val only records strings; for those, v is nil. It returns the path from val to the first such
+// part (such as ".Ports[0]", or "" for val itself), its type and its value,
+// or a nil type if there is none. Nil interfaces are not part of val: the
+// interpreter leaves nil fields out, and rejects other nils.
+func forgoInterfaceValue(typ Type, val constant.Value) (path string, t Type, v constant.Value) {
+	var elem Type
+	switch u := typ.Underlying().(type) {
+	case *Interface: // also a type parameter's
+		return "", typ, val
+	case *Struct:
+		for _, f := range u.fields {
+			if fv, ok := constant.CompositeField(val, f.name); ok {
+				if path, t, v := forgoInterfaceValue(f.typ, fv); t != nil {
+					return "." + f.name + path, t, v
+				}
+			}
+		}
+		return "", nil, nil
+	case *Map:
+		if len(constant.CompositeKeys(val)) > 0 && !isString(u.key) {
+			return "", typ, nil
+		}
+		for _, key := range constant.CompositeKeys(val) {
+			kv, _ := constant.CompositeField(val, key)
+			if path, t, v := forgoInterfaceValue(u.elem, kv); t != nil {
+				return "[" + strconv.Quote(key) + "]" + path, t, v
+			}
+		}
+		return "", nil, nil
+	case *Array:
+		elem = u.elem
+	case *Slice:
+		elem = u.elem
+	default:
+		return "", nil, nil
+	}
+	for i, ev := range constant.CompositeElems(val) {
+		if path, t, v := forgoInterfaceValue(elem, ev); t != nil {
+			return "[" + strconv.Itoa(i) + "]" + path, t, v
 		}
 	}
+	return "", nil, nil
+}
+
+// forgoReportInterfaceConst reports an error at init, a const initializer of
+// type typ that evaluated to val, if val can't be a constant because of a
+// value in an interface or a map key. It reports whether it did.
+func forgoReportInterfaceConst(check *Checker, init ast.Expr, typ Type, val constant.Value) bool {
+	path, t, v := forgoInterfaceValue(typ, val)
+	if t == nil {
+		return false
+	}
+	what := "compile-time value"
+	if path != "" {
+		what = path + " in compile-time value"
+	}
+	if v == nil {
+		check.errorf(init, InvalidConstInit, "%s has type %s, but a constant map must have string keys", what, t)
+		return true
+	}
+	if isTypeParam(t) {
+		check.errorf(init, InvalidConstInit, "%s has type parameter type %s, which a constant can't have", what, t)
+		return true
+	}
+	hint := "a concrete type"
+	switch v.Kind() {
+	case constant.Bool:
+		hint += " such as bool"
+	case constant.String:
+		hint += " such as string"
+	case constant.Int, constant.Float:
+		// JSON numbers are Float values even if they are integers.
+		if constant.ToInt(v).Kind() == constant.Int {
+			hint += " such as int"
+		} else {
+			hint += " such as float64"
+		}
+	}
+	check.errorf(init, InvalidConstInit, "%s has interface type %s, which a constant can't have (use %s instead)", what, t, hint)
+	return true
+}
+
+// forgoMapIndex sets the mode and value of x, a map of type typ, to those of
+// x[key]. Indexing a constant map with a constant key is a constant, the
+// element's zero value if the map doesn't have the key. Any other element is
+// looked up at run time, and x.val is the map if it is constant, or nil.
+func (check *Checker) forgoMapIndex(x *operand, typ *Map, key *operand) {
+	isConst := x.mode() == constant_
+	x.mode_ = mapindex
+	if !isConst {
+		x.val = nil
+		return
+	}
+	if key.mode() != constant_ || key.val.Kind() != constant.String {
+		return
+	}
+	elem, ok := constant.CompositeField(x.val, constant.StringVal(key.val))
+	if !ok {
+		b, _ := typ.elem.Underlying().(*Basic)
+		switch {
+		case b == nil:
+			return
+		case b.info&IsBoolean != 0:
+			elem = constant.MakeBool(false)
+		case b.info&IsString != 0:
+			elem = constant.MakeString("")
+		case b.info&IsNumeric != 0:
+			elem = constant.MakeInt64(0)
+		default:
+			return
+		}
+	}
+	x.mode_ = constant_
+	x.val = elem
+}
+
+// forgoUnfoldMapIndex undoes what forgoMapIndex did to x, the result of
+// checking e, if e indexes a constant map, for uses of e that aren't of its
+// value: v, ok = m[k] and m[k] = v.
+func (check *Checker) forgoUnfoldMapIndex(x *operand, e ast.Expr) {
+	ix, _ := ast.Unparen(e).(*ast.IndexExpr)
+	if ix == nil || x.mode() != constant_ {
+		return
+	}
+	var m operand
+	check.expr(nil, &m, ix.X)
+	if !m.isValid() {
+		return
+	}
+	if _, ok := m.typ().Underlying().(*Map); !ok {
+		return
+	}
+	x.mode_ = mapindex
+	x.val = m.val
+	for {
+		check.recordTypeAndValue(e, mapindex, x.typ(), nil)
+		p, _ := e.(*ast.ParenExpr)
+		if p == nil {
+			return
+		}
+		e = p.X
+	}
+}
+
+// forgoAssignsConstMap reports an error if x, the result of checking the
+// left side lhs of an assignment, is an element of a constant map. It reports
+// whether it did.
+func (check *Checker) forgoAssignsConstMap(x *operand, lhs ast.Expr) bool {
+	check.forgoUnfoldMapIndex(x, lhs)
+	if x.mode() != mapindex || x.val == nil {
+		return false
+	}
+	check.errorf(x, UnassignableOperand, "cannot assign to %s (element of a constant map)", x.expr)
+	return true
+}
+
+// forgoModifiesConst reports an error if x, the first argument of the
+// builtin called name, which modifies it, is a constant. It reports whether
+// it did.
+func (check *Checker) forgoModifiesConst(x *operand, name string, code Code) bool {
+	if x.mode() != constant_ {
+		return false
+	}
+	check.errorf(x, code, invalidArg+"%s cannot modify constant %s", name, x.expr)
+	return true
+}
+
+// forgoIsComptimeCall reports whether e is a call to a comptime function or
+// method or a native compile-time helper, or a chain of field selections,
+// indexing and calls on top of one, e.g. `f(...).Field[0]`, so that
+// forgoEvalConstCall can decline anything else and let normal type-checking
+// report its own error.
+func forgoIsComptimeCall(check *Checker, e ast.Expr) bool {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.SelectorExpr:
+		return forgoIsComptimeCall(check, x.X)
+	case *ast.IndexExpr:
+		return forgoIsComptimeCall(check, x.X)
+	case *ast.CallExpr:
+		fun := ast.Unparen(x.Fun)
+		switch ix := fun.(type) {
+		case *ast.IndexExpr:
+			fun = ix.X // generic instantiation, e.g. json.Unmarshal[Config]
+		case *ast.IndexListExpr:
+			fun = ix.X
+		}
+		switch f := fun.(type) {
+		case *ast.Ident:
+			return forgoIsComptimeFunc(check, check.lookup(f.Name))
+		case *ast.SelectorExpr:
+			if pkg, ok := f.X.(*ast.Ident); ok {
+				if pname, ok := check.lookup(pkg.Name).(*PkgName); ok {
+					return forgoIsComptimeFunc(check, pname.imported.scope.Lookup(f.Sel.Name))
+				}
+			}
+			return forgoInterpreter(check).HasMethod(fgoeval.Unqualified(f.Sel.Name)) || forgoIsComptimeCall(check, f.X)
+		case *ast.CallExpr:
+			return forgoIsComptimeCall(check, f)
+		}
+	}
+	return false
+}
+
+// forgoIsComptimeFunc reports whether obj is a comptime function or a native
+// compile-time helper, declared in a package.
+func forgoIsComptimeFunc(check *Checker, obj Object) bool {
+	// (check.expr has marked the imports used.)
+	fn, ok := obj.(*Func)
+	if !ok || fn.pkg == nil {
+		return false
+	}
+	in := forgoInterpreter(check)
+	if fn.pkg == check.pkg {
+		return in.Funcs[fn.name] != nil
+	}
+	pkg := fgoeval.NativePackage(fn.pkg.path)
+	return in.Funcs[fgoeval.Qualified(fn.pkg.path, fn.name)] != nil || pkg != "" && in.HasNative(pkg, fn.name)
 }
 
 // forgoUseErrorsImport marks the "errors" import of the file containing s,

@@ -35,6 +35,9 @@ type Syntax struct {
 	// another, so that errors in it are reported there.
 	Origin *Origin
 
+	// Template marks a node of a template of the macro.
+	Template bool
+
 	Pos any // in the tree the node was converted from
 	End any // the position of the closing brace or colon, or nil
 	Src any // the node it was converted from, or nil
@@ -231,9 +234,6 @@ func describe(n *Syntax) string {
 // is nil for what comptime/ast calls None.
 type NodeVal struct{ *Syntax }
 
-// IsSyntaxTree implements SyntaxTree.
-func (NodeVal) IsSyntaxTree() {}
-
 // Start returns the node whose position is where the source text of n
 // starts, since some trees have a binary expression where its operator is.
 func (n *Syntax) Start() *Syntax {
@@ -295,35 +295,18 @@ func LiteralSyntax(pos any, v Value) *Syntax {
 	return n
 }
 
-// copy returns a deep copy of n, in which no node is shared.
-func (n *Syntax) copy() *Syntax {
-	if n == nil {
-		return nil
-	}
-	c := *n
-	c.Kids = make([]*Syntax, len(n.Kids))
-	for i, k := range n.Kids {
-		c.Kids[i] = k.copy()
-	}
-	return &c
-}
-
 // Template returns the value of Quote for a template: body is the syntax of
 // the function literal's body. Every identifier in it is the macro's.
-// splice returns the value of a call Splice(x) in it, given the node x was
-// converted from. A template that is a single statement is that statement,
+// splice returns the value of x for a call Splice(x) in it, given that call. A template that is a single statement is that statement,
 // and one that is a single expression is that expression.
-func Template(body *Syntax, splice func(arg *Syntax) Value) NodeVal {
+func Template(body *Syntax, splice func(call *Syntax) Value) NodeVal {
 	var subst func(n *Syntax) *Syntax
 	subst = func(n *Syntax) *Syntax {
 		if n == nil {
 			return nil
 		}
 		if n.Kind == KindCall && n.Kids[0].Kind == KindIdent && n.Kids[0].Text == "Splice" {
-			if len(n.Kids) != 2 {
-				Fail("forgo: Splice takes exactly one argument")
-			}
-			v := splice(n.Kids[1])
+			v := splice(n)
 			if nv, ok := v.(NodeVal); ok {
 				if nv.Syntax == nil {
 					Fail("forgo: cannot splice None")
@@ -332,6 +315,7 @@ func Template(body *Syntax, splice func(arg *Syntax) Value) NodeVal {
 			}
 			return LiteralSyntax(n.Pos, v)
 		}
+		n.Template = true
 		for i, k := range n.Kids {
 			n.Kids[i] = subst(k)
 		}

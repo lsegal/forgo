@@ -10,7 +10,9 @@ import (
 	"go/scanner"
 	"go/token"
 	"internal/fgoeval"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -18,8 +20,55 @@ import (
 
 // A holeScope is what is in scope at a string literal.
 type holeScope struct {
-	locals  []string // declared in the function around it
+	locals  map[string]bool // declared in the function around it
 	imports []*fileImport
+}
+
+// findHoles records what is in scope at the string literals in d that can have
+// holes.
+func (ex *expander) findHoles(d ast.Node, imports []*fileImport) {
+	w := ex.holeFinder(nil, imports)
+	switch d := d.(type) {
+	case *ast.FuncDecl:
+		if d.Body != nil {
+			w.funcDecl(d, false)
+		}
+	case *ast.GenDecl:
+		for _, spec := range d.Specs {
+			switch spec := spec.(type) {
+			case *ast.ValueSpec:
+				w.expr(spec.Type)
+				w.exprs(spec.Values)
+			case *ast.TypeSpec:
+				w.push()
+				w.tparams(spec.TypeParams)
+				w.expr(spec.Type)
+				w.pop()
+			}
+		}
+	}
+}
+
+// holeFinder returns a walker for findHoles that starts where locals are in
+// scope.
+func (ex *expander) holeFinder(locals map[string]bool, imports []*fileImport) *names {
+	w := &names{
+		use:      func(*ast.Ident, *ast.SelectorExpr) bool { return false },
+		field:    func(*ast.Ident) {},
+		typeExpr: func(string) ast.Expr { return nil },
+	}
+	w.scopes = []map[string]bool{locals}
+	w.lit = func(lit *ast.BasicLit) {
+		if !fgoeval.HasHoles(lit.Value) {
+			return
+		}
+		scope := holeScope{map[string]bool{}, imports}
+		for _, s := range w.scopes {
+			maps.Copy(scope.locals, s)
+		}
+		ex.holes[lit.Pos()] = scope
+	}
+	return w
 }
 
 // holeScope implements Interp's HoleScope.
@@ -29,7 +78,10 @@ func (ex *expander) holeScope(lit token.Pos) (locals []string, resolve func(ast.
 		// The literal is from a macro.
 		scope.imports = ex.fileImports[ex.fset.File(ex.file.FileStart)]
 	}
-	return scope.locals, func(x ast.Expr) { ex.resolve(x, scope.locals, scope.imports, false) }
+	return slices.Sorted(maps.Keys(scope.locals)), func(x ast.Expr) {
+		ex.resolveIn(x, scope.imports, false, true)
+		ex.holeFinder(scope.locals, scope.imports).expr(x) // in literals in the hole
+	}
 }
 
 // ParseExpr implements fgoeval.NodeHost.
@@ -91,117 +143,4 @@ func (h nodeHost) ParseExpr(lit *node, src string, at func(offset int) any) (*no
 		resolve(x)
 	}
 	return toNode(x), nil
-}
-
-// localNames returns the names that are in scope at the last node of path
-// and not declared at package level. Each node of path is in the one before
-// it, and the first is a package-level declaration or an expression.
-func localNames(path []ast.Node) []string {
-	seen := map[string]bool{"_": true}
-	var names []string
-	add := func(exprs ...ast.Expr) {
-		for _, e := range exprs {
-			if id, ok := e.(*ast.Ident); ok && id != nil && !seen[id.Name] {
-				seen[id.Name] = true
-				names = append(names, id.Name)
-			}
-		}
-	}
-	idents := func(ids []*ast.Ident) {
-		for _, id := range ids {
-			add(id)
-		}
-	}
-	fields := func(lists ...*ast.FieldList) {
-		for _, list := range lists {
-			if list != nil {
-				for _, f := range list.List {
-					idents(f.Names)
-				}
-			}
-		}
-	}
-	specs := func(list []ast.Spec, next ast.Node) {
-		for _, s := range list {
-			if ast.Node(s) == next {
-				break
-			}
-			switch s := s.(type) {
-			case *ast.ValueSpec:
-				idents(s.Names)
-			case *ast.TypeSpec:
-				add(s.Name)
-			}
-		}
-	}
-	var stmts func(list []ast.Stmt, next ast.Node)
-	stmts = func(list []ast.Stmt, next ast.Node) {
-		for _, s := range list {
-			if s == nil || ast.Node(s) == next {
-				break
-			}
-			switch s := s.(type) {
-			case *ast.AssignStmt:
-				if s.Tok == token.DEFINE {
-					add(s.Lhs...)
-				}
-			case *ast.DeclStmt:
-				specs(s.Decl.(*ast.GenDecl).Specs, nil)
-			case *ast.LabeledStmt:
-				stmts([]ast.Stmt{s.Stmt}, nil)
-			}
-		}
-	}
-	for i, n := range path[:len(path)-1] {
-		next := path[i+1]
-		switch n := n.(type) {
-		case *ast.FuncDecl:
-			fields(n.Type.TypeParams)
-			if next == n.Body {
-				fields(n.Recv, n.Type.Params, n.Type.Results)
-			}
-		case *ast.FuncLit:
-			if next == n.Body {
-				fields(n.Type.Params, n.Type.Results)
-			}
-		case *ast.GenDecl:
-			if i > 0 {
-				specs(n.Specs, next)
-			}
-		case *ast.TypeSpec:
-			if i > 1 {
-				add(n.Name)
-			}
-			fields(n.TypeParams)
-		case *ast.BlockStmt:
-			stmts(n.List, next)
-		case *ast.CaseClause:
-			stmts(n.Body, next)
-		case *ast.CommClause:
-			if next != n.Comm {
-				stmts([]ast.Stmt{n.Comm}, nil)
-				stmts(n.Body, next)
-			}
-		case *ast.IfStmt:
-			stmts([]ast.Stmt{n.Init}, next)
-		case *ast.ForStmt:
-			stmts([]ast.Stmt{n.Init}, next)
-		case *ast.SwitchStmt:
-			stmts([]ast.Stmt{n.Init}, next)
-		case *ast.TypeSwitchStmt:
-			stmts([]ast.Stmt{n.Init, n.Assign}, next)
-			if n.Init == nil {
-				stmts([]ast.Stmt{n.Assign}, next)
-			}
-		case *ast.RangeStmt:
-			if n.Tok == token.DEFINE && next == n.Body {
-				add(n.Key, n.Value)
-			}
-		case *ast.WithStmt:
-			if next == n.Body {
-				add(n.Name)
-			}
-		}
-	}
-	return names
 }

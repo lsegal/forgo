@@ -48,8 +48,11 @@ syntax highlighting for `?`, `//fgo:comptime`, and `//fgo:macro`, plus a
 language client backed by **forgopls** — a build of
 [gopls](https://pkg.go.dev/golang.org/x/tools/gopls) that understands `?`
 well enough to type-check it correctly, and folds `//fgo:comptime`
-constants the way the compiler does. `//fgo:macro` is still
-compiler-only: macro calls show as false-positive diagnostics.
+constants and expands `//fgo:macro` calls the way the compiler does. A
+macro call has the type of its expansion, and an error inside an expansion
+is reported at the call, or at the argument it comes from. That includes
+macros and comptime functions of other packages, and editing one updates the
+packages that use it.
 The extension also builds a package when you save one of its files, to
 show the errors only the compiler finds (`//fgo:nogc`, `with`, comptime
 evaluation), since forgopls only type-checks.
@@ -113,24 +116,96 @@ Supported inside a comptime function body:
   bitwise operators work, and conversions like `uint64(x)`, `byte(x)`,
   `string(r)` and `[]byte(s)` convert;
 - `if`, `for` loops (3-clause, condition-only, and `range` over an int, a
-  string, a slice or a map), `break` and `continue`, compound assignment,
-  `++`/`--`;
-- slices: literals, `make`, `append`, `len`, `cap`, indexing, element
-  assignment, and slicing of slices and strings; struct and map literals,
-  field selection and map indexing;
-- constants declared outside the function, of this or another package;
+  string, a slice or a map), `switch` (with `fallthrough`), `break` and
+  `continue`, with or without a label, compound assignment, `++`/`--`;
+- slices and arrays: literals, `make`, `append`, `len`, `cap`, indexing,
+  element assignment, and slicing (of strings too); structs and maps with
+  string keys, including `v, ok := m[k]`;
+- methods with value and pointer receivers, on the package's named types,
+  including methods and fields promoted from embedded fields, method values
+  (`p.next`) and calls through an interface. A method needs its own
+  `//fgo:comptime`;
+- type assertions (`x.(T)`, and with `, ok`) and type switches. The type must
+  be a predeclared one, one of the package, one that an imported package's
+  comptime code uses, or made of those;
+- pointers: `&x`, `&T{...}`, `new`, `*p`, fields through a pointer and
+  comparison with `nil`;
+- function literals, which share the variables they use with the code around
+  them, and function values as arguments, results and fields;
+- generic functions and generic types with their methods, with explicit or
+  inferred type arguments;
+- multiple results, and named ones;
+- constants declared in the function, also in groups that use `iota` or
+  repeat the previous value, and outside it, of this or another package;
 - calls to other `//fgo:comptime` functions, including those of imported
-  packages, and a small allow-list of real stdlib calls (`fmt.Sprintf`, `strconv.Itoa`, and the
+  packages, and a small allow-list of real stdlib calls (`fmt.Sprintf`,
+  `strconv.Itoa`, and the
   [`comptime/embed`](#comptimeembed--compile-time-file-reads) helpers
   below).
 
-Anything else (closures, goroutines, pointers, method calls, labeled
-`break`, ...) reports a compile error if reached.
+Anything else (`defer`, `goto`, `select`, goroutines, channels, enums,
+package-level variables, ...) reports a compile error at its own position if
+it is reached.
 
-A comptime function can return a slice, struct or map, which folds into a
-constant laid out in the binary's data (see "Non-scalar (struct/slice/map)
-consts" below), so building a table at compile time allocates nothing at
-run time:
+That is enough for a parser:
+
+```go
+type node struct {
+	op          byte
+	num         int
+	left, right *node
+}
+
+type parser struct {
+	src string
+	pos int
+}
+
+//fgo:comptime
+func (p *parser) binary(op byte, operand func() *node) *node {
+	n := operand()
+	for p.pos < len(p.src) && p.src[p.pos] == op {
+		p.pos++
+		n = &node{op: op, left: n, right: operand()}
+	}
+	return n
+}
+
+//fgo:comptime
+func (p *parser) number() *node {
+	n := &node{}
+	for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+		n.num = n.num*10 + int(p.src[p.pos]-'0')
+		p.pos++
+	}
+	return n
+}
+
+//fgo:comptime
+func (n *node) eval() int {
+	switch n.op {
+	case '+':
+		return n.left.eval() + n.right.eval()
+	case '*':
+		return n.left.eval() * n.right.eval()
+	}
+	return n.num
+}
+
+//fgo:comptime
+func calc(src string) int {
+	p := &parser{src: src}
+	return p.binary('+', func() *node { return p.binary('*', p.number) }).eval()
+}
+
+const answer = calc("2+4*10") // 42
+```
+
+A `const`'s value cannot hold pointers or functions, so a result made of
+them is an error: return what you compute from them instead. A comptime
+function can return a slice, struct or map, which folds into a constant laid
+out in the binary's data (see "Non-scalar (struct/slice/map) consts" below),
+so building a table at compile time allocates nothing at run time:
 
 ```go
 //fgo:comptime
@@ -285,7 +360,11 @@ the macro did not declare, `k` in `{k: v}` is taken to be a field; write
 Macro calls are expanded everywhere an expression or statement can be,
 including package-level `var` and `const` initializers, and recursively in
 their own expansions. A macro is called by its name, or as `pkg.Macro(...)`
-if it is from another package, unless a variable shadows either.
+if it is from another package, unless a variable shadows either. A
+macro that expands to a call to itself is an error.
+
+See [examples/macros](examples/macros/main.fgo) for a runnable version with a
+macro call everywhere a function body has room for one.
 
 ### Macros and comptime functions from other packages
 
@@ -322,12 +401,19 @@ const n = sql.Columns("a, b")
   name that is none of those is looked up where the macro is called.
 - The packages a macro uses don't have to be imported by its caller, and an
   import that only a macro call or a macro's body uses is not unused.
-- A comptime function can use the unexported comptime functions and
-  constants of its package, and those of the packages it imports.
+- A comptime function can use the unexported comptime functions, constants
+  and types (with their comptime methods) of its package, and the exported
+  ones of the packages it imports. An importer can call the comptime methods
+  of what it returns: `const n = sql.Parse("...").Columns()`.
 - Errors in an expansion are reported at the template, the `comptime/ast`
-  call or the argument they are in. Debug information and stack traces have the line of the call.
-- `comptime/embed` paths in a library are relative to the library's source
-  file. With `-trimpath` that directory isn't known to importing packages.
+  call or the argument they are in. Debug information and stack traces have
+  the line of the call.
+- `comptime/embed` paths in a macro or comptime function are relative to the
+  directory of the package calling it, so a library can read its caller's
+  files. A library's own files can be read into a constant of the library,
+  which the templates of its macros and its comptime functions can use,
+  except in a comptime function that a macro calls (see
+  [Build inputs](#build-inputs)).
 
 The source of these functions travels in the package's export data, next to
 its types, so it works with the build cache, and changing only the body of a
@@ -873,8 +959,8 @@ const assetNames = embed.ReadDir("assets")    // newline-joined entry names
 It provides `ReadFile`, `ReadFileRange(path, offset, length)` (a "seek" for
 pulling a slice out of a file without reading the whole thing), `Exists`,
 `IsDir`, `ReadDir`, and `Getwd`. A relative path is resolved against the
-directory of the source file containing the call (like Zig's
-`@embedFile`), not the compiler's working directory. Every function panics
+directory of the package being compiled, not the compiler's working
+directory (see "Build inputs" below). Every function panics
 on error rather than returning one, since a `(string, error)` result can't
 be folded into a single compile-time constant — a `comptime.ReadFile` on a
 missing file surfaces as a compile error pointing at the `const` line, not
@@ -913,6 +999,50 @@ materializes), not a value rebuilt from disk at every reference.
 See [examples/embedfs](examples/embedfs/main.fgo) for a runnable version
 that embeds a small file tree and serves it over HTTP.
 
+#### Build inputs
+
+Everything read this way is an input of the package that reads it, like its
+source files. `forgo build`, `test`, `vet` and the other build commands
+recompile the package when a file it read changes, when a name is added to
+or removed from a directory it listed or loaded, or when a path it tested
+with `Exists` or `IsDir` appears, disappears or changes kind. That includes
+paths computed at compile time, such as each name in a listing. If none of
+it changed, the cached package is used. There is no generation step and
+nothing is fetched from the network.
+
+- **Which paths can be read.** Any path the user running the build can
+  read: relative paths, including ones that use `..`, and absolute paths.
+  Prefer paths inside the package's module. A path outside it is tracked
+  too, but the package only builds where that path exists.
+- **Relative paths** are relative to the directory of the package being
+  compiled, which is the package containing the `const`. A
+  `//fgo:comptime` function or macro that reads a file reads it for its
+  caller, so one that is given `"migrations"` reads the calling package's
+  `migrations` directory. A library reads its own files by folding them
+  into a package-level `const` of its own, which its comptime functions and
+  the templates of its macros can use, but not code that a macro runs while
+  it expands. (Tools that check source files without
+  `cmd/go`, such as forgopls, use the directory of the file containing the
+  `const`, which is the same directory.)
+- **Repeated reads.** A package reads each file and directory once however
+  many calls use it, and all of them see the same contents. A call to a
+  comptime function that reads files is also evaluated once for the same
+  scalar arguments, unless its result holds pointers or functions, so many
+  `const`s can share one parsed schema.
+- **`-trimpath`** changes neither which files are read nor when the
+  package is rebuilt. Only `Getwd`, or an absolute path written in the
+  source, can put a local directory name in the binary.
+- **Modules and vendoring.** A dependency can read what its module zip
+  contains. `forgo mod vendor` copies the files directly in a package's
+  directory, but not its subdirectories unless a `//go:embed` directive in
+  the package names files in them, so a package meant to be vendored should
+  keep its inputs next to its source files or also name them in a
+  `//go:embed`.
+- **`-overlay`** replaces source files only. Compile-time reads always go
+  to disk.
+- **`forgo run --watch`** watches source files only. A changed input is
+  picked up by the next reload.
+
 ### `comptime/json` — compile-time JSON marshal/unmarshal
 
 `comptime/json` marshals and unmarshals JSON at compile time, so a value
@@ -946,9 +1076,9 @@ at; matching against a struct's fields ignores Go's export-name
 capitalization or `json:"..."` struct tags — keep a struct's field names
 identical to the JSON keys you read them by (as `Schema` above already
 does, since it's also what the real `encoding/json` used at runtime expects
-for unadorned exported fields). This isn't available as general local
-variables inside a `//fgo:comptime` function body (no closures, generics,
-or method calls there either).
+for unadorned exported fields). Inside a `//fgo:comptime` function body, the
+result is an ordinary value of type `T`; using a field that the JSON doesn't
+have is an error.
 
 See [examples/schemajson](examples/schemajson/main.fgo) for a runnable
 version that loads and unmarshals a `schema.json` file entirely at compile
@@ -983,7 +1113,7 @@ var proof [schema.Port % 16]byte // usable as an array length, like any const
 compose with everything an ordinary scalar `const` already does: sizing an
 array, seeding another `const`, a `case` label, and so on.
 
-**Current limits**, both bounded and enforced with a real compiler
+**Current limits**, all bounded and enforced with a real compiler
 diagnostic rather than a crash:
 
 - A struct-, array-, or slice-shaped composite const (including nested
@@ -991,13 +1121,19 @@ diagnostic rather than a crash:
   be used directly as an ordinary runtime value (`fmt.Println(schema)`,
   `content.ReadFile(...)`, passed to a function, etc.). Every reference to
   the same `const` reads from the same underlying data.
-- A composite const with a *map* field still can't be used bare this
-  way — only through field/index access down to a scalar or a further
-  struct, as in `schema.Tags[0]` or `const name = schema.Name` above.
-  Go doesn't statically lay out map data at all, so materializing one as
-  a plain value at an arbitrary reference site is unsupported; using one
-  where it isn't supported reports a specific compile error rather than
-  crashing.
+- A const that is or contains a *map* can be used as a value too, but Go
+  can't lay out map data statically, so each use builds the map at run time,
+  like a map literal written there. `m["key"]` with a constant key and
+  `len(m)` are constants and build nothing (a missing key gives the zero
+  value, as at run time); `m[k]` with a variable `k` builds the whole map for
+  one lookup, so for those, copy the const to a variable once
+  (`var table = m`). Assigning to an element of a const map, or calling
+  `delete` or `clear` on it, is an error. The keys must be strings.
+- A constant can't hold a value in an interface, at any depth, since Go has
+  no constants of interface type: `json.Unmarshal[map[string]any](s)["port"]`
+  as a `const` initializer is an error. Use a concrete type
+  (`json.Unmarshal[map[string]int](s)["port"]`). An interface field that is
+  nil, or that the JSON doesn't have, is fine.
 
 ### `//fgo:nogc` — reference counted memory, no GC
 
