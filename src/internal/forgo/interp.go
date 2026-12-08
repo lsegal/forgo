@@ -99,7 +99,13 @@ type Interp struct {
 	// spliced tree, that expanding a macro copies.
 	Copied func(node, orig ast.Node, template bool)
 
-	inputs fgoeval.Inputs // used if PackageInputs is nil
+	// MaxNodes limits the size of an expansion, if not 0.
+	MaxNodes int
+
+	// Inputs is what comptime code reads files through. If it is nil, that
+	// is PackageInputs, or else the interpreter's own.
+	Inputs *fgoeval.Inputs
+	inputs fgoeval.Inputs
 
 	methods map[methodKey]method
 	types   map[string]*ast.TypeSpec
@@ -380,7 +386,16 @@ func hasDirective(fd *ast.FuncDecl, directive string) bool {
 // read, as cmd/vet does.
 var PackageInputs *fgoeval.Inputs
 
+// ConfigInputs returns where conf, a *types.Config, has the Inputs that all
+// interpreters use for the package checked with it or a copy of it, for a
+// program that checks several packages at a time, as forgopls does. Go/types
+// sets it.
+var ConfigInputs func(conf any) **fgoeval.Inputs
+
 func (in *Interp) fileInputs() *fgoeval.Inputs {
+	if in.Inputs != nil {
+		return in.Inputs
+	}
 	if PackageInputs != nil {
 		return PackageInputs
 	}

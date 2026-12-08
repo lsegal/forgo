@@ -26,6 +26,10 @@ import (
 	"sync"
 )
 
+func init() {
+	forgo.ConfigInputs = func(conf any) **fgoeval.Inputs { return &conf.(*Config).forgoInputs }
+}
+
 var forgoInterpByChecker sync.Map // *Checker -> *forgo.Interp
 
 // forgoInterpreter returns the (lazily built) interpreter used to evaluate
@@ -34,7 +38,7 @@ func forgoInterpreter(check *Checker) *forgo.Interp {
 	if in, ok := forgoInterpByChecker.Load(check); ok {
 		return in.(*forgo.Interp)
 	}
-	in := &forgo.Interp{Fset: check.fset, Import: check.forgoImported, Const: check.forgoConst, LocalType: check.forgoLocalType}
+	in := &forgo.Interp{Fset: check.fset, Import: check.forgoImported, Const: check.forgoConst, LocalType: check.forgoLocalType, Inputs: check.conf.forgoInputs}
 	if lib, err := forgo.ImportedLibrary(check.fset, check.pkg.imports); err != nil {
 		check.errorf(atPos(nopos), InvalidConstInit, "%s", err)
 	} else {

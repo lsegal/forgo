@@ -56,6 +56,16 @@ type Package struct {
 	used  []token.Pos                 // what the package's own macros refer to; see UsedByMacro
 }
 
+// TrackInputs returns an Inputs that records the files and directories that
+// comptime code and macros read when a package is expanded and type checked
+// with conf. Hash identifies their contents in it. The paths are absolute if
+// those of the package's files are.
+func TrackInputs(conf *types.Config, hash func([]byte) string) *fgoeval.Inputs {
+	in := &fgoeval.Inputs{Hash: hash}
+	*forgo.ConfigInputs(conf) = in
+	return in
+}
+
 // HasMacros reports whether files declare macros or import packages that do,
 // so that they need Expand.
 func HasMacros(files []*ast.File, imp types.Importer) bool {
