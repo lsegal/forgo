@@ -463,7 +463,10 @@ type (
 	Input      = fgoeval.Input
 )
 
-const OpDir = fgoeval.OpDir
+const (
+	OpDir        = fgoeval.OpDir
+	StateMissing = fgoeval.StateMissing
+)
 
 var (
 	HasMacros     = macrotypes.HasMacros
@@ -937,13 +940,14 @@ func inputPath(in comptimeInput) string {
 }
 
 // affectsInput reports whether a change to the file or directory called name
-// can be one to in.
+// can be one to in. Editors may only report a directory that came or went, or
+// only the files in it.
 func affectsInput(name string, in comptimeInput) bool {
 	p := inputPath(in)
-	return p != "" && (pathutil.InDir(name, p) || in.Op == macros.OpDir && filepath.Dir(name) == p)
+	return p != "" && (pathutil.InDir(name, p) || pathutil.InDir(p, name))
 }
 
-// readsIn reports whether an input is the file or directory uri, or in it.
+// readsIn reports whether a change to uri can be one to an input.
 func (t *comptimeTracker) readsIn(uri protocol.DocumentURI) bool {
 	for _, inputs := range t.known.all() {
 		if slices.ContainsFunc(inputs, func(in comptimeInput) bool { return affectsInput(uri.Path(), in) }) {
@@ -1026,11 +1030,10 @@ func (s *Snapshot) watchInputs(patterns map[protocol.RelativePattern]unit) {
 			if p == "" || env.GOMODCACHE != "" && pathutil.InDir(env.GOMODCACHE, p) || env.GOROOT != "" && pathutil.InDir(env.GOROOT, p) {
 				continue // never changes
 			}
-			if in.Op == macros.OpDir {
+			if in.Op == macros.OpDir || in.State == macros.StateMissing {
 				watch(p, "*")
 			}
-			// Editors may only report that a directory is gone, and not the
-			// files that were in it.
+			// See affectsInput for why the directories it is in matter.
 			for first := true; first || p != root && pathutil.InDir(root, p); first = false {
 				dir := filepath.Dir(p)
 				if dir == p {
