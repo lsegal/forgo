@@ -119,11 +119,8 @@ func DeclareMacros(files []*ast.File) {
 // type checked directly, as path with conf. As with ExpandMacrosImporting in
 // internal/forgo, identifiers must be resolved to objects for variables that
 // shadow macros to be recognized.
-//
-// If holes is not set, p.Source are files, and what is in the holes of string
-// literals has no types.
-func Expand(conf *types.Config, path string, fset *token.FileSet, files []*ast.File, holes bool) *Package {
-	x := forgo.ExpandCopy(conf, path, fset, files, holes, PackageImporter(conf.Importer))
+func Expand(conf *types.Config, path string, fset *token.FileSet, files []*ast.File) *Package {
+	x := forgo.ExpandCopy(conf, path, fset, files, PackageImporter(conf.Importer))
 	if x == nil {
 		return nil
 	}

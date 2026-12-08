@@ -49,7 +49,7 @@ var found bool = exists("missing")
 		conf := &types.Config{Importer: importer.Default()}
 		in := TrackInputs(conf, func(b []byte) string { return "hash of " + string(b) })
 		files := []*ast.File{f}
-		p := Expand(conf, "p", fset, files, true)
+		p := Expand(conf, "p", fset, files)
 		if p == nil {
 			t.Fatal("no macros")
 		}

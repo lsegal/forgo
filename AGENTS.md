@@ -825,6 +825,9 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   those files, so features that walk its trees find what is in holes.
   `parsego.File.NodeEnd`, which the script adds, has the ends of identifiers
   with escapes in them. `forgopls/holes_test.go` tests this.
+- Changing a signature rewrites calls in holes with `holes.go`, which the script
+  adds to gopls. It escapes the new code, and type checks to find unused
+  imports: gopls goes by syntax there, where a hole is text.
 - forgopls type checks dependencies from source, so it can't read macros and
   comptime functions from the compiler's export data.
   `src/internal/forgo/{export,names}.go` is a `go/ast` port of
