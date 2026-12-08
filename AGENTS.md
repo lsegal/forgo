@@ -440,6 +440,10 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   don't invent unlikely names, and don't expect the caller to see them. Take
   the name as an argument, or use `ast.CallerIdent("name")`, to declare
   something for the caller. Struct fields and methods keep their names.
+- Report mistakes in arguments with `n.Error(msg)`, and those inside a string
+  literal with `n.ErrorAt(offset, msg)` or `n.ErrorRange(start, end, msg)`
+  (byte offsets into its value), so that the compile error is at the exact
+  line and column. Report every mistake, then return anything.
 - Macros are called as `name(...)`, or as `pkg.Name(...)` if another
   package exports them. Names in an exported macro's template resolve in the
   macro's own file, including unexported declarations and its imports, so a
@@ -716,6 +720,14 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `ExpandMacrosImporting` and `go/types` read it from there. Tests:
   `cmd/go/testdata/script/build_fgo_library*.txt` and
   `internal/forgo/library_test.go`.
+- `fgoeval/diag.go` implements the errors macros report. `EvalMacro` returns
+  them as `fgoeval.Diags`. Both expanders replace a macro call that fails with
+  a bad expression, which nothing reports another error for
+  (lowered to `fgoeval.BadMacro`, which fails with `fgoeval.ErrReported`), and the package
+  is still type checked. `internal/types/errors.MayFollowMacro` has the codes of type errors that
+  are left out then, by `noder/irgen.go` and vet's `unitchecker`.
+  Errors have their ends for editors, in `internal/forgo`'s `ExpandError` for
+  forgopls (`macrotypes.Range`) and `MacroError`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
 - Comptime code is evaluated by `src/internal/fgoeval`, which both the

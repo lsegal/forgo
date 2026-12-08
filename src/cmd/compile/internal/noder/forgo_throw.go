@@ -33,6 +33,7 @@ import (
 // source text before the compiler ever runs, so an import synthesized
 // here, inside the compiler, would not be visible to it.
 func forgoLowerThrow(m posMap, noders []*noder) {
+	errs := base.Errors() // of macro calls, which don't get in the way
 	tl := &forgoThrowLowerer{m: m}
 	for _, p := range noders {
 		if p.file == nil {
@@ -45,7 +46,7 @@ func forgoLowerThrow(m posMap, noders []*noder) {
 			}
 		}
 	}
-	if base.Errors() > 0 {
+	if base.Errors() > errs {
 		base.ErrorExit()
 	}
 }

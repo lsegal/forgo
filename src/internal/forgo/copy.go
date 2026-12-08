@@ -6,7 +6,6 @@ package forgo
 
 import (
 	"errors"
-	"fmt"
 	"go/ast"
 	"go/token"
 	"internal/fgoeval"
@@ -49,7 +48,8 @@ type Result struct {
 // files have an invalid call with the same arguments in its place, which
 // type checks without further errors.
 type ExpandError struct {
-	Pos token.Pos // position in the source of the call, or of the argument at fault
+	Pos token.Pos // position in the source of the call, or of what is at fault
+	End token.Pos // of what the macro reports an error about, if valid
 	Msg string
 }
 
@@ -229,19 +229,11 @@ func (cp *copyExpand) recover(err *error) {
 	}
 }
 
-// failed records that call could not be expanded, because of what is at pos, and returns the invalid
-// call to use instead.
-func (cp *copyExpand) failed(call *ast.CallExpr, pos token.Pos, format string, args ...any) *ast.CallExpr {
-	e := ExpandError{pos, fmt.Sprintf(format, args...)}
+// report records e once.
+func (cp *copyExpand) report(e ExpandError) {
 	if !cp.seen[e] {
 		cp.seen[e] = true
 		cp.x.Errors = append(cp.x.Errors, e)
-	}
-	return &ast.CallExpr{
-		Fun:    &ast.BadExpr{From: call.Pos(), To: call.Lparen},
-		Lparen: call.Lparen,
-		Args:   call.Args,
-		Rparen: call.Rparen,
 	}
 }
 

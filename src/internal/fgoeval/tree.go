@@ -333,6 +333,7 @@ const (
 	BadSelect = "select statements"
 	BadThrow  = "throw statements"
 	BadTry    = "? operators"
+	BadMacro  = "macro calls that failed" // see ErrReported
 	BadWith   = "with statements"
 	BadEnum   = "enum types"
 	BadExpr   = "expressions of this kind"

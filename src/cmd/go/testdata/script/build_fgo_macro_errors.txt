@@ -1,0 +1,267 @@
+# forgo: macros report errors at positions inside string literals, and vet
+# reports them where the compiler does. Every word that starts with ! is an
+# error. No others are reported for the calls that fail, but the rest of the
+# package is still checked.
+
+! go build -gcflags=-e ./bad
+stderr -count=23 '\.fgo:'
+stderr '^bad[/\\]bad\.fgo:8:4: bad word: third$'
+stderr '^bad[/\\]bad\.fgo:12:29: bad word: escaped$'
+stderr '^bad[/\\]bad\.fgo:13:18: syntax error: one$'
+stderr '^bad[/\\]bad\.fgo:13:26: syntax error: two$'
+stderr '^bad[/\\]bad\.fgo:14:322: bad word: far$'
+stderr '^bad[/\\]bad\.fgo:17:17: bad word: var$'
+stderr '^bad[/\\]bad\.fgo:19:22: bad word: const$'
+stderr '^bad[/\\]bad\.fgo:22:15: bad word: deferred$'
+stderr '^bad[/\\]bad\.fgo:23:12: bad word: go$'
+stderr '^bad[/\\]bad\.fgo:24:11: bad word: name$'
+stderr '^bad[/\\]bad\.fgo:26:17: bad word: two_results$'
+stderr '^bad[/\\]bad\.fgo:28:12: bad word: init$'
+stderr '^bad[/\\]bad\.fgo:29:5: cannot use "text"'
+stderr '^bad[/\\]bad\.fgo:36:9: bad word: statement$'
+stderr '^bad[/\\]bad\.fgo:37:13: bad word: try$'
+stderr '^bad[/\\]bad\.fgo:38:15: bad word: throw$'
+stderr '^bad[/\\]bad\.fgo:42:9: bad word: result$'
+stderr '^bad[/\\]bad\.fgo:45:16: bad word: length$'
+stderr '^bad[/\\]bad\.fgo:47:20: bad word: type$'
+stderr '^bad[/\\]bad\.fgo:50:42: bad word: comptime$'
+stderr '^bad[/\\]bad\.fgo:56:16: bad word: outer$'
+stderr '^bad[/\\]bad\.fgo:59:19: bad word: same$'
+stderr '^bad[/\\]bad\.fgo:59:35: bad word: same$'
+
+! go vet ./bad
+stderr -count=23 '\.fgo:'
+stderr 'bad[/\\]bad\.fgo:8:4: bad word: third$'
+stderr 'bad[/\\]bad\.fgo:12:29: bad word: escaped$'
+stderr 'bad[/\\]bad\.fgo:13:18: syntax error: one$'
+stderr 'bad[/\\]bad\.fgo:13:26: syntax error: two$'
+stderr 'bad[/\\]bad\.fgo:14:322: bad word: far$'
+stderr 'bad[/\\]bad\.fgo:17:17: bad word: var$'
+stderr 'bad[/\\]bad\.fgo:19:22: bad word: const$'
+stderr 'bad[/\\]bad\.fgo:22:15: bad word: deferred$'
+stderr 'bad[/\\]bad\.fgo:23:12: bad word: go$'
+stderr 'bad[/\\]bad\.fgo:24:11: bad word: name$'
+stderr 'bad[/\\]bad\.fgo:26:17: bad word: two_results$'
+stderr 'bad[/\\]bad\.fgo:28:12: bad word: init$'
+stderr 'bad[/\\]bad\.fgo:29:5: cannot use "text"'
+stderr 'bad[/\\]bad\.fgo:36:9: bad word: statement$'
+stderr 'bad[/\\]bad\.fgo:37:13: bad word: try$'
+stderr 'bad[/\\]bad\.fgo:38:15: bad word: throw$'
+stderr 'bad[/\\]bad\.fgo:42:9: bad word: result$'
+stderr 'bad[/\\]bad\.fgo:45:16: bad word: length$'
+stderr 'bad[/\\]bad\.fgo:47:20: bad word: type$'
+stderr 'bad[/\\]bad\.fgo:50:42: bad word: comptime$'
+stderr 'bad[/\\]bad\.fgo:56:16: bad word: outer$'
+stderr 'bad[/\\]bad\.fgo:59:19: bad word: same$'
+stderr 'bad[/\\]bad\.fgo:59:35: bad word: same$'
+
+# Mistakes in how errors are reported are errors at the call. A literal that a
+# macro made has no offsets in the source, so errors in it are where that is.
+! go build ./misuse
+stderr 'misuse[/\\]misuse\.fgo:18:10: macro at: forgo: ErrorAt: 4 is out of range for a string of 3 bytes$'
+stderr 'misuse[/\\]misuse\.fgo:19:13: macro at: argument must be a string literal$'
+stderr 'misuse[/\\]misuse\.fgo:20:10: macro empty: forgo: Error: the message must not be empty$'
+stderr 'misuse[/\\]misuse\.fgo:15:62: in a made literal$'
+! go vet ./misuse
+stderr 'misuse[/\\]misuse\.fgo:18:10: macro at: forgo: ErrorAt: 4 is out of range for a string of 3 bytes$'
+stderr 'misuse[/\\]misuse\.fgo:19:13: macro at: argument must be a string literal$'
+stderr 'misuse[/\\]misuse\.fgo:20:10: macro empty: forgo: Error: the message must not be empty$'
+stderr 'misuse[/\\]misuse\.fgo:15:62: in a made literal$'
+
+# Library macros report errors in their caller's literals.
+! go build ./uselib
+stderr 'uselib[/\\]uselib\.fgo:7:3: bad word: third$'
+stderr 'uselib[/\\]uselib\.fgo:7:14: bad word: last$'
+stderr -count=2 '\.fgo:'
+! go vet ./uselib
+stderr 'uselib[/\\]uselib\.fgo:7:3: bad word: third$'
+stderr 'uselib[/\\]uselib\.fgo:7:14: bad word: last$'
+stderr -count=2 '\.fgo:'
+
+-- go.mod --
+module m
+
+go 1.27
+-- bad/macros.fgo --
+package bad
+
+import (
+	"comptime/ast"
+	"fmt"
+)
+
+// find reports the words in text that start with "!".
+//
+//fgo:comptime
+func find(text ast.Node, what string) {
+	s := text.StringValue()
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == ' ' || s[i] == '\n' || s[i] == '\t' {
+			if start < i && s[start] == '!' {
+				text.ErrorRange(start, i, fmt.Sprintf("%s: %s", what, s[start+1:i]))
+			}
+			start = i + 1
+		}
+	}
+}
+
+//fgo:macro
+func check(text ast.Node, rest ...ast.Node) ast.Node {
+	find(text, "bad word")
+	return ast.None()
+}
+
+//fgo:macro
+func checkSyntax(text, rest ast.Node) ast.Node {
+	find(text, "syntax error")
+	return ast.Lit(nosuch) // would fail, after the errors
+}
+
+// declare declares name for its caller.
+//
+//fgo:macro
+func declare(text, name ast.Node) ast.Node {
+	find(text, "bad word")
+	return ast.Assign(":=", []ast.Node{name}, []ast.Node{ast.Lit(1)})
+}
+
+// useSize runs a function in which a macro call fails.
+//
+//fgo:macro
+func useSize() ast.Node { return ast.Lit(size(1)) }
+
+// useConst uses a constant in which a macro call fails.
+//
+//fgo:macro
+func useConst() ast.Node { return ast.Lit(C) }
+
+// outer passes its argument on to another macro.
+//
+//fgo:macro
+func outer(text ast.Node) ast.Node { return ast.Call(ast.Ident("check"), text) }
+-- bad/bad.fgo --
+package bad
+
+import "os"
+
+func F() {
+	x := check(`first
+	second
+	  !third`)
+	_ = x
+	args := os.Args // only used by a call that fails
+	n := 1
+	check("\t\"\u00e9\xff\n é !escaped", args)
+	checkSyntax("ok !one ok !two", n)
+	check("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa !far")
+}
+
+var V = check(("!var"))
+
+const C = 1 + check("!const")
+
+func G() {
+	defer check("!deferred")
+	go check("!go")
+	declare("!name", total)
+	total++
+	a, b := check("!two_results")
+	f(a, b)
+	if check("!init"); true {
+		f("text", 2)
+	}
+}
+
+func f(a, b int) {}
+
+func try() (n int, err error) {
+	check("!statement")?
+	n = check("!try")?
+	throw check("!throw")
+}
+
+func result() int {
+	check("!result")
+}
+
+type T [check("!length")]int
+
+var _ = new(check("!type"))
+
+//fgo:comptime
+func size(n int) int { return n + check("!comptime") }
+
+const Size = size(1)
+
+var _ = useSize()
+
+var _ = outer("!outer")
+
+// Comptime calls are only run once, unless they report errors.
+var _, _ = check("!same"), check("!same")
+
+var _ = useConst()
+-- lib/lib.fgo --
+package lib
+
+import (
+	"comptime/ast"
+	"fmt"
+)
+
+// find reports the words in text that start with "!".
+//
+//fgo:comptime
+func find(text ast.Node, what string) {
+	s := text.StringValue()
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == ' ' || s[i] == '\n' || s[i] == '\t' {
+			if start < i && s[start] == '!' {
+				text.ErrorRange(start, i, fmt.Sprintf("%s: %s", what, s[start+1:i]))
+			}
+			start = i + 1
+		}
+	}
+}
+
+//fgo:macro
+func Check(text ast.Node) ast.Node {
+	find(text, "bad word")
+	return text
+}
+-- uselib/uselib.fgo --
+package uselib
+
+import "m/lib"
+
+var X = lib.Check(`first
+ second
+  !third and !last`)
+-- misuse/misuse.fgo --
+package misuse
+
+import "comptime/ast"
+
+//fgo:macro
+func at(text ast.Node, offset ast.Node) ast.Node {
+	text.ErrorAt(offset.Value(), "x")
+	return text
+}
+
+//fgo:macro
+func empty(x ast.Node) ast.Node { x.Error(""); return x }
+
+//fgo:macro
+func made() ast.Node { return ast.Call(ast.Ident("madeArg"), ast.Lit("abc")) }
+
+var (
+	_ = 1 + at("abc", 4)
+	_ = 1 + at(1234, 0)
+	_ = 1 + empty(1)
+	_ = made()
+)
+
+//fgo:macro
+func madeArg(x ast.Node) ast.Node { x.ErrorAt(2, "in a made literal"); return x }

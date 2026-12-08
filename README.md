@@ -421,6 +421,40 @@ The source of these functions travels in the package's export data, next to
 its types, so it works with the build cache, and changing only the body of a
 macro, or of something it uses at compile time, rebuilds the importers.
 
+#### Reporting errors in arguments
+
+With `comptime/ast`, a macro, or a comptime function it passes a node to, can
+report errors exactly where they are, even inside a string literal:
+
+```go
+//fgo:macro
+func words(text ast.Node) ast.Node {
+	s := text.StringValue()
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == ' ' || s[i] == '\n' {
+			if i-start > 8 {
+				text.ErrorRange(start, i, "word is too long: "+s[start:i])
+			}
+			start = i + 1
+		}
+	}
+	return text
+}
+```
+
+- `n.Error(msg)` reports an error at node `n`, `n.ErrorAt(offset, msg)` at a
+  byte offset into the value of string literal `n`, and
+  `n.ErrorRange(start, end, msg)` about a range of it. Offsets are mapped back
+  to the line and column in the source, through newlines in raw strings and
+  escape sequences in interpreted ones.
+- The message is reported as it is. The macro goes on after it, so one call
+  can report several errors. What the macro returns is ignored then.
+- The rest of the package is still checked. Errors that the missing expansion
+  could have caused, such as unused variables and undefined names, are left
+  out until the macro calls expand.
+- `forgo vet` reports the same errors at the same positions.
+
 ### `?` — Rust-style error propagation
 
 `expr?` evaluates `expr`, and if it produced a non-nil error, returns

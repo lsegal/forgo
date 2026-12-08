@@ -139,6 +139,12 @@ func ErrorfAt(pos src.XPos, code errors.Code, format string, args ...any) {
 	}
 
 	addErrorMsg(pos, code, "%s", msg)
+	countError(pos)
+}
+
+// countError counts an error just added at pos, and exits if there are too
+// many.
+func countError(pos src.XPos) {
 	numErrors++
 
 	hcrash()
@@ -147,6 +153,14 @@ func ErrorfAt(pos src.XPos, code errors.Code, format string, args ...any) {
 		fmt.Printf("%v: too many errors\n", FmtPos(pos))
 		ErrorExit()
 	}
+}
+
+// ForgoErrorAt reports an error that a //fgo:macro function found at pos,
+// which is printed as where. Unlike with ErrorfAt, the message can be
+// anything: none is taken for the compiler's own.
+func ForgoErrorAt(pos src.XPos, where, msg string) {
+	errorMsgs = append(errorMsgs, errorMsg{pos: pos, msg: where + ": " + msg + "\n"})
+	countError(pos)
 }
 
 // UpdateErrorDot is a clumsy hack that rewrites the last error,

@@ -94,6 +94,10 @@ func (in *Interp) eval(sc *scope, e Expr, hint *Type) operand {
 		})}
 
 	case *Bad:
+		if x.What == BadMacro {
+			in.at = x.src()
+			panic(Error{Err: ErrReported})
+		}
 		in.fail(x, "%s are not supported in comptime functions", x.What)
 	}
 	in.fail(e, "a type cannot be used as a value in comptime functions")
@@ -1070,7 +1074,7 @@ func (in *Interp) evalCall(sc *scope, x *Call) []operand {
 	f := in.eval(sc, x.Fun, nil)
 	in.at = x.src()
 	if m, ok := f.v.(nodeMethod); ok {
-		return []operand{in.callNodeMethod(sc, x, m)}
+		return in.callNodeMethod(sc, x, m)
 	}
 	fv, ok := f.v.(*FuncVal)
 	if !ok {

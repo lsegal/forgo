@@ -64,17 +64,21 @@ func (in *Interp) nodeFunc(sc *scope, x *Call, name string) []operand {
 }
 
 // callNodeMethod evaluates x, a call of m.
-func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) operand {
-	v := NodeMethod(in.Nodes, m.n, m.name, in.nodeArgs(sc, x))
+func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) []operand {
+	v := NodeMethod(in.Expansion, in.Nodes, m.n, m.name, in.nodeArgs(sc, x))
+	t := (*Type)(nil) // for Value, as if it was written in place of the call
 	switch m.name {
+	case "Error", "ErrorAt", "ErrorRange":
+		in.Inputs.Effect()
+		return nil
 	case "Children":
-		return operand{v: v, t: &Type{kind: sliceType, elem: typeNode}}
+		t = &Type{kind: sliceType, elem: typeNode}
 	case "Kind", "Name", "Op", "StringValue", "File":
-		return operand{v: v, t: universe["string"]}
+		t = universe["string"]
 	case "IntValue", "Line", "Column":
-		return operand{v: v, t: universe["int"]}
+		t = universe["int"]
 	}
-	return operand{v: v} // Value, as if it was written in place of the call
+	return []operand{{v: v, t: t}}
 }
 
 // nodeValue returns v, the operand of a type assertion or type switch, as an
