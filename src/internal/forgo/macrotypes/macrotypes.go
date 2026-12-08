@@ -18,9 +18,9 @@
 // learns to expand is handled here as well.
 //
 // forgopls is the main user of this package. go vet, which works on the
-// expansion, only uses [PackageImporter]. scripts/build-forgopls.sh copies it,
-// internal/forgo and internal/fgoeval into gopls, which as a module outside
-// the standard library can't import them.
+// expansion, only uses [PackageImporter]. As a module outside the standard
+// library, gopls can't import this package: scripts/build-forgopls.sh builds it
+// with an overlay that makes what it needs available.
 package macrotypes
 
 import (
@@ -30,6 +30,7 @@ import (
 	"internal/fgoeval"
 	"internal/forgo"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -260,6 +261,18 @@ func (p *Package) checkMacros(conf *types.Config, pkg *types.Package, info *type
 		if orig := pkgNames[obj]; orig != nil {
 			macroInfo.Uses[id] = orig
 		}
+	}
+	// ast.Ident("name") refers to name too.
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				name, _ := strconv.Unquote(lit.Value)
+				if obj := pkg.Scope().Lookup(name); obj != nil {
+					p.used = append(p.used, obj.Pos())
+				}
+			}
+			return true
+		})
 	}
 	for n, scope := range macroInfo.Scopes {
 		if typ, ok := funcTypes[n]; ok {

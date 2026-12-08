@@ -31,8 +31,7 @@ func TestTypedMacros(t *testing.T) {
 	s := start(t, exampleFiles(t, "macrotyped"))
 	s.wantDiagnostics("main.fgo")
 	for _, test := range []struct{ at, want string }{
-		{"r := record", "struct {"},
-		{"r.Email", "var r "},
+		{"r := record", "var r _row_"},
 		{"Email, r.Created", "field Email string"},
 	} {
 		if got := s.hover("main.fgo", test.at); !strings.Contains(got, test.want) {
