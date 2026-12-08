@@ -266,8 +266,8 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 		if d := in.typeDecl(name); d != nil {
 			return in.instance(d, nil)
 		}
-		if name == typeNode.name {
-			return typeNode
+		if t := nodeTypes[name]; t != nil {
+			return t
 		}
 		if in.function(name) != nil {
 			return nil
@@ -279,8 +279,8 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 		if d := in.typeDecl(name); d != nil {
 			return in.instance(d, nil)
 		}
-		if name == typeNode.name {
-			return typeNode
+		if t := nodeTypes[name]; t != nil {
+			return t
 		}
 
 	case *Unary:

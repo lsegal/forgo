@@ -46,6 +46,9 @@ func (in *Interp) EvalMacro(fn *syntax.FuncDecl, at syntax.Node, argNodes []synt
 	defer func(outer *fgoeval.Expansion) { interp.Expansion = outer }(interp.Expansion)
 	expansion.Names, expansion.Pkg, expansion.Macro = in.Names, in.MacroPkg, in.Macro
 	interp.Expansion = expansion
+	if in.Types != nil {
+		expansion.Types = typeHost{in.Types}
+	}
 
 	vargs := make([]Value, len(argNodes))
 	for i, n := range argNodes {
@@ -143,6 +146,25 @@ func spliceCall(e syntax.Expr) *syntax.CallExpr {
 		}
 	}
 	return nil
+}
+
+// A TypeHost is the type checker in which a typed macro is called. See
+// fgoeval.TypeHost.
+type TypeHost interface {
+	Operand(e syntax.Expr, probe bool) fgoeval.Operand
+	Declared(name string) bool
+
+	// Declare adds package-level declarations, from a macro call at pos.
+	Declare(pos syntax.Pos, decls []syntax.Decl)
+}
+
+// typeHost implements fgoeval.TypeHost.
+type typeHost struct {
+	TypeHost
+}
+
+func (h typeHost) Operand(n *node, probe bool) fgoeval.Operand {
+	return h.TypeHost.Operand(fromExpr(n), probe)
 }
 
 // nodeHost implements fgoeval.NodeHost.

@@ -7,7 +7,7 @@ package noder
 import "strings"
 
 // forgoPragma recognizes forgo's own directive comments ("//fgo:comptime",
-// "//fgo:macro", "//fgo:nogc", "//fgo:nogc strict", "//fgo:kernel",
+// "//fgo:macro", "//fgo:macro typed", "//fgo:nogc", "//fgo:nogc strict", "//fgo:kernel",
 // "//fgo:vertex", "//fgo:fragment") and records them on pragma. It reports whether text was
 // a forgo directive, so noder.pragma can skip its normal //go:... switch
 // for it.
@@ -17,6 +17,9 @@ func forgoPragma(pragma *pragmas, text string) bool {
 		pragma.IsComptime = true
 	case "fgo:macro":
 		pragma.IsMacro = true
+	case "fgo:macro typed":
+		pragma.IsMacro = true
+		pragma.IsTyped = true
 	case "fgo:nogc":
 		pragma.IsNogc = true
 	case "fgo:nogc strict":
@@ -40,6 +43,10 @@ func (p *pragmas) ForgoComptime() bool { return p != nil && p.IsComptime }
 // ForgoMacro reports whether the declaration carries //fgo:macro.
 // Implements syntax.ForgoPragma.
 func (p *pragmas) ForgoMacro() bool { return p != nil && p.IsMacro }
+
+// ForgoTypedMacro reports whether the declaration carries //fgo:macro typed.
+// Implements syntax.ForgoPragma.
+func (p *pragmas) ForgoTypedMacro() bool { return p != nil && p.IsTyped }
 
 // forgoTransform rewrites every forgo-specific construct (macro calls, the
 // postfix-if statement modifier, the throw statement, the ? operator)

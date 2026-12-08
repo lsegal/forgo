@@ -440,6 +440,10 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		// spec: "With the exception of specific built-in functions,
 		// function and method calls and receive operations can appear
 		// in statement context. Such statements may be parenthesized."
+		if list, ok := check.forgoTypedStmt(s.X); ok { // forgo
+			check.stmtList(ctxt, list)
+			return
+		}
 		var x operand
 		kind := check.rawExpr(nil, &x, s.X, nil, false)
 		var msg string
@@ -584,6 +588,26 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		defer check.closeScope()
 
 		check.stmtList(inner, s.List)
+
+	case *syntax.ThrowStmt:
+		// forgo: throw and postfix if only get here if the package has
+		// typed macro calls (see forgo_typed.go). They are lowered, and
+		// what they need is checked, before the package is checked
+		// otherwise.
+		if _, ok := s.X.(*syntax.BasicLit); !ok {
+			var x operand
+			check.expr(nil, &x, s.X)
+		}
+
+	case *syntax.PostfixIfStmt:
+		var x operand
+		check.expr(nil, &x, s.Cond)
+		if x.isValid() && !allBoolean(x.typ()) {
+			check.error(s.Cond, InvalidCond, "non-boolean condition in if statement")
+		}
+		check.openScope(s, "if")
+		defer check.closeScope()
+		check.stmt(inner, s.Stmt)
 
 	case *syntax.WithStmt:
 		// forgo: with Name := Value { Body } declares Name, scoped to the

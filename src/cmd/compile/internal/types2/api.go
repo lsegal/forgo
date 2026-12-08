@@ -24,6 +24,7 @@
 package types2
 
 import (
+	"cmd/compile/internal/forgo"
 	"cmd/compile/internal/syntax"
 	"fmt"
 	"go/constant"
@@ -175,6 +176,11 @@ type Config struct {
 	// of an error message. ErrorURL must be a format string containing
 	// exactly one "%s" format, e.g. "[go.dev/e/%s]".
 	ErrorURL string
+
+	// forgo: If ForgoMacros is not nil, it expands the typed macro calls in
+	// the package (see forgo_typed.go). Error must be set, and is called
+	// with fgoeval.ProbeErrors too.
+	ForgoMacros forgo.TypedMacros
 }
 
 // Info holds result type information for a type-checked package.

@@ -101,6 +101,10 @@ type Interp struct {
 	MacroPkg string
 	Macro    func(name string) string
 
+	// Types answers the questions of the typed macro being evaluated. It
+	// is nil for other macros.
+	Types TypeHost
+
 	macro   bool // translating a macro, where Quote and Literal are builtins
 	eval    *fgoeval.Interp
 	lowered map[syntax.Node]any // *fgoeval.Func or *fgoeval.TypeDecl, by declaration

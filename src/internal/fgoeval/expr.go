@@ -458,8 +458,9 @@ func (in *Interp) selector(sc *scope, x *Selector, lhs bool) (operand, *Value) {
 	}
 	base, cell := in.evalRef(sc, x.X, false)
 	in.at = x.src()
-	if n, ok := base.v.(NodeVal); ok {
-		return operand{v: nodeMethod{n, x.Sel}}, nil
+	switch base.v.(type) {
+	case NodeVal, TypeVal:
+		return operand{v: nodeMethod{base.v, x.Sel}}, nil
 	}
 	if obj, ok := base.v.(ObjectVal); ok {
 		v, ok := obj.Fields[x.Sel]
@@ -1043,7 +1044,7 @@ func (in *Interp) evalCall(sc *scope, x *Call) []operand {
 	}
 	global := in.global(sc, fun)
 	if path, name, ok := SplitQualified(global); ok {
-		if path == NodePackage && name != "Node" {
+		if path == NodePackage && nodeTypes[global] == nil {
 			return in.nodeFunc(sc, x, name)
 		}
 		if pkg := NativePackage(path); pkg != "" && HasNative(pkg, name) {
