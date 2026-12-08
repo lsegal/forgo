@@ -110,6 +110,11 @@ func concrete(v Value) Value {
 
 // constant returns the constant called name, if there is one.
 func (in *Interp) constant(sc *scope, name string) (operand, bool) {
+	if path, n, _ := SplitQualified(name); path == NodePackage {
+		if c, ok := NodeConst(n); ok {
+			return operand{v: c}, true
+		}
+	}
 	if x, ok := in.consts[name]; ok && !sc.fold {
 		return x, true
 	}
@@ -159,11 +164,11 @@ func (in *Interp) packageConst(name string, d *Const) operand {
 		in.pending = map[string]bool{}
 	}
 	in.pending[name] = true
-	defer func(dir string) {
-		in.dir = dir
+	defer func(dir string, expansion *Expansion) {
+		in.dir, in.Expansion = dir, expansion
 		delete(in.pending, name)
-	}(in.dir)
-	in.dir = in.FileDir(d.src())
+	}(in.dir, in.Expansion)
+	in.dir, in.Expansion = in.FileDir(d.src()), nil // it can't add declarations
 
 	i := slices.Index(d.Names, name)
 	if i < 0 || i >= len(d.Values) {
@@ -449,6 +454,9 @@ func (in *Interp) selector(sc *scope, x *Selector, lhs bool) (operand, *Value) {
 	}
 	base, cell := in.evalRef(sc, x.X, false)
 	in.at = x.src()
+	if n, ok := base.v.(NodeVal); ok {
+		return operand{v: nodeMethod{n, x.Sel}}, nil
+	}
 	if obj, ok := base.v.(ObjectVal); ok {
 		v, ok := obj.Fields[x.Sel]
 		if !ok {
@@ -555,7 +563,7 @@ func (in *Interp) methodExpr(x *Selector, t *Type) operand {
 // assert evaluates x's operand and type, and reports whether the operand
 // has that type.
 func (in *Interp) assert(sc *scope, x *TypeAssert) (v operand, t *Type, ok bool) {
-	v = in.eval(sc, x.X, nil)
+	v = nodeValue(in.eval(sc, x.X, nil))
 	in.needInterface(x.X, v)
 	t = in.resolve(sc, x.Type)
 	return v, t, !isNil(v.v) && in.hasType(x, v.v.(Iface).typ, t)
@@ -1031,6 +1039,9 @@ func (in *Interp) evalCall(sc *scope, x *Call) []operand {
 	}
 	global := in.global(sc, fun)
 	if path, name, ok := SplitQualified(global); ok {
+		if path == NodePackage && name != "Node" {
+			return in.nodeFunc(sc, x, name)
+		}
 		if pkg := NativePackage(path); pkg != "" && HasNative(pkg, name) {
 			return []operand{in.native(sc, x, pkg, name, targs)}
 		}
@@ -1058,6 +1069,9 @@ func (in *Interp) evalCall(sc *scope, x *Call) []operand {
 	}
 	f := in.eval(sc, x.Fun, nil)
 	in.at = x.src()
+	if m, ok := f.v.(nodeMethod); ok {
+		return []operand{in.callNodeMethod(sc, x, m)}
+	}
 	fv, ok := f.v.(*FuncVal)
 	if !ok {
 		if isNil(f.v) {

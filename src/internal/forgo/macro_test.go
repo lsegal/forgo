@@ -277,6 +277,16 @@ func list() []string { return []string{"low", "mid", "high"} }
 
 const wrapped uint8 = 200
 
+// Macro calls in constants, one of which uses an earlier one of its group.
+const (
+	base    = triple(size)
+	onBase  = fromBase(iota) + iota
+	onBase2
+)
+
+//fgo:macro
+func fromBase(x Node) Node { return Quote(func() { Splice(base*10) + Splice(x) }) }
+
 const (
 	later    = derived + 1
 	derived  = scaled(size)
@@ -312,6 +322,8 @@ func get(name string) string {
 		return fmt.Sprintf("%d", x)
 	case "order":
 		return fmt.Sprintf("%d %d %s", later, derived, greeting)
+	case "macro":
+		return fmt.Sprintf("%d %d %d", base, onBase, onBase2)
 	case "rune":
 		r := letter
 		return fmt.Sprintf("%v", r == 97)
@@ -345,6 +357,7 @@ func direct() Node {
 		{`value("group")`, `"1 2 4 2 mid high"`},
 		{`value("typed")`, `"144"`},
 		{`value("order")`, `"13 12 v-12"`},
+		{`value("macro")`, `"6 62 64"`},
 		{`value("rune")`, `"true"`},
 		{`value("ratio")`, `"3.5"`},
 		{`value("struct")`, `"srv 443 2"`},
@@ -388,6 +401,10 @@ func TestMacroComptimeErrors(t *testing.T) {
 			"p.go:7:23: macro m: forgo: constant k depends on itself"},
 		{"const k = c()\n//fgo:comptime\nfunc c() int { return m() }\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }",
 			"p.go:4:23: macro m: forgo: cannot call c while expanding a macro call in its own body"},
+		{"const k = m()\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }",
+			"p.go:2:11: macro m: forgo: cannot use constant k while expanding a macro call in its own declaration"},
+		{"//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }\nfunc F() { m() }\nconst k = 1 + m()",
+			"p.go:5:15: macro m: forgo: cannot use constant k while expanding a macro call in its own declaration"},
 		{"const k = &struct{}{}\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }\nfunc F() { m() }",
 			"macro m: forgo: a pointer cannot be part of a constant"},
 		{"const a, k = 1\n//fgo:macro\nfunc m() Node { v := k; return Quote(func() { Splice(v) }) }\nfunc F() { m() }",

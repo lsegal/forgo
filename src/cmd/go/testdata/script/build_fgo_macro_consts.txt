@@ -40,6 +40,7 @@ stdout '^users,posts,tags 3 12 true\n5 4\n$'
 # A constant that depends on the macro using it is a compile error.
 ! go build ./cycle
 stderr 'cycle\.fgo:13:9: macro viaFunc: forgo: cannot call count while expanding a macro call in its own body'
+stderr 'cycle\.fgo:28:13: macro self: forgo: cannot use constant own while expanding a macro call in its own declaration'
 stderr 'cycle\.fgo:23:2: macro direct: forgo: constant a depends on itself'
 ! stderr 'internal compiler error'
 ! go vet ./cycle
@@ -103,7 +104,7 @@ const (
 )
 
 const (
-	total = size * kb
+	total = double(size) * kb / 2
 	size  = pick(mode)
 	mode  = "fast"
 )
@@ -116,6 +117,9 @@ func trim(s string) string { return s[:len(s)-1] }
 
 //fgo:comptime
 func count(s string) int { return len(s) }
+
+//fgo:macro
+func double(x Node) Node { return Quote(func() { (Splice(x) * Splice(len("ab"))) }) }
 
 //fgo:comptime
 func pick(m string) int {
@@ -240,6 +244,11 @@ func F() {
 	direct()
 	use(viaFunc())
 }
+
+const own = self()
+
+//fgo:macro
+func self() Node { n := own; return Quote(func() { Splice(n) }) }
 
 func use(int) {}
 -- unexported/unexported.fgo --
