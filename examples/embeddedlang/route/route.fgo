@@ -1,0 +1,83 @@
+// Package route matches URL paths against patterns that are checked when the
+// package that has them is compiled.
+//
+//	var id int
+//	if route.Match(path, "/users/${id}/posts") { ... }
+package route
+
+import (
+	"comptime/ast"
+	"strconv"
+	"strings"
+)
+
+// Match reports whether path matches pattern, a string literal. Each hole in
+// pattern is a string or int variable that stands for one segment of the path,
+// and is set to it if all of path matches.
+//
+//fgo:macro typed
+func Match(path, pattern ast.Node) ast.Node {
+	parts := pattern.Parts()
+	args := []ast.Node{path}
+	for i, part := range parts {
+		if i%2 == 1 {
+			if t := part.Type(); part.Mode() != "var" || t.String() != "string" && t.String() != "int" {
+				part.Error("a segment needs a string or int variable, not " + t.String())
+			}
+			args = append(args, ast.Unary("&", part))
+			continue
+		}
+		// A hole is all that there is between two slashes.
+		s := part.StringValue()
+		if s == "" || s[0] != '/' {
+			if i == 0 || s != "" || i < len(parts)-1 {
+				part.ErrorAt(0, "expected /")
+			}
+		}
+		if i < len(parts)-1 && s != "" && s[len(s)-1] != '/' {
+			part.ErrorAt(len(s), "expected / before ${")
+		}
+		args = append(args, part)
+	}
+	return ast.Call(Quote(func() { match }), args...)
+}
+
+// match matches path against parts: strings, and pointers to the variables
+// between them.
+func match(path string, parts ...any) bool {
+	var set []func()
+	for _, part := range parts {
+		if text, ok := part.(string); ok {
+			if path, ok = strings.CutPrefix(path, text); !ok {
+				return false
+			}
+			continue
+		}
+		end := strings.IndexByte(path, '/')
+		if end < 0 {
+			end = len(path)
+		}
+		segment := path[:end]
+		path = path[end:]
+		switch p := part.(type) {
+		case *string:
+			if segment == "" {
+				return false
+			}
+			set = append(set, func() { *p = segment })
+		case *int:
+			n, err := strconv.Atoi(segment)
+			if err != nil {
+				return false
+			}
+			set = append(set, func() { *p = n })
+		}
+	}
+	if path != "" {
+		return false
+	}
+	for _, f := range set {
+		f()
+	}
+	return true
+}

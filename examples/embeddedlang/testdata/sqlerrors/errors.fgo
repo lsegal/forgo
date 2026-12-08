@@ -1,0 +1,31 @@
+// Package sqlerrors has queries that do not compile. The errors are in want.
+package sqlerrors
+
+import (
+	"context"
+
+	"example.com/sql"
+	"example.com/sql/uuid"
+)
+
+func queries(ctx context.Context, db sql.DB, id uuid.UUID, text string) {
+	sql.Query(ctx, db, `
+		SELECT id, email FROM users
+		WHERE id = ${text} AND deleted_at IS NULL
+	`)
+	sql.Query(ctx, db, `
+		SELECT id, emial FROM users
+		WHERE naem = ${text}
+	`)
+	sql.Query(ctx, db, "SELECT id\n\tFROM user")
+	sql.Query(ctx, db, `SELECT id FROM users WHERE age = ${text} OR email = 5`)
+	sql.Query(ctx, db, `SELECT id FROM users WHERE id == ${id}`)
+	sql.Query(ctx, db, `SELECT id FROM users LIMIT ${1.5}`)
+	sql.Query(ctx, db, `SELECT id FROM users WHERE id = ${missing}`)
+	sql.Query(ctx, db, `SELECT id FROM users WHERE`)
+	sql.Query(ctx, db, `SELECT ${id} FROM users`)
+	sql.Query(ctx, db, `SELECT id FROM users LIMIT`)
+	sql.Query(ctx, db, `SELECT id FROM users WHERE email = '${text}'`)
+	sql.Query(ctx, db, `SELECT id FROM users WHERE id = -- ${id}
+		AND age = 1`)
+}

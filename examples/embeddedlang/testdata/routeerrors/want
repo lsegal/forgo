@@ -1,0 +1,5 @@
+9:21: expected /
+10:30: a segment needs a string or int variable, not float64
+11:28: expected / before ${
+12:33: expected /
+13:30: a segment needs a string or int variable, not untyped int

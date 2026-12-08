@@ -1,0 +1,14 @@
+14:16: cannot use string for id (uuid), which needs example.com/sql/uuid.UUID
+17:14: unknown column emial in table users
+18:9: unknown column naem in table users
+20:40: unknown table user
+21:57: cannot use string for age (integer), which needs int32
+21:74: cannot compare email (text) with 5 (number)
+22:53: expected a value, found =
+23:51: cannot use untyped float for LIMIT (bigint), which needs int64
+24:56: undefined: missing
+25:48: expected a column, found end of statement
+26:31: expected the name of a column, found ${...}
+27:48: expected a number, found end of statement
+28:57: string is not terminated
+29:54: a comment cannot have a hole in it

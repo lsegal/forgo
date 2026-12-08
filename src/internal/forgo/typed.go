@@ -72,7 +72,7 @@ func (ex *expander) expandTyped(files []*ast.File) {
 
 	var needed, errs, probeErrs []TypedError
 	if ex.conf != nil && CheckTyped != nil {
-		otherFailed := len(ex.errs) > 0
+		otherFailed := ex.reported > 0
 		CheckTyped(ex.conf, ex.pkgPath, ex.fset, files, ex, func(e TypedError) {
 			switch {
 			case !e.Asked:
@@ -91,7 +91,9 @@ func (ex *expander) expandTyped(files []*ast.File) {
 		ex.file = f
 		declare(f) // what expansions added, which the checker has checked too
 		for _, d := range f.Decls {
-			ex.decl(d)
+			if ex.cp == nil || !ex.cp.shared[d] {
+				ex.decl(d)
+			}
 		}
 	}
 	ex.finishing, ex.final = false, false
@@ -113,13 +115,13 @@ func (ex *expander) expandTyped(files []*ast.File) {
 		}
 	}
 	report(needed)
-	if len(ex.errs) == 0 {
+	if ex.reported == 0 {
 		report(errs) // a type may be unknown because of one of those
 	}
-	if len(ex.errs) == 0 {
+	if ex.reported == 0 {
 		report(probeErrs)
 	}
-	if len(ex.errs) == 0 {
+	if ex.reported == 0 {
 		ex.fail(ex.typedPos, "cannot expand macro call: types it depends on are not known")
 	}
 }
@@ -222,7 +224,7 @@ func (ex *expander) expandTypedCall(t *typedCall, call *ast.CallExpr, host TypeH
 	ex.interp.Types = asker{host, ex}
 	n := ex.evalMacroCall(t.macro, call)
 	ex.interp.Types = nil
-	if _, bad := n.(*ast.BadExpr); bad {
+	if isBad(n) {
 		ex.failTyped(call)
 	}
 	use(n)
