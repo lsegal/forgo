@@ -24,7 +24,7 @@ var (
 //go:nowritebarrierrec
 func forgoSaveSig(sig uint32) {}
 
-func forgoRestoreHandlers() {
+func forgoRestoreHandlers() uintptr {
 	if forgoExceptionHandlers[0] != 0 {
 		stdcall(_RemoveVectoredExceptionHandler, forgoExceptionHandlers[0])
 	}
@@ -40,6 +40,7 @@ func forgoRestoreHandlers() {
 	if forgoPowerHandle != 0 && forgoPowerUnregister != nil {
 		stdcall(forgoPowerUnregister, forgoPowerHandle)
 	}
+	return 0
 }
 
 func forgoClosePoller() {

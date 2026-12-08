@@ -21,7 +21,8 @@
 //     disappear under it.
 //  4. It waits until every thread has really exited, restores the signal
 //     handlers (Unix) or removes the exception handlers (Windows) it
-//     installed, closes the network poller and hands the destructor the
+//     installed, waits for the process's other threads to leave its signal
+//     handler (Unix), closes the network poller and hands the destructor the
 //     list of address ranges the runtime mapped (forgoMem), which the
 //     destructor unmaps once Go code has returned.
 //
@@ -73,6 +74,7 @@ type forgoUnloadArg struct {
 	nregions    uintptr
 	regionsSize uintptr
 	tlsKey      uintptr
+	sigstub     uintptr
 }
 
 // forgoUnloadCallback is called by the library's destructor through
@@ -123,7 +125,7 @@ func forgoUnload(a *forgoUnloadArg) {
 	}
 	forgoJoinThreads()
 
-	forgoRestoreHandlers()
+	a.sigstub = forgoRestoreHandlers()
 	forgoClosePoller()
 
 	// Other host threads that called into Go may still use the signal
