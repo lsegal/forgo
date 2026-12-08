@@ -45,6 +45,7 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 		files:    map[syntax.Decl]*syntax.File{},
 		holes:    map[syntax.Pos]forgoHoleScope{},
 		added:    map[*syntax.File][]syntax.Decl{},
+		typed:    map[*syntax.CallExpr]*forgoTypedCall{},
 	}
 	ex.interp = &forgo.Interp{
 		Prepare:      ex.prepare,
@@ -129,6 +130,7 @@ func forgoExpandMacros(m posMap, noders []*noder) {
 			ex.decl(d)
 		}
 	}
+	ex.expandTyped(noders)
 	for _, p := range noders {
 		p.file.DeclList = append(p.file.DeclList, ex.added[p.file]...)
 		if forgoMacroFailed {
@@ -194,6 +196,14 @@ type forgoExpander struct {
 
 	imports  map[*syntax.File][]*forgoImport
 	packages map[string]*types2.Package // see importedConst
+
+	// See forgo_typed.go.
+	typed       map[*syntax.CallExpr]*forgoTypedCall
+	finishing   bool          // replacing typed macro calls that have been expanded
+	final       bool          // and all others, which the type checker did not get to
+	typedDecls  []syntax.Decl // added by the typed macro call being expanded
+	typedFailed int           // number of typed macro calls that could not be expanded
+	typedPos    syntax.Pos    // the first of those
 }
 
 // forgoExpandState tells how far the macro calls in a function's body or a
@@ -385,6 +395,7 @@ func (ex *forgoExpander) prepare(fd *syntax.FuncDecl) {
 		return
 	}
 	ex.funcBody(fd)
+	ex.Prepare(fd)
 	if ex.states[fd] == forgoExpanding {
 		fgoeval.Fail("forgo: cannot call %s while expanding a macro call in its own body", fd.Name.Value)
 	}
@@ -393,6 +404,12 @@ func (ex *forgoExpander) prepare(fd *syntax.FuncDecl) {
 // prepareConst is prepare for constants.
 func (ex *forgoExpander) prepareConst(d *syntax.ConstDecl) {
 	ex.decl(d)
+	if d.Values != nil && ex.hasTyped(d.Values) != nil {
+		d.Values = ex.Expanded(d.Values)
+		if ex.hasTyped(d.Values) != nil {
+			fgoeval.Fail("forgo: cannot use constant %s before the typed macro calls in its declaration are expanded", d.NameList[0].Value)
+		}
+	}
 	if ex.states[d] == forgoExpanding {
 		fgoeval.Fail("forgo: cannot use constant %s while expanding a macro call in its own declaration", d.NameList[0].Value)
 	}
@@ -572,6 +589,7 @@ func (ex *forgoExpander) evalMacroCall(fdecl *syntax.FuncDecl, call *syntax.Call
 		ex.unqualify(d)
 	}
 	ex.added[ex.file] = append(ex.added[ex.file], decls...)
+	ex.typedDecls = append(ex.typedDecls, decls...)
 	ex.depth++
 	for _, d := range decls {
 		ex.decl(d)
@@ -630,6 +648,17 @@ func (ex *forgoExpander) stmt(s syntax.Stmt) []syntax.Stmt {
 
 	case *syntax.ExprStmt:
 		if call, ok := x.X.(*syntax.CallExpr); ok {
+			if t := ex.typedCall(call); t != nil {
+				if !ex.finishing || t.state != forgoExpanded && !ex.final {
+					return []syntax.Stmt{x}
+				}
+				if t.stmts == nil {
+					x.X = ex.unreached(call)
+					return []syntax.Stmt{x}
+				}
+				t.stmts = ex.stmts(t.stmts)
+				return t.stmts
+			}
 			if fdecl, ok := ex.macroFor(call); ok {
 				node := ex.evalMacroCall(fdecl, call)
 				return ex.expandProduced(node)
@@ -789,6 +818,12 @@ func (ex *forgoExpander) exprOrNil(e syntax.Expr) syntax.Expr {
 	return ex.expr(e)
 }
 
+func (ex *forgoExpander) exprs(list []syntax.Expr) {
+	for i, e := range list {
+		list[i] = ex.expr(e)
+	}
+}
+
 func (ex *forgoExpander) macroFor(call *syntax.CallExpr) (*syntax.FuncDecl, bool) {
 	name, ok := call.Fun.(*syntax.Name)
 	if !ok {
@@ -902,6 +937,16 @@ func (ex *forgoExpander) expr(e syntax.Expr) syntax.Expr {
 		return x
 
 	case *syntax.CallExpr:
+		if t := ex.typedCall(x); t != nil {
+			if t.expr == nil && ex.final {
+				return ex.unreached(x)
+			}
+			if !ex.finishing || t.expr == nil {
+				return x
+			}
+			t.expr = ex.expr(t.expr)
+			return t.expr
+		}
 		if fdecl, ok := ex.macroFor(x); ok {
 			node := ex.evalMacroCall(fdecl, x)
 			if expr, ok := node.(syntax.Expr); ok {

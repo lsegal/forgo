@@ -359,22 +359,22 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 			}
 		}()
 	}
+	imp := makeTypesImporter(cfg, fset) // forgo: for macros too
+	tc := &types.Config{
+		Importer:  imp,                                        // forgo
+		Sizes:     types.SizesFor("gc", build.Default.GOARCH), // TODO(adonovan): use cfg.Compiler
+		GoVersion: cfg.GoVersion,
+	}
 	// forgo: expand //fgo:macro calls before type checking, as the
 	// compiler does. go/types folds //fgo:comptime constants itself.
 	var macroErrs forgo.MacroErrors
-	imp := makeTypesImporter(cfg, fset)
-	if err := forgo.ExpandMacrosImporting(fset, files, macrotypes.PackageImporter(imp)); err != nil {
+	if err := forgo.ExpandTypedMacros(tc, cfg.ImportPath, fset, files, macrotypes.PackageImporter(imp)); err != nil {
 		if cfg.SucceedOnTypecheckFailure {
 			return nil, nil
 		}
 		if !errors.As(err, &macroErrs) {
 			return nil, err
 		}
-	}
-	tc := &types.Config{
-		Importer:  imp,                                        // forgo
-		Sizes:     types.SizesFor("gc", build.Default.GOARCH), // TODO(adonovan): use cfg.Compiler
-		GoVersion: cfg.GoVersion,
 	}
 	info := &types.Info{
 		Types:        make(map[ast.Expr]types.TypeAndValue),

@@ -42,6 +42,7 @@ func (ns *Names) fresh(name string) string {
 // An Expansion is the expansion of one macro call.
 type Expansion struct {
 	Names *Names
+	Types TypeHost // nil unless the macro is a typed one
 
 	// Pkg is the path of the macro's package, or "" if the macro is called
 	// in its own package. Macro returns the name to call the macro called

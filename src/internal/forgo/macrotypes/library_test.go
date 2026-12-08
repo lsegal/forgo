@@ -55,6 +55,9 @@ import (
 	. "example.com/third"
 )
 
+//fgo:macro typed
+func Typed(x Node) Node { return Quote(func() { fmt.Sprint(Splice(x)) }) }
+
 type pair[K comparable, V any] struct {
 	key K
 	val V

@@ -83,7 +83,7 @@ func (check *Checker) funcLit(x *operand, e *syntax.FuncLit) {
 		// so that Scope.Innermost works correctly.
 		sig.scope.pos = e.Pos()
 		sig.scope.end = endPos(e)
-		if !check.conf.IgnoreFuncBodies && e.Body != nil {
+		if !check.conf.IgnoreFuncBodies && e.Body != nil && !check.forgoQuery {
 			// Anonymous functions are considered part of the
 			// init expression/func declaration which contains
 			// them: use existing package-level declaration info.

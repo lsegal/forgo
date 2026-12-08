@@ -31,8 +31,17 @@ func (check *Checker) isTerminating(s syntax.Stmt, label string) bool {
 			return true
 		}
 
+		if list, ok := check.forgoTypedStmt(s.X); ok { // forgo
+			return check.isTerminatingList(list, "")
+		}
+
 	case *syntax.ReturnStmt:
 		return true
+
+	case *syntax.ThrowStmt: // forgo: lowers to a return
+		return true
+
+	case *syntax.PostfixIfStmt: // forgo: has no else branch
 
 	case *syntax.BranchStmt:
 		if s.Tok == syntax.Goto || s.Tok == syntax.Fallthrough {
@@ -117,8 +126,11 @@ func hasBreak(s syntax.Stmt, label string, implicit bool) bool {
 
 	case *syntax.DeclStmt, *syntax.EmptyStmt, *syntax.ExprStmt,
 		*syntax.SendStmt, *syntax.AssignStmt, *syntax.CallStmt,
-		*syntax.ReturnStmt:
+		*syntax.ReturnStmt, *syntax.ThrowStmt: // forgo: ThrowStmt
 		// no chance
+
+	case *syntax.PostfixIfStmt: // forgo
+		return hasBreak(s.Stmt, label, implicit)
 
 	case *syntax.LabeledStmt:
 		return hasBreak(s.Stmt, label, implicit)

@@ -408,7 +408,11 @@ func TestNodeAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	funcs := map[string]bool{}
-	for _, fn := range append(pkg.Funcs, pkg.Types[0].Funcs...) {
+	declared := pkg.Funcs
+	for _, t := range pkg.Types {
+		declared = append(declared, t.Funcs...)
+	}
+	for _, fn := range declared {
 		funcs[fn.Name] = true
 		if !slices.Contains(fgoeval.NodeFuncs(), fn.Name) {
 			t.Errorf("ast.%s is not implemented", fn.Name)

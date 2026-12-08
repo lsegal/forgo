@@ -331,7 +331,11 @@ func (x *exporter) function(fd *ast.FuncDecl) string {
 		return ""
 	}
 	if macro {
-		return "\n//fgo:macro\nfunc " + text + "\n"
+		directive := "//fgo:macro"
+		if IsTypedMacro(fd) {
+			directive = "//fgo:macro typed"
+		}
+		return "\n" + directive + "\nfunc " + text + "\n"
 	}
 	return "\n//fgo:comptime\nfunc " + text + "\n"
 }

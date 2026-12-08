@@ -41,7 +41,7 @@ func (check *Checker) funcBody(decl *declInfo, name string, sig *Signature, body
 
 	check.stmtList(0, body.List)
 
-	if check.hasLabel {
+	if check.hasLabel && check.conf.forgoMacros == nil { // forgo: labels can be in expansions
 		check.labels(body)
 	}
 
@@ -441,6 +441,10 @@ func (check *Checker) stmt(ctxt stmtContext, s ast.Stmt) {
 		// spec: "With the exception of specific built-in functions,
 		// function and method calls and receive operations can appear
 		// in statement context. Such statements may be parenthesized."
+		if list, ok := check.forgoTypedStmt(s.X); ok { // forgo
+			check.stmtList(ctxt, list)
+			return
+		}
 		var x operand
 		kind := check.rawExpr(nil, &x, s.X, nil, false)
 		var msg string

@@ -33,6 +33,10 @@ func (check *Checker) isTerminating(s ast.Stmt, label string) bool {
 			return true
 		}
 
+		if list, ok := check.forgoTypedStmt(s.X); ok { // forgo
+			return check.isTerminatingList(list, "")
+		}
+
 	case *ast.ReturnStmt:
 		return true
 

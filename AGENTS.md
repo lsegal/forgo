@@ -455,6 +455,12 @@ double(compute()) // expands, at compile time, to: compute() + compute()
   caller needs neither.
 - Macro calls are expanded before type-checking, in function bodies and in
   package-level declarations.
+- A macro that needs to know a type is marked `//fgo:macro typed` and imports
+  `comptime/ast`: `x.Type().Kind()`, `.Fields()`, `.Identical(u)` and so on,
+  `x.Mode()`, and `ast.Lookup("name")`. It expands during type checking, and
+  its call has the type of the expansion. The type of an unconverted literal
+  is `untyped ...`: use `x.Type().Default()`. Use an ordinary macro when the
+  expansion does not depend on types. See `examples/macrotyped`.
 
 ## Rule 4: mark allocation-heavy code `//fgo:nogc`
 
@@ -742,6 +748,26 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   scope at each literal with `${` (`holes`) and resolve those in a hole with
   that: the walkers in `noder/forgo_scope.go` and
   `internal/forgo/names.go` find it.
+- Typed macros (`//fgo:macro typed`): `noder/forgo_typed.go` is the
+  expander's side. The expansion pass leaves their calls alone. If there are
+  any, it type checks the package with `types2.Config.ForgoMacros` set,
+  before anything is lowered (so types2 also checks `?`, `throw` and postfix
+  `if`). `types2/forgo_typed.go` has each call expanded when the checker
+  gets to it, checks the expansion in its place, and adds the package-level
+  declarations from `ast.Declare`. The checker's own order and cycle
+  detection are what orders the expansions. The expander then puts the
+  expansions into the trees, and the package is checked again as usual.
+  Of the first check, only errors in what a macro had to know the type of are
+  reported; all others are found again. A call that fails becomes a bad
+  expression, as for other macros.
+  `types2/forgo_query.go` implements `comptime/ast`'s `Type`;
+  `go/types/forgo_query.go` is generated from it. `go/types/forgo_typed.go`
+  and `internal/forgo/typed.go` mirror the rest. Tools call
+  `forgo.ExpandTypedMacros` with their `types.Config`; `ExpandCopy`, and so
+  forgopls, can't yet, and makes the calls invalid expressions, which cause
+  no errors. Tests:
+  `go/types/forgo_typed_test.go` and
+  `cmd/go/testdata/script/build_fgo_macro_typed.txt`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
   calls in `const` initializers.
 - Comptime code is evaluated by `src/internal/fgoeval`, which both the

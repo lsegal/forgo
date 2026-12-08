@@ -109,12 +109,12 @@ const NodePackage = "comptime/ast"
 // HasNode reports whether comptime/ast declares name.
 func HasNode(name string) bool {
 	_, isConst := NodeConst(name)
-	return isConst || name == "Node" || slices.Contains(NodeFuncs(), name)
+	return isConst || nodeTypes[Qualified(NodePackage, name)] != nil || slices.Contains(NodeFuncs(), name)
 }
 
 // NodeFuncs returns the names of comptime/ast's functions, in order.
 func NodeFuncs() []string {
-	names := []string{"Ident", "CallerIdent", "Lit", "None", "Declare"}
+	names := []string{"Ident", "CallerIdent", "Lit", "None", "Declare", "Lookup"}
 	for name := range nodeFuncs {
 		names = append(names, name)
 	}
@@ -153,6 +153,9 @@ func NodeCall(e *Expansion, pos any, fn string, args []Value) Value {
 			Fail("forgo: ast.%s: %q is not an identifier", fn, name)
 		}
 		return NodeVal{&Syntax{Kind: KindIdent, Text: name, Fresh: fn == "Ident", Pos: pos}}
+	case "Lookup":
+		nargs(1)
+		return e.lookup(pos, ScalarString(args[0], "ast.Lookup"))
 	case "Lit":
 		nargs(1)
 		return NodeVal{LiteralSyntax(pos, Scalar(args[0], "ast.Lit"))}
@@ -285,6 +288,8 @@ func nodeArg(fn string, v Value) *Syntax {
 		return v.Syntax
 	case Unset:
 		return nil // the zero value of a variable of type Node
+	case TypeVal:
+		Fail("forgo: ast.%s: a Type is not a node; use its Node method", fn)
 	case constant.Value:
 		Fail("forgo: ast.%s: %s is not a node; use ast.Lit for a literal", fn, v)
 	}
