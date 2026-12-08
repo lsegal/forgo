@@ -362,6 +362,10 @@ type NodeHost interface {
 	// Move returns the position that is cols bytes after pos, or if lines
 	// is not 0, after the start of the line that many lines below.
 	Move(pos any, lines, cols int) any
+
+	// ParseExpr parses src, the expression in a hole of string literal lit.
+	// Function at returns where a byte of it is, or the one after it.
+	ParseExpr(lit *Syntax, src string, at func(offset int) any) (*Syntax, *Diag)
 }
 
 // failAt fails with an error at n, if it is part of the macro's arguments.
@@ -401,6 +405,8 @@ func NodeMethod(e *Expansion, h NodeHost, v NodeVal, m string, args []Value) Val
 			elems[i] = NodeVal{k}
 		}
 		return ArrayVal{Elems: elems}
+	case "Parts":
+		return nodeParts(e, h, n)
 	case "Name":
 		if n.Kind != KindIdent {
 			Fail("forgo: cannot call Name on %s", describe(n))

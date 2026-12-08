@@ -28,6 +28,9 @@ type forgoNames struct {
 	// call is called for each call before anything in it.
 	call func(call *syntax.CallExpr)
 
+	// lit is called for each string literal.
+	lit func(lit *syntax.BasicLit)
+
 	// declare is called for each name declared in the function.
 	declare func(name *syntax.Name)
 
@@ -284,6 +287,10 @@ func (w *forgoNames) expr(e syntax.Expr) {
 	case *syntax.Name:
 		if e.Value != "_" && !w.local(e.Value) && w.use != nil {
 			w.use(e, nil)
+		}
+	case *syntax.BasicLit:
+		if e.Kind == syntax.StringLit && w.lit != nil {
+			w.lit(e)
 		}
 	case *syntax.CompositeLit:
 		w.expr(e.Type)

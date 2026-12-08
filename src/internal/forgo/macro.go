@@ -371,16 +371,22 @@ func newExpander(fset *token.FileSet) *expander {
 		macros:   map[string]*ast.FuncDecl{},
 		shadowed: map[string]bool{},
 		parsed:   map[string]bool{},
-		bodies:   map[*ast.FuncDecl]bodyState{},
-		consts:   map[string]bool{},
+		states:   map[ast.Node]expandState{},
+		files:    map[ast.Node]*ast.File{},
+		holes:    map[token.Pos]holeScope{},
+		added:    map[*ast.File][]ast.Decl{},
 
 		fileImports: map[*token.File][]*fileImport{},
 	}
 	ex.interp = &Interp{
-		Fset:    fset,
-		Prepare: ex.prepare,
-		Import:  ex.imported,
-		Const:   ex.constant,
+		Fset:         fset,
+		Prepare:      ex.prepare,
+		PrepareConst: ex.prepareConst,
+		Import:       ex.imported,
+		Const:        ex.constant,
+		Names:        new(fgoeval.Names),
+		Declare:      func(d ast.Decl) { ex.declared = append(ex.declared, d) },
+		HoleScope:    ex.holeScope,
 	}
 	return ex
 }
@@ -454,12 +460,24 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 	for i, f := range files {
 		for _, d := range f.Decls {
 			ex.resolve(d, imports[i], false)
+			ex.findHoles(d, imports[i])
 		}
 		for _, d := range macros[i] {
 			ex.resolve(d, imports[i], true)
 		}
 	}
 	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.Ident:
+				ex.interp.Names.Use(n.Name)
+			case *ast.BasicLit:
+				if n.Kind == token.STRING {
+					ex.interp.Names.UseHoles(n.Value)
+				}
+			}
+			return true
+		})
 		for _, d := range f.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
 				ex.fn = fd
@@ -515,7 +533,10 @@ func (errs MacroErrors) Error() string {
 // names, and marks the imports that are used by them, or by n if it is a
 // macro itself.
 func (ex *expander) resolve(n ast.Node, imports []*fileImport, macro bool) {
-	writable := ex.cp == nil || ex.cp.owns(n)
+	ex.resolveIn(n, imports, macro, ex.cp == nil || ex.cp.owns(n))
+}
+
+func (ex *expander) resolveIn(n ast.Node, imports []*fileImport, macro, writable bool) {
 	ast.Inspect(n, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.Ident:
@@ -579,6 +600,10 @@ type expander struct {
 	cp     *copyExpand // if set, expand for ExpandCopy
 
 	fn *ast.FuncDecl // the function of this package being expanded
+
+	// holes has what is in scope at the package's string literals that can
+	// have holes, by their position.
+	holes map[token.Pos]holeScope
 
 	// shadowed has the predeclared identifiers that the package declares
 	// something else as, anywhere.

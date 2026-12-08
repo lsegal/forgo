@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
 // Mode describes the parser mode.
@@ -88,6 +89,46 @@ func Parse(base *PosBase, src io.Reader, errh ErrorHandler, pragh PragmaHandler,
 	p.init(base, src, errh, pragh, mode)
 	p.next()
 	return p.fileOrNil(), p.first
+}
+
+// ForgoParseExpr parses src, an expression that is in a string literal, with
+// a closing brace after it. Function at returns the position of each byte of
+// src. The error, if any, is an Error.
+func ForgoParseExpr(src string, at func(offset int) Pos) (x Expr, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			e, ok := p.(Error)
+			if !ok {
+				panic(p)
+			}
+			x, err = nil, e
+		}
+	}()
+
+	src += "}"
+	lines := []int{0} // where each starts
+	for i := range len(src) {
+		if src[i] == '\n' {
+			lines = append(lines, i+1)
+		}
+	}
+	var p parser
+	p.init(nil, strings.NewReader(src), nil, nil, 0)
+	p.top = false
+	p.forgoPos = func(line, col uint) Pos {
+		// The scanner can be past the end.
+		l := min(int(line-linebase), len(lines)-1)
+		return at(min(lines[l]+int(col-colbase), len(src)-1))
+	}
+	p.next()
+	x = p.expr()
+	if p.tok == _Semi && p.lit == "newline" {
+		p.next()
+	}
+	if p.tok != _Rbrace {
+		p.syntaxError("expected }")
+	}
+	return x, nil
 }
 
 // ParseFile behaves like Parse but it reads the source from the named file.

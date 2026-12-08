@@ -86,6 +86,25 @@ type Interp struct {
 
 	methods map[methodKey]method
 	types   map[string]*syntax.TypeDecl
+	consts  map[string]*constDecl
+
+	// ResolveHole, if not nil, gives the macro calls in x, an expression in
+	// a hole of the string literal at lit, their qualified names.
+	ResolveHole func(lit syntax.Pos, x syntax.Expr)
+
+	// Declare adds a declaration a macro makes to the package.
+	Declare func(syntax.Decl)
+
+	// Names makes up names for what macros declare. EvalMacro sets it if
+	// it is nil.
+	Names *fgoeval.Names
+
+	// MacroPkg is the path of the package that the macro EvalMacro runs is
+	// from, or "" if that is the package being compiled. Macro returns the
+	// name to call that package's macro called name by, or "" if it has no
+	// such macro. It may be nil.
+	MacroPkg string
+	Macro    func(name string) string
 
 	macro   bool // translating a macro, where Quote and Literal are builtins
 	eval    *fgoeval.Interp

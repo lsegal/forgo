@@ -71,7 +71,7 @@ func (in *Interp) callNodeMethod(sc *scope, x *Call, m nodeMethod) []operand {
 	case "Error", "ErrorAt", "ErrorRange":
 		in.Inputs.Effect()
 		return nil
-	case "Children":
+	case "Children", "Parts":
 		t = &Type{kind: sliceType, elem: typeNode}
 	case "Kind", "Name", "Op", "StringValue", "File":
 		t = universe["string"]

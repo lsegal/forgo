@@ -662,7 +662,7 @@ var depsRules = `
 	< fgo/gpu;
 
 	# forgo: what the //fgo:comptime interpreters share.
-	encoding/json, go/constant, FMT
+	encoding/json, go/constant, go/scanner, FMT
 	< internal/fgoeval;
 
 	FMT, encoding/json, go/ast, go/constant, go/parser, internal/fgoeval

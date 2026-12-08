@@ -33,6 +33,8 @@ type parser struct {
 	fnest  int    // function nesting level (for error handling)
 	xnest  int    // expression nesting level (for complit ambiguity resolution)
 	indent []byte // tracing support
+
+	forgoPos func(line, col uint) Pos // if set, returns all positions; see ForgoParseExpr
 }
 
 func (p *parser) init(file *PosBase, r io.Reader, errh ErrorHandler, pragh PragmaHandler, mode Mode) {
@@ -232,6 +234,9 @@ func (p *parser) gotAssign() bool {
 
 // posAt returns the Pos value for (line, col) and the current position base.
 func (p *parser) posAt(line, col uint) Pos {
+	if p.forgoPos != nil {
+		return p.forgoPos(line, col)
+	}
 	return MakePos(p.base, line, col)
 }
 

@@ -103,6 +103,26 @@ type Interp struct {
 
 	methods map[methodKey]method
 	types   map[string]*ast.TypeSpec
+	consts  map[string]*constDecl
+
+	// HoleScope returns the names that are declared in the function around
+	// the string literal at lit, and a function that gives the macro calls
+	// in an expression in a hole of it their qualified names. It may be nil.
+	HoleScope func(lit token.Pos) (locals []string, resolve func(ast.Expr))
+
+	// Declare adds a declaration a macro makes to the package.
+	Declare func(ast.Decl)
+
+	// Names makes up names for what macros declare. EvalMacro sets it if
+	// it is nil.
+	Names *fgoeval.Names
+
+	// MacroPkg is the path of the package that the macro EvalMacro runs is
+	// from, or "" if that is the package being compiled. Macro returns the
+	// name to call that package's macro called name by, or "" if it has no
+	// such macro. It may be nil.
+	MacroPkg string
+	Macro    func(name string) string
 
 	macro   bool // translating a macro, where Quote and Literal are builtins
 	eval    *fgoeval.Interp
