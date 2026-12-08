@@ -465,8 +465,9 @@ that depends on its own expansion, that is an error.
 
 Limits: in a generic function a macro call is expanded once, so a type can be
 a type parameter. A comptime function with typed macro calls in it can't be
-run before those calls are expanded. Typed macros can be exported like
-ordinary ones.
+run before those calls are expanded. In forgopls, calls of typed macros have
+no type yet, though their arguments are checked. Typed macros can be exported
+like ordinary ones.
 
 See [examples/macrotyped](examples/macrotyped/main.fgo) for a runnable
 version.

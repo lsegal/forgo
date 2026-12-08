@@ -731,7 +731,9 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `types2/forgo_query.go` implements `comptime/ast`'s `Type`;
   `go/types/forgo_query.go` is generated from it. `go/types/forgo_typed.go`
   and `internal/forgo/typed.go` mirror the rest. Tools call
-  `forgo.ExpandTypedMacros` with their `types.Config`. Tests:
+  `forgo.ExpandTypedMacros` with their `types.Config`; `ExpandCopy`, and so
+  forgopls, can't yet, and makes the calls invalid expressions, which cause
+  no errors. Tests:
   `go/types/forgo_typed_test.go` and
   `cmd/go/testdata/script/build_fgo_macro_typed.txt`.
 - `src/cmd/compile/internal/types2/forgo.go` — folds `//fgo:comptime`
