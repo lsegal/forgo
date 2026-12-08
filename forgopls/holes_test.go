@@ -241,8 +241,8 @@ func TestHoleChangeSignature(t *testing.T) {
 			"_ = list(`\\t${pick(\"a\", os.Getpid(), 2)}\n\t\t$${pick(1)}`)" + others,
 			"_ = list(`\\t${pick(\"a\", 2)}\n\t\t$${pick(1)}`)" + others},
 		{"interpreted", pick, remove,
-			`_ = list("\té${pick(\"a\\n\", 1, 2) + 1} b")` + others,
-			`_ = list("\té${pick(\"a\\n\", 2) + 1} b")` + others},
+			`_ = list("\t\u00e9${pick(\"a\\n\", 1, 2) + 1} b")` + others,
+			`_ = list("\t\u00e9${pick(\"a\\n\", 2) + 1} b")` + others},
 		{"nested", pick, remove,
 			`_ = list("${list(\"\\t${pick(\\\"a\\\", 1, 2)}\")}")` + others,
 			`_ = list("${list(\"\\t${pick(\\\"a\\\", 2)}\")}")` + others},
@@ -262,6 +262,9 @@ func TestHoleChangeSignature(t *testing.T) {
 		{"method", "func (box) size(a string, b int) int", "func (box) size(b int) int",
 			`_ = list("${box{}.size(\"a\", 1)}")` + others,
 			`_ = list("${box{}.size(1)}")` + others},
+		{"unused variable", pick, remove,
+			"v := 1\n\t" + `_ = list("${pick(\"a\", v, 2)}")` + others,
+			"v := 1\n\t" + `_ = list("${func() int {\n\tvar _ int = v\n\treturn pick(\"a\", 2)\n}()}")` + others},
 		{"unused import", pick, remove,
 			`_ = list("${pick(strings.ToUpper(\"a\"), os.Getpid(), 2)}")`,
 			`_ = list("${pick(strings.ToUpper(\"a\"), 2)}")`},
@@ -287,12 +290,14 @@ func TestHoleChangeSignature(t *testing.T) {
 
 // If a call can't be rewritten, that is an error, and nothing changes.
 func TestHoleChangeSignatureErrors(t *testing.T) {
-	for _, test := range []struct{ body, want string }{
-		{`_ = list("${pick(\"a\", 1, 2\x29}")`, "its closing parenthesis is an escape sequence"},
-		{`_ = list("${pick}")`, "non-call function reference"},
-		{`_ = exact("${pick(\"a\", 1, 2)}")`, "not what it was"},
+	for _, test := range []struct{ typ, body, want string }{
+		{"int", `_ = list("${pick(\"a\", 1, 2\x29}")`, "its closing parenthesis is an escape sequence"},
+		{"int", `_ = list("${pick}")`, "non-call function reference"},
+		{"int", `_ = exact("${pick(\"a\", 1, 2)}")`, "not what it was"},
+		// The function literal that keeps v used needs its type.
+		{"struct{ A int `json:\"a\"` }", "var v struct{ A int `json:\"a\"` }\n\t_ = list(`${pick(\"a\", v, 2)}`)", "can't be written in a raw string"},
 	} {
-		src := "package p\n\nfunc pick(key string, unused, count int) int { return len(key) + count }\n\nfunc Use() {\n\t" + test.body + "\n}\n"
+		src := "package p\n\nfunc pick(key string, unused " + test.typ + ", count int) int { return len(key) + count }\n\nfunc Use() {\n\t" + test.body + "\n}\n"
 		s := start(t, map[string]string{"macros.fgo": signatureMacros, "use.fgo": src})
 		s.wantNoErrors("use.fgo")
 		params := s.at("use.fgo", "func pick")
@@ -332,11 +337,11 @@ var _ = lib.List("${lib.Pick(\"a\", 1, 2)} ${lib.Pick(os.Args[0], 1, 2)}")
 }
 
 // wantNoErrors checks that the file has no diagnostics other than hints about
-// unused parameters.
+// unused functions and parameters.
 func (s *server) wantNoErrors(name string) {
 	s.t.Helper()
 	for _, d := range s.diagnostics(name) {
-		if !strings.Contains(d, "unused parameter") {
+		if !strings.Contains(d, "unused parameter") && !strings.HasSuffix(d, "\" is unused") {
 			s.t.Errorf("%s:%s", name, d)
 		}
 	}
