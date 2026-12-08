@@ -288,12 +288,14 @@ column(x)       // compile error at x: argument must be a literal
 ```
 
 A comptime function only takes syntax if its parameter is an `ast.Node` or
-`[]ast.Node`: otherwise pass it `Literal(x)`, not `x`. Macro bodies and the comptime functions they call can use package-level
-constants, including those of imported packages. The exceptions are compile
-errors: a constant whose value depends on the macro using it, and one of the
-macro's own package whose value needs something comptime functions can't use,
-such as `unsafe.Sizeof`. A macro that fails, or
-whose expansion never ends, is an ordinary compile error at the macro call. See
+`[]ast.Node`: otherwise pass it `Literal(x)`, not `x`. A macro that fails, or
+whose expansion never ends, is an ordinary compile error at the macro call.
+
+Macro bodies and the comptime functions they call can use package-level
+constants, including those of imported packages. Two kinds are compile errors:
+a constant whose value depends on the macro using it, and one of the package
+being compiled whose value needs something comptime functions can't use, such
+as `unsafe.Sizeof`. See
 [examples/macrocomptime](examples/macrocomptime/main.fgo) for a runnable
 version.
 
@@ -945,8 +947,9 @@ nothing is fetched from the network.
   caller, so one that is given `"migrations"` reads the calling package's
   `migrations` directory. A library reads its own files by folding them
   into a package-level `const` of its own, which its comptime functions and
-  its macros can use. (Tools that check source files without `cmd/go`, such as forgopls, use the directory of the file containing the
-  `const`, which is the same directory.)
+  its macros can use. (Tools that check source files without `cmd/go`, such
+  as forgopls, use the directory of the file containing the `const`, which is
+  the same directory.)
 - **Repeated reads.** A package reads each file and directory once however
   many calls use it, and all of them see the same contents. A call to a
   comptime function that reads files is also evaluated once for the same
