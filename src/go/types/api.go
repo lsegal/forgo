@@ -40,6 +40,7 @@ import (
 	"go/ast"
 	"go/constant"
 	"go/token"
+	"internal/fgoeval"
 	"internal/forgo"
 	. "internal/types/errors"
 	_ "unsafe" // for linkname
@@ -192,6 +193,10 @@ type Config struct {
 	// the package (see forgo_typed.go). Error must be set, and is called
 	// with fgoeval.ProbeErrors too.
 	forgoMacros forgo.TypedMacros
+
+	// forgo: If forgoInputs is not nil, comptime evaluation reads files
+	// through it. Tools set it with forgo.ConfigInputs.
+	forgoInputs *fgoeval.Inputs
 }
 
 // Linkname for use from srcimporter.

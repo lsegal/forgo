@@ -39,7 +39,7 @@ const (
 
 // States other than hashes.
 const (
-	stateMissing = "missing" // not there, or not readable
+	StateMissing = "missing" // not there, or not readable
 	stateIsDir   = "dir"
 	stateIsFile  = "file"
 )
@@ -65,14 +65,14 @@ func (in Input) Current(dir, cwd string, hash func([]byte) string) Input {
 	case OpCwd:
 		in.State = cwd
 	default:
-		in.State = stateMissing
+		in.State = StateMissing
 	}
 	return in
 }
 
 func fileState(data []byte, err error, hash func([]byte) string) string {
 	if err != nil {
-		return stateMissing
+		return StateMissing
 	}
 	return hash(data)
 }
@@ -80,7 +80,7 @@ func fileState(data []byte, err error, hash func([]byte) string) string {
 func statState(info os.FileInfo, err error) string {
 	switch {
 	case err != nil:
-		return stateMissing
+		return StateMissing
 	case info.IsDir():
 		return stateIsDir
 	}
@@ -89,7 +89,7 @@ func statState(info os.FileInfo, err error) string {
 
 func dirState(entries []os.DirEntry, err error, hash func([]byte) string) string {
 	if err != nil {
-		return stateMissing
+		return StateMissing
 	}
 	var b strings.Builder
 	for _, e := range entries {

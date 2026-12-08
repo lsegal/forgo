@@ -297,8 +297,17 @@ func ExpandMacrosImporting(fset *token.FileSet, files []*ast.File, importPkg fun
 // *types.Config the package is going to be type-checked with.
 func ExpandTypedMacros(conf any, path string, fset *token.FileSet, files []*ast.File, importPkg func(path string) Package) error {
 	ex := newExpander(fset)
-	ex.conf, ex.pkgPath = conf, path
+	ex.setConfig(conf, path)
 	return ex.expand(files, importPkg)
+}
+
+// setConfig prepares ex for the package with the given path, which is going to
+// be type-checked with conf.
+func (ex *expander) setConfig(conf any, path string) {
+	ex.conf, ex.pkgPath = conf, path
+	if ConfigInputs != nil && conf != nil {
+		ex.interp.Inputs = *ConfigInputs(conf)
+	}
 }
 
 func newExpander(fset *token.FileSet) *expander {

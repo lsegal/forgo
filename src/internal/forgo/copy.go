@@ -94,7 +94,7 @@ func isMacroDecl(d ast.Decl) bool {
 // Expansion.Source, and it has no Holes.
 func ExpandCopy(conf any, path string, fset *token.FileSet, files []*ast.File, holes bool, importPkg func(path string) Package) *Expansion {
 	ex := newExpander(fset)
-	ex.conf, ex.pkgPath = conf, path
+	ex.setConfig(conf, path)
 	imports, err := ex.imports(files, importPkg)
 	if err != nil {
 		return nil // can't happen: forgopls only has libraries that parse

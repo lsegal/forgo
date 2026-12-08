@@ -599,8 +599,8 @@ A library like that has these parts:
 To test it, call the macro in ordinary tests, and keep packages with mistakes in
 `testdata`, with the errors that `forgo build` should report for them: see
 [main_test.fgo](examples/embeddedlang/main_test.fgo). `forgo vet` and forgopls
-report the same errors, and editors show the types of the results. forgopls
-only reads the files from step 3 again after an edit to the Go code.
+report the same errors, and editors show the types of the results. When the
+files from step 3 change, so do the errors and types in the editor.
 
 The SQL is a subset, for showing how this is done: `SELECT` from one table with
 `WHERE`, `ORDER BY` and `LIMIT`, and six column types. The package

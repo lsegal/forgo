@@ -217,6 +217,17 @@ type server struct {
 	id    int
 
 	version int // edits made
+
+	root    string
+	open    []string
+	env     []string
+	stop    func()
+	watched map[string][]globPattern // what forgopls asked to watch, by registration
+}
+
+type globPattern struct {
+	BaseURI string `json:"baseUri"`
+	Pattern string `json:"pattern"`
 }
 
 type message struct {
@@ -269,7 +280,8 @@ func startIn(t *testing.T, root, cache string, files map[string]string, open ...
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &server{t: t, dir: dir, files: files, msgs: make(chan message, 100)}
+	s := &server{t: t, dir: dir, files: files, root: root, open: open}
+	s.env = append(os.Environ(), "GOPLSCACHE="+cache, "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod", "GOWORK=off")
 	for name, content := range files {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o777); err != nil {
 			t.Fatal(err)
@@ -277,9 +289,29 @@ func startIn(t *testing.T, root, cache string, files map[string]string, open ...
 		s.write(name, content)
 	}
 
-	cmd := exec.Command(bin, "serve")
-	cmd.Dir = filepath.Join(dir, root)
-	cmd.Env = append(os.Environ(), "GOPLSCACHE="+cache, "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod", "GOWORK=off")
+	s.run()
+	t.Cleanup(func() { s.stop() })
+	return s
+}
+
+// restart calls change while forgopls doesn't run.
+func (s *server) restart(change func()) {
+	s.t.Helper()
+	s.stop()
+	change()
+	s.run()
+}
+
+// run starts forgopls.
+func (s *server) run() {
+	t := s.t
+	t.Helper()
+	s.msgs = make(chan message, 100)
+	s.watched = map[string][]globPattern{}
+	s.version = 0
+	cmd := exec.Command(os.Getenv("FORGOPLS"), "serve")
+	cmd.Dir = filepath.Join(s.dir, s.root)
+	cmd.Env = s.env
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -293,32 +325,34 @@ func startIn(t *testing.T, root, cache string, files map[string]string, open ...
 		t.Fatal(err)
 	}
 	s.in = in
-	go s.read(out)
-	t.Cleanup(func() {
+	go s.read(out, s.msgs)
+	s.stop = func() {
 		s.call("shutdown", nil)
 		s.notify("exit", nil)
 		in.Close()
 		for range s.msgs {
 		}
 		cmd.Wait()
-	})
+	}
 
 	s.call("initialize", map[string]any{
 		"processId": os.Getpid(),
-		"rootUri":   s.uri(root),
+		"rootUri":   s.uri(s.root),
 		"capabilities": map[string]any{
-			"window":       map[string]any{"workDoneProgress": true},
+			"window": map[string]any{"workDoneProgress": true},
+			"workspace": map[string]any{"didChangeWatchedFiles": map[string]any{
+				"dynamicRegistration": true, "relativePatternSupport": true,
+			}},
 			"textDocument": map[string]any{"hover": map[string]any{"contentFormat": []string{"plaintext"}}},
 		},
-		"workspaceFolders": []any{map[string]any{"uri": s.uri(root), "name": "p"}},
+		"workspaceFolders": []any{map[string]any{"uri": s.uri(s.root), "name": "p"}},
 	})
 	s.notify("initialized", map[string]any{})
-	for _, name := range open {
+	for _, name := range s.open {
 		s.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
-			"uri": s.uri(name), "languageId": "go", "version": 1, "text": files[name],
+			"uri": s.uri(name), "languageId": "go", "version": 1, "text": s.files[name],
 		}})
 	}
-	return s
 }
 
 func (s *server) write(name, content string) {
@@ -364,8 +398,8 @@ func (s *server) uri(name string) string {
 	return (&url.URL{Scheme: "file", Path: p}).String()
 }
 
-func (s *server) read(out io.Reader) {
-	defer close(s.msgs)
+func (s *server) read(out io.Reader, msgs chan<- message) {
+	defer close(msgs)
 	r := bufio.NewReader(out)
 	for {
 		n := 0
@@ -388,7 +422,7 @@ func (s *server) read(out io.Reader) {
 		}
 		var m message
 		if json.Unmarshal(body, &m) == nil {
-			s.msgs <- m
+			msgs <- m
 		}
 	}
 }
@@ -411,25 +445,67 @@ func (s *server) notify(method string, params any) {
 func (s *server) next(timeout <-chan time.Time) message {
 	s.t.Helper()
 	for {
-		select {
-		case m, ok := <-s.msgs:
-			if !ok {
-				s.t.Fatal("forgopls exited")
-			}
-			switch {
-			case m.Method == "":
-				return m
-			case m.ID != nil:
-				// A request, such as workspace/configuration.
-				var result any
-				if m.Method == "workspace/configuration" {
-					result = []any{nil}
-				}
-				s.send(map[string]any{"id": m.ID, "result": result})
-			}
-		case <-timeout:
-			s.t.Fatal("timed out waiting for forgopls")
+		if m := s.wait(timeout); m.Method == "" {
+			return m
 		}
+	}
+}
+
+// wait handles the next message from the server and returns it.
+func (s *server) wait(timeout <-chan time.Time) message {
+	s.t.Helper()
+	select {
+	case m, ok := <-s.msgs:
+		if !ok {
+			s.t.Fatal("forgopls exited")
+		}
+		if m.Method != "" && m.ID != nil {
+			// A request, such as workspace/configuration.
+			var result any
+			switch m.Method {
+			case "workspace/configuration":
+				result = []any{nil}
+			case "client/registerCapability", "client/unregisterCapability":
+				s.register(m.Params)
+			}
+			s.send(map[string]any{"id": m.ID, "result": result})
+		}
+		return m
+	case <-timeout:
+		s.t.Fatal("timed out waiting for forgopls")
+	}
+	panic("unreachable")
+}
+
+// register handles the parameters of a request to change what is watched.
+func (s *server) register(params json.RawMessage) {
+	s.t.Helper()
+	var p struct {
+		Registrations []struct {
+			ID              string `json:"id"`
+			RegisterOptions struct {
+				Watchers []struct {
+					GlobPattern json.RawMessage `json:"globPattern"`
+				} `json:"watchers"`
+			} `json:"registerOptions"`
+		} `json:"registrations"`
+		Unregistrations []struct {
+			ID string `json:"id"`
+		} `json:"unregisterations"` // sic
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		s.t.Fatal(err)
+	}
+	for _, r := range p.Registrations {
+		for _, w := range r.RegisterOptions.Watchers {
+			var g globPattern
+			if json.Unmarshal(w.GlobPattern, &g) == nil { // not just a string
+				s.watched[r.ID] = append(s.watched[r.ID], g)
+			}
+		}
+	}
+	for _, r := range p.Unregistrations {
+		delete(s.watched, r.ID)
 	}
 }
 
