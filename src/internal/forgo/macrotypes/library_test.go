@@ -375,10 +375,11 @@ func Size(x Node) Node {
 }
 
 //fgo:macro
-func Declare(x Node) Node {
+func Declare(name, x Node) Node {
 	return Quote(func() {
-		declared := Splice(x)
-		declared += scale
+		sum := Splice(x)
+		sum += scale
+		Splice(name) := sum
 	})
 }
 
@@ -430,7 +431,7 @@ func TestImportedMacros(t *testing.T) {
 import `+test.imp+`
 func F(s string) int {
 	n := `+test.pkg+`Size(s)
-	`+test.pkg+`Declare(n)
+	`+test.pkg+`Declare(declared, n)
 	const c = `+test.pkg+`Scaled(4)
 	var _ [40]int = [c]int{}
 	return n + declared
@@ -464,7 +465,7 @@ func TestImportedMacroErrors(t *testing.T) {
 import "example.com/lib"
 type T struct{}
 func F(n int) {
-	lib.Declare("a")
+	lib.Declare(r, "a"); _ = r
 	_ = lib.Size(undefined)
 	_ = lib.Size
 	lib := T{}
@@ -473,9 +474,8 @@ func F(n int) {
 var v = lib.Size("a")
 `)
 	c.wantErrors(
-		`7:10-7:10: macro Size can only be called, in a function`,
-		`11:13-11:13: macro Size can only be called, in a function`,
-		`5:2-5:18: invalid operation: declared += example.com/lib.scale (mismatched types string and untyped int) (in expansion of macro Declare)`,
+		`7:10-7:10: macro Size can only be called`,
+		`5:2-5:21: invalid operation: _sum_1 += example.com/lib.scale (mismatched types string and untyped int) (in expansion of macro Declare)`,
 		`6:15-6:15: undefined: undefined`,
 		`9:6-9:6: lib.Size undefined (type T has no field or method Size)`,
 	)

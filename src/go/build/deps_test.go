@@ -647,6 +647,10 @@ var depsRules = `
 	STR, errors, SYSCALL, CGO
 	< fgo/gpu;
 
+	# forgo: the syntax trees of macros, evaluated by the compiler.
+	NONE
+	< comptime/ast;
+
 	# forgo: what the //fgo:comptime interpreters share.
 	encoding/json, go/constant, FMT
 	< internal/fgoeval;

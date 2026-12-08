@@ -32,13 +32,15 @@ func check(cond, msg Node) Node {
 	})
 }
 
-// trace declares a variable in the function calling it.
+// trace declares name in the function calling it. Its own variable does not
+// get in the way of the caller's.
 //
 //fgo:macro
-func trace(x Node) Node {
+func trace(name, x Node) Node {
 	return Quote(func() {
-		traced := Splice(x)
-		fmt.Println("traced", traced)
+		v := Splice(x)
+		fmt.Println("traced", v)
+		Splice(name) := v
 	})
 }
 
@@ -57,7 +59,7 @@ func parse(n int) (int, error) {
 func run(n int) (total int, err error) {
 	defer fmt.Println("deferred", double(n))
 
-	trace(double(double(n)))
+	trace(traced, double(double(n)))
 	total = traced
 
 	add := func(v int) { total += double(v) }
