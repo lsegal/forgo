@@ -296,8 +296,8 @@ jobs:
           export GOTOOLCHAIN=local
           export PATH="$GITHUB_WORKSPACE/bin:$PATH"
           forgo test cmd/compile/internal/syntax/... cmd/compile/internal/forgo/... cmd/compile/internal/fgogpu/... fgo/gpu/... internal/forgo internal/fgoeval
-          # Macros and comptime functions exported to other modules.
-          forgo test -count=1 -run 'TestScript/build_fgo_library' cmd/go
+          # Macros that run comptime functions, and both exported to other modules.
+          forgo test -count=1 -run 'TestScript/build_fgo_(library|macro)' cmd/go
 
       - name: Compiler unit tests (Windows)
         if: runner.os == 'Windows'
@@ -309,8 +309,8 @@ jobs:
           $env:PATH = "$env:GITHUB_WORKSPACE\bin;$env:PATH"
           forgo test cmd/compile/internal/syntax/... cmd/compile/internal/forgo/... cmd/compile/internal/fgogpu/... fgo/gpu/... internal/forgo internal/fgoeval
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Macros and comptime functions exported to other modules.
-          forgo test -count=1 -run 'TestScript/build_fgo_library' cmd/go
+          # Macros that run comptime functions, and both exported to other modules.
+          forgo test -count=1 -run 'TestScript/build_fgo_(library|macro)' cmd/go
 
       # Files read through comptime/embed are tracked build inputs: changing
       # one rebuilds the package, in the compiler and in vet.

@@ -295,8 +295,13 @@ func (in *Interp) expr(e ast.Expr) fgoeval.Expr {
 			Lo: in.optExpr(x.Low), Hi: in.optExpr(x.High), Full: in.optExpr(x.Max)}
 
 	case *ast.CallExpr:
-		if n, ok := x.Fun.(*ast.Ident); ok && n.Name == "Quote" {
-			return in.quote(x)
+		if n, ok := x.Fun.(*ast.Ident); ok && in.macro {
+			switch n.Name {
+			case "Quote":
+				return in.quote(x)
+			case "Literal":
+				return in.literal(x)
+			}
 		}
 		return &fgoeval.Call{Src: at(x), Fun: in.expr(x.Fun), Args: in.exprs(x.Args), Dots: x.Ellipsis.IsValid()}
 

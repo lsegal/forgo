@@ -35,6 +35,7 @@ type names struct {
 	macro    bool // walking a macro: Quote and Splice are special
 	template bool // walking the argument of Quote
 	scopes   []map[string]bool
+	outer    []map[string]bool // in a template, the scopes of the macro around it
 }
 
 // funcDecl walks fd, a function or a macro. The parameter and result types
@@ -371,10 +372,9 @@ func (w *names) expr(e ast.Expr) {
 	}
 }
 
-// quote walks call if it is a call of Quote or Splice in a macro. Only what
-// Quote's function literal declares is in scope in a template: it is not
-// part of the macro's body, and the macro's own variables are reached with
-// Splice.
+// quote walks call if it is a call of Quote, Splice or Literal in a macro.
+// Only what Quote's function literal declares is in scope in a template: it
+// is not part of the macro's body. Splice's argument is, and is evaluated.
 func (w *names) quote(call *ast.CallExpr) bool {
 	n, ok := call.Fun.(*ast.Ident)
 	if !ok {
@@ -382,17 +382,37 @@ func (w *names) quote(call *ast.CallExpr) bool {
 	}
 	switch n.Name {
 	case "Splice":
+		if !w.template {
+			return false
+		}
+		scopes, outer := w.scopes, w.outer
+		w.scopes, w.outer, w.template = outer, nil, false
+		for _, a := range call.Args {
+			w.expr(a)
+		}
+		w.scopes, w.outer, w.template = scopes, outer, true
+		return true
+	case "Literal":
+		if w.template {
+			return false
+		}
+		for _, a := range call.Args {
+			w.expr(a)
+		}
 		return true
 	case "Quote":
-		outer, template := w.scopes, w.template
-		w.scopes, w.template = nil, true
+		if w.template {
+			return false
+		}
+		outer := w.scopes
+		w.scopes, w.outer, w.template = nil, outer, true
 		w.push()
 		for _, a := range call.Args {
 			if lit, ok := a.(*ast.FuncLit); ok && lit.Body != nil {
 				w.stmts(lit.Body.List)
 			}
 		}
-		w.scopes, w.template = outer, template
+		w.scopes, w.outer, w.template = outer, nil, false
 		return true
 	}
 	return false

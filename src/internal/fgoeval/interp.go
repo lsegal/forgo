@@ -36,8 +36,8 @@ type Interp struct {
 	// host's tree.
 	FileDir func(at any) string
 
-	evaluating bool   // in Eval
-	dir        string // directory of the file containing its expression
+	evaluating bool   // in Eval or Call
+	dir        string // directory of the file it reads files for
 
 	instances map[*TypeDecl][]*Type
 	funcs     map[*Func]*FuncVal
@@ -235,10 +235,17 @@ func (in *Interp) dirFor(at any) string {
 }
 
 // Call calls fn with args, which the interpreter does not look into
-// (a macro's arguments), returning its result.
-func (in *Interp) Call(fn *Func, args []Value) (v Value, err error) {
+// (a macro's arguments), returning its result. It reads files for the file
+// containing node at of the host's tree.
+func (in *Interp) Call(fn *Func, at any, args []Value) (v Value, err error) {
+	// Looking up a function that a macro calls can expand other macros.
+	defer func(at any, depth int) { in.at, in.depth = at, depth }(in.at, in.depth)
 	defer in.catch(&err)
 	in.depth = 0
+	if !in.evaluating {
+		in.evaluating, in.dir = true, in.FileDir(at)
+		defer func() { in.evaluating = false }()
+	}
 	in.at = fn.src()
 	ops := make([]operand, len(args))
 	for i, a := range args {
@@ -251,7 +258,7 @@ func (in *Interp) Call(fn *Func, args []Value) (v Value, err error) {
 	if len(res) != 1 {
 		Fail("forgo: %s must return one value", fn.Name)
 	}
-	return res[0].v, nil
+	return concrete(res[0].v), nil
 }
 
 // Plain returns v as the constants, ObjectVals and ArrayVals that the
@@ -599,6 +606,14 @@ func (in *Interp) callValue(sc *scope, x *Call, f *FuncVal) []operand {
 		}
 	} else if len(f.tparams) > 0 {
 		f = in.inferCall(x, f, args)
+	}
+
+	if f.decl != nil || f.recvVal != nil {
+		for _, a := range args {
+			if _, ok := a.v.(SyntaxTree); ok {
+				in.fail(x, "cannot pass unevaluated syntax to comptime function %s; use Literal(x) for the value of a literal macro argument", f.name)
+			}
+		}
 	}
 
 	// Pack a variadic function's last arguments.

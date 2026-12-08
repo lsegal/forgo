@@ -128,10 +128,12 @@ type (
 		Variadic bool // the last parameter's type is its element type
 	}
 
-	// Host is an expression the host package evaluates itself.
+	// Host is an expression the host package evaluates itself. arg
+	// evaluates one of Args.
 	Host struct {
 		Src
-		Eval func(lookup func(name string) (Value, bool)) Value
+		Args []Expr
+		Eval func(arg func(i int) Value) Value
 	}
 
 	// Bad is an expression or statement that cannot be evaluated. It is

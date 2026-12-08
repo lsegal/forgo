@@ -253,10 +253,46 @@ double(compute()) // expands to: compute() + compute()
   the macro can be used in expression position; anything else is treated as
   a statement-position macro.
 - `Splice(x)` marks a point in a quoted template where the tree bound to
-  local variable `x` (a macro parameter, or a value derived from one) is
-  substituted in.
+  macro variable `x` (a macro parameter, or something quoted) is
+  substituted in. `x` can be any expression. A computed int, float, string
+  or bool is substituted as an untyped literal.
+- `Literal(x)` is the value of macro argument `x`, which must be a string
+  or number literal, optionally signed or in parentheses. Anything else is
+  a compile error at that argument.
 - Macro parameter/return types (`Node` above) are placeholders — v1 does not
   define a real `Node` type, since macro signatures are never type-checked.
+
+A macro body can use the control flow and locals that
+[`//fgo:comptime` functions](#fgocomptime-functions) support, and can call
+comptime functions of its own and imported packages, `fmt.Sprintf`, `strconv.Itoa`,
+`comptime/embed` and `comptime/json`. So a macro can parse the text it is
+given and expand to different code depending on what it finds:
+
+```go
+//fgo:comptime
+func isNumber(s string) bool { ... }
+
+//fgo:macro
+func column(s Node) Node {
+	name := Literal(s)
+	if isNumber(name) {
+		return Quote(func() { columnByIndex(Splice(parseInt(name))) })
+	}
+	return Quote(func() { columnByName(Splice(name)) })
+}
+
+column("3")     // expands to: columnByIndex(3)
+column("email") // expands to: columnByName("email")
+column(x)       // compile error at x: argument must be a literal
+```
+
+Comptime functions take values, not syntax: pass them `Literal(x)`, not
+`x`. Macros are expanded before constants are evaluated, so neither a macro
+body nor a comptime function it calls can use a package-level constant
+(templates can). A macro that fails, or whose expansion never ends, is an ordinary
+compile error at the macro call. See
+[examples/macrocomptime](examples/macrocomptime/main.fgo) for a runnable
+version.
 
 A macro is called by its name, or as `pkg.Macro(...)` if it is from another
 package, unless a variable shadows either. Expansion happens once per call
@@ -313,7 +349,8 @@ const n = sql.Columns("a, b")
 - `comptime/embed` paths in a macro or comptime function are relative to the
   directory of the package calling it, so a library can read its caller's
   files. A library's own files can be read into a constant of the library,
-  which its macros and comptime functions can use (see
+  which the templates of its macros and its comptime functions can use,
+  except in a comptime function that a macro calls (see
   [Build inputs](#build-inputs)).
 
 The source of these functions travels in the package's export data, next to
@@ -846,7 +883,8 @@ nothing is fetched from the network.
   caller, so one that is given `"migrations"` reads the calling package's
   `migrations` directory. A library reads its own files by folding them
   into a package-level `const` of its own, which its comptime functions and
-  macros can use. (Tools that check source files without
+  the templates of its macros can use, but not code that a macro runs while
+  it expands. (Tools that check source files without
   `cmd/go`, such as forgopls, use the directory of the file containing the
   `const`, which is the same directory.)
 - **Repeated reads.** A package reads each file and directory once however
