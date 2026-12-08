@@ -1,0 +1,18 @@
+// Package resulterrors has correct queries in code that does not compile. The
+// errors are in want.
+package resulterrors
+
+import (
+	"context"
+
+	"example.com/sql"
+)
+
+func queries(ctx context.Context, db sql.DB, text string) (err error) {
+	users := sql.Query(ctx, db, `SELECT id, deleted_at FROM users`)?
+	_ = users[0].Email
+	var id string = users[0].ID
+	text = users[0].DeletedAt
+	_ = sql.Query(ctx, text, `SELECT id FROM users`)?
+	return nil
+}

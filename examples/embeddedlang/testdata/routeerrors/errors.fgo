@@ -1,0 +1,14 @@
+// Package routeerrors has calls that do not compile. The errors are in want.
+package routeerrors
+
+import "example.com/route"
+
+func routes(path string) {
+	var id int
+	var ratio float64
+	route.Match(path, "users/${id}")
+	route.Match(path, "/users/${ratio}")
+	route.Match(path, "/users-${id}")
+	route.Match(path, "/users/${id}.html")
+	route.Match(path, "/users/${1}")
+}

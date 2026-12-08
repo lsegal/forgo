@@ -1,0 +1,319 @@
+package sql
+
+import "strconv"
+
+// A parser parses SQL.
+type parser struct {
+	toks []token
+	pos  int
+	errs []parseError
+}
+
+type parseError struct {
+	tok token
+	msg string
+}
+
+// A query is a SELECT statement that has been checked against a schema.
+type query struct {
+	text    string   // with $1 and so on for the holes
+	columns []column // of the result
+	holes   []column // what each hole is compared with
+}
+
+//fgo:comptime
+func (p *parser) peek() token { return p.toks[p.pos] }
+
+//fgo:comptime
+func (p *parser) next() token {
+	t := p.toks[p.pos]
+	if t.kind != endToken {
+		p.pos++
+	}
+	return t
+}
+
+//fgo:comptime
+func (p *parser) fail(t token, msg string) { p.errs = append(p.errs, parseError{t, msg}) }
+
+// unexpected reports that the next token is not what it should be.
+//
+//fgo:comptime
+func (p *parser) unexpected(want string) {
+	t := p.peek()
+	if t.kind == badToken {
+		p.fail(t, t.text)
+	} else {
+		p.fail(t, "expected "+want+", found "+t.String())
+	}
+}
+
+// word skips the next token if it is the keyword w.
+//
+//fgo:comptime
+func (p *parser) word(w string) bool {
+	if t := p.peek(); t.kind != wordToken || t.text != w {
+		return false
+	}
+	p.pos++
+	return true
+}
+
+//fgo:comptime
+func (p *parser) symbol(s string) bool {
+	if t := p.peek(); t.kind != symbolToken || t.text != s {
+		return false
+	}
+	p.pos++
+	return true
+}
+
+//fgo:comptime
+func (p *parser) needWord(w string) {
+	if len(p.errs) == 0 && !p.word(w) {
+		p.unexpected(upper(w))
+	}
+}
+
+//fgo:comptime
+func (p *parser) needSymbol(s string) {
+	if len(p.errs) == 0 && !p.symbol(s) {
+		p.unexpected(s)
+	}
+}
+
+//fgo:comptime
+func (p *parser) name(what string) token {
+	if p.peek().kind != wordToken {
+		if len(p.errs) == 0 {
+			p.unexpected("the name of " + what)
+		}
+		return p.peek()
+	}
+	return p.next()
+}
+
+// parseQuery parses and checks a statement. The holes are between texts.
+//
+//	SELECT * | column, ...
+//	FROM table
+//	[WHERE condition]
+//	[ORDER BY column [ASC | DESC], ...]
+//	[LIMIT number | hole]
+//
+// Unknown columns do not stop it, so that it can report all of them.
+//
+//fgo:comptime
+func parseQuery(s schema, texts []string) (query, []parseError) {
+	p := parser{toks: lex(texts)}
+	q := query{holes: make([]column, len(texts)-1)}
+
+	// The columns come before the table that they are in.
+	p.needWord("select")
+	var names []token
+	star := p.symbol("*")
+	if !star {
+		names = append(names, p.name("a column"))
+		for p.symbol(",") {
+			names = append(names, p.name("a column"))
+		}
+	}
+	p.needWord("from")
+	from := p.name("a table")
+	if len(p.errs) > 0 {
+		return q, p.errs
+	}
+	ti := s.table(from.text)
+	if ti < 0 {
+		p.fail(from, "unknown table "+from.text)
+		return q, p.errs
+	}
+	t := s.tables[ti]
+	if star {
+		q.columns = t.columns
+	}
+	for _, name := range names {
+		c, ok := p.column(t, name)
+		if !ok {
+			continue
+		}
+		for _, other := range q.columns {
+			if other.name == c.name {
+				p.fail(name, "column "+c.name+" is selected twice")
+			}
+		}
+		q.columns = append(q.columns, c)
+	}
+
+	unknown := len(p.errs)
+	if p.word("where") {
+		p.or(t, &q)
+	}
+	if p.word("order") {
+		p.need(p.word("by"), "BY")
+		for {
+			p.column(t, p.name("a column"))
+			if !p.word("asc") {
+				p.word("desc")
+			}
+			if !p.symbol(",") {
+				break
+			}
+		}
+	}
+	if p.word("limit") {
+		switch v := p.peek(); v.kind {
+		case holeToken:
+			q.holes[v.part] = column{name: "LIMIT", typ: "bigint"}
+			p.next()
+		case numberToken:
+			p.next()
+		default:
+			p.unexpected("a number")
+		}
+	}
+	p.symbol(";")
+	if len(p.errs) == unknown && p.peek().kind != endToken {
+		p.unexpected("end of statement")
+	}
+
+	for i, text := range texts {
+		if i > 0 {
+			q.text += "$" + strconv.Itoa(i)
+		}
+		q.text += text
+	}
+	return q, p.errs
+}
+
+//fgo:comptime
+func (p *parser) need(ok bool, want string) {
+	if !ok {
+		p.unexpected(want)
+	}
+}
+
+// column looks up a column of t.
+//
+//fgo:comptime
+func (p *parser) column(t table, name token) (column, bool) {
+	if name.kind != wordToken {
+		return column{}, false // which has been reported
+	}
+	i := t.column(name.text)
+	if i < 0 {
+		p.fail(name, "unknown column "+name.text+" in table "+t.name)
+		return column{}, false
+	}
+	return t.columns[i], true
+}
+
+// or parses conditions with OR, AND and parentheses.
+//
+//fgo:comptime
+func (p *parser) or(t table, q *query) {
+	p.and(t, q)
+	for p.word("or") {
+		p.and(t, q)
+	}
+}
+
+//fgo:comptime
+func (p *parser) and(t table, q *query) {
+	p.condition(t, q)
+	for p.word("and") {
+		p.condition(t, q)
+	}
+}
+
+// condition parses a comparison of a column:
+//
+//	column IS [NOT] NULL
+//	column = | <> | != | < | <= | > | >= hole | literal | column
+//
+//fgo:comptime
+func (p *parser) condition(t table, q *query) {
+	if p.symbol("(") {
+		p.or(t, q)
+		p.need(p.symbol(")"), ")")
+		return
+	}
+	if p.peek().kind != wordToken {
+		p.unexpected("a column")
+		return
+	}
+	c, known := p.column(t, p.next())
+	if p.word("is") {
+		p.word("not")
+		p.need(p.word("null"), "NULL")
+		return
+	}
+	op := p.peek()
+	switch op.text {
+	case "=", "<>", "!=", "<", "<=", ">", ">=":
+		p.pos++
+	default:
+		p.unexpected("a comparison")
+		return
+	}
+
+	v := p.peek()
+	typ := ""
+	switch v.kind {
+	case holeToken:
+		q.holes[v.part] = c
+	case numberToken:
+		typ = "number"
+	case stringToken:
+		typ = "text"
+	case wordToken:
+		if v.text == "true" || v.text == "false" {
+			typ = "boolean"
+		} else if other, ok := p.column(t, v); ok {
+			typ = other.typ
+		}
+	default:
+		p.unexpected("a value")
+		return
+	}
+	p.next()
+	number := c.typ == "integer" || c.typ == "bigint"
+	if known && typ != "" && typ != c.typ && !(number && (typ == "number" || typ == "integer" || typ == "bigint")) {
+		p.fail(v, "cannot compare "+c.name+" ("+c.typ+") with "+v.String()+" ("+typ+")")
+	}
+}
+
+//fgo:comptime
+func upper(s string) string {
+	t := ""
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if 'a' <= c && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		t += string(rune(c))
+	}
+	return t
+}
+
+// fieldName returns the Go name of a column: created_at is CreatedAt, and id
+// is ID.
+//
+//fgo:comptime
+func fieldName(name string) string {
+	field := ""
+	start := 0
+	for i := 0; i <= len(name); i++ {
+		if i < len(name) && name[i] != '_' {
+			continue
+		}
+		word := name[start:i]
+		start = i + 1
+		if word == "id" || word == "url" {
+			field += upper(word)
+		} else if word != "" {
+			field += upper(word[:1]) + word[1:]
+		}
+	}
+	return field
+}

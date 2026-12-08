@@ -1,0 +1,123 @@
+package sql
+
+// A token is a piece of SQL.
+type token struct {
+	kind  int
+	text  string // a word is in lower case, and a string has no quotes
+	part  int    // which of the texts it is in, or which hole it is
+	start int    // where it is in that text
+	end   int
+}
+
+const (
+	endToken = iota
+	wordToken
+	numberToken
+	stringToken
+	symbolToken
+	holeToken
+	badToken // text is what is wrong
+)
+
+// String describes t for an error.
+//
+//fgo:comptime
+func (t token) String() string {
+	switch t.kind {
+	case endToken:
+		return "end of statement"
+	case holeToken:
+		return "${...}"
+	case stringToken:
+		return "'" + t.text + "'"
+	}
+	return t.text
+}
+
+// lex returns the tokens of texts, between which there are holes, and a final
+// endToken.
+//
+//fgo:comptime
+func lex(texts []string) []token {
+	var toks []token
+	for part, s := range texts {
+		if part > 0 {
+			toks = append(toks, token{kind: holeToken, part: part - 1})
+		}
+		i := 0
+		for i < len(s) {
+			c := s[i]
+			start := i
+			i++
+			tok := token{kind: symbolToken, part: part, start: start}
+			switch {
+			case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+				continue
+			case c == '-' && i < len(s) && s[i] == '-':
+				for i < len(s) && s[i] != '\n' {
+					i++
+				}
+				if i < len(s) || part == len(texts)-1 {
+					continue
+				}
+				tok.kind = badToken
+				tok.text = "a comment cannot have a hole in it"
+			case isLetter(c):
+				for i < len(s) && (isLetter(s[i]) || isDigit(s[i])) {
+					i++
+				}
+				tok.kind = wordToken
+				tok.text = lower(s[start:i])
+			case isDigit(c):
+				for i < len(s) && isDigit(s[i]) {
+					i++
+				}
+				tok.kind = numberToken
+				tok.text = s[start:i]
+			case c == '\'':
+				for i < len(s) && s[i] != '\'' {
+					i++
+				}
+				if i == len(s) {
+					tok.kind = badToken
+					tok.text = "string is not terminated"
+				} else {
+					tok.kind = stringToken
+					tok.text = s[start+1 : i]
+					i++
+				}
+			case i < len(s) && (c == '<' && (s[i] == '=' || s[i] == '>') || (c == '>' || c == '!') && s[i] == '='):
+				i++
+				tok.text = s[start:i]
+			case c == '(' || c == ')' || c == ',' || c == ';' || c == '*' || c == '=' || c == '<' || c == '>':
+				tok.text = s[start:i]
+			default:
+				tok.kind = badToken
+				tok.text = "unexpected character " + s[start:i]
+			}
+			tok.end = i
+			toks = append(toks, tok)
+		}
+	}
+	last := len(texts) - 1
+	return append(toks, token{kind: endToken, part: last, start: len(texts[last]), end: len(texts[last])})
+}
+
+//fgo:comptime
+func isLetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || c == '_' }
+
+//fgo:comptime
+func isDigit(c byte) bool { return '0' <= c && c <= '9' }
+
+//fgo:comptime
+func lower(s string) string {
+	t := ""
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		t += string(rune(c))
+	}
+	return t
+}
