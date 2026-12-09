@@ -56,6 +56,29 @@ func TestInputsReadOnce(t *testing.T) {
 	}
 }
 
+// TestIsDirMissing checks that embed.IsDir reports false for a missing path
+// instead of failing, and still records the path, so that creating it later
+// changes the input.
+func TestIsDirMissing(t *testing.T) {
+	dir := t.TempDir()
+	in := &Inputs{Dir: dir, Hash: testHash}
+	v, ok := in.NativeCall("", "embed", "IsDir", []Value{str("later")})
+	if !ok || constant.BoolVal(v) {
+		t.Fatalf("IsDir(missing) = %v, %v; want false, true", v, ok)
+	}
+	list := in.List()
+	want := []Input{{Op: OpStat, Path: "later", State: StateMissing}}
+	if !reflect.DeepEqual(list, want) {
+		t.Fatalf("inputs = %v, want %v", list, want)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "later"), 0777); err != nil {
+		t.Fatal(err)
+	}
+	if got := list[0].Current(dir, "", testHash); got.State != stateIsDir {
+		t.Errorf("state after mkdir = %q, want %q", got.State, stateIsDir)
+	}
+}
+
 func TestInputsCurrent(t *testing.T) {
 	files := map[string]string{"d/f": "x", "s": "y"}
 	dir := t.TempDir()
