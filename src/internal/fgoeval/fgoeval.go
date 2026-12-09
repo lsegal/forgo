@@ -239,10 +239,7 @@ func (in *Inputs) NativeCall(dir, pkg, fn string, args []Value) (Value, bool) {
 	case "embed.IsDir":
 		path := ScalarString(args[0], "embed.IsDir")
 		info, err := in.stat(dir, path)
-		if err != nil {
-			Fail("forgo: embed.IsDir(%q): %s", path, err)
-		}
-		return constant.MakeBool(info.IsDir()), true
+		return constant.MakeBool(err == nil && info.IsDir()), true
 
 	case "embed.ReadDir":
 		path := ScalarString(args[0], "embed.ReadDir")
