@@ -50,6 +50,29 @@ a:hover { color: var(--color-accent-600); }
     </div>
   </section>
 
+  <section id="embedded" aria-label="Featured: type-checked embedded languages" style="padding:0 0 84px">
+    <hr style="height:5px;border:0;margin:0;border-top:2px solid var(--color-text);border-bottom:1px solid var(--color-text)">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr));gap:28px clamp(28px,5vw,84px);align-items:start;padding:42px 0">
+      <div>
+        <span style="display:block;font-size:13px;line-height:14px;letter-spacing:0.08em;text-transform:uppercase;color:var(--color-accent-700);margin:0 0 14px">Featured · Embedded languages</span>
+        <h2 style="font-family:var(--font-heading);font-weight:600;font-size:clamp(28px,3.4vw,42px);line-height:1.14;letter-spacing:-0.018em;margin:0">SQL in a string, checked by the compiler. Written as a library.</h2>
+        <p style="font-size:16px;line-height:28px;margin:20px 0 0;max-width:52ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">Comptime functions, typed macros and <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">comptime/embed</code> let an ordinary package check a language inside Go string literals when its callers compile. The SQL library in the examples reads the caller’s migrations, checks every <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">${expr}</code> hole against its column’s Go type, and returns typed rows. A hole of the wrong type, or an unknown column, is a compile error at that spot in the string, in <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">forgo build</code> and in the editor. No code generation, and forgo knows nothing about SQL.</p>
+        <p style="margin:20px 0 0"><a href="docs.html#embedded" style="font-size:15.5px">Build a type-checked embedded language →</a></p>
+      </div>
+      <div style="display:grid;gap:14px">
+        <pre style="margin:0;padding:22px 24px;background:var(--color-surface);border-radius:2px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px;line-height:22px;white-space:pre">var userID string <span style="color:var(--color-neutral-600)">// but users.id is a uuid column</span>
+
+users := sql.Query(ctx, db, `
+	SELECT id, email FROM users
+	WHERE id = ${<span style="color:var(--color-accent-700);text-decoration:underline wavy var(--color-accent-700);text-underline-offset:3px">userID</span>}
+`)?</pre>
+        <pre style="margin:0;padding:22px 24px;background:var(--color-surface);border-radius:2px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px;line-height:22px;white-space:pre-wrap">$ forgo build
+<span style="color:var(--color-accent-700)">./main.fgo:5:15: cannot use string for id (uuid), which needs example.com/sql/uuid.UUID</span></pre>
+      </div>
+    </div>
+    <hr style="height:0;border:0;border-top:1px solid var(--color-text);margin:0">
+  </section>
+
   <section aria-label="Fork facts" style="padding:0 0 84px">
     <hr style="height:5px;border:0;margin:0;border-top:2px solid var(--color-text);border-bottom:1px solid var(--color-text)">
     <p style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:14px 28px;margin:0;padding:14px 0;font-size:13px;line-height:14px;letter-spacing:0.08em;text-transform:uppercase;color:color-mix(in srgb,var(--color-text) 70%,transparent)">
