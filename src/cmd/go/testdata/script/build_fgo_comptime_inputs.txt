@@ -13,6 +13,8 @@ stdout '^file one$'
 stdout '^range ne$'
 stdout '^exists false$'
 stdout '^isdir false$'
+stdout '^later false$'
+stdout '^runtime isdir false$'
 stdout '^dir a.sql$'
 stdout '^all A$'
 stdout '^load 1$'
@@ -60,6 +62,15 @@ go build -v -o prog$GOEXE ./main
 stderr '^m/main$'
 exec ./prog$GOEXE
 stdout '^isdir true$'
+
+# Create a directory that was missing when IsDir tested it.
+mkdir main/later
+go build -v -o prog$GOEXE ./main
+stderr '^m/main$'
+exec ./prog$GOEXE
+stdout '^later true$'
+go build -v -o prog$GOEXE ./main
+! stderr .
 
 # Add a file to a directory that was listed, whose names are computed from
 # the listing.
@@ -212,6 +223,7 @@ const (
 	part   = embed.ReadFileRange("file.txt", 1, 2)
 	exists = embed.Exists("maybe")
 	isDir  = embed.IsDir("kind")
+	later  = embed.IsDir("later")
 	dir    = embed.ReadDir("migrations")
 	all    = readAll("migrations")
 	tree   = embed.Load("tree")
@@ -226,6 +238,8 @@ func main() {
 	fmt.Println("range", part)
 	fmt.Println("exists", exists)
 	fmt.Println("isdir", isDir)
+	fmt.Println("later", later)
+	fmt.Println("runtime isdir", embed.IsDir("nowhere"))
 	fmt.Println("dir", lines(dir))
 	fmt.Println("all", lines(all))
 

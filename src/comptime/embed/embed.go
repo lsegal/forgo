@@ -18,7 +18,8 @@
 //	const hasConfig = embed.Exists("config.json")
 //	const assetNames = embed.ReadDir("assets") // newline-joined names
 //
-// Every scalar-returning function here panics on error rather than
+// Every scalar-returning function here other than [Exists] and [IsDir],
+// which report false for a missing path, panics on error rather than
 // returning one, since a (string, error) result can't be folded into a
 // single compile-time constant. Callers that need to handle a
 // missing/unreadable file gracefully at runtime should use the os package
@@ -91,10 +92,7 @@ func Exists(path string) bool {
 // IsDir reports whether path exists and is a directory.
 func IsDir(path string) bool {
 	info, err := os.Stat(path)
-	if err != nil {
-		panic(err)
-	}
-	return info.IsDir()
+	return err == nil && info.IsDir()
 }
 
 // ReadDir returns the names of path's directory entries, one per line,
