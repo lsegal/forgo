@@ -63,7 +63,7 @@ func TestIsDirMissing(t *testing.T) {
 	dir := t.TempDir()
 	in := &Inputs{Dir: dir, Hash: testHash}
 	v, ok := in.NativeCall("", "embed", "IsDir", []Value{str("later")})
-	if !ok || constant.BoolVal(v) {
+	if b, isConst := v.(constant.Value); !ok || !isConst || constant.BoolVal(b) {
 		t.Fatalf("IsDir(missing) = %v, %v; want false, true", v, ok)
 	}
 	list := in.List()
