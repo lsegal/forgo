@@ -1274,13 +1274,15 @@ func fgoAlias(v *Value) *Value {
 
 // fgoIsRef reports whether v is a nogc pointer the pass counts: a
 // pointer to a struct that is not an address computed into some other
-// object, a global or the stack.
+// object, a global or the stack. SelectNAddr is the stack slot of a
+// call result passed in memory (amd64 has fewer result registers than
+// arm64, so more structs go there), which the caller copies right away.
 func fgoIsRef(v *Value) bool {
 	if !v.Type.FgoIsRCPtr() {
 		return false
 	}
 	switch fgoAlias(v).Op {
-	case OpOffPtr, OpAddPtr, OpPtrIndex, OpAddr, OpLocalAddr, OpSP, OpSB, OpGetClosurePtr:
+	case OpOffPtr, OpAddPtr, OpPtrIndex, OpAddr, OpLocalAddr, OpSelectNAddr, OpSP, OpSB, OpGetClosurePtr:
 		return false
 	}
 	return true
