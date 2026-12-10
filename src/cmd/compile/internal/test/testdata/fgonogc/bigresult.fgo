@@ -1,0 +1,58 @@
+// A nogc function returns a struct too large for result registers on
+// amd64 (but not on arm64), so its caller reads it from the call's
+// stack slot. Building this for amd64 once failed with "two final
+// stores" or "invalid auto-SPWRITE": the nogc pass counted the address
+// of that slot as if it were a nogc pointer.
+package main
+
+import "fmt"
+
+type token struct {
+	kind  int
+	text  string
+	start int
+	end   int
+}
+
+type value struct {
+	typ  string
+	hole int
+	tok  token
+	name string
+	text string
+}
+
+type parser struct {
+	toks []token
+	pos  int
+}
+
+//fgo:nogc
+//go:noinline
+func (p *parser) primary() value {
+	t := p.toks[p.pos]
+	p.pos++
+	if t.kind == 1 {
+		return value{typ: "number", hole: -1, tok: t}
+	}
+	return value{typ: "text", hole: -1, tok: t, text: t.text}
+}
+
+//fgo:nogc
+func (p *parser) cast() value {
+	v := p.primary()
+	for p.pos < len(p.toks) && p.toks[p.pos].text == "::" {
+		p.pos++
+		typ := p.primary().tok.text
+		v = value{typ: typ, hole: -1, tok: v.tok, name: v.name}
+	}
+	return v
+}
+
+func main() {
+	p := &parser{toks: []token{{kind: 1, text: "1"}, {text: "::"}, {text: "bigint"}}}
+	v := p.cast()
+	if v.typ != "bigint" || v.tok.text != "1" {
+		panic(fmt.Sprintf("got %q from %q", v.typ, v.tok.text))
+	}
+}
