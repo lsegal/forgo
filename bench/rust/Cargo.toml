@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["nogcbench"]
+
+# Release profile for every benchmark binary: whole-program LTO and one
+# codegen unit, so LLVM sees and inlines across the whole crate graph.
+# panic = "abort" drops the unwinding tables nothing here uses. The
+# target-cpu policy lives in .cargo/config.toml.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
