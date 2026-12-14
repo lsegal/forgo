@@ -1,0 +1,124 @@
+package main
+
+import "strconv"
+
+// trie: word counts in a trie whose nodes keep their children sorted by
+// letter, with lookups of random words between inserts.
+//
+// The original is persistent: each insert rebuilds its path and splices
+// the rebuilt child into a copy of its parent's children. Nothing keeps
+// old versions, so this version owns the trie and inserts in place, as the
+// Rust version does: an insert walks down the existing nodes, incrementing
+// the last one's count, and only a new child changes its parent's
+// children. Children are found by binary search over the sorted letters,
+// in lookups as well as inserts.
+
+type Trie struct {
+	Ch    byte
+	Count int
+	Kids  []*Trie
+}
+
+// child returns the index of t's child for c, or where it would go.
+func (t *Trie) child(c byte) (int, bool) {
+	kids := t.Kids
+	lo, hi := 0, len(kids)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if kids[m].Ch < c {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo, lo < len(kids) && kids[lo].Ch == c
+}
+
+func insertWord(t *Trie, w string) {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			// nogc code builds a new slice rather than assigning an
+			// element of a slice of struct pointers in a field.
+			t.Kids = append(append(t.Kids[:j:j], &Trie{Ch: w[i]}), t.Kids[j:]...)
+		}
+		t = t.Kids[j]
+	}
+	t.Count++
+}
+
+func lookup(t *Trie, w string) int {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		return 0 if !ok
+		t = t.Kids[j]
+	}
+	return t.Count
+}
+
+// trieSum folds every node's letter and count, in order.
+func trieSum(t *Trie) uint64 {
+	s := uint64(t.Ch)*31 + uint64(t.Count)
+	for _, k := range t.Kids {
+		s = s*1_000_003 + trieSum(k)
+	}
+	return s
+}
+
+// trieVocab is the words trieWords inserts, made at compile time as in
+// examples/nogcbench/trie.fgo.
+const trieVocab = makeVocab(50_000)
+
+// trieRng is the generator's state after making the words.
+const trieRng = vocabRng(50_000)
+
+//fgo:comptime
+func makeVocab(n int) []string {
+	syllables := []string{"ka", "lo", "mi", "ne", "ru", "sa", "ti", "vo", "ze", "pa", "qu", "do"}
+	var s uint64 = 5
+	vocab := make([]string, 0, n)
+	for i := range n {
+		s = xorshift(s)
+		w := ""
+		for k := 2 + int(s%4); k > 0; k-- {
+			s = xorshift(s)
+			w += syllables[s%uint64(len(syllables))]
+		}
+		vocab = append(vocab, w+strconv.Itoa(i%7))
+	}
+	return vocab
+}
+
+//fgo:comptime
+func vocabRng(n int) uint64 {
+	var s uint64 = 5
+	for range n {
+		s = xorshift(s)
+		for k := 2 + int(s%4); k > 0; k-- {
+			s = xorshift(s)
+		}
+	}
+	return s
+}
+
+//fgo:comptime
+func xorshift(s uint64) uint64 {
+	s ^= s << 13
+	s ^= s >> 7
+	s ^= s << 17
+	return s
+}
+
+func trieWords(scale int) uint64 {
+	r, vocab := rng{trieRng}, trieVocab
+	t := &Trie{}
+	var hits uint64
+	for i := range 150_000 * scale {
+		x := r.next() % 1_000_000
+		insertWord(t, vocab[x*x/1_000_000*uint64(len(vocab))/1_000_000])
+		if i%4 == 0 {
+			hits += uint64(lookup(t, vocab[r.next()%uint64(len(vocab))]))
+		}
+	}
+	return hits + trieSum(t)
+}

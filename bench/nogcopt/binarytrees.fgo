@@ -1,0 +1,49 @@
+package main
+
+// binarytrees: a long-lived tree, and many short-lived trees built, walked
+// and dropped.
+//
+// The Rust version allocates each tree in a bump arena and resets the
+// arena between trees. The forgo equivalent is a slab: nodes live in one
+// reusable []node and refer to their children by index, so a node costs
+// an append, and dropping a tree is truncating the slab to zero, which
+// keeps its memory for the next tree. Neither the GC nor nogc's reference
+// counts see individual nodes.
+
+type node struct {
+	left, right int32 // indexes into the slab; -1 for none
+}
+
+// bottomUp appends a tree of the given depth to nodes, children first,
+// and returns the slab and the root's index.
+func bottomUp(nodes []node, depth int) ([]node, int32) {
+	if depth <= 0 {
+		return append(nodes, node{-1, -1}), int32(len(nodes))
+	}
+	nodes, l := bottomUp(nodes, depth-1)
+	nodes, r := bottomUp(nodes, depth-1)
+	return append(nodes, node{l, r}), int32(len(nodes))
+}
+
+func checkTree(nodes []node, i int32) uint64 {
+	n := nodes[i]
+	if n.left < 0 {
+		return 1
+	}
+	return 1 + checkTree(nodes, n.left) + checkTree(nodes, n.right)
+}
+
+func binaryTrees(scale int) uint64 {
+	maxDepth := 14 + scaleBits(scale)
+	slab := make([]node, 0, 2<<(maxDepth+1))
+	slab, root := bottomUp(slab, maxDepth+1)
+	sum := checkTree(slab, root)
+	longLived, llRoot := bottomUp(make([]node, 0, 2<<maxDepth), maxDepth)
+	for d := 4; d <= maxDepth; d += 2 {
+		for range 1 << (maxDepth - d + 4) {
+			slab, root = bottomUp(slab[:0], d)
+			sum += checkTree(slab, root)
+		}
+	}
+	return sum + checkTree(longLived, llRoot)
+}
