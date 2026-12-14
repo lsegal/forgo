@@ -304,3 +304,67 @@ func TestSitePagesHaveRegions(t *testing.T) {
 		}
 	}
 }
+
+// withOpt adds the best-effort builds to a harness file: nogc-opt taking
+// optMs + i on run i, gc-opt 0.8×optMs + i.
+func withOpt(h map[string]any, reps int, optMs map[string]float64) map[string]any {
+	results := h["results"].([]map[string]any)
+	for _, name := range []string{"binarytrees", "trie"} {
+		for impl, base := range map[string]float64{"forgo-nogc-opt": optMs[name], "forgo-gc-opt": 0.8 * optMs[name]} {
+			var samples []map[string]any
+			for i := range reps {
+				samples = append(samples, map[string]any{"wall_ns": (base + float64(i)) * 1e6, "checksum": "42"})
+			}
+			results = append(results, map[string]any{"benchmark": name, "implementation": impl, "iterations": reps, "checksum_ok": true, "samples": samples})
+		}
+	}
+	h["results"] = results
+	return h
+}
+
+// The best-effort builds get their own columns, ratios, chart bars and
+// history lines, after nogc and gc.
+func TestReportWithOpt(t *testing.T) {
+	tmp := t.TempDir()
+	in, out, site := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out"), newSite(t)
+	ms := map[string]float64{"binarytrees": 100, "trie": 10}
+	writeHarness(t, in, withOpt(harness(5, ms, map[string]float64{"binarytrees": 50, "trie": 20}), 5, map[string]float64{"binarytrees": 60, "trie": 5}))
+	if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-14")...)); err != nil {
+		t.Fatal(err)
+	}
+	r := new(Run)
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(out, "report.json"))), r); err != nil {
+		t.Fatal(err)
+	}
+	bt := r.Benchmarks[0]
+	if bt.NogcOpt == nil || bt.NogcOpt.Median != 62e6 || math.Abs(bt.RatioNogcOpt-62.0/52) > 1e-9 || bt.WinnerNogcOpt != "rust" {
+		t.Errorf("binarytrees nogc-opt = %+v, ratio %v, winner %s", bt.NogcOpt, bt.RatioNogcOpt, bt.WinnerNogcOpt)
+	}
+	if bt.GCOpt == nil || bt.GCOpt.Median != 50e6 || bt.WinnerGCOpt != "forgo" {
+		t.Errorf("binarytrees gc-opt = %+v, winner %s", bt.GCOpt, bt.WinnerGCOpt)
+	}
+	if tr := r.Benchmarks[1]; tr.WinnerNogcOpt != "forgo" || tr.WinnerGCOpt != "forgo" {
+		t.Errorf("trie opt winners = %s, %s, want forgo", tr.WinnerNogcOpt, tr.WinnerGCOpt)
+	}
+	md := read(t, filepath.Join(out, "report.md"))
+	for _, want := range []string{"# forgo (nogc, gc, nogc-opt, gc-opt) vs Rust", "| nogc-opt median | nogc-opt min–max |", "| nogc-opt/Rust | gc-opt/Rust |", "Geometric mean ratio (forgo gc-opt/Rust)", "best-effort forgo versions in bench/nogcopt"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report.md lacks %q:\n%s", want, md)
+		}
+	}
+	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	page := read(t, filepath.Join(site, "benchmarks.html"))
+	for _, want := range []string{"forgo nogc-opt", "gc-opt min–max", "geometric mean, nogc-opt", "2026-12-14 · gc-opt geometric mean", "The nogc-opt build is faster on"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("benchmarks.html lacks %q", want)
+		}
+	}
+	front := read(t, filepath.Join(site, "index.html"))
+	for _, want := range []string{"nogc-opt: Rust 1.19× faster", "gc-opt: forgo 1.04× faster", "gc-opt: forgo"} {
+		if !strings.Contains(front, want) {
+			t.Errorf("index.html lacks %q", want)
+		}
+	}
+}

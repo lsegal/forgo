@@ -11,13 +11,15 @@ import (
 // benchmark.
 type Samples struct {
 	order []string
-	forgo map[string][]float64
-	gc    map[string][]float64
-	rust  map[string][]float64
+	by    map[string]map[string][]float64 // implementation → benchmark → wall times
 }
 
 func newSamples() *Samples {
-	return &Samples{forgo: map[string][]float64{}, gc: map[string][]float64{}, rust: map[string][]float64{}}
+	s := &Samples{by: map[string]map[string][]float64{"rust": {}}}
+	for _, b := range builds {
+		s.by[b.Impl] = map[string][]float64{}
+	}
+	return s
 }
 
 // harnessFile is the JSON the harness writes (bench/harness; its fields
@@ -46,9 +48,8 @@ type harnessFile struct {
 }
 
 // readHarness reads the harness results file into s, and fills in what r
-// does not set yet from it: the commit, host, toolchains and scale. The
-// forgo-nogc results are the forgo side, forgo-gc results the garbage
-// collected build.
+// does not set yet from it: the commit, host, toolchains and scale. Results of
+// implementations the report does not know are skipped.
 func readHarness(name string, s *Samples, r *Run) (err error) {
 	data := os.ReadFile(name)?
 	var f harnessFile
@@ -58,17 +59,8 @@ func readHarness(name string, s *Samples, r *Run) (err error) {
 	throw fmt.Errorf("%s: checksums differ between implementations", name) if !f.ChecksumsMatch
 	throw fmt.Errorf("%s: no results", name) if len(f.Results) == 0
 	for _, res := range f.Results {
-		var m map[string][]float64
-		switch res.Implementation {
-		case "forgo-nogc":
-			m = s.forgo
-		case "forgo-gc":
-			m = s.gc
-		case "rust":
-			m = s.rust
-		default:
-			continue
-		}
+		m, ok := s.by[res.Implementation]
+		continue if !ok
 		throw fmt.Errorf("%s: %s/%s checksum mismatch", name, res.Implementation, res.Benchmark) if !res.ChecksumOK
 		s.order = append(s.order, res.Benchmark) if !slices.Contains(s.order, res.Benchmark)
 		for _, x := range res.Samples {
