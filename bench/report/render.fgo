@@ -22,8 +22,6 @@ const (
 	chartFont = "font-family:inherit;font-size:13px"
 )
 
-const rustSource = "https://github.com/lsegal/forgo/tree/release-branch.go1.27/bench/rust"
-
 func esc(s string) string { return html.EscapeString(s) }
 
 // replaceRegion replaces the text between <!-- bench:NAME --> and
@@ -94,10 +92,10 @@ func barChart(r *Run) string {
 // geometric mean as the headline line, each benchmark as a thin line.
 func historyChart(runs []*Run) string {
 	const (
-		w            = 760.0
-		h            = 300.0
-		left, right  = 48.0, 110.0
-		top, bottom  = 16.0, 40.0
+		w           = 760.0
+		h           = 300.0
+		left, right = 48.0, 110.0
+		top, bottom = 16.0, 40.0
 	)
 	plotW, plotH := w-left-right, h-top-bottom
 	lo, hi := 0.8, 1.25

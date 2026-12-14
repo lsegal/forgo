@@ -43,9 +43,9 @@ type Toolchains struct {
 // Benchmark compares the two sides of one workload. Ratio is the forgo
 // median over the Rust median, so above 1 means Rust was faster.
 type Benchmark struct {
-	Name   string `json:"name"`
-	Forgo  Stats  `json:"forgo"`
-	Rust   Stats  `json:"rust"`
+	Name   string  `json:"name"`
+	Forgo  Stats   `json:"forgo"`
+	Rust   Stats   `json:"rust"`
 	Ratio  float64 `json:"ratio"`
 	Winner string  `json:"winner"`
 }
