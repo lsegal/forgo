@@ -137,9 +137,30 @@ func (tl *forgoTryLowerer) switchStmt(fn forgoFuncCtx, x *syntax.SwitchStmt) []s
 	if !movedInit {
 		return append(pre, x)
 	}
-	blk := &syntax.BlockStmt{List: append(pre, x), Rbrace: x.Rbrace}
-	blk.SetPos(x.Pos())
-	return []syntax.Stmt{blk}
+	return []syntax.Stmt{forgoBlockOf(append(pre, x), x.Pos(), x.Rbrace)}
+}
+
+// forgoBlockOf returns a block holding list, opening at pos and closing at
+// rbrace.
+func forgoBlockOf(list []syntax.Stmt, pos, rbrace syntax.Pos) *syntax.BlockStmt {
+	blk := &syntax.BlockStmt{List: list, Rbrace: rbrace}
+	blk.SetPos(pos)
+	return blk
+}
+
+// forgoStmtEnd returns the closing brace of the last block in an if/else
+// chain, the end of the source the statement covers.
+func forgoStmtEnd(x *syntax.IfStmt) syntax.Pos {
+	for {
+		switch e := x.Else.(type) {
+		case *syntax.BlockStmt:
+			return e.Rbrace
+		case *syntax.IfStmt:
+			x = e
+			continue
+		}
+		return x.Then.Rbrace
+	}
 }
 
 func (tl *forgoTryLowerer) stmt(fn forgoFuncCtx, s syntax.Stmt) []syntax.Stmt {
@@ -191,7 +212,14 @@ func (tl *forgoTryLowerer) stmt(fn forgoFuncCtx, s syntax.Stmt) []syntax.Stmt {
 
 	case *syntax.IfStmt:
 		var pre []syntax.Stmt
-		if x.Init != nil {
+		// The init runs before the condition, so when the condition holds
+		// a `?` the init moves out of the header, ahead of the hoisted
+		// statements, inside a block that keeps its variables scoped.
+		movedInit := x.Init != nil && containsTry(x.Cond)
+		if movedInit {
+			pre = tl.stmt(fn, x.Init)
+			x.Init = nil
+		} else if x.Init != nil {
 			x.Init = tl.simpleStmt(fn, x.Init, &pre)
 		}
 		x.Cond = tl.expr(fn, x.Cond, &pre)
@@ -200,7 +228,14 @@ func (tl *forgoTryLowerer) stmt(fn forgoFuncCtx, s syntax.Stmt) []syntax.Stmt {
 		case *syntax.BlockStmt:
 			tl.block(fn, e)
 		case *syntax.IfStmt:
-			tl.stmt(fn, e)
+			// An else if whose header hoists statements becomes an
+			// else block holding them and the if.
+			if out := tl.stmt(fn, e); len(out) != 1 || out[0] != syntax.Stmt(e) {
+				x.Else = forgoBlockOf(out, e.Pos(), forgoStmtEnd(e))
+			}
+		}
+		if movedInit {
+			return []syntax.Stmt{forgoBlockOf(append(pre, x), x.Pos(), forgoStmtEnd(x))}
 		}
 		return append(pre, x)
 
