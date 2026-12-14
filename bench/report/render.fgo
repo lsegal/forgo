@@ -90,16 +90,6 @@ func barChart(r *Run) string {
 	return b.String()
 }
 
-// niceStep picks a tick step that gives about n ticks over span.
-func niceStep(span float64, n int) float64 {
-	raw := span / float64(n)
-	p := math.Pow(10, math.Floor(math.Log10(raw)))
-	for _, m := range []float64{1, 2, 2.5, 5, 10} {
-		return m * p if m*p >= raw
-	}
-	return 10 * p
-}
-
 // historyChart draws the forgo/Rust ratio of every stored run: the
 // geometric mean as the headline line, each benchmark as a thin line.
 func historyChart(runs []*Run) string {
@@ -113,30 +103,38 @@ func historyChart(runs []*Run) string {
 	lo, hi := 0.8, 1.25
 	for _, r := range runs {
 		for _, b := range r.Benchmarks {
-			lo = math.Min(lo, b.Ratio*0.95)
-			hi = math.Max(hi, b.Ratio*1.05)
+			lo = math.Min(lo, b.Ratio*0.9)
+			hi = math.Max(hi, b.Ratio*1.1)
 		}
 	}
-	step := niceStep(hi-lo, 5)
-	lo, hi = math.Floor(lo/step)*step, math.Ceil(hi/step)*step
-	lo = math.Max(lo, 0)
+	// A log scale: 2× either way is the same distance from parity.
 	xAt := func(i int) float64 {
 		return left + plotW/2 if len(runs) == 1
 		return left + plotW*float64(i)/float64(len(runs)-1)
 	}
-	yAt := func(v float64) float64 { return top + plotH*(hi-v)/(hi-lo) }
+	yAt := func(v float64) float64 { return top + plotH*math.Log(hi/v)/math.Log(hi/lo) }
+	var ticks []float64
+	for _, v := range []float64{0.125, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64} {
+		ticks = append(ticks, v) if v >= lo && v <= hi
+	}
+	for len(ticks) > 7 {
+		var thin []float64
+		for i, v := range ticks {
+			thin = append(thin, v) if i%2 == 0 || v == 1
+		}
+		ticks = thin
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg viewBox="0 0 %.0f %.0f" width="100%%" role="img" aria-labelledby="bench-history-title" style="display:block;max-width:%.0fpx;height:auto">`, w, h, w)
-	b.WriteString(`<title id="bench-history-title">forgo/Rust time ratio per run; below 1 means forgo was faster</title>`)
-	for v := lo; v <= hi+step/2; v += step {
+	b.WriteString(`<title id="bench-history-title">forgo/Rust time ratio per run, on a log scale; below 1 means forgo was faster</title>`)
+	for _, v := range ticks {
 		y := yAt(v)
 		fmt.Fprintf(&b, `<path d="M%.0f %.1fH%.0f" style="stroke:%s;stroke-width:1"/>`, left, y, left+plotW, gridInk)
 		fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" text-anchor="end" style="%s;font-size:12px;fill:%s">%.2g×</text>`, left-6, y+4, chartFont, mutedInk, v)
 	}
 	py := yAt(1)
 	fmt.Fprintf(&b, `<path d="M%.0f %.1fH%.0f" style="stroke:%s;stroke-width:1.5;stroke-dasharray:4 4"/>`, left, py, left+plotW, textInk)
-	fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" style="%s;font-size:12px;fill:%s">parity</text>`, left+plotW+6, py+4, chartFont, mutedInk)
 
 	// Date labels: the first, the last, and a few in between.
 	every := (len(runs) + 5) / 6
@@ -151,7 +149,7 @@ func historyChart(runs []*Run) string {
 		text string
 		ink  string
 	}
-	var ends []endLabel
+	ends := []endLabel{{py, "parity", mutedInk}}
 	names := runs[len(runs)-1].Benchmarks
 	for _, nb := range names {
 		var d strings.Builder
@@ -220,8 +218,8 @@ func ratioChart(r *Run) string {
 	fmt.Fprintf(&b, `<text x="%.0f" y="12" style="%s;font-size:12px;fill:%s">Rust faster →</text>`, center+6, chartFont, mutedInk)
 	for i, x := range r.Benchmarks {
 		y := 22 + rowH*float64(i)
-		// log2 of the ratio, so 2× either way is the same length; capped at 4×.
-		l := math.Max(-2, math.Min(2, math.Log2(x.Ratio))) / 2 * half
+		// log2 of the ratio, so 2× either way is the same length; capped at 16×.
+		l := math.Max(-4, math.Min(4, math.Log2(x.Ratio))) / 4 * half
 		fill, label := rustFill, fmt.Sprintf("Rust %.2f× faster", x.Ratio)
 		switch x.Winner {
 		case "forgo":
@@ -312,7 +310,7 @@ func resultsHTML(runs []*Run) string {
 	fmt.Fprintf(&b, "<figure style=\"margin:24px 0 0\">%s</figure>\n", barChart(r))
 	b.WriteString(htmlTable(r) + "\n")
 	fmt.Fprintf(&b, "<h2 id=\"history\" %s>History</h2>\n", hStyle)
-	fmt.Fprintf(&b, "<p %s>The ratio of forgo’s median time to Rust’s, per run. Below the parity line forgo was faster, above it Rust was. The thick line is the geometric mean over all benchmarks; the thin lines are the individual benchmarks. %d run(s) so far.</p>\n", pStyle, len(runs))
+	fmt.Fprintf(&b, "<p %s>The ratio of forgo’s median time to Rust’s, per run, on a log scale. Below the parity line forgo was faster, above it Rust was. The thick line is the geometric mean over all benchmarks; the thin lines are the individual benchmarks. %d run(s) so far.</p>\n", pStyle, len(runs))
 	fmt.Fprintf(&b, "<figure style=\"margin:24px 0 0\">%s</figure>", historyChart(runs))
 	return b.String()
 }
