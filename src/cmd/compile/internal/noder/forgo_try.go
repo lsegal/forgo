@@ -82,11 +82,64 @@ func (tl *forgoTryLowerer) tempName() string {
 }
 
 func (tl *forgoTryLowerer) block(fn forgoFuncCtx, b *syntax.BlockStmt) {
+	b.List = tl.stmtList(fn, b.List)
+}
+
+func (tl *forgoTryLowerer) stmtList(fn forgoFuncCtx, list []syntax.Stmt) []syntax.Stmt {
 	var out []syntax.Stmt
-	for _, s := range b.List {
+	for _, s := range list {
 		out = append(out, tl.stmt(fn, s)...)
 	}
-	b.List = out
+	return out
+}
+
+// forgoIsBreakTarget reports whether s is a statement a labeled break or
+// continue can target, so a label on it must stay on it.
+func forgoIsBreakTarget(s syntax.Stmt) bool {
+	switch s.(type) {
+	case *syntax.ForStmt, *syntax.SwitchStmt, *syntax.SelectStmt:
+		return true
+	}
+	return false
+}
+
+// switchStmt lowers a `?` in a switch statement's init, tag or type switch
+// guard, and in its clause bodies. The init runs before the tag, so when
+// the tag holds a `?` the init moves out of the header, ahead of the
+// hoisted statements, inside a block that keeps its variables scoped to
+// the switch. Case expressions are evaluated lazily, one at a time, so a
+// `?` in one cannot be hoisted ahead of the switch and is reported.
+func (tl *forgoTryLowerer) switchStmt(fn forgoFuncCtx, x *syntax.SwitchStmt) []syntax.Stmt {
+	var pre []syntax.Stmt
+	tag := x.Tag
+	guard, isGuard := tag.(*syntax.TypeSwitchGuard)
+	if isGuard {
+		tag = guard.X
+	}
+	movedInit := x.Init != nil && containsTry(tag)
+	if movedInit {
+		pre = tl.stmt(fn, x.Init)
+		x.Init = nil
+	} else if x.Init != nil {
+		x.Init = tl.simpleStmt(fn, x.Init, &pre)
+	}
+	if isGuard {
+		guard.X = tl.expr(fn, guard.X, &pre)
+	} else {
+		x.Tag = tl.exprOrNil(fn, x.Tag, &pre)
+	}
+	for _, c := range x.Body {
+		if containsTry(c.Cases) {
+			tl.errorf(c.Pos(), "forgo: ? cannot be used in a switch case expression; compute the value before the switch")
+		}
+		c.Body = tl.stmtList(fn, c.Body)
+	}
+	if !movedInit {
+		return append(pre, x)
+	}
+	blk := &syntax.BlockStmt{List: append(pre, x), Rbrace: x.Rbrace}
+	blk.SetPos(x.Pos())
+	return []syntax.Stmt{blk}
 }
 
 func (tl *forgoTryLowerer) stmt(fn forgoFuncCtx, s syntax.Stmt) []syntax.Stmt {
@@ -154,9 +207,21 @@ func (tl *forgoTryLowerer) stmt(fn forgoFuncCtx, s syntax.Stmt) []syntax.Stmt {
 	case *syntax.ForStmt:
 		return tl.forStmt(fn, x)
 
+	case *syntax.SwitchStmt:
+		return tl.switchStmt(fn, x)
+
+	case *syntax.SelectStmt:
+		for _, c := range x.Body {
+			if c.Comm != nil && containsTry(simpleStmtExpr(c.Comm)) {
+				tl.errorf(c.Pos(), "forgo: ? cannot be used in a select case; move the fallible call before the select")
+			}
+			c.Body = tl.stmtList(fn, c.Body)
+		}
+		return []syntax.Stmt{x}
+
 	case *syntax.LabeledStmt:
 		out := tl.stmt(fn, x.Stmt)
-		if len(out) != 1 {
+		if len(out) != 1 || out[0] != x.Stmt && forgoIsBreakTarget(x.Stmt) {
 			tl.errorf(x.Pos(), "forgo: ? here would require hoisting statements before label %s; move the fallible call out of the labeled statement", x.Label.Value)
 			return []syntax.Stmt{x}
 		}
