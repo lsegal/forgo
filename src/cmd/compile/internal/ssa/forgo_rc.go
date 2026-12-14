@@ -274,6 +274,7 @@ func (p *fgoRCPass) run() {
 		p.vetIf(v.objs, v.m, v.masks, v.keep)
 	}
 	p.inlineCounts()
+	p.inlineStores()
 	p.removeWithEnds()
 	if len(p.shadow)+len(p.tokens)+len(p.bufs) > 0 {
 		var owned []*ir.Name
@@ -762,22 +763,19 @@ func (p *fgoRCPass) inlineCounts() {
 		ours := map[*Value]bool{}
 		nv := func(v *Value) *Value { ours[v] = true; return v }
 
-		// fast := ptr is in the arena, in a chunk with no handed-off
-		// objects (the chunk flag read is from chunk 0 otherwise).
+		// in := ptr is in the arena; fast := and in a chunk with no
+		// handed-off objects (read in nn, once in is known).
+		nn := f.NewBlock(BlockIf)
 		sb := nv(b.NewValue0(pos, OpSB, ts.Uintptr))
 		arena := nv(b.NewValue1A(pos, OpAddr, ts.UintptrPtr, f.Config.ctxt.Lookup("runtime.fgoArena"), sb))
-		ld := func(off int64) *Value {
-			a := nv(b.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, off, arena))
-			return nv(b.NewValue2(pos, OpLoad, ts.Uintptr, a, m))
-		}
-		lo, chunks := ld(0), ld(16)
+		lo := nv(b.NewValue2(pos, OpLoad, ts.Uintptr, arena, m))
 		u := nv(b.NewValue2(pos, OpConvert, ts.Uintptr, ptr, m))
 		d := nv(b.NewValue2(pos, OpSub64, ts.Uintptr, u, lo))
 		in := nv(b.NewValue2(pos, OpLess64U, ts.Bool, d, p.uintptrConst(fgoArenaSize)))
-		in64 := nv(b.NewValue1(pos, OpZeroExt8to64, ts.Uintptr, nv(b.NewValue1(pos, OpCvtBoolToUint8, ts.UInt8, in))))
-		idx := nv(b.NewValue2(pos, OpMul64, ts.Uintptr, nv(b.NewValue2(pos, OpLsh64x64, ts.Uintptr, nv(b.NewValue2(pos, OpRsh64Ux64, ts.Uintptr, d, p.uintptrConst(16))), p.uintptrConst(2))), in64))
-		flag := nv(b.NewValue2(pos, OpLoad, ts.UInt32, nv(b.NewValue2(pos, OpConvert, ts.UInt32Ptr, nv(b.NewValue2(pos, OpAdd64, ts.Uintptr, chunks, idx)), m)), m))
-		fast := nv(b.NewValue2(pos, OpAndB, ts.Bool, in, nv(b.NewValue2(pos, OpEq32, ts.Bool, flag, nv(f.ConstInt32(ts.UInt32, 0))))))
+		chunks := nn.NewValue2(pos, OpLoad, ts.Uintptr, nn.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, 16, arena), m)
+		idx := nn.NewValue2(pos, OpLsh64x64, ts.Uintptr, nn.NewValue2(pos, OpRsh64Ux64, ts.Uintptr, d, p.uintptrConst(16)), p.uintptrConst(2))
+		flag := nn.NewValue2(pos, OpLoad, ts.UInt32, nn.NewValue2(pos, OpConvert, ts.UInt32Ptr, nn.NewValue2(pos, OpAdd64, ts.Uintptr, chunks, idx), m), m)
+		fast := nn.NewValue2(pos, OpEq32, ts.Bool, flag, f.ConstInt32(ts.UInt32, 0))
 
 		// Users of the call's memory now follow the new blocks.
 		type use struct {
@@ -810,7 +808,7 @@ func (p *fgoRCPass) inlineCounts() {
 		// pointers nogc code does not count (the GC's, the stack's, and
 		// globals), skip the call.
 		// nn: if fast { fastB } else { slow }
-		nn, fastB, slow, skipB := f.NewBlock(BlockIf), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain)
+		fastB, slow, skipB := f.NewBlock(BlockPlain), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain)
 		for _, x := range []*Block{nn, fastB, slow, skipB} {
 			x.Pos = pos
 		}
@@ -878,6 +876,109 @@ func (p *fgoRCPass) inlineCounts() {
 			u.v.SetArg(u.i, mphi)
 		}
 		// The call is gone: its memory result becomes the merged memory.
+		for i, v := range b.Values {
+			if v == call {
+				b.Values = append(b.Values[:i], b.Values[i+1:]...)
+				break
+			}
+		}
+		for i, v := range b.Values {
+			if v == mo {
+				b.Values = append(b.Values[:i], b.Values[i+1:]...)
+				break
+			}
+		}
+		mo.resetArgs()
+		mo.Op = OpCopy
+		mo.AuxInt = 0
+		mo.Block = cont
+		mo.AddArg(mphi)
+		cont.Values = append(cont.Values, mo)
+		call.resetArgs()
+		call.Op = OpInvalid
+		call.Aux = nil
+		f.freeValue(call)
+	}
+	f.invalidateCFG()
+}
+
+// inlineStores turns the fgoRCStore and fgoRCStoreGC calls lowerStores
+// made into inline code for stores in which neither the object nor the
+// stored pointer is in the nogc arena: nil, or pointers nogc code does
+// not count, such as the objects it allocates on the GC heap
+// (types.FgoAllocGC). Those are ordinary stores, which get a write
+// barrier like any other. Anything else still calls the runtime.
+func (p *fgoRCPass) inlineStores() {
+	f := p.f
+	if f.Config.PtrSize != 8 {
+		return
+	}
+	var calls []*Value
+	for _, b := range f.Blocks {
+		for _, v := range b.Values {
+			if v.Op == OpStaticLECall {
+				if fn := v.Aux.(*AuxCall).Fn; fn == p.syms.store || fn == p.syms.storeGC {
+					calls = append(calls, v)
+				}
+			}
+		}
+	}
+	ts := f.Config.Types
+	for _, call := range calls {
+		b := call.Block
+		pos := call.Pos.WithNotStmt()
+		base, slot, val, m := call.Args[0], call.Args[1], call.Args[2], call.Args[3]
+		mo := p.memOfCall(call)
+		ours := map[*Value]bool{}
+		nv := func(v *Value) *Value { ours[v] = true; return v }
+
+		// outside := neither base nor val is in the arena.
+		sb := nv(b.NewValue0(pos, OpSB, ts.Uintptr))
+		arena := nv(b.NewValue1A(pos, OpAddr, ts.UintptrPtr, f.Config.ctxt.Lookup("runtime.fgoArena"), sb))
+		lo := nv(b.NewValue2(pos, OpLoad, ts.Uintptr, arena, m))
+		out := func(x *Value) *Value {
+			u := nv(b.NewValue2(pos, OpConvert, ts.Uintptr, x, m))
+			d := nv(b.NewValue2(pos, OpSub64, ts.Uintptr, u, lo))
+			return nv(b.NewValue2(pos, OpLeq64U, ts.Bool, p.uintptrConst(fgoArenaSize), d))
+		}
+		outside := nv(b.NewValue2(pos, OpAndB, ts.Bool, out(base), out(val)))
+
+		type use struct {
+			v *Value
+			i int
+		}
+		var uses []use
+		for _, bb := range f.Blocks {
+			for _, v := range bb.Values {
+				for i, a := range v.Args {
+					if a == mo {
+						uses = append(uses, use{v, i})
+					}
+				}
+			}
+		}
+		skip := map[*Value]bool{call: true, mo: true}
+		for v := range ours {
+			skip[v] = true
+		}
+		cont := p.splitAt(b, mo, skip)
+
+		// b: if outside { plain } else { slow }
+		plain, slow := f.NewBlock(BlockPlain), f.NewBlock(BlockPlain)
+		plain.Pos, slow.Pos = pos, pos
+		b.Kind = BlockIf
+		b.SetControl(outside)
+		b.AddEdgeTo(plain)
+		b.AddEdgeTo(slow)
+		st := plain.NewValue3A(pos, OpStore, types.TypeMem, val.Type, slot, val, m)
+		plain.AddEdgeTo(cont)
+		_, smem, _ := p.callAt(slow, pos, call.Aux.(*AuxCall).Fn, []*Value{base, slot, val}, nil, m)
+		slow.AddEdgeTo(cont)
+
+		mphi := cont.NewValue2(pos, OpPhi, types.TypeMem, st, smem)
+		for _, u := range uses {
+			u.v.SetArg(u.i, mphi)
+		}
 		for i, v := range b.Values {
 			if v == call {
 				b.Values = append(b.Values[:i], b.Values[i+1:]...)

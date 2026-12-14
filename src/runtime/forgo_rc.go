@@ -1106,11 +1106,24 @@ func fgoGCPtr(p unsafe.Pointer) bool {
 	return uintptr(p)-fgoArena.lo < fgoArena.size || spanOfHeap(uintptr(p)) != nil
 }
 
+// fgoOutside reports whether neither p nor q points into the arena: both
+// are nil or pointers nogc code does not count, such as objects nogc code
+// allocated on the GC heap (cmd/compile/internal/types.FgoAllocGC).
+//
+//go:nosplit
+func fgoOutside(p, q unsafe.Pointer) bool {
+	return uintptr(p)-fgoArena.lo >= fgoArenaSize && uintptr(q)-fgoArena.lo >= fgoArenaSize
+}
+
 // fgoRCStore stores v, a reference the caller hands over, into the nogc
 // pointer field at slot of the object at base, releasing the reference
 // the field held. A counted object takes v as a reference, unless v is
 // a pointer it cannot count; anything else stores v as a GC value.
 func fgoRCStore(base unsafe.Pointer, slot *unsafe.Pointer, v unsafe.Pointer) {
+	if fgoOutside(base, v) {
+		*slot = v // a GC store: neither is a nogc object
+		return
+	}
 	switch fgoState(base) {
 	case fgoCounted:
 		if !fgoGCPtr(v) {
@@ -1138,6 +1151,10 @@ func fgoRCStore(base unsafe.Pointer, slot *unsafe.Pointer, v unsafe.Pointer) {
 // reach itself again: the object is handed off to the GC first, so that
 // a cycle it may form is the GC's to collect.
 func fgoRCStoreGC(base unsafe.Pointer, slot *unsafe.Pointer, v unsafe.Pointer) {
+	if fgoOutside(base, v) {
+		*slot = v // a GC store: neither is a nogc object
+		return
+	}
 	fgoRCHandoff(base)
 	fgoRCHandoff(v)
 	*slot = v
