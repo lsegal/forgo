@@ -27,6 +27,10 @@ they are data in the binary and neither mode allocates them.
 | `trie` | Counts words in a persistent trie whose nodes keep their children in a slice of pointers; each insert splices a rebuilt child into a copy of its parent's children. |
 | `mandeltree` | Renders a zoom into the Mandelbrot set adaptively: each frame builds a quadtree that subdivides only where the image has detail, then drops it. |
 
+[`bench/`](../../bench) has idiomatic Rust versions of these workloads,
+with matching checksums, and a harness that runs both languages and
+writes the results as JSON.
+
 The plain [Mandelbrot example](../mandelbrot) is not here: it allocates
 nothing per frame, so the GC never runs and nogc changes nothing.
 

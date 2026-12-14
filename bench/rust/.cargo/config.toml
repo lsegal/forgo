@@ -1,0 +1,12 @@
+# Target-cpu policy, shared with the forgo side (see ../harness and the
+# README): a fixed, widely available ISA level per architecture, never
+# target-cpu=native, so results from different hosts of one architecture
+# come from the same code.
+#
+#   amd64: x86-64-v3 (AVX2, BMI2, FMA), the same as GOAMD64=v3
+#   arm64: the ARMv8.0 baseline (generic), the same as GOARM64=v8.0
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "target-cpu=generic"]

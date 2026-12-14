@@ -1,0 +1,12 @@
+[package]
+name = "nogcbench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Idiomatic Rust counterparts of forgo's examples/nogcbench workloads"
+build = "build.rs"
+
+[dependencies]
+bumpalo = "3"
+libc = "0.2"
+rustc-hash = "2"
