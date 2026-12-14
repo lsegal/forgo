@@ -1,6 +1,9 @@
 package main
 
-import "strconv"
+import (
+	"slices"
+	"strconv"
+)
 
 // trie: word counts in a trie whose nodes keep their children sorted by
 // letter, with lookups of random words between inserts.
@@ -10,13 +13,15 @@ import "strconv"
 // old versions, so this version owns the trie and inserts in place, as the
 // Rust version does: an insert walks down the existing nodes, incrementing
 // the last one's count, and only a new child changes its parent's
-// children. Children are found by binary search over the sorted letters,
-// in lookups as well as inserts.
+// children. Children are stored inline in a []Trie (no allocation per
+// child, siblings next to each other), found by binary search over the
+// sorted letters in lookups as well as inserts, and a new child is placed
+// with slices.Insert: the layout of the Rust version's Vec<Trie>.
 
 type Trie struct {
 	Ch    byte
 	Count int
-	Kids  []*Trie
+	Kids  []Trie
 }
 
 // child returns the index of t's child for c, or where it would go.
@@ -38,11 +43,9 @@ func insertWord(t *Trie, w string) {
 	for i := 0; i < len(w); i++ {
 		j, ok := t.child(w[i])
 		if !ok {
-			// nogc code builds a new slice rather than assigning an
-			// element of a slice of struct pointers in a field.
-			t.Kids = append(append(t.Kids[:j:j], &Trie{Ch: w[i]}), t.Kids[j:]...)
+			t.Kids = slices.Insert(t.Kids, j, Trie{Ch: w[i]})
 		}
-		t = t.Kids[j]
+		t = &t.Kids[j]
 	}
 	t.Count++
 }
@@ -51,7 +54,7 @@ func lookup(t *Trie, w string) int {
 	for i := 0; i < len(w); i++ {
 		j, ok := t.child(w[i])
 		return 0 if !ok
-		t = t.Kids[j]
+		t = &t.Kids[j]
 	}
 	return t.Count
 }
@@ -59,8 +62,8 @@ func lookup(t *Trie, w string) int {
 // trieSum folds every node's letter and count, in order.
 func trieSum(t *Trie) uint64 {
 	s := uint64(t.Ch)*31 + uint64(t.Count)
-	for _, k := range t.Kids {
-		s = s*1_000_003 + trieSum(k)
+	for i := range t.Kids {
+		s = s*1_000_003 + trieSum(&t.Kids[i])
 	}
 	return s
 }

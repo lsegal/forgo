@@ -52,8 +52,8 @@ func run(name string, scale int) uint64 {
 // would hand it to the garbage collector (rbtree, chunks; #175), nogc's own
 // idiom is faster: build the new version persistently and let nogc reuse
 // the dying nodes' memory, so it runs examples/nogcbench's code. Where the
-// rewrite trips a compiler bug in nogc code (mandeltree: #170, trie:
-// #169), it runs that code too until the bug is fixed. bench/README.md has the details.
+// rewrite trips a compiler bug in nogc code (mandeltree: #170), it runs
+// that code too until the bug is fixed. bench/README.md has the details.
 func runNogcOpt(name string, scale int) uint64 {
 	switch name {
 	case "rbtree":
@@ -62,8 +62,6 @@ func runNogcOpt(name string, scale int) uint64 {
 		return pMandelTree(scale)
 	case "chunks":
 		return pChunks(scale)
-	case "trie":
-		return pTrieWords(scale)
 	}
 	return run(name, scale)
 }
