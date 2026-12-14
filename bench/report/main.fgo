@@ -1,15 +1,17 @@
 // Command report turns the forgo-vs-Rust harness JSON into a comparison
 // report, and publishes it to the docs site.
 //
-//	report -in results -out report [-date ... -sha ... host and toolchain flags]
+//	report -in results.json -out report [-date ... -warmups ... -run-url ...]
 //	report -publish report/report.json -site ../../site
 //	report -site ../../site    # re-render the pages from the stored runs
 //
-// The first form reads every harness JSON file in -in (one per timed
-// repetition), and writes report.md (the comparison table) and
-// report.json (medians and spread per side, with host, toolchains and
-// commit) to -out. It fails, writing nothing, unless every benchmark has
-// at least -min-reps timed runs on both sides.
+// The first form reads the harness's results file (bench/harness), and
+// writes report.md (the comparison table) and report.json (median and
+// spread of every side, with host, toolchains and commit) to -out. The
+// commit, host, toolchains and scale come from the results file unless a
+// flag sets them. It fails, writing nothing, unless every benchmark has at
+// least -min-reps timed runs of forgo's nogc build and of Rust, and every
+// checksum matched.
 //
 // -publish stores a report.json in -site's bench/runs directory, keyed by
 // date and SHA, and regenerates the charts in benchmarks.html and
@@ -35,7 +37,7 @@ func main() {
 
 func run(args []string) (err error) {
 	fs := flag.NewFlagSet("report", flag.ContinueOnError)
-	in := fs.String("in", "", "directory of harness JSON files, one per timed repetition")
+	in := fs.String("in", "", "harness results JSON file")
 	out := fs.String("out", "", "directory to write report.md and report.json to")
 	publish := fs.String("publish", "", "report.json to store in -site and render")
 	site := fs.String("site", "", "docs site directory to render the charts into")
@@ -74,7 +76,7 @@ func makeReport(in, out string, minReps int, r *Run) (err error) {
 		throw fmt.Errorf("bad -date %q: %w", r.Date, err)
 	}
 	s := newSamples()
-	_ = readHarness(in, s)?
+	readHarness(in, s, r)?
 	r.Benchmarks = compare(s, minReps)?
 	r.Repetitions = len(r.Benchmarks[0].Forgo.Samples)
 	for _, b := range r.Benchmarks {

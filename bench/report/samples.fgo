@@ -4,9 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
-	"sort"
-	"strings"
+	"slices"
 )
 
 // Samples collects the wall time of every timed run, per side and
@@ -21,69 +19,69 @@ func newSamples() *Samples {
 	return &Samples{forgo: map[string][]float64{}, rust: map[string][]float64{}}
 }
 
-func (s *Samples) add(impl, name string, ns float64) (err error) {
-	var m map[string][]float64
-	switch strings.ToLower(impl) {
-	case "forgo", "fgo", "nogc", "forgo-nogc":
-		m = s.forgo
-	case "rust":
-		m = s.rust
-	default:
-		throw fmt.Errorf("%s: unknown implementation %q", name, impl)
-	}
-	throw fmt.Errorf("%s/%s: wall time %v is not positive", impl, name, ns) if ns <= 0
-	if _, ok := s.forgo[name]; !ok {
-		if _, ok := s.rust[name]; !ok {
-			s.order = append(s.order, name)
-		}
-	}
-	m[name] = append(m[name], ns)
-	return
-}
-
-// harnessResult is one run in the harness JSON (bench/rust's harness
-// command, #162). Each repetition of the harness writes one file.
-type harnessResult struct {
-	Benchmark      string   `json:"benchmark"`
-	Implementation string   `json:"implementation"`
-	WallNs         *float64 `json:"wall_ns"`
-	NsPerOp        *float64 `json:"ns_per_op"`
-	Iterations     float64  `json:"iterations"`
-}
-
+// harnessFile is the JSON the harness writes (bench/harness; its fields
+// are described in bench/README.md). Only what the report uses is here.
 type harnessFile struct {
-	Results []harnessResult `json:"results"`
+	Commit struct {
+		SHA string `json:"sha"`
+	} `json:"commit"`
+	Host struct {
+		OS     string `json:"os"`
+		Arch   string `json:"arch"`
+		Kernel string `json:"kernel"`
+		CPU    string `json:"cpu"`
+	} `json:"host"`
+	Toolchains     map[string]string `json:"toolchains"`
+	Scale          int               `json:"scale"`
+	ChecksumsMatch bool              `json:"checksums_match"`
+	Results        []struct {
+		Benchmark      string `json:"benchmark"`
+		Implementation string `json:"implementation"`
+		ChecksumOK     bool   `json:"checksum_ok"`
+		Samples        []struct {
+			WallNs float64 `json:"wall_ns"`
+		} `json:"samples"`
+	} `json:"results"`
 }
 
-// readHarness adds the results of every harness JSON file in dir, in name
-// order.
-func readHarness(dir string, s *Samples) (files int, err error) {
-	names := filepath.Glob(filepath.Join(dir, "*.json"))?
-	sort.Strings(names)
-	for _, name := range names {
-		data := os.ReadFile(name)?
-		var f harnessFile
-		if err := json.Unmarshal(data, &f); err != nil {
-			throw fmt.Errorf("%s: %w", name, err)
-		}
-		throw fmt.Errorf("%s: no results", name) if len(f.Results) == 0
-		for _, r := range f.Results {
-			var ns float64
-			switch {
-			case r.WallNs != nil:
-				ns = *r.WallNs
-			case r.NsPerOp != nil:
-				ns = *r.NsPerOp
-				ns *= r.Iterations if r.Iterations > 0
-			default:
-				throw fmt.Errorf("%s: %s/%s has no wall_ns or ns_per_op", name, r.Implementation, r.Benchmark)
-			}
-			if err := s.add(r.Implementation, r.Benchmark, ns); err != nil {
-				throw fmt.Errorf("%s: %w", name, err)
-			}
-		}
-		files++
+// readHarness reads the harness results file into s, and fills in what r
+// does not set yet from it: the commit, host, toolchains and scale. The
+// forgo side is the nogc build; forgo-gc results are left out.
+func readHarness(name string, s *Samples, r *Run) (err error) {
+	data := os.ReadFile(name)?
+	var f harnessFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		throw fmt.Errorf("%s: %w", name, err)
 	}
-	throw fmt.Errorf("no harness JSON files in %s", dir) if files == 0
+	throw fmt.Errorf("%s: checksums differ between implementations", name) if !f.ChecksumsMatch
+	throw fmt.Errorf("%s: no results", name) if len(f.Results) == 0
+	for _, res := range f.Results {
+		var m map[string][]float64
+		switch res.Implementation {
+		case "forgo-nogc":
+			m = s.forgo
+		case "rust":
+			m = s.rust
+		default:
+			continue
+		}
+		throw fmt.Errorf("%s: %s/%s checksum mismatch", name, res.Implementation, res.Benchmark) if !res.ChecksumOK
+		s.order = append(s.order, res.Benchmark) if !slices.Contains(s.order, res.Benchmark)
+		for _, x := range res.Samples {
+			throw fmt.Errorf("%s: %s/%s wall time %v is not positive", name, res.Implementation, res.Benchmark, x.WallNs) if x.WallNs <= 0
+			m[res.Benchmark] = append(m[res.Benchmark], x.WallNs)
+		}
+	}
+	r.SHA = f.Commit.SHA if r.SHA == ""
+	if r.Host.OS == "" {
+		r.Host.OS = f.Host.OS
+		r.Host.OS += " " + f.Host.Kernel if f.Host.Kernel != ""
+	}
+	r.Host.Arch = f.Host.Arch if r.Host.Arch == ""
+	r.Host.CPU = f.Host.CPU if r.Host.CPU == ""
+	r.Toolchains.Forgo = f.Toolchains["forgo"] if r.Toolchains.Forgo == ""
+	r.Toolchains.Rustc = f.Toolchains["rustc"] if r.Toolchains.Rustc == ""
+	r.Toolchains.Cargo = f.Toolchains["cargo"] if r.Toolchains.Cargo == ""
+	r.Scale = f.Scale if r.Scale == 0
 	return
 }
