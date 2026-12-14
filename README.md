@@ -608,6 +608,13 @@ The SQL is a subset, for showing how this is done: `SELECT` from one table with
 `WHERE`, `ORDER BY` and `LIMIT`, and six column types. The package
 [documents it](examples/embeddedlang/sql/sql.fgo).
 
+For real PostgreSQL, use [forgo-pgq](https://github.com/lsegal/forgo-pgq), a
+library built the same way. Its `pgq.Query` and `pgq.Exec` macros check each
+statement against the `.sql` files in the `migrations` directory nearest the
+calling package when it is compiled, send each `${value}` as a parameter, and
+run it through pgx. It handles `SELECT` with joins and subqueries, `INSERT`,
+`UPDATE` and `DELETE`, and its source is a fuller example of the parts above.
+
 ### `?` — Rust-style error propagation
 
 `expr?` evaluates `expr`, and if it produced a non-nil error, returns
