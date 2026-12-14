@@ -339,6 +339,27 @@ jobs:
           forgo vet ./...
           forgo test -count=1 -v ./...
 
+      # The Rust counterparts of the nogc benchmarks (bench/rust) build,
+      # pass fmt and clippy, and produce the same checksums as forgo's
+      # examples/nogcbench, nogc and garbage collected. rustup installs the
+      # toolchain pinned in bench/rust/rust-toolchain.toml. This is only a
+      # correctness check: it runs each workload once at scale 1, untimed.
+      - name: Rust benchmark checksums (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          cd bench/rust
+          cargo fmt --check
+          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo test --release --locked
+          cd ..
+          forgo vet ./...
+          forgo run ./harness -check
+
       # Types for source with macro calls, then forgopls itself: the built
       # binary must understand macro calls. Linux only, since building
       # and testing it takes a while and nothing in it is platform-specific.
