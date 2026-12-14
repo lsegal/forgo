@@ -175,8 +175,9 @@ func TestForgoNogcCross(t *testing.T) {
 }
 
 // TestForgoNogcSliceNoRC checks that nogc code does not count slices,
-// and pointers to arrays, of pointer-free structs: nogc code never
-// allocates their arrays, so counting them only costs time (#171).
+// and pointers to arrays, of pointer-free structs, nor the arrays append
+// grows for them: nogc code never allocates those, so counting them only
+// costs time (#171).
 func TestForgoNogcSliceNoRC(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
 	t.Parallel()
@@ -203,8 +204,16 @@ func sum(a *[4]node) int32 {
 
 func tail(nodes []node) []node { return nodes[1:] }
 
+func grow(nodes []node, n int) []node {
+	for i := range n {
+		nodes = append(nodes, node{int32(i), -1})
+	}
+	return append(nodes, node{-1, -1})
+}
+
 //fgo:nogc
 func work(nodes []node) uint64 {
+	nodes = grow(nodes, 3)
 	return walk(tail(nodes), 0) + uint64(sum((*[4]node)(nodes)))
 }
 
@@ -236,7 +245,7 @@ func main() { println(work(make([]node, 4))) }
 			funcs[name] += line + "\n"
 		}
 	}
-	for _, fn := range []string{"_fgonogc_walk", "_fgonogc_sum", "_fgonogc_tail", "work"} {
+	for _, fn := range []string{"_fgonogc_walk", "_fgonogc_sum", "_fgonogc_tail", "_fgonogc_grow", "work"} {
 		asm, ok := funcs[fn]
 		if !ok {
 			t.Errorf("no assembly for %s in:\n%s", fn, out)

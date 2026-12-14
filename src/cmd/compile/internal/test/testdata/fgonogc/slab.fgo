@@ -51,6 +51,17 @@ func asSlice() []node {
 	return unsafe.Slice(p, 1)
 }
 
+// pick merges a slice's array with a nogc object, which stays counted.
+//
+//fgo:nogc
+func pick(s []node, c bool) int32 {
+	p := unsafe.SliceData(s)
+	if c {
+		p = &node{left: 3}
+	}
+	return p.left
+}
+
 func main() {
 	base := nogc.Live()
 	if got := slab(); got != 2047-5 {
@@ -58,6 +69,14 @@ func main() {
 	}
 	if n := nogc.Live() - base; n != 0 {
 		panic(fmt.Sprint("slab leaked ", n))
+	}
+	for _, c := range []bool{false, true} {
+		if got := pick([]node{{left: 7}}, c); got != map[bool]int32{false: 7, true: 3}[c] {
+			panic(fmt.Sprint("pick: ", got))
+		}
+		if n := nogc.Live() - base; n != 0 {
+			panic(fmt.Sprint("pick leaked ", n))
+		}
 	}
 	s := asSlice()
 	runtime.GC()
