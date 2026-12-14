@@ -356,10 +356,13 @@ func TestReportWithOpt(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := read(t, filepath.Join(site, "benchmarks.html"))
-	for _, want := range []string{"forgo nogc-opt", "gc-opt min–max", "geometric mean, nogc-opt", "2026-12-14 · gc-opt geometric mean", "The nogc-opt build is faster on"} {
+	for _, want := range []string{"forgo nogc-opt", "gc-opt median", "gc-opt/Rust", "geometric mean, nogc-opt", "2026-12-14 · gc-opt geometric mean", "The nogc-opt build is faster on"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("benchmarks.html lacks %q", want)
 		}
+	}
+	if strings.Contains(page, "gc-opt min–max") {
+		t.Error("benchmarks.html table has min–max columns with four forgo builds")
 	}
 	front := read(t, filepath.Join(site, "index.html"))
 	for _, want := range []string{"nogc-opt: Rust 1.19× faster", "gc-opt: forgo 1.04× faster", "gc-opt: forgo"} {

@@ -399,15 +399,20 @@ func runMeta(r *Run) string {
 func htmlTable(r *Run) string {
 	var b strings.Builder
 	th := `style="text-align:%s;padding:8px 12px;border-bottom:2px solid var(--color-text);font-weight:600"`
-	td := `style="text-align:%s;padding:8px 12px;border-bottom:1px solid var(--color-divider);font-variant-numeric:tabular-nums"`
+	td := `style="text-align:%s;padding:8px 12px;border-bottom:1px solid var(--color-divider);font-variant-numeric:tabular-nums;white-space:nowrap"`
 	bds := r.builds()
 	head := []string{"Benchmark", "forgo median", "forgo min–max", "Rust median", "Rust min–max", "Ratio (forgo/Rust)", "Winner"}
+	// With more than two forgo builds the min–max columns make the table
+	// too wide to read; the bar chart's whiskers show the spread instead.
+	spread := len(bds) <= 2
 	if len(bds) > 1 {
 		head = []string{"Benchmark"}
 		for _, bd := range bds {
-			head = append(head, bd.Name+" median", bd.Name+" min–max")
+			head = append(head, bd.Name+" median")
+			head = append(head, bd.Name+" min–max") if spread
 		}
-		head = append(head, "Rust median", "Rust min–max")
+		head = append(head, "Rust median")
+		head = append(head, "Rust min–max") if spread
 		for _, bd := range bds {
 			head = append(head, bd.Name+"/Rust")
 		}
@@ -431,9 +436,11 @@ func htmlTable(r *Run) string {
 			cells = []string{x.Name}
 			for _, bd := range bds {
 				st, _, _ := x.side(bd.Impl)
-				cells = append(cells, ms(st.Median), span(*st))
+				cells = append(cells, ms(st.Median))
+				cells = append(cells, span(*st)) if spread
 			}
-			cells = append(cells, ms(x.Rust.Median), span(x.Rust))
+			cells = append(cells, ms(x.Rust.Median))
+			cells = append(cells, span(x.Rust)) if spread
 			for _, bd := range bds {
 				_, ratio, _ := x.side(bd.Impl)
 				cells = append(cells, fmt.Sprintf("%.2f×", *ratio))
