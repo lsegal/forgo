@@ -16,14 +16,15 @@ import (
 )
 
 type checker struct {
+	gcTypes  []*types.Type // types to allocate on the GC heap (see types.FgoAllocGC)
 	seenFn   map[*ir.Func]bool
 	reported map[src.XPos]bool
 	parents  map[ir.Node]ir.Node
 }
 
 // Check reports misuses of nogc objects in target's nogc code and fills
-// in types.FgoMutableFields. It must run before inlining and escape
-// analysis.
+// in types.FgoMutableFields and types.FgoGCTypes. It must run before
+// inlining and escape analysis.
 func Check(target *ir.Package) {
 	c := &checker{
 		seenFn:   map[*ir.Func]bool{},
@@ -36,6 +37,32 @@ func Check(target *ir.Package) {
 		}
 	}
 	base.ExitIfErrors()
+	c.fillGCTypes()
+}
+
+// fillGCTypes records in types.FgoGCTypes the types assigning one of whose
+// recursive fields hands objects to the GC, and every type their objects
+// point to, which are handed off with them (runtime.fgoRCHandoff).
+// Types holding fields tagged `fgo:"nogc"` stay counted.
+func (c *checker) fillGCTypes() {
+	work := c.gcTypes
+	for len(work) > 0 {
+		t := work[len(work)-1]
+		work = work[:len(work)-1]
+		if types.FgoGCTypes[t] || !t.FgoIsRC() || t.FgoPinned() {
+			continue
+		}
+		types.FgoGCTypes[t] = true
+		for _, f := range t.Fields() {
+			ft := f.Type
+			if types.FgoPtrSliceType(ft) {
+				ft = ft.Elem()
+			}
+			if ft.FgoIsRCPtr() {
+				work = append(work, ft.Elem())
+			}
+		}
+	}
 }
 
 func (c *checker) errorf(pos src.XPos, format string, args ...any) {
@@ -84,8 +111,17 @@ func (c *checker) assigned(lhs ir.Node) {
 		c.errorf(lhs.Pos(), "cannot assign to an element of a slice of struct pointers in a struct field (rebuild the slice instead)")
 		return
 	}
-	if _, f := rcFieldOf(lhs); f != nil {
+	if t, f := rcFieldOf(lhs); f != nil {
 		types.FgoMutableFields[f] = true
+		if types.FgoRecursiveField(t, f) {
+			// Assigning it hands the object and the value to the GC.
+			c.gcTypes = append(c.gcTypes, t)
+			if ft := f.Type; types.FgoPtrSliceType(ft) {
+				c.gcTypes = append(c.gcTypes, ft.Elem().Elem())
+			} else {
+				c.gcTypes = append(c.gcTypes, ft.Elem())
+			}
+		}
 	}
 }
 

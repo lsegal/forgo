@@ -44,6 +44,22 @@ func FgoHasRCFields(t *Type) bool {
 // fills it in before any function is compiled.
 var FgoMutableFields = map[*Field]bool{}
 
+// FgoGCTypes records the struct types whose objects nogc code allocates
+// on the GC heap rather than as counted objects (see FgoAllocGC). The
+// nogc checker fills it in before any function is compiled.
+var FgoGCTypes = map[*Type]bool{}
+
+// FgoAllocGC reports whether nogc code allocates objects of struct type t
+// on the GC heap. Those are the types of the objects nogc code would hand
+// to the GC anyway: types with a field through which they can reach
+// themselves again that nogc code assigns after construction (which
+// hands the object, and what it stores there, to the GC), and every type
+// such an object points to (handed off with it). Counting them until then
+// only costs: once handed off, every count of theirs is an atomic slow
+// path. Allocated by the GC, they are pointers nogc code does not count,
+// which its inline checks pass over with one comparison.
+func FgoAllocGC(t *Type) bool { return FgoGCTypes[t] }
+
 // FgoFieldImmutable reports whether field f of struct type t never changes
 // in a counted object after construction: recursive fields never do
 // (assigning one hands the object to the GC first), and other fields of

@@ -20,9 +20,13 @@ import (
 
 // fgoNewObject allocates the structs nogc code allocates on the heap with
 // the runtime's reference counted allocator instead. It returns nil
-// elsewhere.
+// elsewhere, and for the types nogc code would hand to the GC anyway
+// (types.FgoAllocGC), except in strict code, which never hands off.
 func (s *state) fgoNewObject(typ *types.Type) *ssa.Value {
 	if !s.curfn.FgoNogc() || !typ.FgoIsRC() || typ.Size() == 0 {
+		return nil
+	}
+	if types.FgoAllocGC(typ) && !s.curfn.FgoNogcStrict() {
 		return nil
 	}
 	name := "fgoRCNew"

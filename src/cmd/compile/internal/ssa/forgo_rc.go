@@ -778,7 +778,6 @@ func (p *fgoRCPass) inlineCounts() {
 		idx := nv(b.NewValue2(pos, OpMul64, ts.Uintptr, nv(b.NewValue2(pos, OpLsh64x64, ts.Uintptr, nv(b.NewValue2(pos, OpRsh64Ux64, ts.Uintptr, d, p.uintptrConst(16))), p.uintptrConst(2))), in64))
 		flag := nv(b.NewValue2(pos, OpLoad, ts.UInt32, nv(b.NewValue2(pos, OpConvert, ts.UInt32Ptr, nv(b.NewValue2(pos, OpAdd64, ts.Uintptr, chunks, idx)), m)), m))
 		fast := nv(b.NewValue2(pos, OpAndB, ts.Bool, in, nv(b.NewValue2(pos, OpEq32, ts.Bool, flag, nv(f.ConstInt32(ts.UInt32, 0))))))
-		nonNil := nv(b.NewValue1(pos, OpIsNonNil, ts.Bool, ptr))
 
 		// Users of the call's memory now follow the new blocks.
 		type use struct {
@@ -807,14 +806,16 @@ func (p *fgoRCPass) inlineCounts() {
 		}
 		cont := p.splitAt(b, mo, skip)
 
-		// b: if ptr != nil { nn } else { cont }
+		// b: if ptr is in the arena { nn } else { cont }: nil, and the
+		// pointers nogc code does not count (the GC's, the stack's, and
+		// globals), skip the call.
 		// nn: if fast { fastB } else { slow }
 		nn, fastB, slow, skipB := f.NewBlock(BlockIf), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain)
 		for _, x := range []*Block{nn, fastB, slow, skipB} {
 			x.Pos = pos
 		}
 		b.Kind = BlockIf
-		b.SetControl(nonNil)
+		b.SetControl(in)
 		b.AddEdgeTo(nn)
 		b.AddEdgeTo(skipB)
 		nn.SetControl(fast)
