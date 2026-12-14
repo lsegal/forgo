@@ -45,16 +45,18 @@ func FgoHasRCFields(t *Type) bool {
 var FgoMutableFields = map[*Field]bool{}
 
 // FgoFieldImmutable reports whether field f of struct type t never changes
-// in a counted object after construction: recursive fields never do
-// (assigning one hands the object to the GC first), and other fields of
+// in a counted object after construction: recursive pointer fields never
+// do (assigning one hands the object to the GC first), and other fields of
 // local types do not if no nogc code assigns them. (Only nogc code
 // changes counted objects; a pointer read from an object that has been
-// handed off is on the stack, where the GC sees it.)
+// handed off is on the stack, where the GC sees it.) A recursive slice
+// field is like any other field: storing a new slice into it keeps the
+// object counted (see runtime.fgoPtrsPut), so it changes in place.
 func FgoFieldImmutable(t *Type, f *Field) bool {
 	if FgoTagged(f) {
 		return false // any code may store into it
 	}
-	if FgoRecursiveField(t, f) {
+	if FgoRecursiveField(t, f) && !FgoPtrSliceType(f.Type) {
 		return true
 	}
 	s := t.Sym()
