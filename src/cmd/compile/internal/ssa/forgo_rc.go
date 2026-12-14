@@ -52,17 +52,17 @@ func fgoRCNeeded(f *Func) bool {
 	}
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
-			if v.Type.FgoIsRCPtr() {
+			if v.Type.FgoIsRCPtr() || fgoStructRefs(v.Type) {
 				return true
 			}
-			if v.Op == OpStore && v.Aux.(*types.Type).FgoIsRCPtr() {
+			if v.Op == OpStore && (v.Aux.(*types.Type).FgoIsRCPtr() || fgoStructRefs(v.Aux.(*types.Type))) {
 				return true
 			}
 			if fgoIsCall(v) {
 				// A nogc result the caller ignores still needs releasing.
 				aux := v.Aux.(*AuxCall)
 				for i := int64(0); i < aux.NResults(); i++ {
-					if aux.TypeOfResult(i).FgoIsRCPtr() {
+					if t := aux.TypeOfResult(i); t.FgoIsRCPtr() || fgoStructRefs(t) {
 						return true
 					}
 				}
@@ -239,6 +239,7 @@ func (p *fgoRCPass) run() {
 	if p.failed {
 		return
 	}
+	p.splitStructs()
 	p.lowerStores()
 	p.discardedResults()
 	p.takeElems()
@@ -329,6 +330,185 @@ func (p *fgoRCPass) stripFreshZero() {
 			if base.Op == OpSelectN && fgoIsCall(base.Args[0]) && p.isNew(base.Args[0].Aux.(*AuxCall).Fn) &&
 				m.Op == OpSelectN && m.Args[0] == base.Args[0] {
 				v.copyOf(m)
+			}
+		}
+	}
+}
+
+// fgoStructRefs reports whether t is a struct type holding nogc pointers
+// in its fields, or nested in its struct fields: the counting pass
+// follows each of those pointers in a value of t on its own (see
+// splitStructs). Pointers in arrays are not followed.
+func fgoStructRefs(t *types.Type) bool {
+	if !t.IsStruct() || t.IsFuncArgStruct() {
+		return false
+	}
+	for _, f := range t.Fields() {
+		if f.Type.FgoIsRCPtr() || fgoStructRefs(f.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitStructs makes each nogc pointer held in a struct value a value of
+// its own, which the pass counts like any other: a struct value holding
+// nogc pointers counts them, as a counted object does.
+//
+// A struct value comes from a call result, a parameter, or a StructMake
+// (loads and phis of struct values are already split into those of their
+// fields). Every field read from one (StructSelect) is made once, right
+// where the value is made, and every other use of a value that is not a
+// StructMake gets one built from those fields instead. So the pointers a
+// struct value holds are always StructSelects of a call result or
+// parameter, or arguments of a StructMake, and a store of a struct value
+// becomes stores of its fields. A call result of a nogc function owns
+// its pointers (as a nogc pointer result does), so they are all read,
+// even those the caller ignores, to be released. Parameters borrow them.
+func (p *fgoRCPass) splitStructs() {
+	f := p.f
+	type key struct {
+		x *Value
+		i int64
+	}
+	sels := map[key]*Value{}
+	// sel returns field i of struct value x, made where x is.
+	sel := func(x *Value, i int64) *Value {
+		k := key{x, i}
+		if v := sels[k]; v != nil {
+			return v
+		}
+		v := x.Block.NewValue1I(x.Pos.WithNotStmt(), OpStructSelect, x.Type.FieldType(int(i)), i, x)
+		sels[k] = v
+		return v
+	}
+	// canon returns the value v stands for: StructSelects of the same
+	// field are one value, and fields of a StructMake its arguments.
+	var canon func(v *Value) *Value
+	canon = func(v *Value) *Value {
+		for v.Op == OpCopy {
+			v = v.Args[0]
+		}
+		if v.Op != OpStructSelect || !fgoStructRefs(v.Args[0].Type) {
+			return v
+		}
+		x := canon(v.Args[0])
+		var c *Value
+		if x.Op == OpStructMake {
+			c = canon(x.Args[v.AuxInt])
+		} else {
+			c = sel(x, v.AuxInt)
+		}
+		if c != v {
+			v.copyOf(c)
+		}
+		return c
+	}
+	// explode builds a StructMake of the fields of struct value x, in b.
+	var explode func(x *Value, b *Block, pos src.XPos) *Value
+	explode = func(x *Value, b *Block, pos src.XPos) *Value {
+		t := x.Type
+		m := b.NewValue0(pos, OpStructMake, t)
+		for i := range t.NumFields() {
+			e := sel(x, int64(i))
+			if fgoStructRefs(e.Type) {
+				e = explode(e, b, pos)
+			}
+			m.AddArg(e)
+		}
+		return m
+	}
+	for _, b := range f.Blocks {
+		for _, v := range slices.Clone(b.Values) {
+			if v.Op == OpStructSelect {
+				canon(v)
+			}
+		}
+	}
+	// Whole uses of struct values that are not StructMakes.
+	for _, b := range f.Blocks {
+		for _, u := range slices.Clone(b.Values) {
+			if u.Op == OpStructSelect || u.Op == OpCopy {
+				continue
+			}
+			for i, a := range u.Args {
+				if !fgoStructRefs(a.Type) {
+					continue
+				}
+				x := canon(a)
+				if x.Op == OpStructMake {
+					if x != a {
+						u.SetArg(i, x)
+					}
+					continue
+				}
+				at := b
+				if u.Op == OpPhi {
+					at = b.Preds[i].b
+				}
+				u.SetArg(i, explode(x, at, u.Pos.WithNotStmt()))
+			}
+		}
+	}
+	// Stores of struct values store their fields instead.
+	var storeFields func(b *Block, pos src.XPos, t *types.Type, dst, val, mem *Value) *Value
+	storeFields = func(b *Block, pos src.XPos, t *types.Type, dst, val, mem *Value) *Value {
+		for i := range t.NumFields() {
+			ft := t.FieldType(i)
+			if ft.Size() == 0 {
+				continue
+			}
+			addr := b.NewValue1I(pos, OpOffPtr, types.NewPtr(ft), t.FieldOff(i), dst)
+			fv := val.Args[i]
+			if fgoStructRefs(ft) && fv.Op == OpStructMake {
+				mem = storeFields(b, pos, ft, addr, fv, mem)
+				continue
+			}
+			mem = b.NewValue3A(pos, OpStore, types.TypeMem, ft, addr, fv, mem)
+		}
+		return mem
+	}
+	for _, b := range f.Blocks {
+		for _, st := range slices.Clone(b.Values) {
+			if st.Op != OpStore || !fgoStructRefs(st.Aux.(*types.Type)) || st.Args[1].Op != OpStructMake {
+				continue
+			}
+			st.copyOf(storeFields(b, st.Pos, st.Aux.(*types.Type), st.Args[0], st.Args[1], st.Args[2]))
+		}
+	}
+	// The pointers in results of nogc functions are owned: read them all.
+	var leaves func(x *Value)
+	leaves = func(x *Value) {
+		for i := range x.Type.NumFields() {
+			if ft := x.Type.FieldType(i); ft.FgoIsRCPtr() {
+				sel(x, int64(i))
+			} else if fgoStructRefs(ft) {
+				leaves(sel(x, int64(i)))
+			}
+		}
+	}
+	for _, b := range f.Blocks {
+		for _, call := range slices.Clone(b.Values) {
+			if !fgoIsCall(call) || !p.ownedResults(call) {
+				continue
+			}
+			aux := call.Aux.(*AuxCall)
+			for i := int64(0); i < aux.NResults(); i++ {
+				t := aux.TypeOfResult(i)
+				if !fgoStructRefs(t) {
+					continue
+				}
+				var res *Value
+				for _, v := range b.Values {
+					if v.Op == OpSelectN && v.Args[0] == call && v.AuxInt == i {
+						res = v
+						break
+					}
+				}
+				if res == nil {
+					res = b.NewValue1I(call.Pos, OpSelectN, t, i, call)
+				}
+				leaves(res)
 			}
 		}
 	}
@@ -1361,6 +1541,30 @@ func (p *fgoRCPass) collectDefs() {
 					// of our own (if it is a nogc object at all).
 					p.reqs = append(p.reqs, &fgoReq{b: d.block, slot: d.slot, inc: true, v: v})
 				}
+			case OpStructSelect:
+				// A pointer held in a struct value (see splitStructs).
+				x := v.Args[0]
+				for x.Op == OpStructSelect {
+					x = x.Args[0]
+				}
+				switch {
+				case x.Op == OpArg:
+					d.kind = fgoParam // borrowed, as the struct is
+				case x.Op == OpSelectN && fgoIsCall(x.Args[0]) && p.ownedResults(x.Args[0]):
+					call := x.Args[0]
+					m := p.callMem[call]
+					if m == nil {
+						continue // result of a call that never returns
+					}
+					if v.Block != call.Block {
+						p.f.Fatalf("fgo rc: %v read from result %v in another block", v, x)
+					}
+					d.kind = fgoOwned
+					d.slot = p.idx[m]
+					d.pos = 2 * p.idx[m]
+				default:
+					p.external(d)
+				}
 			case OpPhi:
 				d.kind = fgoOwned
 			case OpArg:
@@ -1619,6 +1823,9 @@ func (p *fgoRCPass) use(u *Value, i int, root *Value, direct bool) {
 				p.addUse(root, fgoUse{b: w.Block, pos: p.opPos(w)})
 			}
 		}
+	case direct && u.Op == OpStructMake && fgoStructRefs(u.Type):
+		// Held in a struct value: used where the value goes.
+		p.structUses(root, u, map[*Value]bool{})
 	case direct && (u.Op == OpIMake || u.Op == OpStructMake || u.Op == OpArrayMake1 ||
 		u.Op == OpConvert || u.Op == OpCopy || u.Op == OpNilCheck && !u.Type.FgoIsRCPtr()):
 		// Into an interface, an aggregate, or another pointer type: GC
@@ -1669,6 +1876,63 @@ func (p *fgoRCPass) use(u *Value, i int, root *Value, direct bool) {
 			return
 		}
 		handOff(p.valPos(u), false)
+	}
+}
+
+// structUses records the uses of root, held in struct value sm (a
+// StructMake), where sm goes: returned from a nogc function (which takes
+// the reference), passed to one (which borrows it), or held in another
+// struct value. Anywhere else, root's object is handed to the GC.
+func (p *fgoRCPass) structUses(root, sm *Value, seen map[*Value]bool) {
+	for _, w := range p.users[sm] {
+		if seen[w] {
+			continue
+		}
+		seen[w] = true
+		for j, a := range w.Args {
+			if a == sm {
+				p.structSink(root, w, j, seen)
+			}
+		}
+	}
+}
+
+// structSink records the use of root, held in the struct value that is
+// argument j of w.
+func (p *fgoRCPass) structSink(root, w *Value, j int, seen map[*Value]bool) {
+	b := w.Block
+	switch {
+	case w.Op == OpStructMake && fgoStructRefs(w.Type):
+		p.structUses(root, w, seen)
+		return
+	case w.Op == OpMakeResult && p.nogcABI:
+		p.addUse(root, fgoUse{b: b, pos: fgoEnd, consuming: true})
+		return
+	case w.Op == OpStaticLECall && fgoNogcCallee(w.Aux.(*AuxCall).Fn) && int64(j) < w.Aux.(*AuxCall).NArgs():
+		// Struct parameters are borrowed.
+		pos := p.opPos(w)
+		p.addUse(root, fgoUse{b: b, pos: pos, noreturn: pos >= fgoEnd, call: true})
+		return
+	}
+	cur := p.cur
+	p.cur = w
+	defer func() { p.cur = cur }()
+	switch {
+	case w.Op == OpPhi:
+		pred := b.Preds[j].b
+		p.escapeAt(root, pred, p.endSlot(pred))
+		p.addUse(root, fgoUse{b: pred, pos: fgoEnd})
+	case w.Op == OpMakeResult:
+		p.escapeAt(root, b, p.slotBefore(b, fgoEnd))
+		p.addUse(root, fgoUse{b: b, pos: fgoEnd})
+	case w.Type.IsMemory() || fgoIsCall(w):
+		pos := p.opPos(w)
+		p.escapeAt(root, b, p.slotBefore(b, pos))
+		p.addUse(root, fgoUse{b: b, pos: pos, noreturn: pos >= fgoEnd && fgoIsCall(w)})
+	default:
+		pos := p.valPos(w)
+		p.escapeAt(root, b, p.slotAfter(b, pos))
+		p.addUse(root, fgoUse{b: b, pos: pos})
 	}
 }
 
