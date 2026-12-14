@@ -516,9 +516,25 @@ func fgoRCDecKeep(p unsafe.Pointer, keep uintptr) {
 		fgoTakeFields(p, keep)
 		fgoRCRelease(p, true)
 		return
+	} else if s == fgoCounted {
+		fgoDecKept(p, keep)
+		return
 	}
 	fgoIncFields(p, keep)
 	fgoRCDec(p)
+}
+
+// fgoDecKept is what fgoRCDecKeep and its kin do with p, a counted
+// object whose count is above one, so that dropping a reference leaves
+// it alive: it counts the nogc pointers in p's words set in keep, and
+// drops the reference. A counted object's nogc pointer fields hold only
+// nogc objects (or nil), so they need no checking, and p needs none
+// either: the caller has just classified it with fgoQuick.
+func fgoDecKept(p unsafe.Pointer, keep uintptr) {
+	for ; keep != 0; keep &= keep - 1 {
+		fgoIncObj(*(*unsafe.Pointer)(add(p, uintptr(sys.TrailingZeros64(uint64(keep)))*goarch.PtrSize)))
+	}
+	fgoHdrOf(p).rc--
 }
 
 // fgoTakeFields clears p's words set in keep, whose references the
@@ -586,6 +602,9 @@ func fgoDecChild(c unsafe.Pointer, pending uintptr) uintptr {
 // threading objects whose counts also reach zero through their (now
 // unused) rc words, so dropping a long list does not grow the stack.
 func fgoRCRelease(p unsafe.Pointer, free bool) {
+	if !free && fgoHdrOf(p).typ.PtrBytes == 0 {
+		return // nothing to drop and nothing to free: leave the M alone
+	}
 	mp := acquirem()
 	var pending uintptr
 	var d *fgoRCDesc
@@ -1418,8 +1437,10 @@ func fgoEscSweeper() {
 // the last reference it keeps p's memory and returns it as a reuse token
 // for a following fgoRCNewAt. Otherwise it returns nil.
 func fgoRCDropReuse(p unsafe.Pointer) unsafe.Pointer {
-	if fgoState(p) != fgoCounted {
-		fgoRCDec(p)
+	if s := fgoQuick(p); s == fgoNone {
+		return nil
+	} else if s == fgoMaybe && fgoStateSlow(uintptr(p)) != fgoCounted {
+		fgoRCDecSlow(p)
 		return nil
 	}
 	h := fgoHdrOf(p)
@@ -1439,6 +1460,9 @@ func fgoRCDropReuse(p unsafe.Pointer) unsafe.Pointer {
 func fgoRCDropReuseAll(p unsafe.Pointer, keep uintptr) unsafe.Pointer {
 	if s := fgoQuick(p); s == fgoCounted && fgoHdrOf(p).rc == 1 || s == fgoMaybe && fgoUniqueSlow(p) {
 		return p
+	} else if s == fgoCounted {
+		fgoDecKept(p, keep)
+		return nil
 	}
 	fgoIncFields(p, keep)
 	fgoRCDec(p)
@@ -1451,6 +1475,9 @@ func fgoRCDecAll(p unsafe.Pointer, keep uintptr) {
 		fgoRCFree(mp, p)
 		releasem(mp)
 		return
+	} else if s == fgoCounted {
+		fgoDecKept(p, keep)
+		return
 	}
 	fgoIncFields(p, keep)
 	fgoRCDec(p)
@@ -1460,6 +1487,10 @@ func fgoRCDecAll(p unsafe.Pointer, keep uintptr) {
 // in keep, as in fgoRCDecKeep.
 func fgoRCDropReuseKeep(p unsafe.Pointer, keep uintptr) unsafe.Pointer {
 	if s := fgoQuick(p); !(s == fgoCounted && fgoHdrOf(p).rc == 1 || s == fgoMaybe && fgoUniqueSlow(p)) {
+		if s == fgoCounted {
+			fgoDecKept(p, keep)
+			return nil
+		}
 		fgoIncFields(p, keep)
 		fgoRCDec(p)
 		return nil
