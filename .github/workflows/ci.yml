@@ -360,6 +360,19 @@ jobs:
           forgo vet ./...
           forgo run ./harness -check
 
+      # The tool that turns the harness's results into the benchmark report
+      # and the docs site's charts (bench-vs-rust.yml).
+      - name: Benchmark report tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          cd bench
+          forgo test -count=1 -v ./report
+
       # Types for source with macro calls, then forgopls itself: the built
       # binary must understand macro calls. Linux only, since building
       # and testing it takes a while and nothing in it is platform-specific.

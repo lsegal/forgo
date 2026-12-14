@@ -1,0 +1,306 @@
+package main
+
+import (
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestStats(t *testing.T) {
+	s := newStats([]float64{5, 1, 3})
+	if s.Median != 3 || s.Min != 1 || s.Max != 5 || s.Stddev != 2 {
+		t.Errorf("odd: got %+v", s)
+	}
+	s = newStats([]float64{4, 1, 3, 2})
+	if s.Median != 2.5 {
+		t.Errorf("even median = %v, want 2.5", s.Median)
+	}
+	if got := s.Samples; got[0] != 4 {
+		t.Errorf("samples reordered: %v", got)
+	}
+}
+
+func TestWinner(t *testing.T) {
+	for ratio, want := range map[float64]string{0.5: "forgo", 0.99: "tie", 1.0: "tie", 1.019: "tie", 1.03: "rust", 3: "rust"} {
+		if got := winnerOf(ratio).String(); got != want {
+			t.Errorf("winnerOf(%v) = %s, want %s", ratio, got, want)
+		}
+	}
+}
+
+func TestGeomean(t *testing.T) {
+	g := geomean([]Benchmark{{Ratio: 2}, {Ratio: 0.5}})
+	if math.Abs(g-1) > 1e-12 {
+		t.Errorf("geomean(2, 0.5) = %v, want 1", g)
+	}
+}
+
+// harness is a harness results file with reps runs per side, forgo
+// taking forgoMs + i, forgo's garbage collected build 1.5×forgoMs + i,
+// and Rust rustMs + i on run i.
+func harness(reps int, forgoMs, rustMs map[string]float64) map[string]any {
+	var results []map[string]any
+	for _, name := range []string{"binarytrees", "trie"} {
+		for impl, base := range map[string]float64{"forgo-nogc": forgoMs[name], "forgo-gc": 1.5 * forgoMs[name], "rust": rustMs[name]} {
+			var samples []map[string]any
+			for i := range reps {
+				samples = append(samples, map[string]any{"wall_ns": (base + float64(i)) * 1e6, "checksum": "42"})
+			}
+			results = append(results, map[string]any{"benchmark": name, "implementation": impl, "iterations": reps, "checksum_ok": true, "samples": samples})
+		}
+	}
+	return map[string]any{
+		"schema":          1,
+		"commit":          map[string]any{"sha": "0123456789abcdef0123", "dirty": false},
+		"host":            map[string]any{"os": "linux", "arch": "amd64", "kernel": "6.8.0", "cpu": "AMD EPYC 7763 64-Core Processor", "num_cpu": 4},
+		"toolchains":      map[string]any{"forgo": "forgo version 0.7.6", "rustc": "rustc 1.92.0", "cargo": "cargo 1.92.0"},
+		"scale":           4,
+		"runs":            reps,
+		"results":         results,
+		"checksums_match": true,
+	}
+}
+
+// without drops an implementation's results from a harness file.
+func without(h map[string]any, impl string) map[string]any {
+	var keep []map[string]any
+	for _, r := range h["results"].([]map[string]any) {
+		keep = append(keep, r) if r["implementation"] != impl
+	}
+	h["results"] = keep
+	return h
+}
+
+func writeHarness(t *testing.T, name string, h map[string]any) {
+	t.Helper()
+	data, _ := json.Marshal(h)
+	if err := os.WriteFile(name, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func meta(date string) []string {
+	return []string{"-date", date, "-warmups", "1", "-os", "Ubuntu 24.04"}
+}
+
+func newSite(t *testing.T) string {
+	t.Helper()
+	site := t.TempDir()
+	os.WriteFile(filepath.Join(site, "benchmarks.html"), []byte("<main>\n<!-- bench:results -->\nold\n<!-- /bench:results -->\n<section id=\"methodology\"></section></main>\n"), 0o644)
+	os.WriteFile(filepath.Join(site, "index.html"), []byte("<p>nogc</p>\n<!-- bench:summary -->\n<!-- /bench:summary -->\n<footer></footer>\n"), 0o644)
+	return site
+}
+
+func read(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestReportAndPublish(t *testing.T) {
+	tmp := t.TempDir()
+	in, out, site := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out"), newSite(t)
+	writeHarness(t, in, harness(5, map[string]float64{"binarytrees": 100, "trie": 10}, map[string]float64{"binarytrees": 50, "trie": 20}))
+	if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-14")...)); err != nil {
+		t.Fatal(err)
+	}
+
+	var r Run
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(out, "report.json"))), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Repetitions != 5 || len(r.Benchmarks) != 2 || r.Host.CPU != "AMD EPYC 7763 64-Core Processor" || r.Host.OS != "Ubuntu 24.04" || r.Toolchains.Rustc != "rustc 1.92.0" || r.SHA != "0123456789abcdef0123" || r.Scale != 4 {
+		t.Fatalf("report.json = %+v", r)
+	}
+	bt := r.Benchmarks[0]
+	if bt.Name != "binarytrees" || bt.Forgo.Median != 102e6 || bt.Rust.Median != 52e6 || bt.Forgo.Min != 100e6 || bt.Forgo.Max != 104e6 || bt.Winner != "rust" {
+		t.Errorf("binarytrees = %+v", bt)
+	}
+	if bt.GC == nil || bt.GC.Median != 152e6 || bt.WinnerGC != "rust" || math.Abs(bt.RatioGC-152.0/52) > 1e-9 {
+		t.Errorf("binarytrees gc = %+v, ratio %v, winner %s", bt.GC, bt.RatioGC, bt.WinnerGC)
+	}
+	if r.Benchmarks[1].Winner != "forgo" || r.Benchmarks[1].WinnerGC != "forgo" {
+		t.Errorf("trie winners = %s, %s, want forgo", r.Benchmarks[1].Winner, r.Benchmarks[1].WinnerGC)
+	}
+	md := read(t, filepath.Join(out, "report.md"))
+	for _, want := range []string{"| binarytrees | 102 ms | 100 ms–104 ms | 152 ms | 150 ms–154 ms | 52.0 ms | 50.0 ms–54.0 ms | 1.96× | 2.92× | rust | rust |", "Geometric mean ratio (forgo gc/Rust)", "AMD EPYC 7763", "`0123456789abcdef0123`"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report.md lacks %q:\n%s", want, md)
+		}
+	}
+
+	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(site, "bench", "runs", "2026-12-14-0123456789ab.json")); err != nil {
+		t.Fatal(err)
+	}
+	page := read(t, filepath.Join(site, "benchmarks.html"))
+	for _, want := range []string{"<svg", "bench-bars-title", "bench-history-title", "<table", "1.96×", "2.92×", "gc median", "geometric mean, gc", "than forgo’s gc build. The gc build is faster on", "AMD EPYC 7763", `<section id="methodology">`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("benchmarks.html lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "\nold\n") {
+		t.Error("benchmarks.html kept the old region")
+	}
+	front := read(t, filepath.Join(site, "index.html"))
+	for _, want := range []string{"bench-ratio-title", `href="benchmarks.html"`, "nogc: Rust 1.96× faster", "nogc: forgo 1.83× faster", "gc: Rust 2.92× faster", "gc: forgo 1.29× faster", "<footer>"} {
+		if !strings.Contains(front, want) {
+			t.Errorf("index.html lacks %q", want)
+		}
+	}
+
+	// A later run adds to the history; rerunning the same day and commit
+	// replaces it.
+	writeHarness(t, in, harness(5, map[string]float64{"binarytrees": 60, "trie": 10}, map[string]float64{"binarytrees": 50, "trie": 20}))
+	for _, date := range []string{"2026-12-15", "2026-12-15"} {
+		if err := run(append([]string{"-in", in, "-out", out, "-sha", "fedcba9876543210"}, meta(date)...)); err != nil {
+			t.Fatal(err)
+		}
+		if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := loadRuns(filepath.Join(site, "bench", "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 || runs[0].Date != "2026-12-14" || runs[1].Date != "2026-12-15" {
+		t.Fatalf("history = %d runs", len(runs))
+	}
+	if page := read(t, filepath.Join(site, "benchmarks.html")); !strings.Contains(page, "2 run(s) so far") || !strings.Contains(page, "2026-12-14 · geometric mean") {
+		t.Error("history chart lacks the earlier run")
+	}
+}
+
+func TestFailedRunWritesNothing(t *testing.T) {
+	ms := map[string]float64{"binarytrees": 1, "trie": 1}
+	for name, h := range map[string]map[string]any{
+		"too few repetitions": harness(4, ms, ms),
+		"checksums differ": func() map[string]any {
+			h := harness(5, ms, ms)
+			h["checksums_match"] = false
+			return h
+		}(),
+		"no results": func() map[string]any {
+			h := harness(5, ms, ms)
+			h["results"] = []any{}
+			return h
+		}(),
+		"rust side missing": without(harness(5, ms, ms), "rust"),
+		"too few gc repetitions": func() map[string]any {
+			h := harness(5, ms, ms)
+			for _, r := range h["results"].([]map[string]any) {
+				r["samples"] = r["samples"].([]map[string]any)[:4] if r["implementation"] == "forgo-gc"
+			}
+			return h
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			in, out := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out")
+			writeHarness(t, in, h)
+			if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-14")...)); err == nil {
+				t.Fatal("no error")
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Errorf("wrote %s after a failed run", out)
+			}
+		})
+	}
+	t.Run("bad JSON", func(t *testing.T) {
+		tmp := t.TempDir()
+		in := filepath.Join(tmp, "results.json")
+		os.WriteFile(in, []byte(`{"results":[`), 0o644)
+		if err := run([]string{"-in", in, "-out", filepath.Join(tmp, "out")}); err == nil {
+			t.Fatal("no error")
+		}
+	})
+}
+
+// A harness run without the garbage collected build still reports nogc
+// against Rust, and the history mixes runs with and without it.
+func TestReportWithoutGC(t *testing.T) {
+	tmp := t.TempDir()
+	in, out, site := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out"), newSite(t)
+	ms := map[string]float64{"binarytrees": 100, "trie": 10}
+	writeHarness(t, in, without(harness(5, ms, ms), "forgo-gc"))
+	if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-13")...)); err != nil {
+		t.Fatal(err)
+	}
+	md := read(t, filepath.Join(out, "report.md"))
+	if !strings.Contains(md, "| ratio (forgo/Rust) | winner |") || strings.Contains(md, "| gc/Rust |") {
+		t.Errorf("report.md without gc:\n%s", md)
+	}
+	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	if page := read(t, filepath.Join(site, "benchmarks.html")); strings.Contains(page, "geometric mean, gc") || strings.Contains(page, "gc median") {
+		t.Error("benchmarks.html shows a gc side the run did not time")
+	}
+
+	writeHarness(t, in, harness(5, ms, ms))
+	if err := run(append([]string{"-in", in, "-out", out, "-sha", "fedcba9876543210"}, meta("2026-12-14")...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	page := read(t, filepath.Join(site, "benchmarks.html"))
+	for _, want := range []string{"2 run(s) so far", "geometric mean, gc", "2026-12-14 · gc geometric mean", "2026-12-13 · geometric mean"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("benchmarks.html lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "2026-12-13 · gc geometric mean") {
+		t.Error("history has a gc point for a run that did not time gc")
+	}
+}
+
+func TestPublishRejectsIncompleteReport(t *testing.T) {
+	site := newSite(t)
+	name := filepath.Join(t.TempDir(), "report.json")
+	os.WriteFile(name, []byte(`{"date":"2026-12-14","sha":"abc"}`), 0o644)
+	if err := run([]string{"-publish", name, "-site", site}); err == nil {
+		t.Fatal("no error")
+	}
+	if _, err := os.Stat(filepath.Join(site, "bench", "runs")); !os.IsNotExist(err) {
+		t.Error("stored an incomplete report")
+	}
+}
+
+func TestRenderWithoutRuns(t *testing.T) {
+	site := newSite(t)
+	if err := run([]string{"-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(read(t, filepath.Join(site, "benchmarks.html")), "No benchmark runs yet") {
+		t.Error("benchmarks.html lacks the empty state")
+	}
+	if !strings.Contains(read(t, filepath.Join(site, "index.html")), `href="benchmarks.html"`) {
+		t.Error("index.html lacks the link")
+	}
+}
+
+func TestReplaceRegionNeedsMarkers(t *testing.T) {
+	if _, err := replaceRegion("<p>no markers</p>", "results", "x"); err == nil {
+		t.Error("no error without markers")
+	}
+}
+
+// The checked-in pages must have the markers the report fills in.
+func TestSitePagesHaveRegions(t *testing.T) {
+	for file, region := range map[string]string{"benchmarks.html": "results", "index.html": "summary"} {
+		page := read(t, filepath.Join("..", "..", "site", file))
+		if _, err := replaceRegion(page, region, ""); err != nil {
+			t.Errorf("%s: %v", file, err)
+		}
+	}
+}
