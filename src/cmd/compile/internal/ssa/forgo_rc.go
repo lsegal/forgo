@@ -273,6 +273,7 @@ func (p *fgoRCPass) run() {
 	for _, v := range p.vets {
 		p.vetIf(v.objs, v.m, v.masks, v.keep)
 	}
+	p.inlineDrops()
 	p.inlineCounts()
 	p.removeWithEnds()
 	if len(p.shadow)+len(p.tokens)+len(p.bufs) > 0 {
@@ -666,7 +667,7 @@ func (p *fgoRCPass) vetIf(objs []*Value, m *Value, masks []int64, keep []*Value)
 	}
 
 	// b: ...; if bad { vet } ; cont: the rest of b.
-	cont := p.splitAt(b, m0, ours)
+	cont := p.splitAt(b, ours, m0)
 	b.Kind = BlockIf
 	b.SetControl(bad)
 	b.Likely = BranchUnlikely
@@ -684,10 +685,10 @@ func (p *fgoRCPass) vetIf(objs []*Value, m *Value, masks []int64, keep []*Value)
 	f.invalidateCFG()
 }
 
-// splitAt moves the values of b that use seed, and those depending on
+// splitAt moves the values of b that use a seed, and those depending on
 // them (other than skip's), into a new block that takes over b's kind,
 // controls and successors, and returns it. b is left with no successors.
-func (p *fgoRCPass) splitAt(b *Block, seed *Value, skip map[*Value]bool) *Block {
+func (p *fgoRCPass) splitAt(b *Block, skip map[*Value]bool, seeds ...*Value) *Block {
 	f := p.f
 	cont := f.NewBlock(b.Kind)
 	cont.Pos, cont.Likely, cont.AuxInt, cont.Aux = b.Pos, b.Likely, b.AuxInt, b.Aux
@@ -706,7 +707,7 @@ func (p *fgoRCPass) splitAt(b *Block, seed *Value, skip map[*Value]bool) *Block 
 				continue
 			}
 			for _, a := range v.Args {
-				if a == seed || moved[a] {
+				if moved[a] || slices.Contains(seeds, a) {
 					moved[v] = true
 					changed = true
 					break
@@ -762,22 +763,7 @@ func (p *fgoRCPass) inlineCounts() {
 		ours := map[*Value]bool{}
 		nv := func(v *Value) *Value { ours[v] = true; return v }
 
-		// fast := ptr is in the arena, in a chunk with no handed-off
-		// objects (the chunk flag read is from chunk 0 otherwise).
-		sb := nv(b.NewValue0(pos, OpSB, ts.Uintptr))
-		arena := nv(b.NewValue1A(pos, OpAddr, ts.UintptrPtr, f.Config.ctxt.Lookup("runtime.fgoArena"), sb))
-		ld := func(off int64) *Value {
-			a := nv(b.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, off, arena))
-			return nv(b.NewValue2(pos, OpLoad, ts.Uintptr, a, m))
-		}
-		lo, chunks := ld(0), ld(16)
-		u := nv(b.NewValue2(pos, OpConvert, ts.Uintptr, ptr, m))
-		d := nv(b.NewValue2(pos, OpSub64, ts.Uintptr, u, lo))
-		in := nv(b.NewValue2(pos, OpLess64U, ts.Bool, d, p.uintptrConst(fgoArenaSize)))
-		in64 := nv(b.NewValue1(pos, OpZeroExt8to64, ts.Uintptr, nv(b.NewValue1(pos, OpCvtBoolToUint8, ts.UInt8, in))))
-		idx := nv(b.NewValue2(pos, OpMul64, ts.Uintptr, nv(b.NewValue2(pos, OpLsh64x64, ts.Uintptr, nv(b.NewValue2(pos, OpRsh64Ux64, ts.Uintptr, d, p.uintptrConst(16))), p.uintptrConst(2))), in64))
-		flag := nv(b.NewValue2(pos, OpLoad, ts.UInt32, nv(b.NewValue2(pos, OpConvert, ts.UInt32Ptr, nv(b.NewValue2(pos, OpAdd64, ts.Uintptr, chunks, idx)), m)), m))
-		fast := nv(b.NewValue2(pos, OpAndB, ts.Bool, in, nv(b.NewValue2(pos, OpEq32, ts.Bool, flag, nv(f.ConstInt32(ts.UInt32, 0))))))
+		fast := p.countedAt(b, pos, ptr, m, nv)
 		nonNil := nv(b.NewValue1(pos, OpIsNonNil, ts.Bool, ptr))
 
 		// Users of the call's memory now follow the new blocks.
@@ -805,7 +791,7 @@ func (p *fgoRCPass) inlineCounts() {
 		for v := range ours {
 			skip[v] = true
 		}
-		cont := p.splitAt(b, mo, skip)
+		cont := p.splitAt(b, skip, mo)
 
 		// b: if ptr != nil { nn } else { cont }
 		// nn: if fast { fastB } else { slow }
@@ -895,6 +881,160 @@ func (p *fgoRCPass) inlineCounts() {
 		mo.Block = cont
 		mo.AddArg(mphi)
 		cont.Values = append(cont.Values, mo)
+		call.resetArgs()
+		call.Op = OpInvalid
+		call.Aux = nil
+		f.freeValue(call)
+	}
+	f.invalidateCFG()
+}
+
+// countedAt adds to b, through nv, the check that ptr is a counted
+// object: a pointer into the arena, in a chunk with no handed-off objects
+// (the chunk flag read is from chunk 0 otherwise). It is runtime.fgoQuick
+// returning fgoCounted, for a pointer that is nil or a nogc object.
+func (p *fgoRCPass) countedAt(b *Block, pos src.XPos, ptr, m *Value, nv func(*Value) *Value) *Value {
+	f := p.f
+	ts := f.Config.Types
+	sb := nv(b.NewValue0(pos, OpSB, ts.Uintptr))
+	arena := nv(b.NewValue1A(pos, OpAddr, ts.UintptrPtr, f.Config.ctxt.Lookup("runtime.fgoArena"), sb))
+	ld := func(off int64) *Value {
+		a := nv(b.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, off, arena))
+		return nv(b.NewValue2(pos, OpLoad, ts.Uintptr, a, m))
+	}
+	lo, chunks := ld(0), ld(16)
+	u := nv(b.NewValue2(pos, OpConvert, ts.Uintptr, ptr, m))
+	d := nv(b.NewValue2(pos, OpSub64, ts.Uintptr, u, lo))
+	in := nv(b.NewValue2(pos, OpLess64U, ts.Bool, d, p.uintptrConst(fgoArenaSize)))
+	in64 := nv(b.NewValue1(pos, OpZeroExt8to64, ts.Uintptr, nv(b.NewValue1(pos, OpCvtBoolToUint8, ts.UInt8, in))))
+	idx := nv(b.NewValue2(pos, OpMul64, ts.Uintptr, nv(b.NewValue2(pos, OpLsh64x64, ts.Uintptr, nv(b.NewValue2(pos, OpRsh64Ux64, ts.Uintptr, d, p.uintptrConst(16))), p.uintptrConst(2))), in64))
+	flag := nv(b.NewValue2(pos, OpLoad, ts.UInt32, nv(b.NewValue2(pos, OpConvert, ts.UInt32Ptr, nv(b.NewValue2(pos, OpAdd64, ts.Uintptr, chunks, idx)), m)), m))
+	return nv(b.NewValue2(pos, OpAndB, ts.Bool, in, nv(b.NewValue2(pos, OpEq32, ts.Bool, flag, nv(f.ConstInt32(ts.UInt32, 0))))))
+}
+
+// inlineDrops turns the drop calls that keep fields (fgoRCDecKeep,
+// fgoRCDecAll, fgoRCDropReuseKeep, fgoRCDropReuseAll) and fgoRCDropReuse
+// into inline code for their common case, a counted object (see
+// inlineCounts) whose count is above one, so that nothing is freed: count
+// the kept fields, with fgoRCInc calls that inlineCounts then inlines,
+// and decrement the count. A reuse token is then nil. Anything else still
+// calls the runtime. It runs before inlineCounts.
+func (p *fgoRCPass) inlineDrops() {
+	f := p.f
+	if f.Config.PtrSize != 8 {
+		return
+	}
+	var calls []*Value
+	for _, b := range f.Blocks {
+		for _, v := range b.Values {
+			if v.Op != OpStaticLECall {
+				continue
+			}
+			switch v.Aux.(*AuxCall).Fn {
+			case p.syms.decKeep, p.syms.decAll, p.syms.dropReuse, p.syms.dropReuseKeep, p.syms.dropReuseAll:
+				if len(v.Args) == 2 || v.Args[1].Op == OpConst64 {
+					calls = append(calls, v)
+				}
+			}
+		}
+	}
+	ts := f.Config.Types
+	for _, call := range calls {
+		b := call.Block
+		pos := call.Pos.WithNotStmt()
+		fn := call.Aux.(*AuxCall).Fn
+		args := slices.Clone(call.Args[:len(call.Args)-1])
+		ptr, m := args[0], call.Args[len(call.Args)-1]
+		var keep uint64
+		if len(args) == 2 {
+			keep = uint64(args[1].AuxInt)
+		}
+		mo := p.memOfCall(call)
+		var tok *Value
+		var results []*types.Type
+		for _, v := range b.Values {
+			if v.Op == OpSelectN && v.Args[0] == call && !v.Type.IsMemory() {
+				tok = v
+			}
+		}
+		if fn == p.syms.dropReuse || fn == p.syms.dropReuseKeep || fn == p.syms.dropReuseAll {
+			results = []*types.Type{ts.BytePtr}
+		}
+		ours := map[*Value]bool{}
+		nv := func(v *Value) *Value { ours[v] = true; return v }
+		fast := p.countedAt(b, pos, ptr, m, nv)
+
+		var uses []*Value
+		for _, bb := range f.Blocks {
+			for _, v := range bb.Values {
+				if slices.Contains(v.Args, mo) {
+					uses = append(uses, v)
+				}
+			}
+		}
+		skip := map[*Value]bool{call: true, mo: true}
+		if tok != nil {
+			skip[tok] = true
+		}
+		for v := range ours {
+			skip[v] = true
+		}
+		cont := p.splitAt(b, skip, mo, tok)
+
+		// b: if fast { chk } else { slow }
+		// chk: if rc > 1 { shared } else { slow }
+		chk, shared, slow := f.NewBlock(BlockIf), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain)
+		chk.Pos, shared.Pos, slow.Pos = pos, pos, pos
+		b.Kind = BlockIf
+		b.SetControl(fast)
+		b.Likely = BranchLikely
+		b.AddEdgeTo(chk)
+		b.AddEdgeTo(slow)
+		hdr := chk.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, -16, ptr)
+		rc := chk.NewValue2(pos, OpLoad, ts.Uintptr, hdr, m)
+		chk.SetControl(chk.NewValue2(pos, OpLess64U, ts.Bool, p.uintptrConst(1), rc))
+		chk.Likely = BranchLikely
+		chk.AddEdgeTo(shared)
+		chk.AddEdgeTo(slow)
+
+		_, smem, sres := p.callAt(slow, pos, fn, args, results, m)
+		slow.AddEdgeTo(cont)
+
+		// A counted object's nogc pointer fields hold only nogc objects
+		// (or nil), which keep the references they had.
+		mem := m
+		for k := keep; k != 0; k &= k - 1 {
+			off := int64(bits.TrailingZeros64(k)) * 8
+			fld := shared.NewValue2(pos, OpLoad, ts.BytePtr, shared.NewValue1I(pos, OpOffPtr, ts.BytePtrPtr, off, ptr), mem)
+			_, mem, _ = p.callAt(shared, pos, p.syms.inc, []*Value{fld}, nil, mem)
+		}
+		mem = shared.NewValue3A(pos, OpStore, types.TypeMem, ts.Uintptr, hdr, shared.NewValue2(pos, OpSub64, ts.Uintptr, rc, p.uintptrConst(1)), mem)
+		shared.AddEdgeTo(cont)
+
+		// cont's predecessors: slow, shared.
+		mphi := cont.NewValue2(pos, OpPhi, types.TypeMem, smem, mem)
+		for _, u := range uses {
+			for i, a := range u.Args {
+				if a == mo {
+					u.SetArg(i, mphi)
+				}
+			}
+		}
+		b.Values = slices.DeleteFunc(b.Values, func(v *Value) bool { return v == call || v == mo || v == tok })
+		mo.resetArgs()
+		mo.Op = OpCopy
+		mo.AuxInt = 0
+		mo.Block = cont
+		mo.AddArg(mphi)
+		cont.Values = append(cont.Values, mo)
+		if tok != nil {
+			tok.resetArgs()
+			tok.Op = OpPhi
+			tok.AuxInt = 0
+			tok.Block = cont
+			tok.AddArg2(sres[0], f.ConstNil(ts.BytePtr))
+			cont.Values = append(cont.Values, tok)
+		}
 		call.resetArgs()
 		call.Op = OpInvalid
 		call.Aux = nil
