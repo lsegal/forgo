@@ -1047,7 +1047,9 @@ Reference counted (`//fgo:nogc`) code lives in:
 - Mixed types (`types.FgoMixed`: fields holding GC values) allocate with
   `runtime.fgoRCNewMixed`: two link words before the header put each live
   one on `fgoMixed`, which the GC scans as a root (`fixedRootFgoMixed` in
-  `mgcmark.go`).
+  `mgcmark.go`). Its links are `uintptr`s, so the GC's scan of globals
+  doesn't reach them, and `fgoMarkMixed` skips handed-off ones, which the
+  GC scans only when it reaches them (otherwise they leak, #170).
 - `planKeep` drops the increments of loads of an object's struct pointer
   fields that reach its release with no memory write in between, and the
   release becomes `runtime.fgoRCDecKeep`/`fgoRCDropReuseKeep` with a word
