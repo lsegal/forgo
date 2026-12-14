@@ -581,7 +581,11 @@ func loadConfig(path string) (name string, err error) {
   the first `?` unwraps to `foo`'s value, `.bar()` is then called on it, and
   the second `?` unwraps that call's result.
 - `?` works in an `if`/`for` init clause (including a bare, value-discarding
-  `if f()?; cond { ... }`), and in a `for` loop's `Cond`/`Post` clauses. A
+  `if f()?; cond { ... }`), in an `if` condition or `switch` tag (the init
+  statement still runs first), in `switch`/`select` clause bodies, and in a
+  `for` loop's `Cond`/`Post` clauses. It is an error in a `switch` case
+  expression, whose cases are evaluated one at a time, and in a `select`
+  case's send or receive. A
   loop using `?` in `Cond`/`Post` is rewritten to an equivalent form with the
   condition checked (and `break` on failure) at the top of the body and the
   post statement moved to the bottom; `continue` targeting that loop

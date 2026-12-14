@@ -71,11 +71,14 @@ extra context via `fmt.Errorf("...: %w", err)`, log it, retry, etc.).
    `f()?`.
 4. It chains: `?` is a postfix operator at the same precedence as `.` and
    `(...)`, so `foo()?.bar()?` parses as `(foo()?).bar()?`.
-5. It works inside `if`/`for` init clauses (`if f()?; cond { ... }`) and
-   inside a `for` loop's `Cond`/`Post` clauses — not just the loop body.
+5. It works inside `if`/`for`/`switch` init clauses (`if f()?; cond { ... }`),
+   in an `if` condition or `switch` tag (also after an init statement), in
+   `switch`/`select` clause bodies, and inside a `for` loop's `Cond`/`Post`
+   clauses — not just the function body.
 6. It does **not** work: in a package-level `var`/`const` initializer;
    directly inside a labeled statement when that would require hoisting
    code before the label (put the fallible call above the label instead);
+   in a `switch` case expression or a `select` case's send or receive;
    or in a `for` loop's `Cond`/`Post` when that clause is a channel send.
 
 If a function's error result isn't named and can't be renamed (e.g. it's
