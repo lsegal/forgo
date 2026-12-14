@@ -9,11 +9,16 @@ type Quad struct {
 	A, B, C, D *Quad
 }
 
+// escapeAt rounds every product explicitly (float64(...)), which stops the
+// compiler from fusing multiplies and adds into FMA instructions where the
+// CPU has them (arm64, GOAMD64=v3). The escape counts are then the same on
+// every architecture, and the same as the Rust counterpart's in
+// bench/rust, which never fuses.
 func escapeAt(cx, cy float64, max int32) int32 {
 	var zx, zy float64
 	var i int32
-	for ; i < max && zx*zx+zy*zy <= 4; i++ {
-		zx, zy = zx*zx-zy*zy+cx, 2*zx*zy+cy
+	for ; i < max && float64(zx*zx)+float64(zy*zy) <= 4; i++ {
+		zx, zy = float64(zx*zx)-float64(zy*zy)+cx, float64(2*zx*zy)+cy
 	}
 	return i
 }
