@@ -648,13 +648,18 @@ func fgoReleaseBuf(mp *m, f unsafe.Pointer, ptrs bool, pending uintptr) uintptr 
 // scans the objects on that list as roots (fgoMarkMixed), and an object
 // freed while it is marking first shades the values it held, as the
 // deletion half of the write barrier would.
+//
+// The links are uintptrs, not pointers: the GC scans globals, and would
+// otherwise reach the newest mixed object through fgoMixed.head (and
+// write barriers would shade the objects being linked), keeping objects
+// handed off to it alive, and everything they point to, for good.
 type fgoMixedLink struct {
-	prev, next unsafe.Pointer // the neighbouring live objects
+	prev, next uintptr // the neighbouring live objects
 }
 
 var fgoMixed struct {
 	lock mutex
-	head unsafe.Pointer
+	head uintptr
 }
 
 func fgoMixedLinkOf(p unsafe.Pointer) *fgoMixedLink {
@@ -688,10 +693,10 @@ func fgoRCNewMixed(typ *_type) unsafe.Pointer {
 	l := (*fgoMixedLink)(b)
 	lock(&fgoMixed.lock)
 	l.next = fgoMixed.head
-	if l.next != nil {
-		fgoMixedLinkOf(l.next).prev = p
+	if l.next != 0 {
+		fgoMixedLinkOf(unsafe.Pointer(l.next)).prev = uintptr(p)
 	}
-	fgoMixed.head = p
+	fgoMixed.head = uintptr(p)
 	unlock(&fgoMixed.lock)
 	return p
 }
@@ -705,13 +710,13 @@ func fgoRCFreeMixed(mp *m, p unsafe.Pointer) {
 	l := fgoMixedLinkOf(p)
 	b := unsafe.Pointer(l)
 	lock(&fgoMixed.lock)
-	if l.prev != nil {
-		fgoMixedLinkOf(l.prev).next = l.next
+	if l.prev != 0 {
+		fgoMixedLinkOf(unsafe.Pointer(l.prev)).next = l.next
 	} else {
 		fgoMixed.head = l.next
 	}
-	if l.next != nil {
-		fgoMixedLinkOf(l.next).prev = l.prev
+	if l.next != 0 {
+		fgoMixedLinkOf(unsafe.Pointer(l.next)).prev = l.prev
 	}
 	unlock(&fgoMixed.lock)
 	h.typ = nil
@@ -720,11 +725,21 @@ func fgoRCFreeMixed(mp *m, p unsafe.Pointer) {
 
 // fgoMarkMixed scans the live mixed objects, and the handed-off objects
 // that counted references keep alive, as GC roots.
+//
+// A mixed object handed off to the GC stays linked into fgoMixed until
+// the sweeper frees it, but it is no root: the GC scans it when it
+// reaches it (fgoEscReach), or when nogc code still counts it
+// (fgoMarkCounted). Scanning it here would keep it, and everything it
+// points to, alive for good.
 func fgoMarkMixed(gcw *gcWork) {
 	lock(&fgoMixed.lock)
-	for p := fgoMixed.head; p != nil; p = fgoMixedLinkOf(p).next {
+	for a := fgoMixed.head; a != 0; a = fgoMixedLinkOf(unsafe.Pointer(a)).next {
+		p := unsafe.Pointer(a)
+		if fgoQuick(p) == fgoMaybe && fgoKindOf(a) == fgoHanded {
+			continue
+		}
 		typ := fgoHdrOf(p).typ
-		scanblock(uintptr(p), typ.PtrBytes, getGCMask(typ), gcw, nil)
+		scanblock(a, typ.PtrBytes, getGCMask(typ), gcw, nil)
 	}
 	unlock(&fgoMixed.lock)
 	fgoMarkCounted(gcw)
