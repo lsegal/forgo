@@ -1277,6 +1277,12 @@ func fgoAlias(v *Value) *Value {
 // object, a global or the stack. SelectNAddr is the stack slot of a
 // call result passed in memory (amd64 has fewer result registers than
 // arm64, so more structs go there), which the caller copies right away.
+//
+// Nor is the data pointer of a slice of pointer-free structs: nogc code
+// allocates structs one at a time (&T{}, new(T)), never as a slice's
+// backing array, which lives in GC managed memory or in a buffer a nogc
+// object owns (see view). A nogc object turned into a slice's array
+// (unsafe.Slice) is handed to the GC when the slice is made.
 func fgoIsRef(v *Value) bool {
 	if !v.Type.FgoIsRCPtr() {
 		return false
@@ -1284,6 +1290,8 @@ func fgoIsRef(v *Value) bool {
 	switch fgoAlias(v).Op {
 	case OpOffPtr, OpAddPtr, OpPtrIndex, OpAddr, OpLocalAddr, OpSelectNAddr, OpSP, OpSB, OpGetClosurePtr:
 		return false
+	case OpSlicePtr, OpSlicePtrUnchecked:
+		return v.Type.Elem().HasPointers()
 	}
 	return true
 }

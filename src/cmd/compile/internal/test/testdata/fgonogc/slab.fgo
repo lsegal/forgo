@@ -1,0 +1,68 @@
+// Slices of pointer-free structs are not counted (their arrays are never
+// nogc objects), and a nogc object made into a slice's array is handed
+// to the GC, which keeps it alive while the slice is.
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"unsafe"
+
+	"fgo/nogc"
+)
+
+type node struct{ left, right int32 }
+
+func walk(nodes []node, i int32) uint64 {
+	n := nodes[i]
+	if n.left < 0 {
+		return 1
+	}
+	return 1 + walk(nodes, n.left) + walk(nodes, n.right)
+}
+
+func build(nodes []node, depth int) ([]node, int32) {
+	if depth == 0 {
+		return append(nodes, node{-1, -1}), int32(len(nodes))
+	}
+	nodes, l := build(nodes, depth-1)
+	nodes, r := build(nodes, depth-1)
+	return append(nodes, node{l, r}), int32(len(nodes))
+}
+
+func sum(a *[4]node) int32 {
+	var s int32
+	for i := range a {
+		s += a[i].left + a[i].right
+	}
+	return s
+}
+
+//fgo:nogc
+func slab() uint64 {
+	nodes, root := build(nil, 10)
+	s := walk(nodes, root)
+	return s + uint64(sum((*[4]node)(nodes[:4])))
+}
+
+//fgo:nogc
+func asSlice() []node {
+	p := &node{left: 7, right: 9}
+	return unsafe.Slice(p, 1)
+}
+
+func main() {
+	base := nogc.Live()
+	if got := slab(); got != 2047-5 {
+		panic(fmt.Sprint("slab: ", got))
+	}
+	if n := nogc.Live() - base; n != 0 {
+		panic(fmt.Sprint("slab leaked ", n))
+	}
+	s := asSlice()
+	runtime.GC()
+	runtime.GC()
+	if s[0].left != 7 || s[0].right != 9 {
+		panic(fmt.Sprint("asSlice: ", s[0]))
+	}
+}

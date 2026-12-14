@@ -174,6 +174,80 @@ func TestForgoNogcCross(t *testing.T) {
 	}
 }
 
+// TestForgoNogcSliceNoRC checks that nogc code does not count slices,
+// and pointers to arrays, of pointer-free structs: nogc code never
+// allocates their arrays, so counting them only costs time (#171).
+func TestForgoNogcSliceNoRC(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+
+	const src = `package main
+
+type node struct{ left, right int32 }
+
+func walk(nodes []node, i int32) uint64 {
+	n := nodes[i]
+	if n.left < 0 {
+		return 1
+	}
+	return 1 + walk(nodes, n.left) + walk(nodes, n.right)
+}
+
+func sum(a *[4]node) int32 {
+	var s int32
+	for i := range a {
+		s += a[i].left + a[i].right
+	}
+	return s
+}
+
+func tail(nodes []node) []node { return nodes[1:] }
+
+//fgo:nogc
+func work(nodes []node) uint64 {
+	return walk(tail(nodes), 0) + uint64(sum((*[4]node)(nodes)))
+}
+
+func main() { println(work(make([]node, 4))) }
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module slab\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(src), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "build", "-gcflags=-S", "-o", os.DevNull, ".")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	funcs := map[string]string{}
+	var name string
+	re := regexp.MustCompile(`^main\.(\S+) STEXT`)
+	for _, line := range strings.Split(string(out), "\n") {
+		if m := re.FindStringSubmatch(line); m != nil {
+			name = m[1]
+		} else if !strings.HasPrefix(line, "\t") && !strings.HasPrefix(line, " ") {
+			name = ""
+		}
+		if name != "" {
+			funcs[name] += line + "\n"
+		}
+	}
+	for _, fn := range []string{"_fgonogc_walk", "_fgonogc_sum", "_fgonogc_tail", "work"} {
+		asm, ok := funcs[fn]
+		if !ok {
+			t.Errorf("no assembly for %s in:\n%s", fn, out)
+			continue
+		}
+		if strings.Contains(asm, "runtime.fgoRC") {
+			t.Errorf("%s counts references:\n%s", fn, asm)
+		}
+	}
+}
+
 // forgoExpectErrors builds src, the main package, and checks that it fails
 // with an error starting with prefix and containing msg on each line
 // marked // ERROR "msg", and with no errors on other lines.
