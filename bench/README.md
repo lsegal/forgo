@@ -8,7 +8,9 @@ machine:
 - `rust/` is a Cargo workspace whose `nogcbench` crate has one module per
   workload, and a binary that takes the same `-scale` and `-w` flags as the
   forgo program and prints lines of the same shape.
-- `harness/` is the command that builds both sides, runs every pair and
+- `nogcopt/` is a forgo program with best-effort forgo versions of the
+  same workloads: see [Best-effort forgo versions](#best-effort-forgo-versions).
+- `harness/` is the command that builds every side, runs them all and
   writes the results as JSON.
 
 ```bash
@@ -16,6 +18,7 @@ cd bench
 forgo run ./harness                        # scale 4, median of 5 runs, writes results.json
 forgo run ./harness -scale 8 -runs 9 -out /tmp/results.json
 forgo run ./harness -w trie,chunks -impl forgo-nogc,rust
+forgo run ./harness -impl forgo-nogc-opt,forgo-gc-opt,rust
 forgo run ./harness -check                 # scale 1, one run: checksums only (what CI runs)
 
 cd rust && cargo test --release            # the Rust checksums alone, against forgo's at scale 1
@@ -34,7 +37,9 @@ returns the same checksum, and both sides print it. The harness fails if
 the checksums of any workload differ, and `cargo test` checks the Rust
 checksums against forgo's at scale 1.
 
-The Rust versions are not ports. Each is written the way a Rust programmer
+Neither side is a port of the other. The forgo programs come in two
+kinds: `examples/nogcbench`, the original demonstration of nogc's memory
+reuse, and `nogcopt`, written for speed (see below). The Rust versions are not ports. Each is written the way a Rust programmer
 would solve the problem, as fast as stable Rust and a few widely used crates
 (`bumpalo`, `rustc-hash`, `libc`) allow. Where the forgo code builds a
 persistent structure only to drop the old version at once, Rust owns the
@@ -44,6 +49,50 @@ The only `unsafe` is the `getrusage` call that reads CPU time and peak RSS,
 outside the timed code.
 
 Both sides run on one thread.
+
+## Best-effort forgo versions
+
+`examples/nogcbench` was written to show off nogc, not to be fast: most
+of its workloads build persistent structures on purpose, so that every
+insert drops an old version and nogc can reuse its memory, and the docs'
+nogc-vs-gc numbers come from it. The Rust versions were held to a
+different rule (#162): the same problem, inputs, iteration counts and
+checksum, written as a competent Rust programmer would write it for
+speed. Comparing the two compares different algorithms as much as
+different compilers.
+
+`nogcopt` holds forgo to the same rule as Rust (#167). It is a separate
+program, so `examples/nogcbench` stays unchanged and keeps its role, and
+the harness runs it as two more implementations: `forgo-nogc-opt` (its
+`//fgo:nogc` build) and `forgo-gc-opt` (the same binary with `-gc`). The
+report shows all five sides.
+
+nogc and garbage collected code want different things, so the two
+builds do not always run the same code. Editing a structure in place
+means assigning a pointer field through which a node can reach its own
+type again, and nogc code hands such objects to the garbage collector
+(that is how nogc leaves reference cycles to the collector; see
+`fgo/nogc`). In nogc code, the fast way to update a tree is nogc's own
+idiom: build the new version persistently and let nogc reuse the dying
+nodes' memory, which is what `examples/nogcbench` does. So `runNogcOpt`
+in `nogcopt/main.fgo` picks, per workload, the faster code for nogc,
+and the gc build always runs the in-place rewrite:
+
+| workload | gc-opt runs | nogc-opt runs | why |
+|---|---|---|---|
+| `binarytrees` | A slab: nodes live in one reused `[]node` and refer to their children by `int32` index; dropping a tree truncates the slab. This is the forgo form of Rust's bump arena. | the same | No allocation per node in either build. |
+| `rbtree` | Okasaki's insert and balance done in place: the rotation moves the existing nodes, so an insert allocates only its new leaf, as Rust's does. | `examples/nogcbench`'s persistent tree | In place, nogc code hands the whole tree to the garbage collector and runs about 3× slower than the persistent version, whose path copies reuse the dying path's memory. |
+| `deriv` | `examples/nogcbench`'s code | the same | Already the same work as Rust: shared immutable subtrees, freed on last use (Rust's `Rc`). No rewrite needed. |
+| `wordfreq` | A `map[string]int` sized for the vocabulary up front; the words built by appending to one reused byte buffer with `strconv.AppendInt` instead of `fmt`; the top ten from one pass over the map that keeps the best ten in order (a partial selection). | the same | The original's string-keyed binary search tree does about 30 pointer-chasing string compares per word and copies the path on each new word. |
+| `mandeltree` | Rust's layout: a split node's four children in one `quads` struct, one allocation per split. The escape loop, nearly all the time, is unchanged. | `examples/nogcbench`'s four-pointer quadtree | Under nogc the one-allocation layout leaks (ISSUE_LEAK); nogc-opt runs the original until that is fixed. |
+| `chunks` | The tree is edited in place: an insert walks to its leaf and shifts the keys above it; a leaf's keys are a fixed `[65]int32` array, allocated once, so leaves never reallocate; the range count is branch-free. | `examples/nogcbench`'s persistent chunk tree | In place, nogc code hands the tree to the garbage collector and runs slower than the persistent version with reuse. |
+| `trie` | Inserts in place: walk the existing nodes, increment the last one's count, and change a parent's children only for a new child. Children found by binary search, in lookups too. | `examples/nogcbench`'s persistent trie | Under nogc, appending to the children slice field drops the new child (ISSUE_APPEND); nogc-opt runs the original until that is fixed. |
+
+Where a nogc-opt row still runs `examples/nogcbench`'s code because of a
+compiler bug, the code is not bent around the bug: once the issue is
+fixed, `runNogcOpt` should call the rewrite. The remaining gaps that come
+from forgo itself, rather than from the algorithm, are filed as their own
+issues and linked from #167.
 
 ## The workloads
 
@@ -91,7 +140,7 @@ codegen-unit switches; it builds with its default optimizations and
 - `build`: the command, environment and flags each side was built with;
 - `scale` and `runs`;
 - `results`: one entry per workload and implementation (`forgo-nogc`,
-  `forgo-gc` or `rust`) with its median run's wall time (`wall_ns`), CPU
+  `forgo-gc`, `forgo-nogc-opt`, `forgo-gc-opt` or `rust`) with its median run's wall time (`wall_ns`), CPU
   time (`cpu_ns`) and peak RSS (`peak_rss_bytes`), the number of runs
   (`iterations`), the checksum (a decimal string, since it is a `uint64`)
   and whether it matched, and every run in `samples`. `allocations` is
@@ -115,9 +164,9 @@ dispatches it once a day. In one job on one runner it:
 2. runs the harness once at full scale and throws the results away, as a
    warm-up;
 3. runs the harness again for the timed results: forgo's nogc build, the
-   same code garbage collected (gc), and Rust, at `-scale 4` with
-   `-runs 7` by default (at least 5), the three sides taking turns run by
-   run;
+   same code garbage collected (gc), the best-effort versions built both
+   ways (nogc-opt, gc-opt), and Rust, at `-scale 4` with `-runs 7` by
+   default (at least 5), the five sides taking turns run by run;
 4. turns `results.json` into the report with [`report/`](report), and
    uploads it as the `bench-vs-rust-report` artifact, also when the run
    fails;
@@ -142,9 +191,9 @@ publishes nothing. To do the same locally:
 
 ```bash
 cd bench
-forgo run ./harness -impl forgo-nogc,forgo-gc,rust -runs 1 -out ""    # warm-up
+forgo run ./harness -impl forgo-nogc,forgo-gc,forgo-nogc-opt,forgo-gc-opt,rust -runs 1 -out ""    # warm-up
 mkdir -p /tmp/bench
-forgo run ./harness -impl forgo-nogc,forgo-gc,rust -runs 7 -out /tmp/bench/results.json
+forgo run ./harness -impl forgo-nogc,forgo-gc,forgo-nogc-opt,forgo-gc-opt,rust -runs 7 -out /tmp/bench/results.json
 forgo run ./report -in /tmp/bench/results.json -out /tmp/bench -warmups 1
 cat /tmp/bench/report.md
 ```
@@ -163,13 +212,13 @@ table with a row per benchmark:
 
 | column | meaning |
 |---|---|
-| nogc median, gc median, Rust median | the median wall time of each side's timed runs: forgo's reference counted build, the same code garbage collected, and Rust |
-| nogc min–max, gc min–max, Rust min–max | the fastest and slowest timed run: the spread. A wide spread means the runner was noisy, so trust that row less. |
-| nogc/Rust, gc/Rust | that forgo build's median divided by Rust's. Below 1 forgo was faster; above 1 Rust was, so 1.25× means forgo took 25% longer. |
-| nogc vs Rust, gc vs Rust | the faster of that forgo build and Rust, or `tie` when the medians are within 2% of each other |
+| nogc median, gc median, nogc-opt median, gc-opt median, Rust median | the median wall time of each side's timed runs: forgo's reference counted build of `examples/nogcbench`, the same code garbage collected, the best-effort versions in `nogcopt` built the same two ways, and Rust |
+| nogc min–max, …, Rust min–max | the fastest and slowest timed run: the spread. A wide spread means the runner was noisy, so trust that row less. |
+| nogc/Rust, gc/Rust, nogc-opt/Rust, gc-opt/Rust | that forgo build's median divided by Rust's. Below 1 forgo was faster; above 1 Rust was, so 1.25× means forgo took 25% longer. |
+| nogc vs Rust, … | the faster of that forgo build and Rust, or `tie` when the medians are within 2% of each other |
 
 The headline numbers are the geometric means of each build's ratios, so a
-2× win and a 2× loss cancel out. Without the gc side (`-impl
-forgo-nogc,rust`), the report has only the nogc columns. `report.json` holds the same numbers plus every timed
+2× win and a 2× loss cancel out. A run without some forgo build (for example `-impl
+forgo-nogc,rust`) has no columns for it. `report.json` holds the same numbers plus every timed
 run (`samples_ns`) and the standard deviation; the artifact also has the
 harness's raw `results.json`.
