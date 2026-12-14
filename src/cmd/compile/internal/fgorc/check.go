@@ -149,7 +149,8 @@ func (c *checker) node(n, parent ir.Node) {
 		call := n.(*ir.CallExpr)
 		if fn := ir.StaticCalleeName(call.Fun); fn != nil && strings.HasPrefix(fn.Sym().Name, "_fgoWithBegin[") && len(call.Args) > 0 {
 			arg := call.Args[len(call.Args)-1] // after the dictionary
-			for arg.Op() == ir.OCONVNOP { // to the shape type
+			// Converted to the shape type.
+			for arg.Op() == ir.OCONVNOP {
 				arg = arg.(*ir.ConvExpr).X
 			}
 			if t := arg.Type(); t.FgoIsRCPtr() {

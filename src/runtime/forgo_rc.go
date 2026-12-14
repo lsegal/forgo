@@ -436,9 +436,12 @@ func fgoRCInc(p unsafe.Pointer) {
 	}
 }
 
+// fgoRCIncSlow is called for a pointer into a chunk holding handed-off objects
+// (fgoQuick returned fgoMaybe).
+//
 //go:noinline
 func fgoRCIncSlow(p unsafe.Pointer) {
-	switch fgoState(p) {
+	switch fgoStateSlow(uintptr(p)) {
 	case fgoCounted:
 		fgoHdrOf(p).rc++
 	case fgoHanded:
@@ -465,9 +468,12 @@ func fgoRCDec(p unsafe.Pointer) {
 	}
 }
 
+// fgoRCDecSlow is called for a pointer into a chunk holding handed-off objects
+// (fgoQuick returned fgoMaybe).
+//
 //go:noinline
 func fgoRCDecSlow(p unsafe.Pointer) {
-	switch fgoState(p) {
+	switch fgoStateSlow(uintptr(p)) {
 	case fgoCounted:
 		h := fgoHdrOf(p)
 		if h.rc--; h.rc == 0 {
