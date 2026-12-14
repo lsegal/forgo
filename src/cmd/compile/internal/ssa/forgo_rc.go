@@ -436,7 +436,7 @@ func (p *fgoRCPass) lowerStores() {
 			fn := p.syms.store
 			var fld *types.Field
 			if base != nil && off >= 0 {
-				fld = fgoFieldAt(base.Type.Elem(), off)
+				fld = fgoRCLeaf(base.Type.Elem(), off) // maybe nested in a field or array element
 			}
 			if tf := fgoTaggedAddr(st.Args[0]); tf != nil {
 				fld = tf // maybe nested in a field or array element
@@ -446,13 +446,22 @@ func (p *fgoRCPass) lowerStores() {
 				base = st.Args[0] // a tagged field of memory nogc code does not count
 			}
 			fromNogc := p.fromNogc(base, map[*Value]bool{})
-			if fld != nil && base.Type.Elem().IsStruct() && types.FgoRecursiveField(base.Type.Elem(), fld) {
+			recursive := fld != nil && base.Type.Elem().IsStruct() && types.FgoRecursiveField(base.Type.Elem(), fld)
+			if fld == nil && off < 0 && fgoIsRef(base) {
+				// An array element at an index not known here.
+				recursive = base.Type.Elem().IsStruct() && types.FgoRecursivePtr(base.Type.Elem(), st.Aux.(*types.Type))
+			}
+			if recursive {
 				fn = p.syms.storeGC
 				if tagged {
 					fn = p.syms.storeTagGC // counted unless base is a counted object
 				}
 				if p.strict && st.Args[1].Op != OpConstNil && (!tagged || fromNogc) {
-					p.refuseAt(st.Pos, st.Args[1], "assigned to field "+fld.Sym.Name+", through which the object can reach itself (reference cycles are the GC's)")
+					what := "an array element"
+					if fld != nil {
+						what = "field " + fld.Sym.Name
+					}
+					p.refuseAt(st.Pos, st.Args[1], "assigned to "+what+", through which the object can reach itself (reference cycles are the GC's)")
 				}
 			} else if tagged {
 				// Counted wherever base is: a GC object holds the
@@ -949,16 +958,6 @@ func fgoFillCall(call *Value) bool {
 	return false
 }
 
-// fgoFieldAt returns the field of struct t at offset off.
-func fgoFieldAt(t *types.Type, off int64) *types.Field {
-	for _, fd := range t.Fields() {
-		if fd.Offset == off {
-			return fd
-		}
-	}
-	return nil
-}
-
 // hoistImmutable moves loads of fields that never change after
 // construction as early as they can go: into a dominating block that
 // already loads from the same object (so it is known to be a valid,
@@ -1081,7 +1080,18 @@ func fgoImmutableAt(t *types.Type, off int64, lt *types.Type) bool {
 			return types.FgoFieldImmutable(t, fld)
 		}
 	}
-	return false
+	return fgoNestedImmutable(t, off, lt)
+}
+
+// fgoNestedImmutable reports whether the nogc pointer of type lt nested
+// in a struct field or array element of struct type t, at offset off, is
+// never reassigned after construction.
+func fgoNestedImmutable(t *types.Type, off int64, lt *types.Type) bool {
+	path := types.FgoRCPtrPath(t, off)
+	if len(path) < 2 || !types.Identical(path[len(path)-1].Field.Type, lt) {
+		return false
+	}
+	return types.FgoPathImmutable(t, path)
 }
 
 // hoistLoads lets loads (and nil checks) from an existing nogc object read
@@ -1414,19 +1424,45 @@ func (p *fgoRCPass) escapeAt(root *Value, b *Block, slot int) {
 	p.reqs = append(p.reqs, &fgoReq{b: b, slot: slot, order: fgoOrderInc, escape: true, v: root})
 }
 
-// rcFieldAt reports whether address a is a nogc pointer field of a nogc
-// object, which the counting pass tracks; anything else is GC managed.
+// fgoRCFieldAt reports whether address a is a nogc pointer field of a
+// nogc object, which the counting pass tracks; anything else is GC
+// managed. The field may be nested in struct fields and array elements
+// of the object, which counts it all the same (runtime.fgoRCDescOf).
 func fgoRCFieldAt(a *Value) bool {
 	if fgoTaggedAddr(a) != nil {
 		return true
 	}
 	base, off := fgoAddrBase(a)
-	if base == nil || off < 0 {
+	if base == nil {
 		return false
 	}
-	for _, f := range base.Type.Elem().Fields() {
-		if f.Offset == off {
-			return f.Type.FgoIsRCPtr()
+	if off < 0 {
+		// An array element at an index not known here.
+		return a.Type.IsPtr() && a.Type.Elem().FgoIsRCPtr() && fgoArrayRefs(base.Type.Elem())
+	}
+	return types.FgoRCPtrPath(base.Type.Elem(), off) != nil
+}
+
+// fgoRCLeaf returns the nogc pointer field at offset off of struct type t,
+// nested in its struct fields and array elements, or nil.
+func fgoRCLeaf(t *types.Type, off int64) *types.Field {
+	if path := types.FgoRCPtrPath(t, off); path != nil {
+		return path[len(path)-1].Field
+	}
+	return nil
+}
+
+// fgoArrayRefs reports whether a value of type t has an array holding
+// nogc pointers, in itself or nested in its struct fields.
+func fgoArrayRefs(t *types.Type) bool {
+	switch {
+	case t.IsArray():
+		return types.FgoHoldsRCPtr(t)
+	case t.IsStruct():
+		for _, f := range t.Fields() {
+			if fgoArrayRefs(f.Type) {
+				return true
+			}
 		}
 	}
 	return false
@@ -2550,6 +2586,9 @@ func fgoImmutableField(t *types.Type, off int64) bool {
 			return types.FgoFieldImmutable(t, fld)
 		}
 	}
+	if leaf := fgoRCLeaf(t, off); leaf != nil {
+		return fgoNestedImmutable(t, off, leaf.Type)
+	}
 	return false
 }
 
@@ -2849,14 +2888,30 @@ func fgoRCOnlyPtrs(t *types.Type) int64 {
 	if !t.IsStruct() {
 		return 0
 	}
+	ptr := int64(types.PtrSize)
 	var m int64
-	for _, fd := range t.Fields() {
+	ok := true
+	var walk func(t *types.Type, off int64)
+	walk = func(t *types.Type, off int64) {
 		switch {
-		case fd.Type.FgoIsRCPtr() && fd.Offset/int64(types.PtrSize) < int64(types.PtrSize*8):
-			m |= 1 << (fd.Offset / int64(types.PtrSize))
-		case fd.Type.HasPointers():
-			return 0
+		case !ok || !t.HasPointers():
+		case t.FgoIsRCPtr() && off/ptr < ptr*8:
+			m |= 1 << (off / ptr)
+		case t.IsStruct():
+			for _, fd := range t.Fields() {
+				walk(fd.Type, off+fd.Offset)
+			}
+		case t.IsArray():
+			for i := int64(0); i < t.NumElem(); i++ {
+				walk(t.Elem(), off+i*t.Elem().Size())
+			}
+		default:
+			ok = false
 		}
+	}
+	walk(t, 0)
+	if !ok {
+		return 0
 	}
 	return m
 }
@@ -3029,17 +3084,13 @@ func fgoBool(b bool) int {
 }
 
 // fgoRCPtrFieldAt reports whether struct t has a nogc pointer field of
-// type ft at offset off.
+// type ft at offset off, maybe nested in a struct field or array element.
 func fgoRCPtrFieldAt(t *types.Type, off int64, ft *types.Type) bool {
 	if !t.IsStruct() {
 		return false
 	}
-	for _, fd := range t.Fields() {
-		if fd.Offset == off {
-			return fd.Type.FgoIsRCPtr() && types.Identical(fd.Type, ft)
-		}
-	}
-	return false
+	leaf := fgoRCLeaf(t, off)
+	return leaf != nil && types.Identical(leaf.Type, ft)
 }
 
 func (p *fgoRCPass) shadowOf(d *fgoDef) *ir.Name {

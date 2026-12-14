@@ -29,10 +29,11 @@ func (t *Type) FgoIsRCPtr() bool {
 }
 
 // FgoHasRCFields reports whether struct type t has fields a counted object
-// owns: nogc pointers, slices of them, strings and scalar slices.
+// owns: nogc pointers (also nested in struct fields and array elements),
+// slices of them, strings and scalar slices.
 func FgoHasRCFields(t *Type) bool {
 	for _, f := range t.Fields() {
-		if f.Type.FgoIsRCPtr() || FgoPtrSliceType(f.Type) || FgoBufType(f.Type) || f.Type.FgoPinned() {
+		if FgoHoldsRCPtr(f.Type) || FgoPtrSliceType(f.Type) || FgoBufType(f.Type) || f.Type.FgoPinned() {
 			return true
 		}
 	}
@@ -62,21 +63,42 @@ func FgoFieldImmutable(t *Type, f *Field) bool {
 }
 
 // FgoRecursiveField reports whether field f of struct type t is a nogc
-// pointer (or slice of them) through which t can be reached again. Nogc
-// code sets such a field of a counted object only when the object is
-// constructed, which makes every counted object's children older than it
-// and so rules out reference cycles; it hands the object to the GC
-// before assigning one anywhere else.
-func FgoRecursiveField(t *Type, f *Field) bool {
-	ft := f.Type
-	if FgoPtrSliceType(ft) {
-		ft = ft.Elem()
-	}
-	if !ft.FgoIsRCPtr() {
+// pointer (or slice of them) through which t can be reached again. f may
+// be the field of a struct nested in t, holding a nogc pointer at some
+// offset of t. Nogc code sets such a field of a counted object only when
+// the object is constructed, which makes every counted object's children
+// older than it and so rules out reference cycles; it hands the object to
+// the GC before assigning one anywhere else.
+func FgoRecursiveField(t *Type, f *Field) bool { return FgoRecursivePtr(t, f.Type) }
+
+// FgoRecursivePtr reports whether ft is a nogc pointer type (or slice of
+// them) through which struct type t can be reached again.
+func FgoRecursivePtr(t, ft *Type) bool {
+	if !ft.FgoIsRCPtr() && !FgoPtrSliceType(ft) {
 		return false
 	}
 	seen := map[*Type]bool{}
 	var reaches func(u *Type) bool
+	// via reports whether a nogc pointer held in a value of type vt (also
+	// nested in its struct fields and array elements) reaches t.
+	var via func(vt *Type) bool
+	via = func(vt *Type) bool {
+		switch {
+		case FgoPtrSliceType(vt):
+			return reaches(vt.Elem().Elem())
+		case vt.FgoIsRCPtr():
+			return reaches(vt.Elem())
+		case vt.IsArray():
+			return vt.NumElem() > 0 && via(vt.Elem())
+		case vt.IsStruct():
+			for _, g := range vt.Fields() {
+				if via(g.Type) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	reaches = func(u *Type) bool {
 		if Identical(u, t) {
 			return true
@@ -86,17 +108,128 @@ func FgoRecursiveField(t *Type, f *Field) bool {
 		}
 		seen[u] = true
 		for _, g := range u.Fields() {
-			gt := g.Type
-			if FgoPtrSliceType(gt) {
-				gt = gt.Elem()
-			}
-			if gt.FgoIsRCPtr() && reaches(gt.Elem()) {
+			if via(g.Type) {
 				return true
 			}
 		}
 		return false
 	}
-	return reaches(ft.Elem())
+	return via(ft)
+}
+
+// FgoHoldsRCPtr reports whether a value of type t holds nogc pointers:
+// it is one, or has them in its struct fields and array elements (not
+// through other pointers). A counted object counts all of these
+// (runtime.fgoRCDescOf).
+func FgoHoldsRCPtr(t *Type) bool {
+	switch {
+	case t.FgoIsRCPtr():
+		return true
+	case t.IsArray():
+		return t.NumElem() > 0 && FgoHoldsRCPtr(t.Elem())
+	case t.IsStruct():
+		for _, f := range t.Fields() {
+			if FgoHoldsRCPtr(f.Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// FgoCountedValue reports whether a value of type t holds only scalars
+// and nogc pointers, also in its struct fields and array elements. As a
+// field of a counted object, it holds no GC values: the object counts its
+// nogc pointers.
+func FgoCountedValue(t *Type) bool {
+	switch {
+	case FgoScalar(t), t.FgoIsRCPtr():
+		return true
+	case t.IsArray():
+		return FgoCountedValue(t.Elem())
+	case t.IsStruct():
+		for _, f := range t.Fields() {
+			if !FgoCountedValue(f.Type) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// FgoFieldStep is one field selection on the way to a nogc pointer nested
+// in a struct: Field of struct type Struct.
+type FgoFieldStep struct {
+	Struct *Type
+	Field  *Field
+}
+
+// FgoRCPtrPath returns the fields selected, outermost first, to reach the
+// nogc pointer at byte offset off of a value of struct (or array) type t,
+// through its struct fields and array elements, or nil if no nogc pointer
+// starts there. The last step's field is the pointer.
+func FgoRCPtrPath(t *Type, off int64) []FgoFieldStep {
+	var path []FgoFieldStep
+	for {
+		switch {
+		case t.IsStruct():
+			var next *Field
+			for _, f := range t.Fields() {
+				if off >= f.Offset && off < f.Offset+f.Type.Size() {
+					next = f
+					break
+				}
+			}
+			if next == nil {
+				return nil
+			}
+			path = append(path, FgoFieldStep{t, next})
+			if next.Type.FgoIsRCPtr() {
+				if off != next.Offset {
+					return nil
+				}
+				return path
+			}
+			off -= next.Offset
+			t = next.Type
+		case t.IsArray():
+			es := t.Elem().Size()
+			if es == 0 {
+				return nil
+			}
+			off %= es
+			t = t.Elem()
+		default:
+			return nil
+		}
+	}
+}
+
+// FgoPathImmutable reports whether the nogc pointer reached by path from
+// a counted object of struct type t never changes after construction:
+// either it is recursive (storing into it hands the object to the GC
+// first), or every field on the way is one of a local type that nogc
+// code never assigns (assigning a field nested in another counts as
+// assigning the outer one, see cmd/compile/internal/fgorc).
+func FgoPathImmutable(t *Type, path []FgoFieldStep) bool {
+	if len(path) == 0 {
+		return false
+	}
+	leaf := path[len(path)-1].Field
+	if FgoTagged(leaf) {
+		return false
+	}
+	if FgoRecursiveField(t, leaf) {
+		return true
+	}
+	for _, st := range path {
+		s := st.Struct.Sym()
+		if FgoTagged(st.Field) || s == nil || s.Pkg != LocalPkg || FgoMutableFields[st.Field] {
+			return false
+		}
+	}
+	return true
 }
 
 // FgoScalar reports whether t holds no pointers at all: numbers, bools,
@@ -136,15 +269,17 @@ func FgoPtrSliceType(t *Type) bool {
 // FgoMixed reports whether struct type t has fields holding GC managed
 // values (maps, interfaces, funcs, channels, pointers to anything but
 // structs, slices of anything but scalars and struct pointers, arrays
-// and structs holding pointers). The runtime makes live counted objects
-// of such types roots for the garbage collector.
+// and structs holding any of these). The runtime makes live counted
+// objects of such types roots for the garbage collector. It counts the
+// nogc pointers nested in array and struct fields (runtime.fgoRCDescOf),
+// so fields holding only those and scalars are not GC managed.
 func FgoMixed(t *Type) bool {
 	if !t.FgoIsRC() {
 		return false
 	}
 	for _, f := range t.Fields() {
 		ft := f.Type
-		if !FgoScalar(ft) && !ft.FgoIsRCPtr() && !FgoBufType(ft) && !FgoPtrSliceType(ft) {
+		if !FgoCountedValue(ft) && !FgoBufType(ft) && !FgoPtrSliceType(ft) {
 			return true
 		}
 	}
@@ -187,7 +322,7 @@ func fgoPinned(t *Type, seen map[*Type]bool) bool {
 // FgoTaggedAt returns the field tagged `fgo:"nogc"` at offset off of a
 // value of struct type t, nested in its struct and array fields, or nil.
 // A counted object counts the references these hold, as it does its own
-// nogc pointer fields (runtime.fgoTagFill).
+// nogc pointer fields (runtime.fgoNestFill).
 func FgoTaggedAt(t *Type, off int64) *Field {
 	switch {
 	case t.IsStruct():
