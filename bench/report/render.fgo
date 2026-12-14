@@ -57,6 +57,19 @@ func sides(x Benchmark) []side {
 	return append(ss, side{"Rust", rustFill, x.Rust})
 }
 
+// geoLegend labels the history chart's geometric mean lines.
+func geoLegend(x, y float64, ss []side) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `<g style="%s;fill:%s">`, chartFont, textInk)
+	for _, s := range ss {
+		fmt.Fprintf(&b, `<path d="M%.0f %.0fH%.0f" style="stroke:%s;stroke-width:2"/><circle cx="%.0f" cy="%.0f" r="4" style="fill:%s;stroke:%s;stroke-width:2"/><text x="%.0f" y="%.0f">%s</text>`,
+			x, y+6, x+24, s.fill, x+12, y+6, s.fill, surface, x+32, y+11, s.name)
+		x += 200
+	}
+	b.WriteString(`</g>`)
+	return b.String()
+}
+
 func legend(x, y float64, ss []side) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `<g style="%s;fill:%s">`, chartFont, textInk)
@@ -122,7 +135,7 @@ func historyChart(runs []*Run) string {
 		w           = 760.0
 		h           = 300.0
 		left, right = 48.0, 110.0
-		top, bottom = 16.0, 40.0
+		top, bottom = 40.0, 40.0
 	)
 	plotW, plotH := w-left-right, h-top-bottom
 	lo, hi := 0.8, 1.25
@@ -215,13 +228,12 @@ func historyChart(runs []*Run) string {
 		fmt.Fprintf(&b, `<circle cx="%.1f" cy="%.1f" r="4" style="fill:%s;stroke:%s;stroke-width:2"><title>%s · geometric mean: %.2f× (%s)</title></circle>`,
 			xAt(i), yAt(g), forgoFill, surface, esc(r.Date), g, esc(shortSHA(r.SHA)))
 	}
-	label := "geomean"
+	geoSides := []side{{"geometric mean", forgoFill, Stats{}}}
 
 	// The garbage collected build's geometric mean, over the runs that
 	// timed it.
 	var gcd strings.Builder
 	var gcTips strings.Builder
-	lastGC := 0.0
 	for i, r := range runs {
 		g, ok := geomeanGC(r.Benchmarks)
 		continue if !ok
@@ -230,17 +242,13 @@ func historyChart(runs []*Run) string {
 		fmt.Fprintf(&gcd, "%s%.1f %.1f", cmd, xAt(i), yAt(g))
 		fmt.Fprintf(&gcTips, `<circle cx="%.1f" cy="%.1f" r="4" style="fill:%s;stroke:%s;stroke-width:2"><title>%s · gc geometric mean: %.2f× (%s)</title></circle>`,
 			xAt(i), yAt(g), gcFill, surface, esc(r.Date), g, esc(shortSHA(r.SHA)))
-		lastGC = g
 	}
 	if gcd.Len() > 0 {
 		fmt.Fprintf(&b, `<path d="%s" style="stroke:%s;stroke-width:2;fill:none"/>`, gcd.String(), gcFill)
 		b.WriteString(gcTips.String())
-		label = "geomean (nogc)"
-		if _, ok := geomeanGC(runs[len(runs)-1].Benchmarks); ok {
-			ends = append(ends, endLabel{yAt(lastGC), "geomean (gc)", textInk})
-		}
+		geoSides = []side{{"geometric mean, nogc", forgoFill, Stats{}}, {"geometric mean, gc", gcFill, Stats{}}}
 	}
-	ends = append(ends, endLabel{yAt(geomean(runs[len(runs)-1].Benchmarks)), label, textInk})
+	b.WriteString(geoLegend(left, 4, geoSides))
 
 	// Push the end labels apart so they don't overlap.
 	sort.Slice(ends, func(i, j int) bool { return ends[i].y < ends[j].y })
@@ -259,15 +267,15 @@ func historyChart(runs []*Run) string {
 // nogc build and, when timed, its garbage collected build.
 func ratioChart(r *Run) string {
 	const (
-		w      = 600.0
+		w      = 640.0
 		labelW = 100.0
 		barH   = 10.0
 	)
 	gc := r.hasGC()
 	rowH := 24.0
 	rowH = 34 if gc
-	center := labelW + (w-labelW-150)/2
-	half := (w - labelW - 150) / 2
+	center := labelW + (w-labelW-180)/2
+	half := (w - labelW - 180) / 2
 	top := 22.0
 	top = 40 if gc
 	h := rowH*float64(len(r.Benchmarks)) + top + 4
@@ -335,7 +343,7 @@ func headline(r *Run) string {
 		len(r.Benchmarks), compared(nogc, g), upper(nogc), fw, rw, tieText(ties))
 	if gg, ok := geomeanGC(r.Benchmarks); ok {
 		gw, grw, gties := r.wins(true)
-		out += fmt.Sprintf(" Garbage collected, %s; it is faster on %d, Rust on %d%s.", compared("forgo", gg), gw, grw, tieText(gties))
+		out += fmt.Sprintf(" %s. The gc build is faster on %d, Rust on %d%s.", upper(compared("forgo’s gc build", gg)), gw, grw, tieText(gties))
 	}
 	return out
 }
@@ -413,7 +421,7 @@ func resultsHTML(runs []*Run) string {
 	fmt.Fprintf(&b, "<figure style=\"margin:24px 0 0\">%s</figure>\n", barChart(r))
 	b.WriteString(htmlTable(r) + "\n")
 	fmt.Fprintf(&b, "<h2 id=\"history\" %s>History</h2>\n", hStyle)
-	fmt.Fprintf(&b, "<p %s>The ratio of forgo’s median time to Rust’s, per run, on a log scale. Below the parity line forgo was faster, above it Rust was. The thick blue line is the geometric mean of the nogc build’s ratios over all benchmarks, the thick yellow line that of the garbage collected build, and the thin lines are the nogc build’s individual benchmarks. %d run(s) so far.</p>\n", pStyle, len(runs))
+	fmt.Fprintf(&b, "<p %s>The ratio of forgo’s median time to Rust’s, per run, on a log scale. Below the parity line forgo was faster, above it Rust was. The thick lines are the geometric means of each build’s ratios over all benchmarks; the thin lines are the nogc build’s individual benchmarks. %d run(s) so far.</p>\n", pStyle, len(runs))
 	fmt.Fprintf(&b, "<figure style=\"margin:24px 0 0\">%s</figure>", historyChart(runs))
 	return b.String()
 }

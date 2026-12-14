@@ -142,7 +142,7 @@ func TestReportAndPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := read(t, filepath.Join(site, "benchmarks.html"))
-	for _, want := range []string{"<svg", "bench-bars-title", "bench-history-title", "<table", "1.96×", "2.92×", "gc median", "geomean (gc)", "Garbage collected, ", "AMD EPYC 7763", `<section id="methodology">`} {
+	for _, want := range []string{"<svg", "bench-bars-title", "bench-history-title", "<table", "1.96×", "2.92×", "gc median", "geometric mean, gc", "than forgo’s gc build. The gc build is faster on", "AMD EPYC 7763", `<section id="methodology">`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("benchmarks.html lacks %q", want)
 		}
@@ -242,7 +242,7 @@ func TestReportWithoutGC(t *testing.T) {
 	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
 		t.Fatal(err)
 	}
-	if page := read(t, filepath.Join(site, "benchmarks.html")); strings.Contains(page, "geomean (gc)") || strings.Contains(page, "gc median") {
+	if page := read(t, filepath.Join(site, "benchmarks.html")); strings.Contains(page, "geometric mean, gc") || strings.Contains(page, "gc median") {
 		t.Error("benchmarks.html shows a gc side the run did not time")
 	}
 
@@ -254,7 +254,7 @@ func TestReportWithoutGC(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := read(t, filepath.Join(site, "benchmarks.html"))
-	for _, want := range []string{"2 run(s) so far", "geomean (gc)", "2026-12-14 · gc geometric mean", "2026-12-13 · geometric mean"} {
+	for _, want := range []string{"2 run(s) so far", "geometric mean, gc", "2026-12-14 · gc geometric mean", "2026-12-13 · geometric mean"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("benchmarks.html lacks %q", want)
 		}
