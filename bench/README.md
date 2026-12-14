@@ -102,3 +102,74 @@ Each run is its own process, so peak RSS is per workload, and the
 implementations take turns run by run, so a slow spell on the machine
 falls on all of them. CPU time and peak RSS come from `getrusage` and are
 0 on Windows. The harness also prints a Markdown table of the medians.
+
+## The daily CI comparison
+
+[`.github/workflows/bench-vs-rust.yml`](../.github/workflows/bench-vs-rust.yml)
+runs the timed comparison on a GitHub-hosted runner and publishes it to the
+docs site's [benchmarks page](https://lsegal.github.io/forgo/benchmarks.html)
+and front page. It has no schedule of its own: an Aviary scheduled task
+dispatches it once a day. In one job on one runner it:
+
+1. builds the forgo toolchain, the Rust workspace and the report tool;
+2. runs the harness once at full scale and throws the results away, as a
+   warm-up;
+3. runs the harness again for the timed results: forgo's nogc build, the
+   same code garbage collected (gc), and Rust, at `-scale 4` with
+   `-runs 7` by default (at least 5), the three sides taking turns run by
+   run;
+4. turns `results.json` into the report with [`report/`](report), and
+   uploads it as the `bench-vs-rust-report` artifact, also when the run
+   fails;
+5. only if every step passed and the run is on the default branch, stores
+   the run in [`site/bench/runs`](../site/bench/runs) as
+   `<date>-<sha>.json`, regenerates the charts in `site/benchmarks.html`
+   and `site/index.html` from every stored run, commits that, and
+   dispatches `pages.yml` to deploy the site. A failed run, or a run of
+   another branch, commits and deploys nothing.
+
+### Running it by hand
+
+Dispatch the workflow, optionally with another scale or number of runs:
+
+```bash
+gh workflow run bench-vs-rust.yml --ref release-branch.go1.27
+gh workflow run bench-vs-rust.yml --ref release-branch.go1.27 -f scale=8 -f runs=9
+```
+
+A dispatch on another branch runs everything and uploads the report, but
+publishes nothing. To do the same locally:
+
+```bash
+cd bench
+forgo run ./harness -impl forgo-nogc,forgo-gc,rust -runs 1 -out ""    # warm-up
+mkdir -p /tmp/bench
+forgo run ./harness -impl forgo-nogc,forgo-gc,rust -runs 7 -out /tmp/bench/results.json
+forgo run ./report -in /tmp/bench/results.json -out /tmp/bench -warmups 1
+cat /tmp/bench/report.md
+```
+
+`forgo run ./report -publish /tmp/bench/report.json -site ../site` would
+add that run to the site's history; leave that to CI, so the history only
+holds runs from the same kind of runner. `forgo run ./report -site ../site`
+re-renders the pages from the stored runs, for example after changing the
+charts.
+
+### Reading the report
+
+`report.md` (also the workflow run's summary) lists the runner's CPU model
+and OS, the forgo, `rustc` and `cargo` versions, and the commit, then a
+table with a row per benchmark:
+
+| column | meaning |
+|---|---|
+| nogc median, gc median, Rust median | the median wall time of each side's timed runs: forgo's reference counted build, the same code garbage collected, and Rust |
+| nogc min–max, gc min–max, Rust min–max | the fastest and slowest timed run: the spread. A wide spread means the runner was noisy, so trust that row less. |
+| nogc/Rust, gc/Rust | that forgo build's median divided by Rust's. Below 1 forgo was faster; above 1 Rust was, so 1.25× means forgo took 25% longer. |
+| nogc vs Rust, gc vs Rust | the faster of that forgo build and Rust, or `tie` when the medians are within 2% of each other |
+
+The headline numbers are the geometric means of each build's ratios, so a
+2× win and a 2× loss cancel out. Without the gc side (`-impl
+forgo-nogc,rust`), the report has only the nogc columns. `report.json` holds the same numbers plus every timed
+run (`samples_ns`) and the standard deviation; the artifact also has the
+harness's raw `results.json`.

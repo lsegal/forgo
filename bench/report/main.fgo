@@ -1,0 +1,119 @@
+// Command report turns the forgo-vs-Rust harness JSON into a comparison
+// report, and publishes it to the docs site.
+//
+//	report -in results.json -out report [-date ... -warmups ... -run-url ...]
+//	report -publish report/report.json -site ../../site
+//	report -site ../../site    # re-render the pages from the stored runs
+//
+// The first form reads the harness's results file (bench/harness), and
+// writes report.md (the comparison table) and report.json (median and
+// spread of every side, with host, toolchains and commit) to -out. The
+// commit, host, toolchains and scale come from the results file unless a
+// flag sets them. It fails, writing nothing, unless every benchmark has at
+// least -min-reps timed runs of forgo's nogc build and of Rust, and every
+// checksum matched.
+//
+// -publish stores a report.json in -site's bench/runs directory, keyed by
+// date and SHA, and regenerates the charts in benchmarks.html and
+// index.html from every stored run. See bench/README.md.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "report:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) (err error) {
+	fs := flag.NewFlagSet("report", flag.ContinueOnError)
+	in := fs.String("in", "", "harness results JSON file")
+	out := fs.String("out", "", "directory to write report.md and report.json to")
+	publish := fs.String("publish", "", "report.json to store in -site and render")
+	site := fs.String("site", "", "docs site directory to render the charts into")
+	minReps := fs.Int("min-reps", 5, "fewest timed repetitions per benchmark per side")
+	r := &Run{}
+	fs.StringVar(&r.Date, "date", time.Now().UTC().Format("2006-01-02"), "date of the run (YYYY-MM-DD)")
+	fs.StringVar(&r.SHA, "sha", "", "commit SHA that was benchmarked")
+	fs.StringVar(&r.Ref, "ref", "", "git ref that was benchmarked")
+	fs.StringVar(&r.RunURL, "run-url", "", "URL of the workflow run")
+	fs.StringVar(&r.Host.OS, "os", "", "runner OS")
+	fs.StringVar(&r.Host.Arch, "arch", "", "runner architecture")
+	fs.StringVar(&r.Host.CPU, "cpu", "", "runner CPU model")
+	fs.StringVar(&r.Host.Runner, "runner", "", "runner image or name")
+	fs.StringVar(&r.Toolchains.Forgo, "forgo", "", "forgo version")
+	fs.StringVar(&r.Toolchains.Rustc, "rustc", "", "rustc version")
+	fs.StringVar(&r.Toolchains.Cargo, "cargo", "", "cargo version")
+	fs.IntVar(&r.Scale, "scale", 0, "workload scale the harness ran at")
+	fs.IntVar(&r.Warmups, "warmups", 0, "discarded warm-up runs before the timed ones")
+	fs.Parse(args)?
+
+	switch {
+	case *in != "":
+		throw "-in needs -out" if *out == ""
+		return makeReport(*in, *out, *minReps, r)
+	case *publish != "":
+		throw "-publish needs -site" if *site == ""
+		return publishRun(*publish, *site)
+	case *site != "":
+		return render(*site)
+	}
+	throw "nothing to do: give -in, -publish or -site"
+}
+
+func makeReport(in, out string, minReps int, r *Run) (err error) {
+	if _, err := time.Parse("2006-01-02", r.Date); err != nil {
+		throw fmt.Errorf("bad -date %q: %w", r.Date, err)
+	}
+	s := newSamples()
+	readHarness(in, s, r)?
+	r.Benchmarks = compare(s, minReps)?
+	r.Repetitions = len(r.Benchmarks[0].Forgo.Samples)
+	for _, b := range r.Benchmarks {
+		r.Repetitions = min(r.Repetitions, len(b.Forgo.Samples), len(b.Rust.Samples))
+	}
+	os.MkdirAll(out, 0o755)?
+	writeJSON(filepath.Join(out, "report.json"), r)?
+	return os.WriteFile(filepath.Join(out, "report.md"), []byte(r.markdown()), 0o644)
+}
+
+// publishRun stores the report in the site's run history, then renders.
+// A run of the same date and commit replaces the earlier one.
+func publishRun(report, site string) (err error) {
+	data := os.ReadFile(report)?
+	r := new(Run)
+	if err := json.Unmarshal(data, r); err != nil {
+		throw fmt.Errorf("%s: %w", report, err)
+	}
+	throw fmt.Errorf("%s: not a report", report) if len(r.Benchmarks) == 0 || r.SHA == "" || r.Date == ""
+	dir := filepath.Join(site, "bench", "runs")
+	os.MkdirAll(dir, 0o755)?
+	writeJSON(filepath.Join(dir, r.key()+".json"), r)?
+	return render(site)
+}
+
+// render regenerates the generated regions of the site's pages from every
+// stored run.
+func render(site string) (err error) {
+	runs := loadRuns(filepath.Join(site, "bench", "runs"))?
+	for _, p := range []struct{ file, region, html string }{
+		{"benchmarks.html", "results", resultsHTML(runs)},
+		{"index.html", "summary", summaryHTML(runs)},
+	} {
+		name := filepath.Join(site, p.file)
+		page := os.ReadFile(name)?
+		updated := replaceRegion(string(page), p.region, p.html)?
+		os.WriteFile(name, []byte(updated), 0o644)?
+	}
+	return
+}

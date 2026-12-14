@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>forgo benchmarks — nogc and gc against Rust</title>
+<meta name="description" content="forgo’s nogc benchmarks, reference counted and garbage collected, against idiomatic Rust, run daily on the same GitHub Actions runner: the latest results, their history, and how they are measured.">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="_ds/broadsheet-c68398cb-9570-4550-9137-ae31bbf70d1c/styles.css">
+<script src="_ds/broadsheet-c68398cb-9570-4550-9137-ae31bbf70d1c/_ds_bundle.js"></script>
+<style>
+html { scroll-behavior: smooth; }
+body { margin: 0; text-wrap: pretty; }
+a { color: var(--color-accent-700); }
+a:hover { color: var(--color-accent-600); }
+</style>
+</helmet>
+<div style="min-height:100vh;background:var(--color-bg)">
+
+
+<nav class="nav" style="padding:15px max(clamp(20px,5vw,72px), calc((100% - 1180px) / 2 + clamp(20px,5vw,72px)));gap:24px;align-items:center">
+  <a class="nav-brand" href="index.html" style="display:flex;align-items:center;gap:10px;margin-right:auto;font-size:21px;letter-spacing:-0.01em;text-decoration:none;color:inherit">
+    <svg viewBox="0 0 64 64" width="30" height="30" aria-hidden="true" style="display:block;overflow:visible">
+      <rect x="4" y="8" width="36" height="36" fill="var(--color-accent)" style="mix-blend-mode:multiply"></rect>
+      <rect x="17" y="19" width="36" height="36" fill="var(--color-accent-2)" style="mix-blend-mode:multiply"></rect>
+      <text x="28.5" y="42" text-anchor="middle" font-family="Source Serif 4, serif" font-weight="600" font-size="30" fill="var(--color-bg)">?</text>
+    </svg>
+    forgo
+  </a>
+  <a href="index.html">Home</a>
+  <a href="docs.html#nogc">nogc docs</a>
+  <a href="#methodology">Methodology</a>
+  <a class="btn btn-secondary" href="https://github.com/lsegal/forgo" style="text-decoration:none">GitHub</a>
+</nav>
+
+<div style="max-width:1180px;margin:0 auto;padding:0 clamp(20px,5vw,72px)">
+
+  <header style="padding:70px 0 0">
+    <span style="display:block;font-size:13px;line-height:14px;letter-spacing:0.08em;text-transform:uppercase;color:color-mix(in srgb,var(--color-text) 70%,transparent);margin:0 0 14px">Benchmarks</span>
+    <h1 style="font-family:var(--font-heading);font-weight:600;font-size:clamp(38px,5.4vw,68px);line-height:1.08;letter-spacing:-0.02em;margin:0 0 0 -0.035em">forgo against Rust</h1>
+    <p style="font-size:17px;line-height:28px;max-width:62ch;margin:28px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">The <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/examples/nogcbench">nogc benchmarks</a>, reference counted and garbage collected, each next to an idiomatic Rust program that does the same work, built and run in one CI job on one GitHub-hosted runner every day.</p>
+    <hr style="height:5px;border:0;margin:42px 0 0;border-top:2px solid var(--color-text);border-bottom:1px solid var(--color-text)">
+  </header>
+
+  <section id="results" style="padding:28px 0 0">
+<!-- bench:results -->
+<p style="font-size:16px;line-height:28px;margin:20px 0 0;max-width:68ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">No benchmark runs yet. The first run of the <code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">bench-vs-rust.yml</code> workflow fills this page in.</p>
+<!-- /bench:results -->
+  </section>
+
+  <section id="methodology" style="padding:28px 0 0">
+    <h2 style="font-family:var(--font-heading);font-weight:600;font-size:24px;line-height:32px;letter-spacing:-0.01em;margin:44px 0 16px">Methodology</h2>
+    <p style="font-size:16px;line-height:28px;margin:20px 0 0;max-width:68ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">Each benchmark is one of the workloads in <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/examples/nogcbench">examples/nogcbench</a>, run both as nogc code and as the same code garbage collected (one binary, compiled both ways), against a Rust program that solves the same problem. The Rust code is <strong>best-effort idiomatic Rust, not a port</strong> of the forgo code: it is written the way a Rust programmer would solve the problem, with ownership instead of reference counting, arenas, iterators and preallocated vectors where they fit. Read it in <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/bench/rust">bench/rust</a>. Both sides use the same inputs, sizes and iteration counts, and the harness fails the run unless both produce the same checksum.</p>
+    <ol style="font-size:16px;line-height:28px;margin:20px 0 0;padding-left:22px;max-width:68ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">
+      <li style="margin-bottom:10px"><strong>One runner.</strong> The <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/.github/workflows/bench-vs-rust.yml"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">bench-vs-rust.yml</code></a> workflow builds and runs both sides in a single job, so they share the hardware. Its CPU model, OS, toolchain versions and commit are recorded with every run.</li>
+      <li style="margin-bottom:10px"><strong>Release builds.</strong> Both sides are built before anything is timed, with the release flags and target-CPU policy documented in <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/bench/rust">bench/rust</a> (LTO and one codegen unit for Rust, and the same CPU targeting for both).</li>
+      <li style="margin-bottom:10px"><strong>Warm-up, then repetitions.</strong> A full warm-up pass of every benchmark is discarded. Then the harness runs every benchmark at least five more times per side, alternating forgo nogc, forgo gc and Rust, so slow drift on the runner affects every side alike.</li>
+      <li style="margin-bottom:10px"><strong>Median and spread.</strong> Each time shown is the median wall time of the timed runs. The min–max range (the whiskers, and the table’s min–max columns) shows how much the runs varied; a wide range means a noisy run.</li>
+    </ol>
+    <h2 id="reading" style="font-family:var(--font-heading);font-weight:600;font-size:24px;line-height:32px;letter-spacing:-0.01em;margin:44px 0 16px">Reading the results</h2>
+    <ul style="font-size:16px;line-height:28px;margin:20px 0 0;padding-left:22px;max-width:68ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">
+      <li style="margin-bottom:10px"><strong>Ratio</strong> is a forgo build’s median time divided by Rust’s: nogc/Rust for the reference counted build, gc/Rust for the garbage collected one. Below 1 forgo was faster, above 1 Rust was; 1.25× means forgo took a quarter longer.</li>
+      <li style="margin-bottom:10px"><strong>nogc vs Rust</strong> and <strong>gc vs Rust</strong> name the faster of that forgo build and Rust. Medians within 2% of each other are a tie, since that is about the run-to-run noise of a shared runner.</li>
+      <li style="margin-bottom:10px"><strong>Geometric mean</strong> of the ratios is the headline number: unlike an average of ratios, a 2× win and a 2× loss cancel out.</li>
+      <li style="margin-bottom:10px">GitHub-hosted runners are shared virtual machines, so absolute times move between days and runner types. Compare the two sides within a run, and read the history for trends rather than single points.</li>
+    </ul>
+    <p style="font-size:16px;line-height:28px;margin:20px 0 0;max-width:68ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">Every run is stored, keyed by date and commit, in <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/site/bench/runs">site/bench/runs</a>. How to run the job yourself, locally or by dispatching the workflow, is in <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/bench/README.md">bench/README.md</a>.</p>
+  </section>
+
+  <footer style="padding:84px 0 56px;font-size:13px;line-height:28px;color:color-mix(in srgb,var(--color-text) 70%,transparent)">forgo is copyright © 2026 Loren Segal. Go is licensed under the <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/LICENSE">BSD 3-Clause license</a>, copyright © 2009 The Go Authors.</footer>
+
+</div>
+</div>
+</x-dc>
+</body>
+</html>
