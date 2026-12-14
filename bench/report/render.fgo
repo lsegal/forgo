@@ -10,9 +10,12 @@ import (
 
 // Charts are inline SVG, written into the pages when the report runs, so
 // the site stays plain static HTML. Colors come from the design system's
-// CSS variables: forgo is the accent, Rust the second accent.
+// CSS variables: forgo's nogc build is the accent, Rust the second
+// accent, and forgo's garbage collected build a darkened process yellow
+// (the system's own yellow is too light to read on the page).
 const (
 	forgoFill = "var(--color-accent)"
+	gcFill    = "#a07c00"
 	rustFill  = "var(--color-accent-2)"
 	textInk   = "var(--color-text)"
 	mutedInk  = "var(--color-neutral-600)"
@@ -41,14 +44,34 @@ func barPath(x, y, w, h float64) string {
 		x, y, x+w-r, r, r, r, r, y+h-r, r, r, -r, r, x)
 }
 
-func legend(x, y float64) string {
-	return fmt.Sprintf(`<g style="%s;fill:%s"><rect x="%.0f" y="%.0f" width="12" height="12" rx="2" style="fill:%s"/><text x="%.0f" y="%.0f">forgo (nogc)</text><rect x="%.0f" y="%.0f" width="12" height="12" rx="2" style="fill:%s"/><text x="%.0f" y="%.0f">Rust</text></g>`,
-		chartFont, textInk, x, y, forgoFill, x+18, y+11, x+130, y, rustFill, x+148, y+11)
+type side struct {
+	name, fill string
+	st         Stats
 }
 
-// barChart draws, per benchmark, the forgo and Rust medians as bars with
-// min–max whiskers. Each pair has its own scale (its slower side's max),
-// since the workloads' times differ by orders of magnitude.
+// sides are the benchmark's sides in chart order: nogc, gc (when timed),
+// Rust.
+func sides(x Benchmark) []side {
+	ss := []side{{"forgo nogc", forgoFill, x.Forgo}}
+	ss = append(ss, side{"forgo gc", gcFill, *x.GC}) if x.GC != nil
+	return append(ss, side{"Rust", rustFill, x.Rust})
+}
+
+func legend(x, y float64, ss []side) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `<g style="%s;fill:%s">`, chartFont, textInk)
+	for _, s := range ss {
+		fmt.Fprintf(&b, `<rect x="%.0f" y="%.0f" width="12" height="12" rx="2" style="fill:%s"/><text x="%.0f" y="%.0f">%s</text>`, x, y, s.fill, x+18, y+11, s.name)
+		x += 130
+	}
+	b.WriteString(`</g>`)
+	return b.String()
+}
+
+// barChart draws, per benchmark, the median of each side (forgo nogc,
+// forgo gc when timed, Rust) as bars with min–max whiskers. Each benchmark
+// has its own scale (its slowest side's max), since the workloads' times
+// differ by orders of magnitude.
 func barChart(r *Run) string {
 	const (
 		w      = 760.0
@@ -57,22 +80,25 @@ func barChart(r *Run) string {
 		plotW  = w - x0 - 92
 		barH   = 14.0
 		gap    = 2.0
-		group  = 2*barH + gap + 18
 		top    = 34.0
 	)
+	n := 2.0
+	n = 3 if r.hasGC()
+	group := n*barH + (n-1)*gap + 18
 	h := top + group*float64(len(r.Benchmarks)) + 4
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg viewBox="0 0 %.0f %.0f" width="100%%" role="img" aria-labelledby="bench-bars-title" style="display:block;max-width:%.0fpx;height:auto">`, w, h, w)
-	fmt.Fprintf(&b, `<title id="bench-bars-title">forgo vs Rust median wall time per benchmark, %s</title>`, esc(r.Date))
-	b.WriteString(legend(x0, 4))
+	fmt.Fprintf(&b, `<title id="bench-bars-title">forgo and Rust median wall time per benchmark, %s</title>`, esc(r.Date))
+	b.WriteString(legend(x0, 4, sides(r.Benchmarks[0])))
 	for i, x := range r.Benchmarks {
 		y := top + group*float64(i)
-		max := math.Max(x.Forgo.Max, x.Rust.Max)
-		fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" text-anchor="end" style="%s;fill:%s">%s</text>`, labelW, y+barH+gap/2+4, chartFont, textInk, esc(x.Name))
-		for j, side := range []struct {
-			name, fill string
-			st         Stats
-		}{{"forgo", forgoFill, x.Forgo}, {"Rust", rustFill, x.Rust}} {
+		ss := sides(x)
+		max := 0.0
+		for _, side := range ss {
+			max = math.Max(max, side.st.Max)
+		}
+		fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" text-anchor="end" style="%s;fill:%s">%s</text>`, labelW, y+(float64(len(ss))*(barH+gap)-gap)/2+4, chartFont, textInk, esc(x.Name))
+		for j, side := range ss {
 			by := y + float64(j)*(barH+gap)
 			scale := func(v float64) float64 { return x0 + v/max*plotW }
 			tip := fmt.Sprintf("%s · %s: median %s (min %s, max %s, %d runs)", x.Name, side.name, ms(side.st.Median), ms(side.st.Min), ms(side.st.Max), len(side.st.Samples))
@@ -89,7 +115,8 @@ func barChart(r *Run) string {
 }
 
 // historyChart draws the forgo/Rust ratio of every stored run: the
-// geometric mean as the headline line, each benchmark as a thin line.
+// geometric mean as the headline line, each benchmark as a thin line, and
+// the garbage collected build's geometric mean in runs that timed it.
 func historyChart(runs []*Run) string {
 	const (
 		w           = 760.0
@@ -103,6 +130,10 @@ func historyChart(runs []*Run) string {
 		for _, b := range r.Benchmarks {
 			lo = math.Min(lo, b.Ratio*0.9)
 			hi = math.Max(hi, b.Ratio*1.1)
+			if b.GC != nil {
+				lo = math.Min(lo, b.RatioGC*0.9)
+				hi = math.Max(hi, b.RatioGC*1.1)
+			}
 		}
 	}
 	// A log scale: 2× either way is the same distance from parity.
@@ -184,7 +215,32 @@ func historyChart(runs []*Run) string {
 		fmt.Fprintf(&b, `<circle cx="%.1f" cy="%.1f" r="4" style="fill:%s;stroke:%s;stroke-width:2"><title>%s · geometric mean: %.2f× (%s)</title></circle>`,
 			xAt(i), yAt(g), forgoFill, surface, esc(r.Date), g, esc(shortSHA(r.SHA)))
 	}
-	ends = append(ends, endLabel{yAt(geomean(runs[len(runs)-1].Benchmarks)), "geomean", textInk})
+	label := "geomean"
+
+	// The garbage collected build's geometric mean, over the runs that
+	// timed it.
+	var gcd strings.Builder
+	var gcTips strings.Builder
+	lastGC := 0.0
+	for i, r := range runs {
+		g, ok := geomeanGC(r.Benchmarks)
+		continue if !ok
+		cmd := "L"
+		cmd = "M" if gcd.Len() == 0
+		fmt.Fprintf(&gcd, "%s%.1f %.1f", cmd, xAt(i), yAt(g))
+		fmt.Fprintf(&gcTips, `<circle cx="%.1f" cy="%.1f" r="4" style="fill:%s;stroke:%s;stroke-width:2"><title>%s · gc geometric mean: %.2f× (%s)</title></circle>`,
+			xAt(i), yAt(g), gcFill, surface, esc(r.Date), g, esc(shortSHA(r.SHA)))
+		lastGC = g
+	}
+	if gcd.Len() > 0 {
+		fmt.Fprintf(&b, `<path d="%s" style="stroke:%s;stroke-width:2;fill:none"/>`, gcd.String(), gcFill)
+		b.WriteString(gcTips.String())
+		label = "geomean (nogc)"
+		if _, ok := geomeanGC(runs[len(runs)-1].Benchmarks); ok {
+			ends = append(ends, endLabel{yAt(lastGC), "geomean (gc)", textInk})
+		}
+	}
+	ends = append(ends, endLabel{yAt(geomean(runs[len(runs)-1].Benchmarks)), label, textInk})
 
 	// Push the end labels apart so they don't overlap.
 	sort.Slice(ends, func(i, j int) bool { return ends[i].y < ends[j].y })
@@ -198,42 +254,63 @@ func historyChart(runs []*Run) string {
 	return b.String()
 }
 
-// ratioChart is the front page's compact chart: one bar per benchmark,
-// from parity toward whichever side was faster, on a log scale.
+// ratioChart is the front page's compact chart: per benchmark, a bar from
+// parity toward whichever side was faster, on a log scale, for forgo's
+// nogc build and, when timed, its garbage collected build.
 func ratioChart(r *Run) string {
 	const (
-		w      = 560.0
+		w      = 600.0
 		labelW = 100.0
-		rowH   = 24.0
+		barH   = 10.0
 	)
-	center := labelW + (w-labelW-140)/2
-	half := (w - labelW - 140) / 2
-	h := rowH*float64(len(r.Benchmarks)) + 26
+	gc := r.hasGC()
+	rowH := 24.0
+	rowH = 34 if gc
+	center := labelW + (w-labelW-150)/2
+	half := (w - labelW - 150) / 2
+	top := 22.0
+	top = 40 if gc
+	h := rowH*float64(len(r.Benchmarks)) + top + 4
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg viewBox="0 0 %.0f %.0f" width="100%%" role="img" aria-labelledby="bench-ratio-title" style="display:block;max-width:%.0fpx;height:auto">`, w, h, w)
 	b.WriteString(`<title id="bench-ratio-title">Which side was faster on each benchmark, and by how much</title>`)
-	fmt.Fprintf(&b, `<text x="%.0f" y="12" text-anchor="end" style="%s;font-size:12px;fill:%s">← forgo faster</text>`, center-6, chartFont, mutedInk)
-	fmt.Fprintf(&b, `<text x="%.0f" y="12" style="%s;font-size:12px;fill:%s">Rust faster →</text>`, center+6, chartFont, mutedInk)
-	for i, x := range r.Benchmarks {
-		y := 22 + rowH*float64(i)
-		// log2 of the ratio, so 2× either way is the same length; capped at 16×.
-		l := math.Max(-4, math.Min(4, math.Log2(x.Ratio))) / 4 * half
-		fill, label := rustFill, fmt.Sprintf("Rust %.2f× faster", x.Ratio)
-		switch x.Winner {
-		case "forgo":
-			fill, label = forgoFill, fmt.Sprintf("forgo %.2f× faster", 1/x.Ratio)
-		case "tie":
-			label = "tie"
-		}
-		fmt.Fprintf(&b, `<g><title>%s: %s (ratio %.2f×)</title>`, esc(x.Name), label, x.Ratio)
-		fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" text-anchor="end" style="%s;fill:%s">%s</text>`, labelW, y+rowH/2+1, chartFont, textInk, esc(x.Name))
-		bx, bw := center, l
-		bx, bw = center+l, -l if l < 0
-		bw = 1.5 if bw < 1.5
-		fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="12" rx="2" style="fill:%s"/>`, bx, y+5, bw, fill)
-		fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" style="%s;font-size:12px;fill:%s">%s</text></g>`, labelW+2*half+18, y+rowH/2+1, chartFont, mutedInk, label)
+	if gc {
+		b.WriteString(legend(labelW+8, 0, []side{{"forgo nogc", forgoFill, Stats{}}, {"forgo gc", gcFill, Stats{}}}))
 	}
-	fmt.Fprintf(&b, `<path d="M%.1f 18V%.0f" style="stroke:%s;stroke-width:1.5"/>`, center, h, textInk)
+	fmt.Fprintf(&b, `<text x="%.0f" y="%.0f" text-anchor="end" style="%s;font-size:12px;fill:%s">← forgo faster</text>`, center-6, top-10, chartFont, mutedInk)
+	fmt.Fprintf(&b, `<text x="%.0f" y="%.0f" style="%s;font-size:12px;fill:%s">Rust faster →</text>`, center+6, top-10, chartFont, mutedInk)
+	for i, x := range r.Benchmarks {
+		y := top + rowH*float64(i)
+		bars := []struct {
+			name, fill, winner string
+			ratio              float64
+		}{{"nogc", forgoFill, x.Winner, x.Ratio}}
+		bars = append(bars, struct {
+			name, fill, winner string
+			ratio              float64
+		}{"gc", gcFill, x.WinnerGC, x.RatioGC}) if gc
+		fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" text-anchor="end" style="%s;fill:%s">%s</text>`, labelW, y+(float64(len(bars))*(barH+4))/2+4, chartFont, textInk, esc(x.Name))
+		for j, bar := range bars {
+			by := y + 2 + float64(j)*(barH+4)
+			// log2 of the ratio, so 2× either way is the same length; capped at 16×.
+			l := math.Max(-4, math.Min(4, math.Log2(bar.ratio))) / 4 * half
+			label := fmt.Sprintf("Rust %.2f× faster", bar.ratio)
+			switch bar.winner {
+			case "forgo":
+				label = fmt.Sprintf("forgo %.2f× faster", 1/bar.ratio)
+			case "tie":
+				label = "tie"
+			}
+			label = bar.name + ": " + label if gc
+			fmt.Fprintf(&b, `<g><title>%s · forgo %s: %s (ratio %.2f×)</title>`, esc(x.Name), bar.name, label, bar.ratio)
+			bx, bw := center, l
+			bx, bw = center+l, -l if l < 0
+			bw = 1.5 if bw < 1.5
+			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.0f" rx="2" style="fill:%s"/>`, bx, by, bw, barH, bar.fill)
+			fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" style="%s;font-size:12px;fill:%s">%s</text></g>`, labelW+2*half+18, by+barH-1, chartFont, mutedInk, label)
+		}
+	}
+	fmt.Fprintf(&b, `<path d="M%.1f %.0fV%.0f" style="stroke:%s;stroke-width:1.5"/>`, center, top-4, h, textInk)
 	b.WriteString(`</svg>`)
 	return b.String()
 }
@@ -251,13 +328,30 @@ const (
 
 func headline(r *Run) string {
 	g := geomean(r.Benchmarks)
-	fw, rw, ties := r.wins()
-	who := fmt.Sprintf("Rust is %.2f× faster", g)
-	who = fmt.Sprintf("forgo is %.2f× faster", 1/g) if g < 1
-	who = "forgo and Rust are even" if winnerOf(g) == Winner.Tie
-	tie := ""
-	tie = fmt.Sprintf(", tie on %d", ties) if ties > 0
-	return fmt.Sprintf("Across %d benchmarks %s (geometric mean of the ratios). forgo is faster on %d, Rust on %d%s.", len(r.Benchmarks), who, fw, rw, tie)
+	fw, rw, ties := r.wins(false)
+	nogc := "forgo"
+	nogc = "forgo’s nogc build" if r.hasGC()
+	out := fmt.Sprintf("Across %d benchmarks %s (geometric mean of the ratios). %s is faster on %d, Rust on %d%s.",
+		len(r.Benchmarks), compared(nogc, g), upper(nogc), fw, rw, tieText(ties))
+	if gg, ok := geomeanGC(r.Benchmarks); ok {
+		gw, grw, gties := r.wins(true)
+		out += fmt.Sprintf(" Garbage collected, %s; it is faster on %d, Rust on %d%s.", compared("forgo", gg), gw, grw, tieText(gties))
+	}
+	return out
+}
+
+// compared says who is faster by geometric mean g (forgo over Rust).
+func compared(forgo string, g float64) string {
+	return forgo + " and Rust are even" if winnerOf(g) == Winner.Tie
+	return fmt.Sprintf("%s is %.2f× faster than Rust", forgo, 1/g) if g < 1
+	return fmt.Sprintf("Rust is %.2f× faster than %s", g, forgo)
+}
+
+func upper(s string) string { return strings.ToUpper(s[:1]) + s[1:] }
+
+func tieText(n int) string {
+	return fmt.Sprintf(", tie on %d", n) if n > 0
+	return ""
 }
 
 func runMeta(r *Run) string {
@@ -273,19 +367,30 @@ func htmlTable(r *Run) string {
 	var b strings.Builder
 	th := `style="text-align:%s;padding:8px 12px;border-bottom:2px solid var(--color-text);font-weight:600"`
 	td := `style="text-align:%s;padding:8px 12px;border-bottom:1px solid var(--color-divider);font-variant-numeric:tabular-nums"`
+	gc := r.hasGC()
+	head := []string{"Benchmark", "forgo median", "forgo min–max", "Rust median", "Rust min–max", "Ratio (forgo/Rust)", "Winner"}
+	if gc {
+		head = []string{"Benchmark", "nogc median", "nogc min–max", "gc median", "gc min–max", "Rust median", "Rust min–max", "nogc/Rust", "gc/Rust", "nogc vs Rust", "gc vs Rust"}
+	}
+	left := func(i int) bool { return i == 0 || head[i] == "Winner" || strings.HasSuffix(head[i], "vs Rust") }
 	b.WriteString(`<div style="overflow-x:auto;margin:20px 0 0"><table style="border-collapse:collapse;font-size:15px;min-width:100%"><thead><tr>`)
-	for i, c := range []string{"Benchmark", "forgo median", "forgo min–max", "Rust median", "Rust min–max", "Ratio (forgo/Rust)", "Winner"} {
+	for i, c := range head {
 		align := "right"
-		align = "left" if i == 0 || i == 6
+		align = "left" if left(i)
 		fmt.Fprintf(&b, "<th "+th+">%s</th>", align, c)
 	}
 	b.WriteString(`</tr></thead><tbody>`)
+	span := func(st Stats) string { return ms(st.Min) + "–" + ms(st.Max) }
 	for _, x := range r.Benchmarks {
-		cells := []string{x.Name, ms(x.Forgo.Median), ms(x.Forgo.Min) + "–" + ms(x.Forgo.Max), ms(x.Rust.Median), ms(x.Rust.Min) + "–" + ms(x.Rust.Max), fmt.Sprintf("%.2f×", x.Ratio), x.Winner}
+		cells := []string{x.Name, ms(x.Forgo.Median), span(x.Forgo), ms(x.Rust.Median), span(x.Rust), fmt.Sprintf("%.2f×", x.Ratio), x.Winner}
+		if gc {
+			cells = []string{x.Name, ms(x.Forgo.Median), span(x.Forgo), ms(x.GC.Median), span(*x.GC), ms(x.Rust.Median), span(x.Rust),
+				fmt.Sprintf("%.2f×", x.Ratio), fmt.Sprintf("%.2f×", x.RatioGC), x.Winner, x.WinnerGC}
+		}
 		b.WriteString("<tr>")
 		for i, c := range cells {
 			align := "right"
-			align = "left" if i == 0 || i == 6
+			align = "left" if left(i)
 			fmt.Fprintf(&b, "<td "+td+">%s</td>", align, esc(c))
 		}
 		b.WriteString("</tr>")
@@ -304,11 +409,11 @@ func resultsHTML(runs []*Run) string {
 	fmt.Fprintf(&b, "<p %s><strong>%s</strong></p>\n", pStyle, esc(headline(r)))
 	fmt.Fprintf(&b, "<p %s>%s</p>\n", pStyle, runMeta(r))
 	fmt.Fprintf(&b, "<h2 id=\"latest\" %s>Latest run</h2>\n", hStyle)
-	fmt.Fprintf(&b, "<p %s>Median wall time per benchmark; the whiskers span the fastest and slowest timed repetition. Each pair has its own scale, since the workloads take very different times. Hover a bar for its numbers.</p>\n", pStyle)
+	fmt.Fprintf(&b, "<p %s>Median wall time per benchmark of forgo’s nogc build, the same code garbage collected, and Rust; the whiskers span the fastest and slowest timed repetition. Each benchmark has its own scale, since the workloads take very different times. Hover a bar for its numbers.</p>\n", pStyle)
 	fmt.Fprintf(&b, "<figure style=\"margin:24px 0 0\">%s</figure>\n", barChart(r))
 	b.WriteString(htmlTable(r) + "\n")
 	fmt.Fprintf(&b, "<h2 id=\"history\" %s>History</h2>\n", hStyle)
-	fmt.Fprintf(&b, "<p %s>The ratio of forgo’s median time to Rust’s, per run, on a log scale. Below the parity line forgo was faster, above it Rust was. The thick line is the geometric mean over all benchmarks; the thin lines are the individual benchmarks. %d run(s) so far.</p>\n", pStyle, len(runs))
+	fmt.Fprintf(&b, "<p %s>The ratio of forgo’s median time to Rust’s, per run, on a log scale. Below the parity line forgo was faster, above it Rust was. The thick blue line is the geometric mean of the nogc build’s ratios over all benchmarks, the thick yellow line that of the garbage collected build, and the thin lines are the nogc build’s individual benchmarks. %d run(s) so far.</p>\n", pStyle, len(runs))
 	fmt.Fprintf(&b, "<figure style=\"margin:24px 0 0\">%s</figure>", historyChart(runs))
 	return b.String()
 }
@@ -317,7 +422,7 @@ func resultsHTML(runs []*Run) string {
 func summaryHTML(runs []*Run) string {
 	link := `<p style="margin:20px 0 0"><a href="benchmarks.html" style="font-size:15.5px">Full benchmarks, history and methodology →</a></p>`
 	if len(runs) == 0 {
-		return `<p ` + pStyle + `>A daily CI job runs the nogc benchmarks against idiomatic Rust on the same runner. Results appear here after its first run.</p>` + "\n" + link
+		return `<p ` + pStyle + `>A daily CI job runs the nogc benchmarks, reference counted and garbage collected, against idiomatic Rust on the same runner. Results appear here after its first run.</p>` + "\n" + link
 	}
 	r := runs[len(runs)-1]
 	return fmt.Sprintf("<p %s>%s</p>\n<p %s>Daily run of %s on %s.</p>\n<figure style=\"margin:24px 0 0\">%s</figure>\n%s",

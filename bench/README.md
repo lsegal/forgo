@@ -114,9 +114,10 @@ dispatches it once a day. In one job on one runner it:
 1. builds the forgo toolchain, the Rust workspace and the report tool;
 2. runs the harness once at full scale and throws the results away, as a
    warm-up;
-3. runs the harness again for the timed results: forgo's nogc build and
-   Rust, at `-scale 4` with `-runs 7` by default (at least 5), the two
-   sides taking turns run by run;
+3. runs the harness again for the timed results: forgo's nogc build, the
+   same code garbage collected (gc), and Rust, at `-scale 4` with
+   `-runs 7` by default (at least 5), the three sides taking turns run by
+   run;
 4. turns `results.json` into the report with [`report/`](report), and
    uploads it as the `bench-vs-rust-report` artifact, also when the run
    fails;
@@ -141,9 +142,9 @@ publishes nothing. To do the same locally:
 
 ```bash
 cd bench
-forgo run ./harness -impl forgo-nogc,rust -runs 1 -out ""          # warm-up
+forgo run ./harness -impl forgo-nogc,forgo-gc,rust -runs 1 -out ""    # warm-up
 mkdir -p /tmp/bench
-forgo run ./harness -impl forgo-nogc,rust -runs 7 -out /tmp/bench/results.json
+forgo run ./harness -impl forgo-nogc,forgo-gc,rust -runs 7 -out /tmp/bench/results.json
 forgo run ./report -in /tmp/bench/results.json -out /tmp/bench -warmups 1
 cat /tmp/bench/report.md
 ```
@@ -162,12 +163,13 @@ table with a row per benchmark:
 
 | column | meaning |
 |---|---|
-| forgo median, Rust median | the median wall time of each side's timed runs |
-| forgo min–max, Rust min–max | the fastest and slowest timed run: the spread. A wide spread means the runner was noisy, so trust that row less. |
-| ratio (forgo/Rust) | forgo's median divided by Rust's. Below 1 forgo was faster; above 1 Rust was, so 1.25× means forgo took 25% longer. |
-| winner | the side with the lower median, or `tie` when the medians are within 2% of each other |
+| nogc median, gc median, Rust median | the median wall time of each side's timed runs: forgo's reference counted build, the same code garbage collected, and Rust |
+| nogc min–max, gc min–max, Rust min–max | the fastest and slowest timed run: the spread. A wide spread means the runner was noisy, so trust that row less. |
+| nogc/Rust, gc/Rust | that forgo build's median divided by Rust's. Below 1 forgo was faster; above 1 Rust was, so 1.25× means forgo took 25% longer. |
+| nogc vs Rust, gc vs Rust | the faster of that forgo build and Rust, or `tie` when the medians are within 2% of each other |
 
-The headline number is the geometric mean of the ratios, so a 2× win and a
-2× loss cancel out. `report.json` holds the same numbers plus every timed
+The headline numbers are the geometric means of each build's ratios, so a
+2× win and a 2× loss cancel out. Without the gc side (`-impl
+forgo-nogc,rust`), the report has only the nogc columns. `report.json` holds the same numbers plus every timed
 run (`samples_ns`) and the standard deviation; the artifact also has the
 harness's raw `results.json`.

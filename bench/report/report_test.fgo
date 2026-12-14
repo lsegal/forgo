@@ -39,12 +39,12 @@ func TestGeomean(t *testing.T) {
 }
 
 // harness is a harness results file with reps runs per side, forgo
-// taking forgoMs + i and Rust rustMs + i on run i. forgo-gc is there too,
-// and left out of the report.
+// taking forgoMs + i, forgo's garbage collected build 1.5×forgoMs + i,
+// and Rust rustMs + i on run i.
 func harness(reps int, forgoMs, rustMs map[string]float64) map[string]any {
 	var results []map[string]any
 	for _, name := range []string{"binarytrees", "trie"} {
-		for impl, base := range map[string]float64{"forgo-nogc": forgoMs[name], "forgo-gc": 1, "rust": rustMs[name]} {
+		for impl, base := range map[string]float64{"forgo-nogc": forgoMs[name], "forgo-gc": 1.5 * forgoMs[name], "rust": rustMs[name]} {
 			var samples []map[string]any
 			for i := range reps {
 				samples = append(samples, map[string]any{"wall_ns": (base + float64(i)) * 1e6, "checksum": "42"})
@@ -62,6 +62,16 @@ func harness(reps int, forgoMs, rustMs map[string]float64) map[string]any {
 		"results":         results,
 		"checksums_match": true,
 	}
+}
+
+// without drops an implementation's results from a harness file.
+func without(h map[string]any, impl string) map[string]any {
+	var keep []map[string]any
+	for _, r := range h["results"].([]map[string]any) {
+		keep = append(keep, r) if r["implementation"] != impl
+	}
+	h["results"] = keep
+	return h
 }
 
 func writeHarness(t *testing.T, name string, h map[string]any) {
@@ -112,11 +122,14 @@ func TestReportAndPublish(t *testing.T) {
 	if bt.Name != "binarytrees" || bt.Forgo.Median != 102e6 || bt.Rust.Median != 52e6 || bt.Forgo.Min != 100e6 || bt.Forgo.Max != 104e6 || bt.Winner != "rust" {
 		t.Errorf("binarytrees = %+v", bt)
 	}
-	if r.Benchmarks[1].Winner != "forgo" {
-		t.Errorf("trie winner = %s, want forgo", r.Benchmarks[1].Winner)
+	if bt.GC == nil || bt.GC.Median != 152e6 || bt.WinnerGC != "rust" || math.Abs(bt.RatioGC-152.0/52) > 1e-9 {
+		t.Errorf("binarytrees gc = %+v, ratio %v, winner %s", bt.GC, bt.RatioGC, bt.WinnerGC)
+	}
+	if r.Benchmarks[1].Winner != "forgo" || r.Benchmarks[1].WinnerGC != "forgo" {
+		t.Errorf("trie winners = %s, %s, want forgo", r.Benchmarks[1].Winner, r.Benchmarks[1].WinnerGC)
 	}
 	md := read(t, filepath.Join(out, "report.md"))
-	for _, want := range []string{"| binarytrees | 102 ms | 100 ms–104 ms | 52.0 ms | 50.0 ms–54.0 ms | 1.96× | rust |", "AMD EPYC 7763", "`0123456789abcdef0123`"} {
+	for _, want := range []string{"| binarytrees | 102 ms | 100 ms–104 ms | 152 ms | 150 ms–154 ms | 52.0 ms | 50.0 ms–54.0 ms | 1.96× | 2.92× | rust | rust |", "Geometric mean ratio (forgo gc/Rust)", "AMD EPYC 7763", "`0123456789abcdef0123`"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("report.md lacks %q:\n%s", want, md)
 		}
@@ -129,7 +142,7 @@ func TestReportAndPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := read(t, filepath.Join(site, "benchmarks.html"))
-	for _, want := range []string{"<svg", "bench-bars-title", "bench-history-title", "<table", "1.96×", "AMD EPYC 7763", `<section id="methodology">`} {
+	for _, want := range []string{"<svg", "bench-bars-title", "bench-history-title", "<table", "1.96×", "2.92×", "gc median", "geomean (gc)", "Garbage collected, ", "AMD EPYC 7763", `<section id="methodology">`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("benchmarks.html lacks %q", want)
 		}
@@ -138,7 +151,7 @@ func TestReportAndPublish(t *testing.T) {
 		t.Error("benchmarks.html kept the old region")
 	}
 	front := read(t, filepath.Join(site, "index.html"))
-	for _, want := range []string{"bench-ratio-title", `href="benchmarks.html"`, "Rust 1.96× faster", "forgo 1.83× faster", "<footer>"} {
+	for _, want := range []string{"bench-ratio-title", `href="benchmarks.html"`, "nogc: Rust 1.96× faster", "nogc: forgo 1.83× faster", "gc: Rust 2.92× faster", "gc: forgo 1.29× faster", "<footer>"} {
 		if !strings.Contains(front, want) {
 			t.Errorf("index.html lacks %q", want)
 		}
@@ -181,13 +194,12 @@ func TestFailedRunWritesNothing(t *testing.T) {
 			h["results"] = []any{}
 			return h
 		}(),
-		"rust side missing": func() map[string]any {
+		"rust side missing": without(harness(5, ms, ms), "rust"),
+		"too few gc repetitions": func() map[string]any {
 			h := harness(5, ms, ms)
-			var keep []map[string]any
 			for _, r := range h["results"].([]map[string]any) {
-				keep = append(keep, r) if r["implementation"] != "rust"
+				r["samples"] = r["samples"].([]map[string]any)[:4] if r["implementation"] == "forgo-gc"
 			}
-			h["results"] = keep
 			return h
 		}(),
 	} {
@@ -211,6 +223,45 @@ func TestFailedRunWritesNothing(t *testing.T) {
 			t.Fatal("no error")
 		}
 	})
+}
+
+// A harness run without the garbage collected build still reports nogc
+// against Rust, and the history mixes runs with and without it.
+func TestReportWithoutGC(t *testing.T) {
+	tmp := t.TempDir()
+	in, out, site := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out"), newSite(t)
+	ms := map[string]float64{"binarytrees": 100, "trie": 10}
+	writeHarness(t, in, without(harness(5, ms, ms), "forgo-gc"))
+	if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-13")...)); err != nil {
+		t.Fatal(err)
+	}
+	md := read(t, filepath.Join(out, "report.md"))
+	if !strings.Contains(md, "| ratio (forgo/Rust) | winner |") || strings.Contains(md, "| gc/Rust |") {
+		t.Errorf("report.md without gc:\n%s", md)
+	}
+	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	if page := read(t, filepath.Join(site, "benchmarks.html")); strings.Contains(page, "geomean (gc)") || strings.Contains(page, "gc median") {
+		t.Error("benchmarks.html shows a gc side the run did not time")
+	}
+
+	writeHarness(t, in, harness(5, ms, ms))
+	if err := run(append([]string{"-in", in, "-out", out, "-sha", "fedcba9876543210"}, meta("2026-12-14")...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	page := read(t, filepath.Join(site, "benchmarks.html"))
+	for _, want := range []string{"2 run(s) so far", "geomean (gc)", "2026-12-14 · gc geometric mean", "2026-12-13 · geometric mean"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("benchmarks.html lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "2026-12-13 · gc geometric mean") {
+		t.Error("history has a gc point for a run that did not time gc")
+	}
 }
 
 func TestPublishRejectsIncompleteReport(t *testing.T) {

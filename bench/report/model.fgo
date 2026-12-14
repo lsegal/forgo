@@ -40,14 +40,20 @@ type Toolchains struct {
 	Cargo string `json:"cargo,omitempty"`
 }
 
-// Benchmark compares the two sides of one workload. Ratio is the forgo
-// median over the Rust median, so above 1 means Rust was faster.
+// Benchmark compares the sides of one workload: forgo's nogc build
+// (Forgo), the same code garbage collected (GC), and Rust. Ratio is the
+// nogc median over the Rust median, and RatioGC the GC median over the
+// Rust median, so above 1 means Rust was faster. GC is nil in runs that
+// did not time the garbage collected build.
 type Benchmark struct {
-	Name   string  `json:"name"`
-	Forgo  Stats   `json:"forgo"`
-	Rust   Stats   `json:"rust"`
-	Ratio  float64 `json:"ratio"`
-	Winner string  `json:"winner"`
+	Name     string  `json:"name"`
+	Forgo    Stats   `json:"forgo"`
+	GC       *Stats  `json:"forgo_gc,omitempty"`
+	Rust     Stats   `json:"rust"`
+	Ratio    float64 `json:"ratio"`
+	Winner   string  `json:"winner"`
+	RatioGC  float64 `json:"ratio_gc,omitempty"`
+	WinnerGC string  `json:"winner_gc,omitempty"`
 }
 
 // Stats summarizes the timed repetitions of one side, in nanoseconds.
@@ -113,16 +119,24 @@ func newStats(samples []float64) Stats {
 
 // compare builds the per-benchmark comparison from the samples of each
 // side, in the order the benchmarks were first seen. Every benchmark needs
-// at least minReps samples on both sides.
+// at least minReps samples on every side, and on the GC side too when the
+// harness timed it for any benchmark.
 func compare(samples *Samples, minReps int) (bs []Benchmark, err error) {
 	throw "no benchmark results" if len(samples.order) == 0
 	for _, name := range samples.order {
-		f, r := samples.forgo[name], samples.rust[name]
+		f, g, r := samples.forgo[name], samples.gc[name], samples.rust[name]
 		throw fmt.Errorf("%s: %d forgo samples, want at least %d", name, len(f), minReps) if len(f) < minReps
+		throw fmt.Errorf("%s: %d forgo-gc samples, want at least %d", name, len(g), minReps) if len(samples.gc) > 0 && len(g) < minReps
 		throw fmt.Errorf("%s: %d rust samples, want at least %d", name, len(r), minReps) if len(r) < minReps
 		b := Benchmark{Name: name, Forgo: newStats(f), Rust: newStats(r)}
 		b.Ratio = b.Forgo.Median / b.Rust.Median
 		b.Winner = winnerOf(b.Ratio).String()
+		if len(g) > 0 {
+			st := newStats(g)
+			b.GC = &st
+			b.RatioGC = st.Median / b.Rust.Median
+			b.WinnerGC = winnerOf(b.RatioGC).String()
+		}
 		bs = append(bs, b)
 	}
 	return
@@ -138,15 +152,35 @@ func geomean(bs []Benchmark) float64 {
 	return math.Exp(sum / float64(len(bs)))
 }
 
+// geomeanGC is geomean for the garbage collected build; ok is false when
+// the run did not time it.
+func geomeanGC(bs []Benchmark) (g float64, ok bool) {
+	sum := 0.0
+	for _, b := range bs {
+		return 0, false if b.GC == nil
+		sum += math.Log(b.RatioGC)
+	}
+	return math.Exp(sum / float64(len(bs))), len(bs) > 0
+}
+
+func (r *Run) hasGC() bool {
+	_, ok := geomeanGC(r.Benchmarks)
+	return ok
+}
+
 func (r *Run) key() string {
 	sha := r.SHA
 	sha = sha[:12] if len(sha) > 12
 	return r.Date + "-" + sha
 }
 
-func (r *Run) wins() (forgo, rust, ties int) {
+// wins counts who was faster on each benchmark: forgo's nogc build
+// against Rust, or with gc set, the garbage collected build against Rust.
+func (r *Run) wins(gc bool) (forgo, rust, ties int) {
 	for _, b := range r.Benchmarks {
-		switch b.Winner {
+		w := b.Winner
+		w = b.WinnerGC if gc
+		switch w {
 		case "forgo":
 			forgo++
 		case "rust":
@@ -182,27 +216,46 @@ func writeJSON(name string, v any) (err error) {
 // table renders the comparison as a Markdown table.
 func (r *Run) table() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "| benchmark | forgo median | forgo min–max | Rust median | Rust min–max | ratio (forgo/Rust) | winner |\n")
-	fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---:|---|\n")
+	if !r.hasGC() {
+		fmt.Fprintf(&b, "| benchmark | forgo median | forgo min–max | Rust median | Rust min–max | ratio (forgo/Rust) | winner |\n")
+		fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---:|---|\n")
+		for _, x := range r.Benchmarks {
+			fmt.Fprintf(&b, "| %s | %s | %s–%s | %s | %s–%s | %.2f× | %s |\n", x.Name,
+				ms(x.Forgo.Median), ms(x.Forgo.Min), ms(x.Forgo.Max),
+				ms(x.Rust.Median), ms(x.Rust.Min), ms(x.Rust.Max), x.Ratio, x.Winner)
+		}
+		return b.String()
+	}
+	fmt.Fprintf(&b, "| benchmark | nogc median | nogc min–max | gc median | gc min–max | Rust median | Rust min–max | nogc/Rust | gc/Rust | nogc vs Rust | gc vs Rust |\n")
+	fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n")
 	for _, x := range r.Benchmarks {
-		fmt.Fprintf(&b, "| %s | %s | %s–%s | %s | %s–%s | %.2f× | %s |\n", x.Name,
+		fmt.Fprintf(&b, "| %s | %s | %s–%s | %s | %s–%s | %s | %s–%s | %.2f× | %.2f× | %s | %s |\n", x.Name,
 			ms(x.Forgo.Median), ms(x.Forgo.Min), ms(x.Forgo.Max),
-			ms(x.Rust.Median), ms(x.Rust.Min), ms(x.Rust.Max), x.Ratio, x.Winner)
+			ms(x.GC.Median), ms(x.GC.Min), ms(x.GC.Max),
+			ms(x.Rust.Median), ms(x.Rust.Min), ms(x.Rust.Max), x.Ratio, x.RatioGC, x.Winner, x.WinnerGC)
 	}
 	return b.String()
 }
 
 func (r *Run) markdown() string {
 	var b strings.Builder
-	fw, rw, ties := r.wins()
-	fmt.Fprintf(&b, "# forgo nogc vs Rust, %s\n\n", r.Date)
+	fw, rw, ties := r.wins(false)
+	title := "forgo nogc vs Rust"
+	title = "forgo (nogc and gc) vs Rust" if r.hasGC()
+	fmt.Fprintf(&b, "# %s, %s\n\n", title, r.Date)
 	fmt.Fprintf(&b, "- Commit: `%s`\n", r.SHA)
 	fmt.Fprintf(&b, "- Host: %s, %s\n", r.Host.CPU, r.Host.OS)
 	fmt.Fprintf(&b, "- Toolchains: %s; %s; %s\n", r.Toolchains.Forgo, r.Toolchains.Rustc, r.Toolchains.Cargo)
 	fmt.Fprintf(&b, "- %d discarded warm-up run(s), then %d timed repetitions per benchmark per side, interleaved\n", r.Warmups, r.Repetitions)
-	fmt.Fprintf(&b, "- Geometric mean ratio (forgo/Rust): %.2f×; forgo faster on %d, Rust faster on %d, tie on %d\n\n", geomean(r.Benchmarks), fw, rw, ties)
-	b.WriteString(r.table())
-	b.WriteString("\nTimes are the median wall time of the timed repetitions; min–max is their spread. A ratio above 1 means Rust was faster. Medians within 2% are a tie.\n")
+	fmt.Fprintf(&b, "- Geometric mean ratio (forgo nogc/Rust): %.2f×; nogc faster on %d, Rust faster on %d, tie on %d\n", geomean(r.Benchmarks), fw, rw, ties)
+	if g, ok := geomeanGC(r.Benchmarks); ok {
+		gw, grw, gties := r.wins(true)
+		fmt.Fprintf(&b, "- Geometric mean ratio (forgo gc/Rust): %.2f×; gc faster on %d, Rust faster on %d, tie on %d\n", g, gw, grw, gties)
+	}
+	b.WriteString("\n" + r.table())
+	b.WriteString("\nTimes are the median wall time of the timed repetitions; min–max is their spread.")
+	b.WriteString(" nogc is forgo's reference counted build, gc the same code garbage collected.") if r.hasGC()
+	b.WriteString(" A ratio above 1 means Rust was faster. Medians within 2% are a tie.\n")
 	return b.String()
 }
 

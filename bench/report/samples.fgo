@@ -12,11 +12,12 @@ import (
 type Samples struct {
 	order []string
 	forgo map[string][]float64
+	gc    map[string][]float64
 	rust  map[string][]float64
 }
 
 func newSamples() *Samples {
-	return &Samples{forgo: map[string][]float64{}, rust: map[string][]float64{}}
+	return &Samples{forgo: map[string][]float64{}, gc: map[string][]float64{}, rust: map[string][]float64{}}
 }
 
 // harnessFile is the JSON the harness writes (bench/harness; its fields
@@ -46,7 +47,8 @@ type harnessFile struct {
 
 // readHarness reads the harness results file into s, and fills in what r
 // does not set yet from it: the commit, host, toolchains and scale. The
-// forgo side is the nogc build; forgo-gc results are left out.
+// forgo-nogc results are the forgo side, forgo-gc results the garbage
+// collected build.
 func readHarness(name string, s *Samples, r *Run) (err error) {
 	data := os.ReadFile(name)?
 	var f harnessFile
@@ -60,6 +62,8 @@ func readHarness(name string, s *Samples, r *Run) (err error) {
 		switch res.Implementation {
 		case "forgo-nogc":
 			m = s.forgo
+		case "forgo-gc":
+			m = s.gc
 		case "rust":
 			m = s.rust
 		default:

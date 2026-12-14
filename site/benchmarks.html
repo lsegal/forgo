@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>forgo benchmarks — nogc against Rust</title>
-<meta name="description" content="forgo’s nogc benchmarks against idiomatic Rust, run daily on the same GitHub Actions runner: the latest results, their history, and how they are measured.">
+<title>forgo benchmarks — nogc and gc against Rust</title>
+<meta name="description" content="forgo’s nogc benchmarks, reference counted and garbage collected, against idiomatic Rust, run daily on the same GitHub Actions runner: the latest results, their history, and how they are measured.">
 <script src="./support.js"></script>
 </head>
 <body>
@@ -41,8 +41,8 @@ a:hover { color: var(--color-accent-600); }
 
   <header style="padding:70px 0 0">
     <span style="display:block;font-size:13px;line-height:14px;letter-spacing:0.08em;text-transform:uppercase;color:color-mix(in srgb,var(--color-text) 70%,transparent);margin:0 0 14px">Benchmarks</span>
-    <h1 style="font-family:var(--font-heading);font-weight:600;font-size:clamp(38px,5.4vw,68px);line-height:1.08;letter-spacing:-0.02em;margin:0 0 0 -0.035em">forgo nogc against Rust</h1>
-    <p style="font-size:17px;line-height:28px;max-width:62ch;margin:28px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">The <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/examples/nogcbench">nogc benchmarks</a>, each next to an idiomatic Rust program that does the same work, built and run in one CI job on one GitHub-hosted runner every day.</p>
+    <h1 style="font-family:var(--font-heading);font-weight:600;font-size:clamp(38px,5.4vw,68px);line-height:1.08;letter-spacing:-0.02em;margin:0 0 0 -0.035em">forgo against Rust</h1>
+    <p style="font-size:17px;line-height:28px;max-width:62ch;margin:28px 0 0;color:color-mix(in srgb,var(--color-text) 84%,transparent)">The <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/examples/nogcbench">nogc benchmarks</a>, reference counted and garbage collected, each next to an idiomatic Rust program that does the same work, built and run in one CI job on one GitHub-hosted runner every day.</p>
     <hr style="height:5px;border:0;margin:42px 0 0;border-top:2px solid var(--color-text);border-bottom:1px solid var(--color-text)">
   </header>
 
@@ -54,17 +54,17 @@ a:hover { color: var(--color-accent-600); }
 
   <section id="methodology" style="padding:28px 0 0">
     <h2 style="font-family:var(--font-heading);font-weight:600;font-size:24px;line-height:32px;letter-spacing:-0.01em;margin:44px 0 16px">Methodology</h2>
-    <p style="font-size:16px;line-height:28px;margin:20px 0 0;max-width:68ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">Each benchmark is one of the workloads in <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/examples/nogcbench">examples/nogcbench</a>, run as nogc code, against a Rust program that solves the same problem. The Rust code is <strong>best-effort idiomatic Rust, not a port</strong> of the forgo code: it is written the way a Rust programmer would solve the problem, with ownership instead of reference counting, arenas, iterators and preallocated vectors where they fit. Read it in <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/bench/rust">bench/rust</a>. Both sides use the same inputs, sizes and iteration counts, and the harness fails the run unless both produce the same checksum.</p>
+    <p style="font-size:16px;line-height:28px;margin:20px 0 0;max-width:68ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">Each benchmark is one of the workloads in <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/examples/nogcbench">examples/nogcbench</a>, run both as nogc code and as the same code garbage collected (one binary, compiled both ways), against a Rust program that solves the same problem. The Rust code is <strong>best-effort idiomatic Rust, not a port</strong> of the forgo code: it is written the way a Rust programmer would solve the problem, with ownership instead of reference counting, arenas, iterators and preallocated vectors where they fit. Read it in <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/bench/rust">bench/rust</a>. Both sides use the same inputs, sizes and iteration counts, and the harness fails the run unless both produce the same checksum.</p>
     <ol style="font-size:16px;line-height:28px;margin:20px 0 0;padding-left:22px;max-width:68ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">
       <li style="margin-bottom:10px"><strong>One runner.</strong> The <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/.github/workflows/bench-vs-rust.yml"><code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px">bench-vs-rust.yml</code></a> workflow builds and runs both sides in a single job, so they share the hardware. Its CPU model, OS, toolchain versions and commit are recorded with every run.</li>
       <li style="margin-bottom:10px"><strong>Release builds.</strong> Both sides are built before anything is timed, with the release flags and target-CPU policy documented in <a href="https://github.com/lsegal/forgo/tree/release-branch.go1.27/bench/rust">bench/rust</a> (LTO and one codegen unit for Rust, and the same CPU targeting for both).</li>
-      <li style="margin-bottom:10px"><strong>Warm-up, then repetitions.</strong> A full warm-up pass of every benchmark is discarded. Then the harness runs every pair at least five more times, alternating forgo and Rust, so slow drift on the runner affects both sides alike.</li>
+      <li style="margin-bottom:10px"><strong>Warm-up, then repetitions.</strong> A full warm-up pass of every benchmark is discarded. Then the harness runs every benchmark at least five more times per side, alternating forgo nogc, forgo gc and Rust, so slow drift on the runner affects every side alike.</li>
       <li style="margin-bottom:10px"><strong>Median and spread.</strong> Each time shown is the median wall time of the timed runs. The min–max range (the whiskers, and the table’s min–max columns) shows how much the runs varied; a wide range means a noisy run.</li>
     </ol>
     <h2 id="reading" style="font-family:var(--font-heading);font-weight:600;font-size:24px;line-height:32px;letter-spacing:-0.01em;margin:44px 0 16px">Reading the results</h2>
     <ul style="font-size:16px;line-height:28px;margin:20px 0 0;padding-left:22px;max-width:68ch;color:color-mix(in srgb,var(--color-text) 82%,transparent)">
-      <li style="margin-bottom:10px"><strong>Ratio</strong> is forgo’s median time divided by Rust’s. Below 1 forgo was faster, above 1 Rust was; 1.25× means forgo took a quarter longer.</li>
-      <li style="margin-bottom:10px"><strong>Winner</strong> is the side with the lower median. Medians within 2% of each other are a tie, since that is about the run-to-run noise of a shared runner.</li>
+      <li style="margin-bottom:10px"><strong>Ratio</strong> is a forgo build’s median time divided by Rust’s: nogc/Rust for the reference counted build, gc/Rust for the garbage collected one. Below 1 forgo was faster, above 1 Rust was; 1.25× means forgo took a quarter longer.</li>
+      <li style="margin-bottom:10px"><strong>nogc vs Rust</strong> and <strong>gc vs Rust</strong> name the faster of that forgo build and Rust. Medians within 2% of each other are a tie, since that is about the run-to-run noise of a shared runner.</li>
       <li style="margin-bottom:10px"><strong>Geometric mean</strong> of the ratios is the headline number: unlike an average of ratios, a 2× win and a 2× loss cancel out.</li>
       <li style="margin-bottom:10px">GitHub-hosted runners are shared virtual machines, so absolute times move between days and runner types. Compare the two sides within a run, and read the history for trends rather than single points.</li>
     </ul>
