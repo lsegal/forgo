@@ -9,6 +9,8 @@
 package fgorc
 
 import (
+	"strings"
+
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/ir"
 	"cmd/compile/internal/types"
@@ -16,7 +18,8 @@ import (
 )
 
 type checker struct {
-	gcTypes  []*types.Type // types to allocate on the GC heap (see types.FgoAllocGC)
+	gcTypes  []*types.Type        // types to allocate on the GC heap (see types.FgoAllocGC)
+	counted  map[*types.Type]bool // types with statements free: they stay counted
 	seenFn   map[*ir.Func]bool
 	reported map[src.XPos]bool
 	parents  map[ir.Node]ir.Node
@@ -27,6 +30,7 @@ type checker struct {
 // inlining and escape analysis.
 func Check(target *ir.Package) {
 	c := &checker{
+		counted:  map[*types.Type]bool{},
 		seenFn:   map[*ir.Func]bool{},
 		reported: map[src.XPos]bool{},
 		parents:  map[ir.Node]ir.Node{},
@@ -43,13 +47,15 @@ func Check(target *ir.Package) {
 // fillGCTypes records in types.FgoGCTypes the types assigning one of whose
 // recursive fields hands objects to the GC, and every type their objects
 // point to, which are handed off with them (runtime.fgoRCHandoff).
-// Types holding fields tagged `fgo:"nogc"` stay counted.
+// Types holding fields tagged `fgo:"nogc"` stay counted, and so do the
+// types of the objects with statements free, which must be counted
+// objects for that.
 func (c *checker) fillGCTypes() {
 	work := c.gcTypes
 	for len(work) > 0 {
 		t := work[len(work)-1]
 		work = work[:len(work)-1]
-		if types.FgoGCTypes[t] || !t.FgoIsRC() || t.FgoPinned() {
+		if types.FgoGCTypes[t] || !t.FgoIsRC() || t.FgoPinned() || c.counted[t] {
 			continue
 		}
 		types.FgoGCTypes[t] = true
@@ -136,6 +142,20 @@ func (c *checker) node(n, parent ir.Node) {
 	switch n.Op() {
 	case ir.OCLOSURE:
 		c.fn(n.(*ir.ClosureExpr).Func)
+
+	case ir.OCALLFUNC:
+		// with VALUE { ... } calls _fgoWithBegin(VALUE) (see noder's
+		// forgo_with.go).
+		call := n.(*ir.CallExpr)
+		if fn := ir.StaticCalleeName(call.Fun); fn != nil && strings.HasPrefix(fn.Sym().Name, "_fgoWithBegin[") && len(call.Args) > 0 {
+			arg := call.Args[len(call.Args)-1] // after the dictionary
+			for arg.Op() == ir.OCONVNOP { // to the shape type
+				arg = arg.(*ir.ConvExpr).X
+			}
+			if t := arg.Type(); t.FgoIsRCPtr() {
+				c.counted[t.Elem()] = true
+			}
+		}
 
 	case ir.OAS:
 		c.assigned(n.(*ir.AssignStmt).X)
