@@ -1,30 +1,60 @@
-import re,sys,statistics as st,collections
-rows=collections.defaultdict(list)
-for l in open(sys.argv[1]):
-    m=re.match(r'R=\d+ V=(\S+) L=(\S+) (.*)',l)
-    if not m: continue
-    v,lab,rest=m.groups()
-    d={}
-    mm=re.search(r'([\d.]+) ms\s+([\d.]+) ms cpu\s+(\d+) GCs\s+([\d.]+) ms max pause\s+([\d.]+) MB peak',rest)
-    if mm: d.update(wall=float(mm[1]),cpu=float(mm[2]),gcs=float(mm[3]),pause=float(mm[4]),rss=float(mm[5]))
-    for k,x in re.findall(r'(\w+)=([\d.]+)',rest):
-        if k=='wall_ms':d['wall']=float(x)
-        elif k=='cpu_ms':d['cpu']=float(x)
-        elif k in('gcs','p99_ms'):d[k]=float(x)
-        elif k.startswith('tr_') or k in('assist_ms','dedicated_ms','idle_ms'):d[k]=float(x)
-    rows[(lab,v)].append(d)
-labs=sorted({k[0] for k in rows},key=lambda x:(x.split('-g')[0],x))
-vs=['base','P1','P2','noidle','idle1','assist16k','assist256k']
-def med(l,k):
-    x=[r[k] for r in l if k in r]; return st.median(x) if x else float('nan')
-print("| workload | variant | wall ms (med) | Δwall | cpu ms | Δcpu | GCs | assist ms | bg ms | idle ms | p99 ms |")
-print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-for lab in labs:
-    b=rows.get((lab,'base'))
-    if not b: continue
-    bw,bc=med(b,'wall'),med(b,'cpu')
-    for v in vs:
-        l=rows.get((lab,v))
-        if not l: continue
-        w,c=med(l,'wall'),med(l,'cpu')
-        print(f"| {lab} | {v} | {w:.1f} | {100*(w/bw-1):+.1f}% | {c:.1f} | {100*(c/bc-1):+.1f}% | {med(l,'gcs'):.0f} | {med(l,'tr_assist'):.1f} | {med(l,'tr_bg'):.1f} | {med(l,'tr_idle'):.1f} | {med(l,'p99_ms'):.3f} |")
+"""Summarizes a gcshape/sweep.sh log as the Markdown table in README.md.
+
+usage: python3 gcshape/summarize.py SWEEP.txt
+"""
+import collections
+import re
+import statistics
+import sys
+
+VARIANTS = ["P1", "P2", "noidle", "idle1", "assist16k", "assist256k"]
+
+
+def load(path):
+    rows = collections.defaultdict(list)
+    for line in open(path):
+        m = re.match(r"R=\d+ V=(\S+) L=(\S+) (.*)", line)
+        if not m:
+            continue
+        variant, label, rest = m.groups()
+        d = {}
+        # bench/nogcopt's line: "<wall> ms <cpu> ms cpu <n> GCs ..."
+        nm = re.search(r"([\d.]+) ms\s+([\d.]+) ms cpu\s+(\d+) GCs", rest)
+        if nm:
+            d.update(wall=float(nm[1]), cpu=float(nm[2]), gcs=float(nm[3]))
+        for k, x in re.findall(r"(\w+)=([\d.]+)", rest):
+            d[{"wall_ms": "wall", "cpu_ms": "cpu"}.get(k, k)] = float(x)
+        rows[(label, variant)].append(d)
+    return rows
+
+
+def med(runs, key):
+    xs = [r[key] for r in runs if key in r]
+    return statistics.median(xs) if xs else float("nan")
+
+
+def main():
+    rows = load(sys.argv[1])
+    labels = sorted({k[0] for k in rows}, key=lambda s: (not s.startswith("opt-"), "-g1" not in s, s))
+    present = [v for v in VARIANTS if any((l, v) in rows for l in labels)]
+    print("| workload | wall ms | CPU ms | GCs | assist / dedicated+fractional / idle ms | " + " | ".join(present) + " |")
+    print("|---|---:|---:|---:|---|" + "---:|" * len(present))
+    for label in labels:
+        base = rows.get((label, "base"))
+        if not base:
+            continue
+        wall = med(base, "wall")
+        cells = []
+        for v in present:
+            runs = rows.get((label, v))
+            cells.append(f"{100 * (med(runs, 'wall') / wall - 1):+.1f}%" if runs else "")
+        print(f"| {label} | {wall:.0f} | {med(base, 'cpu'):.0f} | {med(base, 'gcs'):.0f} | "
+              f"{med(base, 'tr_assist'):.1f} / {med(base, 'tr_bg'):.0f} / {med(base, 'tr_idle'):.0f} | "
+              + " | ".join(cells) + " |")
+    for label in labels:
+        if med(rows.get((label, "base"), []), "p99_ms") > 0:
+            vs = ["base"] + [v for v in present if (label, v) in rows]
+            print(f"\n{label} p99 latency (ms): " + ", ".join(f"{v} {med(rows[(label, v)], 'p99_ms'):.0f}" for v in vs))
+
+
+main()
