@@ -616,7 +616,12 @@ func (p *fgoRCPass) lowerStores() {
 				continue
 			}
 			base, off := fgoAddrBase(st.Args[0])
-			if obj := fresh(st); obj != nil {
+			v := fgoAlias(st.Args[1])
+			trusted := v.Op == OpConstNil || v.Op == OpSelectN && fgoIsCall(v.Args[0]) && p.isNew(v.Args[0].Aux.(*AuxCall).Fn)
+			// The vetting masks cover an object's first 64 words: a
+			// pointer it may not count stored past them goes through
+			// fgoRCStore instead.
+			if obj := fresh(st); obj != nil && (trusted || off/ptr < 64) {
 				if f.fgoNoWB == nil {
 					f.fgoNoWB = map[ID]bool{}
 				}
@@ -626,7 +631,7 @@ func (p *fgoRCPass) lowerStores() {
 					objs = append(objs, obj)
 				}
 				objOf[st] = obj
-				if v := fgoAlias(st.Args[1]); v.Op != OpConstNil && !(v.Op == OpSelectN && fgoIsCall(v.Args[0]) && p.isNew(v.Args[0].Aux.(*AuxCall).Fn)) && off/ptr < 64 {
+				if !trusted {
 					untrusted[st] = 1 << (off / ptr)
 				}
 				continue
@@ -2157,7 +2162,7 @@ func (p *fgoRCPass) fromNogc(v *Value, seen map[*Value]bool) bool {
 				return true
 			}
 		}
-	case OpCopy, OpConvert, OpNilCheck:
+	case OpCopy, OpConvert, OpNilCheck, OpStructSelect:
 		return p.fromNogc(v.Args[0], seen)
 	case OpLoad:
 		b := fgoAddrRoot(v.Args[0])

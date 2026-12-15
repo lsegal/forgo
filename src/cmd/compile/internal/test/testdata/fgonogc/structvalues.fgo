@@ -61,6 +61,12 @@ type box struct {
 	n int
 }
 
+// wide holds a struct value past the first 64 words of its objects.
+type wide struct {
+	pad [64]int
+	q   Quad
+}
+
 // arr holds nogc pointers in an array, stored at indexes not known at
 // compile time.
 type arr struct{ kids [2]*quads }
@@ -128,6 +134,13 @@ func runArr(d int) int {
 	}
 	fill(a, 1, build(d)) // replaces the tree at index 1
 	return leaves(Quad{Kids: a.kids[0]}) + leaves(Quad{Kids: a.kids[1]})
+}
+
+//fgo:nogc
+func runWide(d int) int {
+	w := &wide{q: build(d)}
+	w.pad[3] = 1
+	return leaves(w.q) + w.pad[3]
 }
 
 var global Quad
@@ -199,12 +212,16 @@ func main() {
 	check("arr", runArr(2), 8)
 	check("live after arr", live(), 0)
 
+	check("wide", runWide(3), 9)
+	check("live after wide", live(), 0)
+
 	for range 100 {
 		runLeaves(4)
 		runPair(3)
 		runFresh(2)
 		runSet(3)
 		runArr(3)
+		runWide(2)
 	}
 	check("live after loops", live(), 0)
 
