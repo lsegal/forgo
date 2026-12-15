@@ -12,6 +12,9 @@ machine:
   same workloads: see [Best-effort forgo versions](#best-effort-forgo-versions).
 - `harness/` is the command that builds every side, runs them all and
   writes the results as JSON.
+- `gcshape/` checks how the garbage collector's workers and assists
+  behave in serial and many-goroutine programs, with the results of #195:
+  see [gcshape/README.md](gcshape/README.md).
 
 ```bash
 cd bench
