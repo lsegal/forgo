@@ -948,7 +948,9 @@ Reference counted (`//fgo:nogc`) code lives in:
   fields nogc code reassigns.
 - `src/cmd/compile/internal/ssa/forgo_rc.go` — the SSA pass (before call
   expansion) that inserts increments, releases and reuse; runs only in
-  nogc code (`fgoRCNeeded`). In strict code, `escapeAt` (every hand-off
+  nogc code (`fgoRCNeeded`). It never counts slice arrays of
+  pointer-free structs (`fgoSliceArray`: slice data pointers, growslice
+  results, phis of them), which nogc code never allocates. In strict code, `escapeAt` (every hand-off
   the pass inserts) and `lowerStores` (stores whose hand-off is decided at
   run time) report errors through `refuseAt`, for objects `fromNogc` says
   nogc code allocated or was given. `cmd/compile/internal/test`'s
