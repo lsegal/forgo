@@ -1,0 +1,132 @@
+package main
+
+// chunks: a sorted multiset of keys kept as a binary tree of chunks:
+// leaves hold up to chunkCap sorted keys, inner nodes split the key range.
+// Between inserts it counts keys in random ranges, and now and then shifts
+// every key in place.
+//
+// The original rebuilds each insert's path and leaf persistently. Nothing
+// keeps old versions, so this version owns the tree and edits it in place,
+// as the Rust version does: an insert walks down to its leaf and shifts
+// the keys above it up by one, and a full leaf moves its upper half into a
+// new leaf. A leaf's keys are a fixed-size array, allocated once at full
+// capacity, so leaves never reallocate. The range count over a leaf is a
+// branch-free loop over a contiguous []int32.
+
+const chunkCap = 64
+
+type leaf struct {
+	n    int
+	keys [chunkCap + 1]int32
+}
+
+type Chunk struct {
+	Max         int32  // largest key below
+	Leaf        *leaf  // leaf: its keys
+	Left, Right *Chunk // inner node
+}
+
+func newLeaf(keys []int32) *Chunk {
+	l := &leaf{n: len(keys)}
+	copy(l.keys[:], keys)
+	return &Chunk{Max: keys[len(keys)-1], Leaf: l}
+}
+
+func insertKey(t *Chunk, k int32) {
+	for t.Leaf == nil {
+		t.Max = max(t.Max, k)
+		if k <= t.Left.Max {
+			t = t.Left
+		} else {
+			t = t.Right
+		}
+	}
+	l := t.Leaf
+	keys := l.keys[:l.n+1]
+	i := 0
+	for i < l.n && keys[i] < k {
+		i++
+	}
+	copy(keys[i+1:], keys[i:l.n])
+	keys[i] = k
+	l.n++
+	t.Max = keys[l.n-1]
+	if l.n <= chunkCap {
+		return
+	}
+	h := l.n / 2
+	t.Right = newLeaf(keys[h:])
+	l.n = h
+	t.Left = &Chunk{Max: keys[h-1], Leaf: l}
+	t.Leaf = nil
+}
+
+// countRange counts the keys in [lo, hi).
+func countRange(t *Chunk, lo, hi int32) int {
+	n := 0
+	for t.Leaf == nil {
+		if lo <= t.Left.Max {
+			n += countRange(t.Left, lo, hi)
+		}
+		if hi <= t.Left.Max {
+			return n // the right keys are all at least t.Left.Max
+		}
+		t = t.Right
+	}
+	for _, k := range t.Leaf.keys[:t.Leaf.n] {
+		n += int(b2i(k >= lo) & b2i(k < hi))
+	}
+	return n
+}
+
+func b2i(b bool) uint8 {
+	return 1 if b
+	return 0
+}
+
+// shift adds d to every key, in place.
+func shift(t *Chunk, d int32) {
+	for t.Leaf == nil {
+		t.Max += d
+		shift(t.Left, d)
+		t = t.Right
+	}
+	t.Max += d
+	keys := t.Leaf.keys[:t.Leaf.n]
+	for i := range keys {
+		keys[i] += d
+	}
+}
+
+func sumKeys(t *Chunk) (s uint64) {
+	for t.Leaf == nil {
+		s += sumKeys(t.Left)
+		t = t.Right
+	}
+	for _, k := range t.Leaf.keys[:t.Leaf.n] {
+		s = s*31 + uint64(uint32(k))
+	}
+	return s
+}
+
+func chunks(scale int) uint64 {
+	r := rng{11}
+	var t *Chunk
+	var found uint64
+	for i := range 250_000 * scale {
+		k := int32(r.next() % (1 << 30))
+		if t == nil {
+			t = newLeaf([]int32{k})
+		} else {
+			insertKey(t, k)
+		}
+		if i%8 == 0 {
+			lo := int32(r.next() % (1 << 30))
+			found += uint64(countRange(t, lo, lo+1<<18))
+		}
+		if i%40_000 == 39_999 {
+			shift(t, 3)
+		}
+	}
+	return found + sumKeys(t)
+}
