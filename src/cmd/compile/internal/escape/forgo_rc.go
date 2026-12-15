@@ -59,7 +59,8 @@ func fgoHeapAllocReason(fn *ir.Func, n ir.Node) string {
 // passes it to an owned parameter of a function compiled before fn), or if
 // fn allocates a nogc object of the same size, so the parameter's
 // memory can be reused when fn holds the last reference, unless borrow
-// inference proves that reuse cannot happen (see fgoBorrowable). Only nogc
+// inference proves fn never keeps it and finds that the reuse would
+// rarely happen (see fgoBorrowable). Only nogc
 // copies of functions are considered: only nogc code calls them, always
 // directly.
 //
