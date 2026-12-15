@@ -4,7 +4,9 @@
 // keeps and leave the node alive, and every node must still be freed
 // once its last reference goes. The same run is repeated after an object
 // was handed off to the GC, so that the arena's chunks hold handed-off
-// objects and the slow paths are taken too.
+// objects and the slow paths are taken too. Last, a node still referenced
+// elsewhere is dropped keeping a field that holds a handed-off object,
+// whose count must then change atomically.
 package main
 
 import (
@@ -140,6 +142,22 @@ func handOff() {
 	kept = &Expr{Op: opVar} // stored in a global: handed to the GC
 }
 
+// swap rebuilds e with its children swapped, keeping them when e goes.
+//
+//fgo:nogc
+//go:noinline
+func swap(e *Expr) *Expr { return &Expr{Op: e.Op, L: e.R, R: e.L} }
+
+// heldKid drops a node that is still referenced, keeping its child kept,
+// a handed-off object.
+//
+//fgo:nogc
+func heldKid() int {
+	e := &Expr{Op: opAdd, L: kept, R: num(2)}
+	s := swap(e)
+	return size(s) + size(e)
+}
+
 func main() {
 	want := work()
 	for i := range 2 {
@@ -153,4 +171,8 @@ func main() {
 		expect(fmt.Sprintf("run %d", i), runNogc(), want)
 		expect(fmt.Sprintf("live after run %d", i), nogc.Live(), base)
 	}
+	base, count := nogc.Live(), nogc.Count(kept)
+	expect("heldKid", heldKid(), 6)
+	expect("count of kept after heldKid", nogc.Count(kept), count)
+	expect("live after heldKid", nogc.Live(), base)
 }
