@@ -2,7 +2,7 @@
 title: `with` — close a resource however a block is left
 nav: `with`
 description: Tie a resource or `nogc` object to a block so it is closed or freed however the block exits.
-legacy: with
+legacy: with, with-nogc
 ---
 <p><code>with NAME := VALUE { ... }</code> runs the block, then calls <code>NAME.Close()</code>, however the block is left: by falling off its end, <code>break</code>, <code>continue</code>, <code>goto</code>, <code>return</code>, <code>throw</code>, <code>?</code>, or a panic. <code>NAME</code> is scoped to the statement. It’s <code>defer NAME.Close()</code> scoped to a block instead of the function, so a loop closes each iteration’s resource before the next.</p>
   <pre>func copyUpper(dst, src string) (err error) {
@@ -25,7 +25,7 @@ legacy: with
     <li><code>with</code> is a <strong>contextual</strong> keyword like <code>throw</code>: it’s only the statement when followed directly by a name, which is never valid Go, so code using <code>with</code> as an identifier is unaffected.</li>
   </ul>
   <h2 id="with-nogc">Freeing nogc objects</h2>
-  <p>In <a href="#nogc">nogc code</a>, <code>with</code> also takes a pointer to an object with no <code>Close</code> method, and frees the object by the end of the block, however it’s left: the object’s lifetime is the block, the way a resource’s is.</p>
+  <p>In <a href="../runtime/nogc.html">nogc code</a>, <code>with</code> also takes a pointer to an object with no <code>Close</code> method, and frees the object by the end of the block, however it’s left: the object’s lifetime is the block, the way a resource’s is.</p>
   <pre><span style="color:var(--color-neutral-600)">//fgo:nogc</span>
 func mean(xs []int) int {
 	m := 0
@@ -39,8 +39,8 @@ func mean(xs []int) int {
 }</pre>
   <ul>
     <li>The value must be a new object: an allocation (<code>new(T)</code>, or <code>(&amp;T{...})</code> in parentheses, as in an <code>if</code> statement’s header) or a function’s result.</li>
-    <li>Nothing may keep a reference to it past the block. Storing it in another object or a global, returning it, passing it to code that isn’t nogc, copying it to a variable declared outside the block, assigning to <code>NAME</code>, or using it in a function literal is a compile error. Reading its fields, passing it to nogc functions, and walking it are fine.</li>
+    <li>Nothing may keep a reference to it past the block. Storing it in another object or a global, returning it, passing it to code that isn’t nogc, copying it to a variable declared outside the block, assigning to <code>NAME</code>, or using it in a function literal is a compile error. Reading its fields, passing it to nogc functions, and walking it (<code>for p := t; p != nil; p = p.next</code>) are fine.</li>
     <li>If code the compiler can’t follow still kept a reference at the end of the block (a callee that hands the object to the GC), the program panics there rather than leave the object to the GC silently.</li>
     <li>Outside nogc code, a value without <code>Close</code> is a compile error.</li>
   </ul>
-  <p>Runnable: <code>examples/with</code> (freeing in <code>nogc.fgo</code>).</p>
+  <p>Runnable: <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/with/main.fgo"><code>examples/with/main.fgo</code></a>, and <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/with/nogc.fgo"><code>examples/with/nogc.fgo</code></a> for freeing nogc objects.</p>

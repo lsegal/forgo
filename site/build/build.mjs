@@ -12,9 +12,11 @@ import {
 	collectIds,
 	escapeHtml,
 	inlineTitle,
+	linkGrammar,
 	loadDocs,
 	normalizeHeadings,
 	plainTitle,
+	rebaseRelativeLinks,
 	relUrl,
 	renderMarkdown,
 	rewriteLinks,
@@ -35,14 +37,23 @@ export function build({ siteDir = SITE_DIR, outDir = path.resolve(siteDir, "../_
 
 	// Render every body first: links between pages need the full id index.
 	const idIndex = new Map(); // element id -> page url
+	const legacy = new Map(); // old docs.html anchor -> new url (front matter "legacy:")
 	const goPaths = new Map(); // golang.org path (/ref/spec) -> page url
 	for (const page of pages) {
-		const raw = page.kind === "md" ? renderMarkdown(page.content) : page.content;
+		const render = (src, kind) => (kind === "md" ? renderMarkdown(src) : src);
+		let raw = render(page.content, page.kind);
+		if (page.includeDir) raw = rebaseRelativeLinks(raw, page.includeDir);
+		if (page.goPath) raw = linkGrammar(raw);
+		if (page.intro) raw = `<div class="docs-intro">\n${render(page.intro, page.introKind)}</div>\n${raw}`;
 		const { html, headings } = normalizeHeadings(raw);
 		page.body = html;
 		page.headings = headings;
 		page.ids = new Set(collectIds(html));
-		for (const id of page.legacy) page.ids.add(id);
+		for (const id of page.legacy) {
+			if (legacy.has(id)) throw new Error(`${page.slug}: legacy anchor #${id} is already claimed by ${legacy.get(id)}`);
+			legacy.set(id, page.url + (page.ids.has(id) ? "#" + id : ""));
+			page.ids.add(id);
+		}
 		for (const id of page.ids) if (!idIndex.has(id)) idIndex.set(id, page.url);
 		if (page.goPath) goPaths.set(page.goPath.replace(/\/$/, ""), page.url);
 	}
@@ -61,7 +72,7 @@ export function build({ siteDir = SITE_DIR, outDir = path.resolve(siteDir, "../_
 
 	const search = [];
 	for (const page of pages) {
-		page.body = rewriteLinks(page.body, { fromUrl: page.url, ownIds: page.ids, idIndex, goPaths });
+		page.body = rewriteLinks(page.body, { fromUrl: page.url, ownIds: page.ids, idIndex, legacy, goPaths });
 		write(page.url, pageHtml(page, { sections, pages }));
 		for (const c of searchChunks(page.body)) {
 			search.push({ p: plainTitle(page.title), s: page.section.title, h: c.heading, u: page.url + (c.id ? "#" + c.id : ""), x: c.text });
@@ -72,8 +83,8 @@ export function build({ siteDir = SITE_DIR, outDir = path.resolve(siteDir, "../_
 	for (const f of fs.readdirSync(path.join(here, "assets"))) {
 		write(`docs/assets/${f}`, fs.readFileSync(path.join(here, "assets", f)));
 	}
-	write("docs.html", legacyRedirectHtml(idIndex));
-	return { sections, pages, search, idIndex };
+	write("docs.html", legacyRedirectHtml(legacy));
+	return { sections, pages, search, idIndex, legacy };
 }
 
 function copyStatic(siteDir, outDir) {
@@ -241,8 +252,8 @@ ${secs}
 
 // The single-page docs.html this site used to publish. Old links keep
 // working: the anchor picks the page that now holds that section.
-function legacyRedirectHtml(idIndex) {
-	const map = Object.fromEntries([...idIndex].map(([id, u]) => [id, u]));
+function legacyRedirectHtml(legacy) {
+	const map = Object.fromEntries(legacy);
 	return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -253,7 +264,7 @@ function legacyRedirectHtml(idIndex) {
 (function () {
   var map = ${JSON.stringify(map)};
   var id = decodeURIComponent(location.hash.slice(1));
-  location.replace(map[id] ? map[id] + "#" + location.hash.slice(1) : "docs/index.html");
+  location.replace(map[id] || "docs/index.html");
 })();
 </script>
 <noscript><meta http-equiv="refresh" content="0; url=docs/index.html"></noscript>

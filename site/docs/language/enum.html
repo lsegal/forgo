@@ -4,7 +4,7 @@ nav: `enum` sum types
 description: Declare sum types whose `switch` statements the compiler checks for exhaustiveness.
 legacy: enum
 ---
-<p>An enum is a closed set of variants, each of which can carry its own fields, like Rust's <code>enum</code>. Values are taken apart with an ordinary type switch, and the compiler rejects a switch that doesn't handle every variant.</p>
+<p>An enum is a closed set of variants, each of which can carry its own fields, like Rust's <code>enum</code>. Values are built with variant constructors and taken apart with an ordinary type switch, and the compiler rejects a switch that doesn't handle every variant.</p>
   <pre>type Shape enum {
 	Circle(radius float64)
 	Rect(w, h float64)
@@ -23,14 +23,149 @@ func area(s Shape) float64 {
 }
 
 area(Shape.Circle(2))
-<span style="color:var(--color-neutral-600)">// Leave out a case:
-// switch on Shape is not exhaustive: missing case Shape.Empty</span></pre>
-  <ul>
-    <li>Variants are a name, optionally followed by fields written like parameters: named (<code>Rect(w, h float64)</code>) or positional (<code>Some(T)</code>). Enums can be generic (<code>type Option[T any] enum { Some(T); None }</code>) and have methods.</li>
-    <li>Build values with constructors, type-checked like calls: <code>Shape.Circle(2)</code>, <code>Shape.Empty</code>. A generic enum infers its type arguments (<code>Option.Some(1)</code> is an <code>Option[int]</code>), or spell them out: <code>Option[int].None</code>.</li>
-    <li>Match with <code>switch v := x.(type)</code>. In a case naming one variant with fields, <code>v</code> holds its fields (<code>v.radius</code>; positional ones are <code>v._0</code>, <code>v._1</code>, ...). In a case naming several variants, a unit variant, or <code>default</code>, <code>v</code> is the enum value.</li>
-    <li>A switch without <code>default</code> must name every variant, so adding a variant breaks every switch that misses it. An expression switch over an enum of unit variants is checked the same way.</li>
-    <li>Values are a tag plus each variant's fields, stored inline: no interface boxing. The zero value is the first variant with zero fields; values compare with <code>==</code> when all fields are comparable; <code>%v</code> prints <code>Circle{2}</code>, <code>%+v</code> <code>Rect{w:1 h:2}</code>, <code>%#v</code> <code>main.Shape.Rect(1, 2)</code>.</li>
-    <li>Reflection and encoders see the representation: a struct whose first field <code>_tag</code> carries the tag <code>fgo:"enum"</code>, then one field per variant. Give an enum <code>MarshalJSON</code> methods to control its encoding.</li>
-  </ul>
-  <p>Runnable: <code>examples/enum</code></p>
+area(Shape.Empty)</pre>
+<p>Leave out a case and the switch doesn&#39;t compile; the error is reported at
+the switch and names every missing variant:</p>
+<pre class="code" data-lang="text"><code>./main.go:12:2: switch on Shape is not exhaustive: missing cases Shape.Rect, Shape.Empty</code></pre>
+<p>So adding a variant to an enum breaks every switch over it that doesn&#39;t
+handle the new variant, until it does (or has a <code>default</code>).</p>
+<h2 id="enum-declaration">Declaration</h2>
+<ul>
+<li><code>type T enum { ... }</code> lists the variants, one per line or separated by
+<code>;</code>. A variant is a name, optionally followed by its fields written like
+a function&#39;s parameters: named (<code>Rect(w, h float64)</code>) or positional
+(<code>Some(T)</code>, <code>Pair(int, string)</code>). A variant without fields is a unit
+variant.</li>
+<li>Enums can be generic: <code>type Option[T any] enum { Some(T); None }</code>,
+<code>type Result[T, E any] enum { Ok(T); Err(E) }</code>.</li>
+<li>Methods can be declared on an enum type. A method can&#39;t share a
+variant&#39;s name.</li>
+<li>An enum is always a declared (named) type, local or package-level. It
+can&#39;t be the right-hand side of an alias. <code>enum</code> is only a keyword
+directly after <code>type Name</code> and before <code>{</code>, so existing identifiers named
+<code>enum</code> are unaffected.</li>
+<li>Variant names follow Go&#39;s export rules: a lower-case variant can only be
+constructed or named in a case by its own package, so other packages
+need a <code>default</code> to switch over such an enum.</li>
+</ul>
+<h2 id="enum-construction">Construction</h2>
+<ul>
+<li><code>Shape.Circle(2)</code> and <code>Shape.Rect(1, 2)</code> call the variant&#39;s constructor,
+type-checked like a function call. <code>Shape.Empty</code> is a unit variant&#39;s
+value. A constructor must be called; <code>f := Shape.Circle</code> is an error.</li>
+<li>A generic enum&#39;s constructor infers the type arguments from its
+arguments, as a generic function does: <code>Option.Some(1)</code> is an
+<code>Option[int]</code>. When there is nothing to infer from, write them:
+<code>Option[int].None</code>, <code>Result.Ok[int, error](1)</code>.</li>
+<li>Struct literals of an enum type (<code>Shape{}</code>), selecting its internal
+fields, and converting another type to an enum type are errors.</li>
+</ul>
+<h2 id="enum-matching">Matching</h2>
+<p>The primary (and only) matching form is the type switch,
+<code>switch v := x.(type)</code>, with cases naming variants of <code>x</code>&#39;s enum type
+(<code>Shape.Circle</code>, <code>pkg.Shape.Circle</code>; a generic enum&#39;s variants can leave
+out the type arguments, <code>Option.Some</code>):</p>
+<ul>
+<li>In a case naming one variant with fields, <code>v</code> holds that variant&#39;s
+fields: <code>v.radius</code>, and <code>v._0</code>, <code>v._1</code>, ... for positional fields.</li>
+<li>In a case naming several variants, a unit variant, or <code>default</code>, <code>v</code> is
+the enum value itself (as in a type switch over an interface).</li>
+<li>A switch without <code>default</code> must name every variant. A <code>default</code> clause
+turns the check off, which also means a variant added later goes to
+<code>default</code> silently; prefer naming every variant.</li>
+<li>Naming a variant twice is an error.</li>
+<li>A switch without <code>default</code> that names every variant, whose clauses all
+end in a terminating statement (<code>return</code>, <code>panic</code>, ...), and that no
+<code>break</code> leaves, is itself a terminating statement, like a switch with a
+<code>default</code>: a function that returns from every case needs nothing after
+the switch. The compiler gives such a switch an implicit <code>default</code> that
+panics with &quot;forgo: enum value has an invalid tag&quot;, which only a value
+built with <code>unsafe</code> can reach.</li>
+</ul>
+<p>An enum whose variants are all unit variants can also be used in an
+expression switch, <code>switch c { case Color.Red, Color.Green: ... }</code>, which
+is checked the same way: without a <code>default</code>, every variant must appear,
+and an exhaustive switch whose clauses all terminate is terminating.</p>
+<h2 id="enum-values">Values</h2>
+<ul>
+<li><strong>Representation</strong>: an enum value is a tag followed by each variant&#39;s
+fields, stored inline — a struct, never an interface. Constructing one
+doesn&#39;t allocate, and a switch over one compiles to a switch on the tag.
+Only the fields of the variant the tag names are ever non-zero.</li>
+<li><strong>Zero value</strong>: the first variant, with zero-valued fields (<code>var s Shape</code> is <code>Shape.Circle(0)</code>). Put the variant that makes the best
+default first.</li>
+<li><strong>Equality</strong>: enum values are comparable when all variants&#39; fields are,
+and are equal when they hold the same variant with equal fields. They
+can be map keys under the same condition.</li>
+<li><strong>Printing</strong>: <code>%v</code> prints the variant and its fields (<code>Circle{2}</code>,
+<code>Rect{1 2}</code>, <code>Empty</code>), <code>%+v</code> adds field names (<code>Rect{w:1 h:2}</code>), and <code>%#v</code>
+prints a constructor call (<code>main.Shape.Rect(1, 2)</code>). A <code>String</code> method
+on the enum takes precedence, as for any type.</li>
+<li><strong>Reflection</strong>: <code>reflect</code> sees the representation: a struct whose first
+field is <code>_tag</code> (a <code>uint8</code>, or <code>uint16</code> beyond 256 variants) with the
+struct tag <code>fgo:&quot;enum&quot;</code>, followed by one field per variant, named after
+it, holding a struct of its fields. Tag value <code>i</code> means the variant in
+field <code>i+1</code>; positional fields are named <code>_0</code>, <code>_1</code>, ... and tagged
+<code>fgo:&quot;pos&quot;</code>. The <code>fgo:&quot;enum&quot;</code> tag on a <code>_tag</code> field is reserved: a struct
+written that way by hand is treated as an enum, too.</li>
+<li><strong>Encoding</strong>: packages that work through reflection, such as
+<code>encoding/json</code> and <code>encoding/gob</code>, see that same struct, so only
+exported variant names with exported fields are encoded and the tag is
+not. Give an enum <code>MarshalJSON</code>/<code>UnmarshalJSON</code> (or the equivalent)
+methods to control its encoding.</li>
+</ul>
+<h2 id="enum-tooling">Tooling</h2>
+<p><code>gofmt</code>/<code>forgofmt</code> format enum declarations, <code>go/types</code> checks them (so
+<code>go vet</code> and other <code>go/types</code>-based tools understand them), and
+hot reload applies a change to an enum&#39;s variants in place like any other
+type change: the enum&#39;s type is rebuilt, and the new code uses the new
+layout. <code>go/types</code> treats an
+exhaustive switch whose clauses all terminate as terminating, exactly as
+the compiler does, so <code>go vet</code> and gopls don&#39;t report a missing return
+either.</p>
+<p><code>forgo vet -enumdefault</code> adds a check, off by default, that reports a
+<code>default</code> clause in a switch over an enum, naming the variants that reach
+it (<code>default clause hides variants Shape.Rect, Shape.Empty and any added later</code>). A <code>default</code> in a switch whose cases already name every variant is
+reported as unreachable but still hiding variants added later. It is
+opt-in because a <code>default</code> is sometimes the right choice; <code>-enumdefault</code>
+runs it alongside the other vet checks rather than instead of them.</p>
+<h2 id="enum-migrating">Migrating from an interface-based sum type</h2>
+<p>The usual Go pattern is a sealed interface plus one struct per variant:</p>
+<pre class="code" data-lang="go"><code>type Shape interface{ isShape() }
+
+type Circle struct{ Radius float64 }
+type Rect struct{ W, H float64 }
+type Empty struct{}
+
+func (Circle) isShape() {}
+func (Rect) isShape()   {}
+func (Empty) isShape()  {}
+
+func area(s Shape) float64 {
+	switch v := s.(type) {
+	case Circle:
+		return math.Pi * v.Radius * v.Radius
+	case Rect:
+		return v.W * v.H
+	}
+	return 0 <span class="hl-comment">// Empty, nil, and any variant added later all land here</span>
+}</code></pre>
+<p>As an enum:</p>
+<ol>
+<li>Replace the interface and the variant structs with one <code>enum</code>
+declaration whose variants carry the structs&#39; fields:
+<code>type Shape enum { Circle(Radius float64); Rect(W, H float64); Empty }</code>.</li>
+<li>Replace composite literals with constructors: <code>Circle{Radius: 2}</code>
+becomes <code>Shape.Circle(2)</code>, <code>Empty{}</code> becomes <code>Shape.Empty</code>.</li>
+<li>Keep the type switches, writing the cases as variants: <code>case Circle:</code>
+becomes <code>case Shape.Circle:</code>. Field access through <code>v</code> is unchanged.</li>
+<li>Delete the marker methods, and the <code>default</code>/fallthrough <code>return</code> that
+covered unknown variants and <code>nil</code>: the compiler now proves the switch
+is complete, and an enum can&#39;t be <code>nil</code>.</li>
+<li>Methods on individual variant structs become methods on the enum that
+switch on the variant.</li>
+</ol>
+<p>The enum version doesn&#39;t box values in an interface, and a variant added
+later is a compile error in every switch that misses it instead of a
+silent fallthrough.</p>
+<p>Runnable: <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/enum/main.fgo"><code>examples/enum/main.fgo</code></a>.</p>

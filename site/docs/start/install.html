@@ -10,8 +10,10 @@ curl -fsSL https://github.com/lsegal/forgo/releases/latest/download/install.sh |
 <span style="color:var(--color-neutral-600)"># Windows</span>
 irm https://github.com/lsegal/forgo/releases/latest/download/install.ps1 | iex</pre>
   <ul>
-    <li>Both scripts install the latest GitHub release to <code>~/.forgo</code> by default. Pass a specific version (<code>sh install.sh v0.2.0</code>, or <code>-Version v0.2.0</code> on Windows) to install that release instead of latest.</li>
+    <li>Both scripts install the latest <a href="https://github.com/lsegal/forgo/releases">GitHub release</a> to <code>~/.forgo</code> by default. Pass a specific version (<code>sh install.sh v0.2.0</code>, or <code>-Version v0.2.0</code> on Windows) to install that release instead of latest.</li>
     <li>Set <code>FORGO_INSTALL_DIR</code> / <code>FORGO_REPO</code> to change the install location or fork.</li>
     <li>After installing, point <code>GOROOT</code> at the install directory and add its <code>bin/</code> to <code>PATH</code> — the script prints the exact commands — then run <code>forgo build</code>, <code>forgo run</code>, and so on.</li>
-    <li><code>forgo upgrade</code> (alias <code>forgo update</code>) re-runs the same install script over the current installation. Pass a version to install that instead of latest (<code>forgo upgrade v0.4.0</code>); it honors the same environment variables.</li>
+    <li>The release tarball also includes <code>forgopls</code> in <code>bin/</code>, the language server behind the <a href="editors.html">VS Code extension</a>.</li>
+    <li><code>forgo upgrade</code> (alias <code>forgo update</code>) re-runs the same install script over the current installation. Pass a version to install that instead of latest (<code>forgo upgrade v0.4.0</code>); it honors the same <code>FORGO_INSTALL_DIR</code> / <code>FORGO_REPO</code> environment variables as the scripts, so there is no need to re-fetch and re-run the one-liner above by hand.</li>
   </ul>
+  <p>Next: forgo sources go in <a href="fgo-files.html"><code>.fgo</code> files</a>, and an <a href="editors.html">editor setup</a> gives you highlighting and type checking for the new syntax.</p>

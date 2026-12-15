@@ -8,6 +8,28 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Builds the website, including the generated docs pages, the way the
+  # Pages workflow deploys it, and runs the generator's tests (broken
+  # links, search index, old docs.html anchors).
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build and test the site
+        working-directory: site
+        run: |
+          set -euo pipefail
+          npm ci
+          npm test
+          npm run build
+
   vscode-extension:
     runs-on: ubuntu-latest
     steps:

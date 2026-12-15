@@ -238,16 +238,22 @@ export function searchChunks(html, maxText = 6000) {
 //   - the retired "docs.html#id" anchors,
 //   - root-relative golang.org paths ("/ref/spec#Foo") from the imported Go
 //     documents: to the matching docs page when there is one, else go.dev.
-export function rewriteLinks(html, { fromUrl, ownIds, idIndex, goPaths }) {
+export function rewriteLinks(html, { fromUrl, ownIds, idIndex, legacy = new Map(), goPaths }) {
 	const rel = (to) => relUrl(fromUrl, to);
 	return html.replace(/(\shref\s*=\s*")([^"]*)(")/gi, (all, pre, href, post) => {
 		let out = href;
 		if (href.startsWith("#")) {
 			const id = decodeURIComponent(href.slice(1));
-			if (id && !ownIds.has(id) && idIndex.has(id)) out = rel(idIndex.get(id)) + href;
+			if (id && !ownIds.has(id) && legacy.has(id)) {
+				const [u, h] = legacy.get(id).split("#");
+				out = rel(u) + (h ? "#" + h : "");
+			} else if (id && !ownIds.has(id) && idIndex.has(id)) out = rel(idIndex.get(id)) + href;
 		} else if (/^(\.\/)?docs\.html(#|$)/.test(href)) {
 			const id = href.split("#")[1];
-			out = id && idIndex.has(id) ? rel(idIndex.get(id)) + "#" + id : rel("docs/index.html");
+			if (id && legacy.has(id)) {
+				const [u, h] = legacy.get(id).split("#");
+				out = rel(u) + (h ? "#" + h : "");
+			} else out = id && idIndex.has(id) ? rel(idIndex.get(id)) + "#" + id : rel("docs/index.html");
 		} else if (href.startsWith("/") && !href.startsWith("//")) {
 			const [p, hash] = href.split("#");
 			const key = p.replace(/\/$/, "");
@@ -255,6 +261,44 @@ export function rewriteLinks(html, { fromUrl, ownIds, idIndex, goPaths }) {
 			else out = "https://go.dev" + href;
 		}
 		return pre + out + post;
+	});
+}
+
+// linkGrammar does what go.dev does when it renders the Go spec: in each
+// <pre class="ebnf"> block, a production's name gets an id ("#MethodName"
+// links point at it) and every use of a production links to its
+// definition.
+export function linkGrammar(html) {
+	const EBNF = /(<pre class="ebnf">)([\s\S]*?)(<\/pre>)/g;
+	const defined = new Set();
+	for (const m of html.matchAll(EBNF)) for (const d of m[2].matchAll(/^\s*([A-Z][A-Za-z_]*)\s+=/gm)) defined.add(d[1]);
+	if (!defined.size) return html;
+	const seen = new Set(collectIds(html));
+	return html.replace(EBNF, (all, open, body, close) => {
+		// Production names at the start of a line become anchors...
+		let linked = body.replace(/^([ \t]*)([A-Z][A-Za-z_]*)(\s+=)/gm, (w, lead, name, eq) => {
+			if (seen.has(name)) return w;
+			seen.add(name);
+			return `${lead}<a id="${name}">${name}</a>${eq}`;
+		});
+		// ...and every other use, in text that isn't already inside a link,
+		// links to its definition.
+		linked = linked.replace(/(^|<[^>]*>)([^<]*)/g, (m, tag, text) =>
+			/^<a\s/i.test(tag) ? m : tag + text.replace(/\b[A-Z][A-Za-z_]*\b/g, (name) => (defined.has(name) ? `<a href="#${name}">${name}</a>` : name)),
+		);
+		return open + linked + close;
+	});
+}
+
+// rebaseRelativeLinks points the relative links of a document included from
+// elsewhere in the repository (an example's README) at that directory on
+// GitHub, since the docs site doesn't publish it.
+export function rebaseRelativeLinks(html, repoDir) {
+	return html.replace(/(\s(?:href|src)\s*=\s*")([^"]*)(")/gi, (all, pre, href, post) => {
+		if (!href || /^([a-z][a-z0-9+.-]*:|#|\/)/i.test(href)) return all;
+		const target = posix.normalize(posix.join(repoDir, href)).replace(/\/$/, "");
+		if (target.startsWith("..")) return all;
+		return pre + `${GITHUB_TREE}/${target}` + post;
 	});
 }
 
@@ -320,11 +364,15 @@ function loadPage(docsDir, slug) {
 	let source = file;
 	let content = body;
 	let kind = path.extname(file).slice(1);
+	let intro = "";
+	const introKind = kind;
 	let goPath = data.gopath || "";
+	let includeDir = "";
 	if (data.include) {
 		// The page body comes from a file elsewhere in the repository, so
 		// the imported document stays single-sourced (e.g. doc/go_spec.html,
 		// which the upstream sync updates).
+		intro = body.trim();
 		source = path.resolve(path.dirname(file), data.include);
 		content = fs.readFileSync(source, "utf8");
 		kind = path.extname(source).slice(1);
@@ -335,8 +383,8 @@ function loadPage(docsDir, slug) {
 			data.subtitle ||= meta.Subtitle || "";
 			content = content.slice(header[0].length);
 		}
-		if (kind === "md") content = parseFrontMatter(content).body;
-		if (body.trim()) content = body + "\n\n" + content;
+		if (kind === "md") content = parseFrontMatter(content).body.replace(/^\s*# .*\n/, "");
+		includeDir = path.relative(path.resolve(docsDir, "../.."), path.dirname(source)).split(path.sep).join("/");
 	}
 	return {
 		slug,
@@ -347,6 +395,9 @@ function loadPage(docsDir, slug) {
 		subtitle: data.subtitle || "",
 		legacy: splitList(data.legacy),
 		goPath,
+		includeDir,
+		intro,
+		introKind,
 		kind,
 		source: path.relative(path.resolve(docsDir, "../.."), source).split(path.sep).join("/"),
 		content,

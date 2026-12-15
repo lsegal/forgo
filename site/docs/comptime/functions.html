@@ -4,7 +4,7 @@ nav: `//fgo:comptime` functions
 description: Run ordinary Go functions at compile time and bake their results into the binary.
 legacy: comptime
 ---
-<p>A function marked <code>//fgo:comptime</code> is ordinary Go — it type-checks and compiles normally, and can be called at runtime like any other function. Additionally, when it (or a chain of comptime functions calling each other) is invoked directly as the initializer of a <code>const</code> declaration with constant-foldable arguments, the compiler evaluates it during type-checking and folds the result into a real Go constant — usable anywhere the language requires a constant expression.</p>
+<p>A function marked <code>//fgo:comptime</code> is ordinary Go — it type-checks and compiles normally, and can be called at runtime like any other function. Additionally, when it (or a chain of comptime functions calling each other) is invoked directly as the initializer of a <code>const</code> declaration with constant-foldable arguments, the compiler evaluates it during type-checking and folds the result into a real Go constant — usable anywhere the language requires a constant expression (array lengths, other <code>const</code> declarations, and so on).</p>
   <pre><span style="color:var(--color-accent-2-700);font-weight:600">//fgo:comptime</span>
 func calculateFactorial(n int) int {
 	result := 1
@@ -22,9 +22,87 @@ func factorialMessage(n int) string {
 <span style="color:var(--color-neutral-600)">// Evaluated entirely by the compiler.</span>
 const factFive&#32;= calculateFactorial(5)
 const msg = factorialMessage(5)</pre>
-  <ul>
-    <li>Supported inside a comptime function body: locals of the basic types with Go’s semantics for them (integers wrap around at their type’s size, integer division truncates, shifts, bitwise operators and conversions like <code>uint64(x)</code> and <code>[]byte(s)</code> work); <code>if</code>, <code>for</code> loops (3-clause, condition-only, and <code>range</code> over an int, string, slice or map), <code>switch</code> (with <code>fallthrough</code>), <code>break</code> and <code>continue</code> with or without a label, compound assignment, <code>++</code>/<code>--</code>; slices (literals, <code>make</code>, <code>append</code>, <code>len</code>, <code>cap</code>, indexing, element assignment, slicing of slices and strings), arrays, structs, and maps with string keys (including <code>v, ok := m[k]</code>); constants declared in the function, also in groups that use <code>iota</code> or repeat the previous value, and package-level constants of this or another package; type assertions and type switches, on predeclared types, the package’s own types, and types an imported package’s comptime code uses; methods, each marked <code>//fgo:comptime</code> itself, including promoted ones and calls through an interface; pointers; closures and function values; generic functions and types, with explicit or inferred type arguments; multiple results; calls to other <code>//fgo:comptime</code> functions; and a small allow-list of real stdlib calls (<code>fmt.Sprintf</code>, <code>strconv.Itoa</code>, and the <a href="#packages">comptime/embed</a> helpers). Anything else (<code>defer</code>, <code>goto</code>, <code>select</code>, goroutines, channels, enums, package-level variables, …) reports a compile error at its own position if reached. The result can’t hold pointers or functions.</li>
-    <li>A comptime function can return a slice, struct or map, which folds into a constant laid out in the binary’s data, so a table built at compile time (<code>const sq = squares(1000)</code>) allocates nothing at run time. Called at run time, a comptime function is nogc code: it is a <a href="#nogc"><code>//fgo:nogc</code></a> root.</li>
-    <li>Folding only triggers for <code>const</code> initializers, not other constant-expression contexts written directly as a call — go through an intermediate <code>const</code> if you need that. The function can be from another package, as in <code>const n = pkg.F(3)</code>.</li>
-  </ul>
-  <p>Runnable: <code>examples/factorial/main.fgo</code>, including proof that <code>factFive</code> is a real constant (it sizes an array).</p>
+
+<h2 id="comptime-supported">What a comptime body can use</h2>
+<p>Supported inside a comptime function body:</p>
+<ul>
+  <li>locals of the basic types, with Go’s semantics for them: integers wrap around at their type’s size, integer division truncates, shifts and bitwise operators work, and conversions like <code>uint64(x)</code>, <code>byte(x)</code>, <code>string(r)</code> and <code>[]byte(s)</code> convert;</li>
+  <li><code>if</code>, <code>for</code> loops (3-clause, condition-only, and <code>range</code> over an int, a string, a slice or a map), <code>switch</code> (with <code>fallthrough</code>), <code>break</code> and <code>continue</code>, with or without a label, compound assignment, <code>++</code>/<code>--</code>;</li>
+  <li>slices and arrays: literals, <code>make</code>, <code>append</code>, <code>len</code>, <code>cap</code>, indexing, element assignment, and slicing (of strings too); structs and maps with string keys, including <code>v, ok := m[k]</code>;</li>
+  <li>methods with value and pointer receivers, on the package’s named types, including methods and fields promoted from embedded fields, method values (<code>p.next</code>) and calls through an interface. A method needs its own <code>//fgo:comptime</code>;</li>
+  <li>type assertions (<code>x.(T)</code>, and with <code>, ok</code>) and type switches. The type must be a predeclared one, one of the package, one that an imported package’s comptime code uses, or made of those;</li>
+  <li>pointers: <code>&amp;x</code>, <code>&amp;T{...}</code>, <code>new</code>, <code>*p</code>, fields through a pointer and comparison with <code>nil</code>;</li>
+  <li>function literals, which share the variables they use with the code around them, and function values as arguments, results and fields;</li>
+  <li>generic functions and generic types with their methods, with explicit or inferred type arguments;</li>
+  <li>multiple results, and named ones;</li>
+  <li>constants declared in the function, also in groups that use <code>iota</code> or repeat the previous value, and outside it, of this or another package;</li>
+  <li>calls to other <code>//fgo:comptime</code> functions, including those of imported packages, and a small allow-list of real stdlib calls (<code>fmt.Sprintf</code>, <code>strconv.Itoa</code>, and the <a href="../packages/embed.html"><code>comptime/embed</code></a> helpers).</li>
+</ul>
+<p>Anything else (<code>defer</code>, <code>goto</code>, <code>select</code>, goroutines, channels, enums, package-level variables, …) reports a compile error at its own position if it is reached.</p>
+<p>That is enough for a parser:</p>
+<pre class="code" data-lang="go"><code>type node struct {
+	op          byte
+	num         int
+	left, right *node
+}
+
+type parser struct {
+	src string
+	pos int
+}
+
+<span class="hl-directive">//fgo:comptime</span>
+func (p *parser) binary(op byte, operand func() *node) *node {
+	n := operand()
+	for p.pos &lt; len(p.src) &amp;&amp; p.src[p.pos] == op {
+		p.pos++
+		n = &amp;node{op: op, left: n, right: operand()}
+	}
+	return n
+}
+
+<span class="hl-directive">//fgo:comptime</span>
+func (p *parser) number() *node {
+	n := &amp;node{}
+	for p.pos &lt; len(p.src) &amp;&amp; p.src[p.pos] &gt;= <span class="hl-string">'0'</span> &amp;&amp; p.src[p.pos] &lt;= <span class="hl-string">'9'</span> {
+		n.num = n.num*10 + int(p.src[p.pos]-<span class="hl-string">'0'</span>)
+		p.pos++
+	}
+	return n
+}
+
+<span class="hl-directive">//fgo:comptime</span>
+func (n *node) eval() int {
+	switch n.op {
+	case <span class="hl-string">'+'</span>:
+		return n.left.eval() + n.right.eval()
+	case <span class="hl-string">'*'</span>:
+		return n.left.eval() * n.right.eval()
+	}
+	return n.num
+}
+
+<span class="hl-directive">//fgo:comptime</span>
+func calc(src string) int {
+	p := &amp;parser{src: src}
+	return p.binary(<span class="hl-string">'+'</span>, func() *node { return p.binary(<span class="hl-string">'*'</span>, p.number) }).eval()
+}
+
+const answer = calc(<span class="hl-string">&quot;2+4*10&quot;</span>) <span class="hl-comment">// 42</span></code></pre>
+
+<h2 id="comptime-results">Results</h2>
+<p>A <code>const</code>’s value cannot hold pointers or functions, so a result made of them is an error: return what you compute from them instead. A comptime function can return a slice, struct or map, which folds into a constant laid out in the binary’s data (see <a href="../language/consts.html">Non-scalar consts</a>), so building a table at compile time allocates nothing at run time:</p>
+<pre class="code" data-lang="go"><code><span class="hl-directive">//fgo:comptime</span>
+func squares(n int) []int {
+	s := make([]int, n)
+	for i := range n {
+		s[i] = i * i
+	}
+	return s
+}
+
+const sq = squares(1000)</code></pre>
+<p>Called at run time, a comptime function is nogc code: it is a <a href="../runtime/nogc.html#nogc-roots"><code>//fgo:nogc</code></a> root.</p>
+<h2 id="comptime-folding">Where folding happens</h2>
+<p>Folding only triggers for <code>const</code> initializers, not other constant-expression contexts written directly as a call (an array length, a <code>case</code> label, etc.) — go through an intermediate <code>const</code> if you need that. The function can be from another package (<code>const n = pkg.F(3)</code>): see <a href="cross-package.html">macros and comptime functions from other packages</a>.</p>
+<p>Runnable: <code>examples/factorial/main.fgo</code>, including proof that <code>factFive</code> is a real constant (it sizes an array).</p>
