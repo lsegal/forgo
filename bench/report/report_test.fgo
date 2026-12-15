@@ -371,3 +371,57 @@ func TestReportWithOpt(t *testing.T) {
 		}
 	}
 }
+
+// Two runs on one date publish in the order they ran, the later with the
+// SHA that sorts first. The later run is the latest everywhere.
+func TestSameDateRunsInRunOrder(t *testing.T) {
+	tmp := t.TempDir()
+	in, out, site := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out"), newSite(t)
+	for _, x := range []struct {
+		sha, time, cpu string
+		forgo          float64
+	}{
+		{"c4a238827401aaaa", "2026-12-15T04:35:00Z", "Early CPU", 345},
+		{"3da6274f5c5cbbbb", "2026-12-15T14:00:00Z", "Late CPU", 268},
+	} {
+		writeHarness(t, in, harness(5, map[string]float64{"binarytrees": x.forgo, "trie": 10}, map[string]float64{"binarytrees": 100, "trie": 20}))
+		if err := run(append([]string{"-in", in, "-out", out, "-sha", x.sha, "-time", x.time, "-cpu", x.cpu}, meta("2026-12-15")...)); err != nil {
+			t.Fatal(err)
+		}
+		if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := loadRuns(filepath.Join(site, "bench", "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 || runs[0].Host.CPU != "Early CPU" || runs[1].Host.CPU != "Late CPU" {
+		t.Fatalf("runs = %s, %s; want Early CPU, then Late CPU", runs[0].Host.CPU, runs[len(runs)-1].Host.CPU)
+	}
+	for _, file := range []string{"benchmarks.html", "index.html"} {
+		page := read(t, filepath.Join(site, file))
+		if !strings.Contains(page, "Late CPU") || strings.Contains(page, "Early CPU") {
+			t.Errorf("%s does not headline the later run", file)
+		}
+	}
+	if page := read(t, filepath.Join(site, "benchmarks.html")); strings.Index(page, "× (3da6274)</title>") < strings.Index(page, "× (c4a2388)</title>") {
+		t.Error("history chart puts the later run first")
+	}
+}
+
+// Runs stored without a time fall back to their workflow run IDs.
+func TestRunOrderWithoutTime(t *testing.T) {
+	early := &Run{Date: "2026-12-15", SHA: "c4a2388", RunURL: "https://github.com/lsegal/forgo/actions/runs/49464288695"}
+	late := &Run{Date: "2026-12-15", SHA: "3da6274", RunURL: "https://github.com/lsegal/forgo/actions/runs/49557429233"}
+	if !early.before(late) || late.before(early) {
+		t.Error("run IDs do not order runs of the same date")
+	}
+	if !(&Run{Date: "2026-12-14", RunURL: late.RunURL}).before(early) {
+		t.Error("date does not come first")
+	}
+	timed := &Run{Date: "2026-12-15", Time: "2026-12-15T04:00:00Z", RunURL: late.RunURL}
+	if !timed.before(&Run{Date: "2026-12-15", Time: "2026-12-15T05:00:00Z", RunURL: early.RunURL}) {
+		t.Error("time does not come before run ID")
+	}
+}
