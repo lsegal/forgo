@@ -58,3 +58,7 @@ _testmain.go
 /dist/
 examples/*/go.sum
 /.claude/
+
+# site build (site/build, see site/docs/README.md)
+/site/node_modules/
+/_site/

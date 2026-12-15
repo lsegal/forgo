@@ -1,0 +1,46 @@
+---
+title: `with` — close a resource however a block is left
+nav: `with`
+description: Tie a resource or `nogc` object to a block so it is closed or freed however the block exits.
+legacy: with, with-nogc
+---
+<p><code>with NAME := VALUE { ... }</code> runs the block, then calls <code>NAME.Close()</code>, however the block is left: by falling off its end, <code>break</code>, <code>continue</code>, <code>goto</code>, <code>return</code>, <code>throw</code>, <code>?</code>, or a panic. <code>NAME</code> is scoped to the statement. It’s <code>defer NAME.Close()</code> scoped to a block instead of the function, so a loop closes each iteration’s resource before the next.</p>
+  <pre>func copyUpper(dst, src string) (err error) {
+	<span style="color:var(--color-accent-2-700);font-weight:600">with</span> in := os.Open(src)? {
+		<span style="color:var(--color-accent-2-700);font-weight:600">with</span> out := os.Create(dst)? {
+			w := bufio.NewWriter(out)
+			sc := bufio.NewScanner(in)
+			for sc.Scan() {
+				fmt.Fprintln(w, strings.ToUpper(sc.Text()))
+			}
+			sc.Err()?
+			w.Flush()?
+		} <span style="color:var(--color-neutral-600)">// out closed here...</span>
+	} <span style="color:var(--color-neutral-600)">// ...then in</span>
+	return nil
+}</pre>
+  <ul>
+    <li>In a function whose last result is a <strong>named</strong> <code>error</code> (as <code>?</code> requires), a failed <code>Close</code> isn’t lost. Leaving the block normally (or by <code>break</code>, <code>continue</code> or <code>goto</code>) returns the <code>Close</code> error like <code>?</code> would. Leaving it by <code>return</code>, <code>throw</code> or <code>?</code> evaluates the results first, then closes; a <code>Close</code> error becomes the function’s error only if that is still <code>nil</code>, so the first error wins. Elsewhere <code>Close</code>’s results are dropped.</li>
+    <li>Nested <code>with</code> statements close innermost first.</li>
+    <li><code>with</code> is a <strong>contextual</strong> keyword like <code>throw</code>: it’s only the statement when followed directly by a name, which is never valid Go, so code using <code>with</code> as an identifier is unaffected.</li>
+  </ul>
+  <h2 id="with-nogc">Freeing nogc objects</h2>
+  <p>In <a href="../runtime/nogc.html">nogc code</a>, <code>with</code> also takes a pointer to an object with no <code>Close</code> method, and frees the object by the end of the block, however it’s left: the object’s lifetime is the block, the way a resource’s is.</p>
+  <pre><span style="color:var(--color-neutral-600)">//fgo:nogc</span>
+func mean(xs []int) int {
+	m := 0
+	<span style="color:var(--color-accent-2-700);font-weight:600">with</span> s := new(stats) {
+		for _, x := range xs {
+			s.add(x)
+		}
+		m = s.sum / s.n
+	} <span style="color:var(--color-neutral-600)">// s is freed here</span>
+	return m
+}</pre>
+  <ul>
+    <li>The value must be a new object: an allocation (<code>new(T)</code>, or <code>(&amp;T{...})</code> in parentheses, as in an <code>if</code> statement’s header) or a function’s result.</li>
+    <li>Nothing may keep a reference to it past the block. Storing it in another object or a global, returning it, passing it to code that isn’t nogc, copying it to a variable declared outside the block, assigning to <code>NAME</code>, or using it in a function literal is a compile error. Reading its fields, passing it to nogc functions, and walking it (<code>for p := t; p != nil; p = p.next</code>) are fine.</li>
+    <li>If code the compiler can’t follow still kept a reference at the end of the block (a callee that hands the object to the GC), the program panics there rather than leave the object to the GC silently.</li>
+    <li>Outside nogc code, a value without <code>Close</code> is a compile error.</li>
+  </ul>
+  <p>Runnable: <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/with/main.fgo"><code>examples/with/main.fgo</code></a>, and <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/with/nogc.fgo"><code>examples/with/nogc.fgo</code></a> for freeing nogc objects.</p>

@@ -1,0 +1,7 @@
+---
+title: `.fgo` files
+nav: `.fgo` files
+description: How forgo source files sit next to ordinary Go files in the same package.
+legacy: files
+---
+<p>Files using forgo-specific syntax use the <code>.fgo</code> extension instead of <code>.go</code>. The toolchain treats the two identically everywhere — <code>forgo build</code>, <code>forgo run</code>, <code>forgo test</code>, module resolution — so a package can freely mix both. Files that are plain Go keep the <code>.go</code> extension.</p>

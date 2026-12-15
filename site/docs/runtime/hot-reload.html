@@ -1,0 +1,51 @@
+---
+title: `forgo run --watch` — hot reload
+nav: Hot reload
+description: Patch changed functions into a running program without restarting it.
+legacy: hotreload, how-it-works, changing-types, limits
+---
+<pre>forgo run --watch ./examples/hotreload</pre>
+  <p>Edit a function, save, and the running program picks up the new code without restarting. Its goroutines keep running, its heap is untouched, and every package-level variable keeps the value it had — counters keep counting, caches stay warm, open files and connections stay open. This is the same thing Dart and Flutter do, done for an ahead-of-time compiled language.</p>
+  <p>A session looks like this — note the tick count and the uptime after the reload: same process, new code.</p>
+<pre>$ forgo run --watch ./examples/hotreload
+pid 44081 — edit render() in examples/hotreload/main.fgo and save
+tick 1
+tick 2
+...                                    <span style="color:var(--color-neutral-600)"># edit render(), save</span>
+<span style="color:var(--color-accent-2-700);font-weight:600">forgo: reloaded 1 function in 11.9s</span>
+GEN1 tick 104 (worker beat 51, 104 in history, up 51s)
+GEN1 tick 105</pre>
+
+<h2 id="how-it-works">How it works</h2>
+<p>A Go binary is fully linked ahead of time, so &quot;inject new code&quot; has to mean something concrete. It means this:</p>
+<ol>
+<li><p>The first build is an ordinary one, except the linker also writes down a <strong>record</strong> of everything it linked: for each symbol, its address in the binary and a digest of its contents together with the <em>names</em> its relocations point at.</p>
+</li>
+<li><p>The program starts with a small agent (<code>runtime/fgohot</code>) linked in. The agent reserves half a gigabyte of address space within reach of the program&#39;s own code — close enough that ordinary PC-relative references from new code can still reach pinned code and data — and tells the watcher where it is.</p>
+</li>
+<li><p>On save, the whole program is linked again, against that record. Any symbol whose digest is unchanged is <strong>pinned</strong>: it keeps the address it already occupies in the running process, and is left out of the output entirely. Only what changed, plus anything genuinely new, is laid out — into the reserved region.</p>
+<p>This is the step that preserves state. A changed function&#39;s references to package-level variables, to the runtime, to type descriptors and itabs are all resolved by the linker to the addresses those things already live at. Nothing is copied, migrated, or re-initialized, because nothing moved.</p>
+</li>
+<li><p>The agent maps the resulting image, registers its <code>moduledata</code> with the runtime — so the garbage collector, the stack unwinder, profiles and panics all understand the new code — runs the initializers of packages that are new, and finally overwrites each changed function&#39;s aligned entry slot with a full-address indirect jump to its new body, with the world stopped. On amd64 that is a register-preserving 14-byte trampoline, so entry-point redirection is not limited to the <code>JMP rel32</code> ±2GB range.</p>
+</li>
+</ol>
+<p>A function already executing finishes its current call in the old code; the next call runs the new code. Dart&#39;s hot reload makes the same bargain.</p>
+<p>This has a sharp edge worth calling out explicitly: <strong>a change inside a function that is already running and never returns doesn&#39;t take effect,</strong> because the patch only redirects future calls, and there is no future call — the function is still inside the one call it&#39;s already in. The most common way to hit this is editing code written directly in <code>main()</code>&#39;s own loop body (as opposed to a function <code>main()</code> <em>calls</em> each iteration, like <code>render()</code> in <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/hotreload/main.fgo">examples/hotreload</a>) — <code>main()</code> never returns to be re-entered, so a patch to its entry point never matters for the activation already running. Move logic you want to be reloadable into an ordinary function that gets called repeatedly, and edit that instead. (Flutter&#39;s hot reload has the identical rule for a <code>State.build()</code> that&#39;s already mid-execution; this isn&#39;t a corner cut, it&#39;s inherent to reloading via call redirection rather than modifying a suspended stack frame in place.)</p>
+<h2 id="changing-types">Changing types, signatures and initialization</h2>
+<p>No edit needs a restart. When an edit changes a type — a struct gains, loses or retypes a field, an enum&#39;s variants change — the type is thrown away and rebuilt: the reload carries a fresh type descriptor, and everything in the program that refers to the type (pointer and slice types built on it, itabs, the functions that use it) is rebuilt against it, so the new code sees the new type throughout. Values already in the process keep the descriptor they were built with, and package-level variables keep their values; a value of the old type is not the new type, so asserting it to the type yields false.</p>
+<ul>
+<li><strong>A function&#39;s signature changed.</strong> The function is redirected to its new body like any other, and everything that refers to it is rebuilt with it.</li>
+<li><strong>A package&#39;s initialization changed.</strong> Package initialization runs once per process, so an <code>init</code> function the program already ran is not run again, and a new one runs once. A package&#39;s variable initialization is a single function covering all its variables; when it changes it is not re-run, since that would reset the variables that hold the program&#39;s state, and the watcher prints a note: a new variable that needs code to initialize starts out zero.</li>
+</ul>
+<h2 id="limits">Limits</h2>
+<ul>
+<li>linux/amd64, windows/amd64, and darwin/arm64 (Apple Silicon) work end to end. darwin/amd64 (Intel Mac, or Rosetta on Apple Silicon) shares the same non-PIE, RWX-capable model as Linux and Windows and should work the same way, but hasn&#39;t been run end to end on real darwin/amd64 hardware.</li>
+<li>Apple Silicon enforces W^X, so a live text page can never be writable and executable at the same time. The agent copies each affected 16KB page to private writable memory, writes the entry-point jumps into the copy, seals it executable, then atomically overlays the original mapping with <code>mach_vm_remap</code> while the world is stopped. The original page remains executable until the replacement is installed; there is no RWX or non-executable window.</li>
+<li>Watch mode currently forces the Go internal linker. Ordinary cgo packages supported by that linker hot-reload, including edits to C function bodies. On Darwin the agent resolves each mapped Mach-O image&#39;s <code>__got</code> and lazy symbol pointers with <code>dlopen</code>/<code>dlsym</code>, since dyld never sees these manually mapped images. Packages that specifically require external linking — for example C++ or unsupported static libraries — still require a restart.</li>
+<li>On Windows, the watched build always uses <code>-buildmode=exe</code>, overriding the toolchain&#39;s PIE-by-default on windows/amd64. PIE&#39;s load address is chosen by the OS at every launch, which would make the addresses a hot link records meaningless from one run to the next; <code>-buildmode=exe</code> keeps the fixed load address every other platform already gets by default, so a hot link&#39;s <code>-T</code> reliably lands where the running program&#39;s pinned symbols actually are. The linker refuses to hot-link a PIE binary outright rather than silently producing bad relocations.</li>
+<li>Windows images are never handed to the OS&#39;s PE loader — the agent maps them itself — so it also performs the one step that requires: resolving the image&#39;s own Import Address Table (the DLL functions the runtime depends on, e.g. <code>kernel32.dll</code>) by walking the PE import directory and calling <code>GetProcAddress</code> directly, the way the OS loader would.</li>
+<li>The watched build compiles with inlining disabled (<code>-gcflags=all=-l</code>), so that changing a function cannot leave stale copies of its body inside callers that are not being replaced. Watch mode is therefore slower than a normal build — it is a development mode, not a production one.</li>
+<li>Each reload consumes a slice of the reserved region; after a few hundred reloads the program must be restarted. It says so when that happens.</li>
+<li>A reload links the whole program, so it costs about as long as a link, not as long as a build from scratch — under a second to a couple of seconds for a small program on a native filesystem. (If you&#39;re developing forgo itself from WSL with <code>GOROOT</code> on a Windows-mounted drive, expect that link step to be much slower — the 9p filesystem bridge WSL uses for <code>/mnt/*</code> paths adds real overhead to the many small file reads a link does; this doesn&#39;t apply to programs whose <code>GOROOT</code> and module live entirely on a native filesystem, WSL&#39;s own or Windows&#39;.)</li>
+<li><code>--watch</code> runs the package with default build flags; other build flags passed alongside it are not yet forwarded to the watched build.</li>
+</ul>
