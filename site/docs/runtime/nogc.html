@@ -1,7 +1,7 @@
 ---
 title: `//fgo:nogc` — reference counted memory, no GC
 nav: `//fgo:nogc` memory
-description: Opt functions out of the garbage collector into compiler-checked reference counting.
+description: Opt code out of the garbage collector into compiler-checked reference counting.
 legacy: nogc
 ---
 <p>Mark a function <code>//fgo:nogc</code> and the structs it allocates live outside the GC heap. The compiler counts references the way Koka’s Perceus does and frees each object the moment its last reference dies. There is no <code>free</code> call, no new syntax and no marker in your types: you write plain <code>*T</code> code with ordinary structs, including types from other packages.</p>

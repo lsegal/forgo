@@ -102,7 +102,6 @@ function head({ title, description, root }) {
 <title>${escapeHtml(title)}</title>
 ${description ? `<meta name="description" content="${escapeHtml(description)}">\n` : ""}<link rel="stylesheet" href="${root}${DS}/styles.css">
 <link rel="stylesheet" href="${root}docs/assets/docs.css">
-<script src="${root}${DS}/_ds_bundle.js"></script>
 <script src="${root}docs/assets/docs.js" defer></script>
 </head>`;
 }
@@ -185,7 +184,7 @@ function pageHtml(page, { sections, pages }) {
 			? `<a class="docs-pager-${dir}" href="${rel(p.url)}" rel="${dir}"><span>${dir === "prev" ? "← Previous" : "Next →"}</span>${inlineTitle(p.nav)}</a>`
 			: "<span></span>";
 	const kindClass = page.goPath ? " docs-body-go" : "";
-	return `${head({ title: `${plainTitle(page.title)} — forgo docs`, description: page.description, root })}
+	return `${head({ title: `${plainTitle(page.title)} — forgo docs`, description: plainTitle(page.description), root })}
 <body class="docs">
 ${topNav(root)}
 <div class="docs-layout">
@@ -193,7 +192,7 @@ ${sidebar({ sections, current: page, fromUrl: page.url })}
 <main class="docs-main" id="main">
   <p class="docs-breadcrumb"><a href="${rel("docs/index.html")}">Docs</a> <span aria-hidden="true">/</span> <a href="${rel("docs/index.html")}#${page.section.id}">${escapeHtml(page.section.title)}</a></p>
   <h1 class="docs-title">${inlineTitle(page.title)}</h1>
-  ${page.subtitle ? `<p class="docs-subtitle">${escapeHtml(page.subtitle)}</p>\n  ` : ""}${page.description ? `<p class="docs-lede">${escapeHtml(page.description)}</p>\n  ` : ""}<hr class="docs-rule">
+  ${page.subtitle ? `<p class="docs-subtitle">${escapeHtml(page.subtitle)}</p>\n  ` : ""}${page.description ? `<p class="docs-lede">${inlineTitle(page.description)}</p>\n  ` : ""}<hr class="docs-rule">
   <article class="docs-body${kindClass}">
 ${page.body}
   </article>
@@ -216,7 +215,7 @@ function indexHtml({ sections, pages }) {
   <h2>${escapeHtml(s.title)}</h2>
   ${s.description ? `<p class="docs-index-desc">${escapeHtml(s.description)}</p>` : ""}
   <ul class="docs-index-pages">
-    ${s.pages.map((p) => `<li><a href="${rel(p.url)}">${inlineTitle(p.title)}</a>${p.description ? `<span>${escapeHtml(p.description)}</span>` : ""}</li>`).join("\n    ")}
+    ${s.pages.map((p) => `<li><a href="${rel(p.url)}">${inlineTitle(p.title)}</a>${p.description ? `<span>${inlineTitle(p.description)}</span>` : ""}</li>`).join("\n    ")}
   </ul>
 </section>`,
 		)
