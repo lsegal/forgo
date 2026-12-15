@@ -5,6 +5,7 @@
 package escape
 
 import (
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/ir"
 	"cmd/compile/internal/types"
 )
@@ -51,14 +52,20 @@ func fgoHeapAllocReason(fn *ir.Func, n ir.Node) string {
 //
 // The tag replaces the escape analysis tag, which carries nothing useful
 // for a nogc pointer (its object is never on the stack or GC heap), and
-// travels to importing packages the same way.
+// travels to importing packages the same way: it is the summary callers
+// in other packages count by.
 //
 // A parameter is owned if fn consumes it anyway (returns or stores it, or
 // passes it to an owned parameter of a function compiled before fn), or if
 // fn allocates a nogc object of the same size, so the parameter's
-// memory can be reused when fn holds the last reference. Only nogc
+// memory can be reused when fn holds the last reference, unless borrow
+// inference proves that reuse cannot happen (see fgoBorrowable). Only nogc
 // copies of functions are considered: only nogc code calls them, always
 // directly.
+//
+// Either tag is safe: a borrowed parameter that fn keeps after all is
+// counted by fn where it keeps it, and an owned one by its callers. The
+// tag only moves the counting.
 func fgoParamTag(fn *ir.Func, f *types.Field) string {
 	if !fn.FgoNogcABI() || !f.Type.FgoIsRCPtr() || len(fn.Body) == 0 || fn.IsClosure() || fn.Wrapper() {
 		return ""
@@ -68,7 +75,7 @@ func fgoParamTag(fn *ir.Func, f *types.Field) string {
 		return ""
 	}
 	class := fgoSizeClass(f.Type.Elem())
-	owned := false
+	consumed, reuse := false, false
 	is := func(n ir.Node) bool {
 		for n != nil && n.Op() == ir.OCONVNOP {
 			n = n.(*ir.ConvExpr).X
@@ -80,42 +87,284 @@ func fgoParamTag(fn *ir.Func, f *types.Field) string {
 		switch n.Op() {
 		case ir.ORETURN:
 			for _, r := range n.(*ir.ReturnStmt).Results {
-				owned = owned || is(r)
+				consumed = consumed || is(r)
 			}
 		case ir.OAS:
-			owned = owned || is(n.(*ir.AssignStmt).Y)
+			consumed = consumed || is(n.(*ir.AssignStmt).Y)
 		case ir.OAS2:
 			for _, r := range n.(*ir.AssignListStmt).Rhs {
-				owned = owned || is(r)
+				consumed = consumed || is(r)
 			}
 		case ir.OSTRUCTKEY:
-			owned = owned || is(n.(*ir.StructKeyExpr).Value)
+			consumed = consumed || is(n.(*ir.StructKeyExpr).Value)
 		case ir.ONEW, ir.OPTRLIT:
 			if t := n.Type().Elem(); t.FgoIsRC() && fgoSizeClass(t) == class {
-				owned = true
+				reuse = true
 			}
 		case ir.OCALLFUNC:
 			call := n.(*ir.CallExpr)
 			if callee := ir.StaticCalleeName(call.Fun); callee != nil {
 				params := callee.Type().RecvParams()
 				for i, a := range call.Args {
-					owned = owned || i < len(params) && types.FgoParamOwned(params[i]) && is(a)
+					consumed = consumed || i < len(params) && types.FgoParamOwned(params[i]) && is(a)
 				}
 			}
 		case ir.OCLOSURE:
 			return false
 		}
-		return owned || ir.DoChildren(n, visit)
+		return consumed || ir.DoChildren(n, visit)
 	}
 	for _, n := range fn.Body {
 		if visit(n) {
 			break
 		}
 	}
-	if owned {
-		return types.FgoOwnedTag
+	tag, why := "", "borrowed"
+	switch {
+	case consumed:
+		tag, why = types.FgoOwnedTag, "owned: consumed"
+	case reuse && base.Debug.FgoNoBorrow != 0:
+		tag, why = types.FgoOwnedTag, "owned: memory reusable (borrow inference disabled)"
+	case reuse:
+		if reason := fgoBorrowable(fn, p, f); reason != "" {
+			tag, why = types.FgoOwnedTag, "owned: memory reusable, not proven borrowable: "+reason
+		} else {
+			why = "borrowed: inferred"
+		}
+	}
+	if base.Debug.FgoBorrow != 0 {
+		base.WarnfAt(p.Pos(), "nogc: parameter %v %s", p, why)
+	}
+	return tag
+}
+
+// fgoBorrowable is borrow inference for parameter p of fn, which fn
+// would otherwise own so that it could reuse p's memory. It returns ""
+// if p can be borrowed instead, and otherwise why not.
+//
+// Borrowing p is a conclusion that needs proof, in two parts:
+//
+//  1. fn never keeps p: every use of p in fn's body only reads through
+//     it (selects a field, without taking its address), compares it, or
+//     passes it on to the same parameter of a recursive call of fn. Any
+//     other use is a possible sink: storing, returning or assigning p,
+//     capturing it in a closure (deferred or not), sending it on a
+//     channel, starting a goroutine with it, converting it (to an
+//     interface, to unsafe.Pointer, for reflection), calling through a
+//     function value or interface, or passing it to any other function,
+//     whose summary may change once mutually recursive functions are
+//     tagged or which is not nogc code at all (assembly, cgo, the
+//     standard library's GC copies).
+//
+//  2. Owning p would not pay: reuse needs fn to hold the last reference
+//     to p, and a caller can only hand fn the last reference if it does
+//     not use the value again. fn must call itself, passing a field of
+//     p as p, with the same field read again in the same statement in at
+//     least one such call: that caller keeps its own reference across
+//     the call, so the recursion cannot hand references down to the
+//     objects below it, and reuse is left to the rare call that gets the
+//     last reference. Counting p once around the whole recursion, where
+//     the outermost caller holds it, instead of at every level is what
+//     borrowing p does. (Part 2 is about cost, not safety: borrowing is
+//     always safe in this counting scheme, see fgoParamTag. Without it,
+//     inference would cost persistent updates such as a tree insert,
+//     which hand each node's fields down to rebuild it, their reuse.)
+//
+// The decision is per function and travels in the parameter's tag, as
+// part of the export data, so callers in other packages count the same
+// way.
+func fgoBorrowable(fn *ir.Func, p *ir.Name, f *types.Field) string {
+	idx := -1
+	for i, q := range fn.Type().RecvParams() {
+		if q == f {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return "not a declared parameter"
+	}
+	self := fn.Nname
+	isSelf := func(call *ir.CallExpr) bool {
+		callee := ir.StaticCalleeName(call.Fun)
+		return callee != nil && callee == self
+	}
+	// fieldOf reports the field of p that n selects, if n is p.f.
+	fieldOf := func(n ir.Node) *types.Field {
+		if n.Op() != ir.ODOTPTR {
+			return nil
+		}
+		sel := n.(*ir.SelectorExpr)
+		if sel.X != p {
+			return nil
+		}
+		return sel.Selection
+	}
+
+	// Part 1: every use of p only reads through it.
+	why := ""
+	var uses func(n ir.Node) bool
+	uses = func(n ir.Node) bool {
+		if why != "" {
+			return true
+		}
+		switch n.Op() {
+		case ir.ONAME:
+			if n == p {
+				why = "assigned or used as a value"
+				return true
+			}
+			return false
+		case ir.ODOTPTR:
+			if n.(*ir.SelectorExpr).X == p {
+				return false // reads a field
+			}
+		case ir.OADDR, ir.OSLICE, ir.OSLICEARR, ir.OSLICE3, ir.OSLICE3ARR:
+			if fgoRootedAt(n, p) {
+				why = "the address of its memory is taken"
+				return true
+			}
+		case ir.OEQ, ir.ONE:
+			x := n.(*ir.BinaryExpr)
+			if x.X == p && x.Y.Op() == ir.ONIL || x.Y == p && x.X.Op() == ir.ONIL {
+				return false
+			}
+		case ir.ODEREF:
+			if n.(*ir.StarExpr).X == p {
+				why = "copied by value"
+				return true
+			}
+		case ir.OCONV, ir.OCONVNOP, ir.OCONVIFACE:
+			if n.(*ir.ConvExpr).X == p {
+				why = "converted to " + n.Type().String()
+				return true
+			}
+		case ir.OCLOSURE:
+			for _, cv := range n.(*ir.ClosureExpr).Func.ClosureVars {
+				if cv.Canonical() == p {
+					why = "captured by a closure"
+					return true
+				}
+			}
+			return false // the closure's body uses its own variables
+		case ir.OSEND:
+			if n.(*ir.SendStmt).Value == p {
+				why = "sent on a channel"
+				return true
+			}
+		case ir.OGO, ir.ODEFER:
+			if ir.Any(n, func(m ir.Node) bool { return m == p }) {
+				why = "used by a go or defer statement"
+				return true
+			}
+		case ir.OCALLINTER:
+			call := n.(*ir.CallExpr)
+			for _, a := range call.Args {
+				if a == p {
+					why = "passed through an interface method call"
+					return true
+				}
+			}
+		case ir.OCALLFUNC:
+			call := n.(*ir.CallExpr)
+			for i, a := range call.Args {
+				if a != p {
+					continue
+				}
+				switch callee := ir.StaticCalleeName(call.Fun); {
+				case callee == nil:
+					why = "passed to a function value"
+				case callee == self && i == idx:
+					continue // to itself: no sink on this edge
+				case callee == self:
+					why = "passed to another parameter of " + self.Sym().Name
+				default:
+					why = "passed to " + callee.Sym().Name + ", which may keep it"
+				}
+				return true
+			}
+		}
+		return ir.DoChildren(n, uses)
+	}
+	for _, n := range fn.Body {
+		if uses(n) {
+			return why
+		}
+	}
+
+	// Part 2: some recursive call passing a field of p as p keeps the
+	// field alive across the call. A statement here is the outermost
+	// simple statement around the call, which inlined calls do not
+	// split.
+	calls, keeps := 0, 0
+	var walk func(n ir.Node, stmt ir.Node)
+	walk = func(n ir.Node, stmt ir.Node) {
+		if stmt == nil && fgoSimpleStmt(n) {
+			stmt = n
+		}
+		if n.Op() == ir.OCLOSURE {
+			return
+		}
+		if n.Op() == ir.OCALLFUNC {
+			call := n.(*ir.CallExpr)
+			if isSelf(call) && idx < len(call.Args) {
+				arg := call.Args[idx]
+				if fld := fieldOf(arg); fld != nil {
+					calls++
+					if stmt != nil && ir.Any(stmt, func(m ir.Node) bool { return m != arg && fieldOf(m) == fld }) {
+						keeps++
+					}
+				}
+			}
+		}
+		ir.DoChildren(n, func(m ir.Node) bool { walk(m, stmt); return false })
+	}
+	for _, n := range fn.Body {
+		walk(n, nil)
+	}
+	switch {
+	case calls == 0:
+		return "no recursive call passes it a field of " + p.Sym().Name
+	case keeps == 0:
+		return "its recursive calls may get the last references to the fields of " + p.Sym().Name
 	}
 	return ""
+}
+
+// fgoRootedAt reports whether n addresses memory inside the object p
+// points to: p.f, p.a[i], and so on.
+func fgoRootedAt(n ir.Node, p *ir.Name) bool {
+	for {
+		switch n.Op() {
+		case ir.OADDR:
+			n = n.(*ir.AddrExpr).X
+		case ir.OSLICE, ir.OSLICEARR, ir.OSLICE3, ir.OSLICE3ARR:
+			n = n.(*ir.SliceExpr).X
+		case ir.ODOT:
+			n = n.(*ir.SelectorExpr).X
+		case ir.ODOTPTR:
+			return n.(*ir.SelectorExpr).X == p
+		case ir.OINDEX:
+			x := n.(*ir.IndexExpr).X
+			if !x.Type().IsArray() {
+				return false
+			}
+			n = x
+		case ir.OCONVNOP:
+			n = n.(*ir.ConvExpr).X
+		default:
+			return n == p
+		}
+	}
+}
+
+// fgoSimpleStmt reports whether n is a simple statement, which borrow
+// inference treats as evaluated as a whole.
+func fgoSimpleStmt(n ir.Node) bool {
+	switch n.Op() {
+	case ir.OAS, ir.OAS2, ir.OAS2FUNC, ir.OASOP, ir.ORETURN, ir.OCALLFUNC:
+		return true
+	}
+	return false
 }
 
 func fgoSizeClass(t *types.Type) int64 { return (t.Size() + 15) / 16 }
