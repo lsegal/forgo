@@ -52,17 +52,17 @@ func fgoRCNeeded(f *Func) bool {
 	}
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
-			if v.Type.FgoIsRCPtr() {
+			if v.Type.FgoIsRCPtr() || fgoStructRefs(v.Type) {
 				return true
 			}
-			if v.Op == OpStore && v.Aux.(*types.Type).FgoIsRCPtr() {
+			if v.Op == OpStore && (v.Aux.(*types.Type).FgoIsRCPtr() || fgoStructRefs(v.Aux.(*types.Type))) {
 				return true
 			}
 			if fgoIsCall(v) {
 				// A nogc result the caller ignores still needs releasing.
 				aux := v.Aux.(*AuxCall)
 				for i := int64(0); i < aux.NResults(); i++ {
-					if aux.TypeOfResult(i).FgoIsRCPtr() {
+					if t := aux.TypeOfResult(i); t.FgoIsRCPtr() || fgoStructRefs(t) {
 						return true
 					}
 				}
@@ -239,6 +239,7 @@ func (p *fgoRCPass) run() {
 	if p.failed {
 		return
 	}
+	p.splitStructs()
 	p.lowerStores()
 	p.discardedResults()
 	p.takeElems()
@@ -273,6 +274,7 @@ func (p *fgoRCPass) run() {
 	for _, v := range p.vets {
 		p.vetIf(v.objs, v.m, v.masks, v.keep)
 	}
+	p.inlineDrops()
 	p.inlineCounts()
 	p.removeWithEnds()
 	if len(p.shadow)+len(p.tokens)+len(p.bufs) > 0 {
@@ -334,6 +336,189 @@ func (p *fgoRCPass) stripFreshZero() {
 	}
 }
 
+// fgoStructRefs reports whether t is a struct type holding nogc pointers
+// in its fields, or nested in its struct fields: the counting pass
+// follows each of those pointers in a value of t on its own (see
+// splitStructs). Pointers in arrays are not followed, nor those in
+// structs too large to be SSA values, which live in memory.
+func fgoStructRefs(t *types.Type) bool {
+	if !t.IsStruct() || t.IsFuncArgStruct() || !CanSSA(t) {
+		return false
+	}
+	for _, f := range t.Fields() {
+		if f.Type.FgoIsRCPtr() || fgoStructRefs(f.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitStructs makes each nogc pointer held in a struct value a value of
+// its own, which the pass counts like any other: a struct value holding
+// nogc pointers counts them, as a counted object does.
+//
+// A struct value comes from a call result, a parameter, or a StructMake
+// (loads and phis of struct values are already split into those of their
+// fields). Every field read from one (StructSelect) is made once, right
+// where the value is made, and every other use of a value that is not a
+// StructMake gets one built from those fields instead. So the pointers a
+// struct value holds are always StructSelects of a call result or
+// parameter, or arguments of a StructMake, and a store of a struct value
+// becomes stores of its fields. A call result of a nogc function owns
+// its pointers (as a nogc pointer result does), so they are all read,
+// even those the caller ignores, to be released. Parameters borrow them.
+func (p *fgoRCPass) splitStructs() {
+	f := p.f
+	type key struct {
+		x *Value
+		i int64
+	}
+	sels := map[key]*Value{}
+	// sel returns field i of struct value x, made where x is.
+	sel := func(x *Value, i int64) *Value {
+		k := key{x, i}
+		if v := sels[k]; v != nil {
+			return v
+		}
+		v := x.Block.NewValue1I(x.Pos.WithNotStmt(), OpStructSelect, x.Type.FieldType(int(i)), i, x)
+		sels[k] = v
+		return v
+	}
+	// canon returns the value v stands for: StructSelects of the same
+	// field are one value, and fields of a StructMake its arguments.
+	var canon func(v *Value) *Value
+	canon = func(v *Value) *Value {
+		for v.Op == OpCopy {
+			v = v.Args[0]
+		}
+		if v.Op != OpStructSelect || !fgoStructRefs(v.Args[0].Type) {
+			return v
+		}
+		x := canon(v.Args[0])
+		var c *Value
+		if x.Op == OpStructMake {
+			c = canon(x.Args[v.AuxInt])
+		} else {
+			c = sel(x, v.AuxInt)
+		}
+		if c != v {
+			v.copyOf(c)
+		}
+		return c
+	}
+	// explode builds a StructMake of the fields of struct value x, in b.
+	var explode func(x *Value, b *Block, pos src.XPos) *Value
+	explode = func(x *Value, b *Block, pos src.XPos) *Value {
+		t := x.Type
+		m := b.NewValue0(pos, OpStructMake, t)
+		for i := range t.NumFields() {
+			e := sel(x, int64(i))
+			if fgoStructRefs(e.Type) {
+				e = explode(e, b, pos)
+			}
+			m.AddArg(e)
+		}
+		return m
+	}
+	for _, b := range f.Blocks {
+		for _, v := range slices.Clone(b.Values) {
+			if v.Op == OpStructSelect {
+				canon(v)
+			}
+		}
+	}
+	// Whole uses of struct values that are not StructMakes.
+	for _, b := range f.Blocks {
+		for _, u := range slices.Clone(b.Values) {
+			if u.Op == OpStructSelect || u.Op == OpCopy {
+				continue
+			}
+			for i, a := range u.Args {
+				if !fgoStructRefs(a.Type) {
+					continue
+				}
+				x := canon(a)
+				if x.Op == OpDereference {
+					continue // in memory
+				}
+				if x.Op == OpStructMake {
+					if x != a {
+						u.SetArg(i, x)
+					}
+					continue
+				}
+				at := b
+				if u.Op == OpPhi {
+					at = b.Preds[i].b
+				}
+				u.SetArg(i, explode(x, at, u.Pos.WithNotStmt()))
+			}
+		}
+	}
+	// Stores of struct values store their fields instead.
+	var storeFields func(b *Block, pos src.XPos, t *types.Type, dst, val, mem *Value) *Value
+	storeFields = func(b *Block, pos src.XPos, t *types.Type, dst, val, mem *Value) *Value {
+		for i := range t.NumFields() {
+			ft := t.FieldType(i)
+			if ft.Size() == 0 {
+				continue
+			}
+			addr := b.NewValue1I(pos, OpOffPtr, types.NewPtr(ft), t.FieldOff(i), dst)
+			fv := val.Args[i]
+			if fgoStructRefs(ft) && fv.Op == OpStructMake {
+				mem = storeFields(b, pos, ft, addr, fv, mem)
+				continue
+			}
+			mem = b.NewValue3A(pos, OpStore, types.TypeMem, ft, addr, fv, mem)
+		}
+		return mem
+	}
+	for _, b := range f.Blocks {
+		for _, st := range slices.Clone(b.Values) {
+			if st.Op != OpStore || !fgoStructRefs(st.Aux.(*types.Type)) || st.Args[1].Op != OpStructMake {
+				continue
+			}
+			st.copyOf(storeFields(b, st.Pos, st.Aux.(*types.Type), st.Args[0], st.Args[1], st.Args[2]))
+		}
+	}
+	// The pointers in results of nogc functions are owned: read them all.
+	var leaves func(x *Value)
+	leaves = func(x *Value) {
+		for i := range x.Type.NumFields() {
+			if ft := x.Type.FieldType(i); ft.FgoIsRCPtr() {
+				sel(x, int64(i))
+			} else if fgoStructRefs(ft) {
+				leaves(sel(x, int64(i)))
+			}
+		}
+	}
+	for _, b := range f.Blocks {
+		for _, call := range slices.Clone(b.Values) {
+			if !fgoIsCall(call) || !p.ownedResults(call) {
+				continue
+			}
+			aux := call.Aux.(*AuxCall)
+			for i := int64(0); i < aux.NResults(); i++ {
+				t := aux.TypeOfResult(i)
+				if !fgoStructRefs(t) {
+					continue
+				}
+				var res *Value
+				for _, v := range b.Values {
+					if v.Op == OpSelectN && v.Args[0] == call && v.AuxInt == i {
+						res = v
+						break
+					}
+				}
+				if res == nil {
+					res = b.NewValue1I(call.Pos, OpSelectN, t, i, call)
+				}
+				leaves(res)
+			}
+		}
+	}
+}
+
 // lowerStores turns each store into a nogc pointer field, other than
 // those initializing a new object, into an fgoRCStore call: the object
 // may be a counted one, which takes the stored reference, or anything
@@ -377,11 +562,25 @@ func (p *fgoRCPass) lowerStores() {
 				continue
 			case OpStore, OpMove, OpZero:
 				// Into the object, or into another new one.
-				if b2, _ := fgoAddrBase(m.Args[0]); b2 != base && !(b2 != nil && b2.Op == OpSelectN && fgoIsCall(b2.Args[0]) && p.isNew(b2.Args[0].Aux.(*AuxCall).Fn)) {
+				b2, off2 := fgoAddrBase(m.Args[0])
+				if b2 != base && !(b2 != nil && b2.Op == OpSelectN && fgoIsCall(b2.Args[0]) && p.isNew(b2.Args[0].Aux.(*AuxCall).Fn)) {
 					return nil
 				}
 				if m.Op == OpStore && fgoAlias(m.Args[1]) == base || m.Op == OpMove && fgoAddrBaseOrNil(m.Args[1]) == base {
 					return nil
+				}
+				if b2 == base && m.Op != OpZero && !(m.Op == OpStore && m.Args[1].Op == OpConstNil) {
+					// An earlier store into the same field leaves a
+					// reference there for this one to release.
+					var size int64
+					if m.Op == OpStore {
+						size = m.Aux.(*types.Type).Size()
+					} else {
+						size = m.AuxInt
+					}
+					if off2 < 0 || off2 < off+f.Config.PtrSize && off < off2+size {
+						return nil
+					}
 				}
 				continue
 			case OpSelectN:
@@ -418,7 +617,12 @@ func (p *fgoRCPass) lowerStores() {
 				continue
 			}
 			base, off := fgoAddrBase(st.Args[0])
-			if obj := fresh(st); obj != nil {
+			v := fgoAlias(st.Args[1])
+			trusted := v.Op == OpConstNil || v.Op == OpSelectN && fgoIsCall(v.Args[0]) && p.isNew(v.Args[0].Aux.(*AuxCall).Fn)
+			// The vetting masks cover an object's first 64 words: a
+			// pointer it may not count stored past them goes through
+			// fgoRCStore instead.
+			if obj := fresh(st); obj != nil && (trusted || off/ptr < 64) {
 				if f.fgoNoWB == nil {
 					f.fgoNoWB = map[ID]bool{}
 				}
@@ -428,7 +632,7 @@ func (p *fgoRCPass) lowerStores() {
 					objs = append(objs, obj)
 				}
 				objOf[st] = obj
-				if v := fgoAlias(st.Args[1]); v.Op != OpConstNil && !(v.Op == OpSelectN && fgoIsCall(v.Args[0]) && p.isNew(v.Args[0].Aux.(*AuxCall).Fn)) && off/ptr < 64 {
+				if !trusted {
 					untrusted[st] = 1 << (off / ptr)
 				}
 				continue
@@ -436,7 +640,7 @@ func (p *fgoRCPass) lowerStores() {
 			fn := p.syms.store
 			var fld *types.Field
 			if base != nil && off >= 0 {
-				fld = fgoFieldAt(base.Type.Elem(), off)
+				fld, _ = fgoRCLeaf(base.Type.Elem(), off) // maybe nested in a field or array element
 			}
 			if tf := fgoTaggedAddr(st.Args[0]); tf != nil {
 				fld = tf // maybe nested in a field or array element
@@ -446,13 +650,22 @@ func (p *fgoRCPass) lowerStores() {
 				base = st.Args[0] // a tagged field of memory nogc code does not count
 			}
 			fromNogc := p.fromNogc(base, map[*Value]bool{})
-			if fld != nil && base.Type.Elem().IsStruct() && types.FgoRecursiveField(base.Type.Elem(), fld) {
+			// Whether the object can reach itself through the field
+			// (maybe nested, or an array element at an index not known
+			// here), from the type of the pointer stored.
+			recursive := (fld != nil || off < 0 && fgoIsRef(base)) && base.Type.Elem().IsStruct() &&
+				types.FgoRecursivePtr(base.Type.Elem(), st.Aux.(*types.Type))
+			if recursive {
 				fn = p.syms.storeGC
 				if tagged {
 					fn = p.syms.storeTagGC // counted unless base is a counted object
 				}
 				if p.strict && st.Args[1].Op != OpConstNil && (!tagged || fromNogc) {
-					p.refuseAt(st.Pos, st.Args[1], "assigned to field "+fld.Sym.Name+", through which the object can reach itself (reference cycles are the GC's)")
+					what := "an array element"
+					if fld != nil {
+						what = "field " + fld.Sym.Name
+					}
+					p.refuseAt(st.Pos, st.Args[1], "assigned to "+what+", through which the object can reach itself (reference cycles are the GC's)")
 				}
 			} else if tagged {
 				// Counted wherever base is: a GC object holds the
@@ -666,7 +879,7 @@ func (p *fgoRCPass) vetIf(objs []*Value, m *Value, masks []int64, keep []*Value)
 	}
 
 	// b: ...; if bad { vet } ; cont: the rest of b.
-	cont := p.splitAt(b, m0, ours)
+	cont := p.splitAt(b, ours, m0)
 	b.Kind = BlockIf
 	b.SetControl(bad)
 	b.Likely = BranchUnlikely
@@ -684,10 +897,10 @@ func (p *fgoRCPass) vetIf(objs []*Value, m *Value, masks []int64, keep []*Value)
 	f.invalidateCFG()
 }
 
-// splitAt moves the values of b that use seed, and those depending on
+// splitAt moves the values of b that use a seed, and those depending on
 // them (other than skip's), into a new block that takes over b's kind,
 // controls and successors, and returns it. b is left with no successors.
-func (p *fgoRCPass) splitAt(b *Block, seed *Value, skip map[*Value]bool) *Block {
+func (p *fgoRCPass) splitAt(b *Block, skip map[*Value]bool, seeds ...*Value) *Block {
 	f := p.f
 	cont := f.NewBlock(b.Kind)
 	cont.Pos, cont.Likely, cont.AuxInt, cont.Aux = b.Pos, b.Likely, b.AuxInt, b.Aux
@@ -706,7 +919,7 @@ func (p *fgoRCPass) splitAt(b *Block, seed *Value, skip map[*Value]bool) *Block 
 				continue
 			}
 			for _, a := range v.Args {
-				if a == seed || moved[a] {
+				if moved[a] || slices.Contains(seeds, a) {
 					moved[v] = true
 					changed = true
 					break
@@ -762,22 +975,7 @@ func (p *fgoRCPass) inlineCounts() {
 		ours := map[*Value]bool{}
 		nv := func(v *Value) *Value { ours[v] = true; return v }
 
-		// fast := ptr is in the arena, in a chunk with no handed-off
-		// objects (the chunk flag read is from chunk 0 otherwise).
-		sb := nv(b.NewValue0(pos, OpSB, ts.Uintptr))
-		arena := nv(b.NewValue1A(pos, OpAddr, ts.UintptrPtr, f.Config.ctxt.Lookup("runtime.fgoArena"), sb))
-		ld := func(off int64) *Value {
-			a := nv(b.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, off, arena))
-			return nv(b.NewValue2(pos, OpLoad, ts.Uintptr, a, m))
-		}
-		lo, chunks := ld(0), ld(16)
-		u := nv(b.NewValue2(pos, OpConvert, ts.Uintptr, ptr, m))
-		d := nv(b.NewValue2(pos, OpSub64, ts.Uintptr, u, lo))
-		in := nv(b.NewValue2(pos, OpLess64U, ts.Bool, d, p.uintptrConst(fgoArenaSize)))
-		in64 := nv(b.NewValue1(pos, OpZeroExt8to64, ts.Uintptr, nv(b.NewValue1(pos, OpCvtBoolToUint8, ts.UInt8, in))))
-		idx := nv(b.NewValue2(pos, OpMul64, ts.Uintptr, nv(b.NewValue2(pos, OpLsh64x64, ts.Uintptr, nv(b.NewValue2(pos, OpRsh64Ux64, ts.Uintptr, d, p.uintptrConst(16))), p.uintptrConst(2))), in64))
-		flag := nv(b.NewValue2(pos, OpLoad, ts.UInt32, nv(b.NewValue2(pos, OpConvert, ts.UInt32Ptr, nv(b.NewValue2(pos, OpAdd64, ts.Uintptr, chunks, idx)), m)), m))
-		fast := nv(b.NewValue2(pos, OpAndB, ts.Bool, in, nv(b.NewValue2(pos, OpEq32, ts.Bool, flag, nv(f.ConstInt32(ts.UInt32, 0))))))
+		fast := p.countedAt(b, pos, ptr, m, nv)
 		nonNil := nv(b.NewValue1(pos, OpIsNonNil, ts.Bool, ptr))
 
 		// Users of the call's memory now follow the new blocks.
@@ -805,7 +1003,7 @@ func (p *fgoRCPass) inlineCounts() {
 		for v := range ours {
 			skip[v] = true
 		}
-		cont := p.splitAt(b, mo, skip)
+		cont := p.splitAt(b, skip, mo)
 
 		// b: if ptr != nil { nn } else { cont }
 		// nn: if fast { fastB } else { slow }
@@ -903,6 +1101,182 @@ func (p *fgoRCPass) inlineCounts() {
 	f.invalidateCFG()
 }
 
+// countedAt adds to b, through nv, the check that ptr is a counted
+// object: a pointer into the arena, in a chunk with no handed-off objects
+// (the chunk flag read is from chunk 0 otherwise). It is runtime.fgoQuick
+// returning fgoCounted, for a pointer that is nil or a nogc object.
+func (p *fgoRCPass) countedAt(b *Block, pos src.XPos, ptr, m *Value, nv func(*Value) *Value) *Value {
+	f := p.f
+	ts := f.Config.Types
+	sb := nv(b.NewValue0(pos, OpSB, ts.Uintptr))
+	arena := nv(b.NewValue1A(pos, OpAddr, ts.UintptrPtr, f.Config.ctxt.Lookup("runtime.fgoArena"), sb))
+	ld := func(off int64) *Value {
+		a := nv(b.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, off, arena))
+		return nv(b.NewValue2(pos, OpLoad, ts.Uintptr, a, m))
+	}
+	lo, chunks := ld(0), ld(16)
+	u := nv(b.NewValue2(pos, OpConvert, ts.Uintptr, ptr, m))
+	d := nv(b.NewValue2(pos, OpSub64, ts.Uintptr, u, lo))
+	in := nv(b.NewValue2(pos, OpLess64U, ts.Bool, d, p.uintptrConst(fgoArenaSize)))
+	in64 := nv(b.NewValue1(pos, OpZeroExt8to64, ts.Uintptr, nv(b.NewValue1(pos, OpCvtBoolToUint8, ts.UInt8, in))))
+	idx := nv(b.NewValue2(pos, OpMul64, ts.Uintptr, nv(b.NewValue2(pos, OpLsh64x64, ts.Uintptr, nv(b.NewValue2(pos, OpRsh64Ux64, ts.Uintptr, d, p.uintptrConst(16))), p.uintptrConst(2))), in64))
+	flag := nv(b.NewValue2(pos, OpLoad, ts.UInt32, nv(b.NewValue2(pos, OpConvert, ts.UInt32Ptr, nv(b.NewValue2(pos, OpAdd64, ts.Uintptr, chunks, idx)), m)), m))
+	return nv(b.NewValue2(pos, OpAndB, ts.Bool, in, nv(b.NewValue2(pos, OpEq32, ts.Bool, flag, nv(f.ConstInt32(ts.UInt32, 0))))))
+}
+
+// inlineDrops turns the drop calls that keep fields (fgoRCDecKeep,
+// fgoRCDecAll, fgoRCDropReuseKeep, fgoRCDropReuseAll) and fgoRCDropReuse
+// into inline code for their common case, a counted object (see
+// inlineCounts) whose count is above one, so that nothing is freed: count
+// the kept fields and decrement the count, as runtime.fgoDecKept does. A
+// reuse token is then nil. Anything else still calls the runtime.
+func (p *fgoRCPass) inlineDrops() {
+	f := p.f
+	if f.Config.PtrSize != 8 {
+		return
+	}
+	var calls []*Value
+	for _, b := range f.Blocks {
+		for _, v := range b.Values {
+			if v.Op != OpStaticLECall {
+				continue
+			}
+			switch v.Aux.(*AuxCall).Fn {
+			case p.syms.decKeep, p.syms.decAll, p.syms.dropReuse, p.syms.dropReuseKeep, p.syms.dropReuseAll:
+				if len(v.Args) == 2 || v.Args[1].Op == OpConst64 {
+					calls = append(calls, v)
+				}
+			}
+		}
+	}
+	ts := f.Config.Types
+	incSlow := p.lookup("fgoRCIncSlow")
+	for _, call := range calls {
+		b := call.Block
+		pos := call.Pos.WithNotStmt()
+		fn := call.Aux.(*AuxCall).Fn
+		args := slices.Clone(call.Args[:len(call.Args)-1])
+		ptr, m := args[0], call.Args[len(call.Args)-1]
+		var keep uint64
+		if len(args) == 2 {
+			keep = uint64(args[1].AuxInt)
+		}
+		mo := p.memOfCall(call)
+		var tok *Value
+		var results []*types.Type
+		for _, v := range b.Values {
+			if v.Op == OpSelectN && v.Args[0] == call && !v.Type.IsMemory() {
+				tok = v
+			}
+		}
+		if fn == p.syms.dropReuse || fn == p.syms.dropReuseKeep || fn == p.syms.dropReuseAll {
+			results = []*types.Type{ts.BytePtr}
+		}
+		ours := map[*Value]bool{}
+		nv := func(v *Value) *Value { ours[v] = true; return v }
+		fast := p.countedAt(b, pos, ptr, m, nv)
+
+		var uses []*Value
+		for _, bb := range f.Blocks {
+			for _, v := range bb.Values {
+				if slices.Contains(v.Args, mo) {
+					uses = append(uses, v)
+				}
+			}
+		}
+		skip := map[*Value]bool{call: true, mo: true}
+		if tok != nil {
+			skip[tok] = true
+		}
+		for v := range ours {
+			skip[v] = true
+		}
+		cont := p.splitAt(b, skip, mo, tok)
+
+		// b: if fast { chk } else { slow }
+		// chk: if rc > 1 { shared } else { slow }
+		chk, shared, slow := f.NewBlock(BlockIf), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain)
+		chk.Pos, shared.Pos, slow.Pos = pos, pos, pos
+		b.Kind = BlockIf
+		b.SetControl(fast)
+		b.Likely = BranchLikely
+		b.AddEdgeTo(chk)
+		b.AddEdgeTo(slow)
+		hdr := chk.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, -16, ptr)
+		rc := chk.NewValue2(pos, OpLoad, ts.Uintptr, hdr, m)
+		chk.SetControl(chk.NewValue2(pos, OpLess64U, ts.Bool, p.uintptrConst(1), rc))
+		chk.Likely = BranchLikely
+		chk.AddEdgeTo(shared)
+		chk.AddEdgeTo(slow)
+
+		_, smem, sres := p.callAt(slow, pos, fn, args, results, m)
+		slow.AddEdgeTo(cont)
+
+		// Count the kept fields, as runtime.fgoIncObj does: a counted
+		// object's nogc pointer fields hold only nogc objects (or nil), so
+		// a field needs no arena check, and only one whose count is
+		// held or shared (marked in its top two bits) changes it
+		// atomically, in fgoRCIncSlow.
+		mem := m
+		for k := keep; k != 0; k &= k - 1 {
+			off := int64(bits.TrailingZeros64(k)) * 8
+			fld := shared.NewValue2(pos, OpLoad, ts.BytePtr, shared.NewValue1I(pos, OpOffPtr, ts.BytePtrPtr, off, ptr), mem)
+			nn, plain, atomic, next := f.NewBlock(BlockIf), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain)
+			nn.Pos, plain.Pos, atomic.Pos, next.Pos = pos, pos, pos, pos
+			shared.Kind = BlockIf
+			shared.SetControl(shared.NewValue1(pos, OpIsNonNil, ts.Bool, fld))
+			shared.AddEdgeTo(nn)
+			shared.AddEdgeTo(next)
+			fh := nn.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, -16, fld)
+			frc := nn.NewValue2(pos, OpLoad, ts.Uintptr, fh, mem)
+			marked := nn.NewValue2(pos, OpAnd64, ts.Uintptr, frc, p.uintptrConst(-1<<62))
+			nn.SetControl(nn.NewValue2(pos, OpEq64, ts.Bool, marked, p.uintptrConst(0)))
+			nn.Likely = BranchLikely
+			nn.AddEdgeTo(plain)
+			nn.AddEdgeTo(atomic)
+			pmem := plain.NewValue3A(pos, OpStore, types.TypeMem, ts.Uintptr, fh, plain.NewValue2(pos, OpAdd64, ts.Uintptr, frc, p.uintptrConst(1)), mem)
+			plain.AddEdgeTo(next)
+			_, amem, _ := p.callAt(atomic, pos, incSlow, []*Value{fld}, nil, mem)
+			atomic.AddEdgeTo(next)
+			// next's predecessors: shared, plain, atomic.
+			mem = next.NewValue3(pos, OpPhi, types.TypeMem, mem, pmem, amem)
+			shared = next
+		}
+		mem = shared.NewValue3A(pos, OpStore, types.TypeMem, ts.Uintptr, hdr, shared.NewValue2(pos, OpSub64, ts.Uintptr, rc, p.uintptrConst(1)), mem)
+		shared.AddEdgeTo(cont)
+
+		// cont's predecessors: slow, shared.
+		mphi := cont.NewValue2(pos, OpPhi, types.TypeMem, smem, mem)
+		for _, u := range uses {
+			for i, a := range u.Args {
+				if a == mo {
+					u.SetArg(i, mphi)
+				}
+			}
+		}
+		b.Values = slices.DeleteFunc(b.Values, func(v *Value) bool { return v == call || v == mo || v == tok })
+		mo.resetArgs()
+		mo.Op = OpCopy
+		mo.AuxInt = 0
+		mo.Block = cont
+		mo.AddArg(mphi)
+		cont.Values = append(cont.Values, mo)
+		if tok != nil {
+			tok.resetArgs()
+			tok.Op = OpPhi
+			tok.AuxInt = 0
+			tok.Block = cont
+			tok.AddArg2(sres[0], f.ConstNil(ts.BytePtr))
+			cont.Values = append(cont.Values, tok)
+		}
+		call.resetArgs()
+		call.Op = OpInvalid
+		call.Aux = nil
+		f.freeValue(call)
+	}
+	f.invalidateCFG()
+}
+
 // chainAfter reports whether memory op y comes after x in their block's
 // memory chain.
 func (p *fgoRCPass) chainAfter(next map[*Value]*Value, x, y *Value) bool {
@@ -947,16 +1321,6 @@ func fgoFillCall(call *Value) bool {
 		return true
 	}
 	return false
-}
-
-// fgoFieldAt returns the field of struct t at offset off.
-func fgoFieldAt(t *types.Type, off int64) *types.Field {
-	for _, fd := range t.Fields() {
-		if fd.Offset == off {
-			return fd
-		}
-	}
-	return nil
 }
 
 // hoistImmutable moves loads of fields that never change after
@@ -1081,7 +1445,18 @@ func fgoImmutableAt(t *types.Type, off int64, lt *types.Type) bool {
 			return types.FgoFieldImmutable(t, fld)
 		}
 	}
-	return false
+	return fgoNestedImmutable(t, off, lt)
+}
+
+// fgoNestedImmutable reports whether the nogc pointer of type lt nested
+// in a struct field or array element of struct type t, at offset off, is
+// never reassigned after construction.
+func fgoNestedImmutable(t *types.Type, off int64, lt *types.Type) bool {
+	path, pt := types.FgoRCPtrPath(t, off)
+	if path == nil || !types.Identical(pt, lt) || len(path) == 1 && path[0].Field.Type.FgoIsRCPtr() {
+		return false // not nested (fgoImmutableAt looks at those)
+	}
+	return types.FgoPathImmutable(t, path, pt)
 }
 
 // hoistLoads lets loads (and nil checks) from an existing nogc object read
@@ -1404,6 +1779,30 @@ func (p *fgoRCPass) collectDefs() {
 					// of our own (if it is a nogc object at all).
 					p.reqs = append(p.reqs, &fgoReq{b: d.block, slot: d.slot, inc: true, v: v})
 				}
+			case OpStructSelect:
+				// A pointer held in a struct value (see splitStructs).
+				x := v.Args[0]
+				for x.Op == OpStructSelect {
+					x = x.Args[0]
+				}
+				switch {
+				case x.Op == OpArg:
+					d.kind = fgoParam // borrowed, as the struct is
+				case x.Op == OpSelectN && fgoIsCall(x.Args[0]) && p.ownedResults(x.Args[0]):
+					call := x.Args[0]
+					m := p.callMem[call]
+					if m == nil {
+						continue // result of a call that never returns
+					}
+					if v.Block != call.Block {
+						p.f.Fatalf("fgo rc: %v read from result %v in another block", v, x)
+					}
+					d.kind = fgoOwned
+					d.slot = p.idx[m]
+					d.pos = 2 * p.idx[m]
+				default:
+					p.external(d)
+				}
 			case OpPhi:
 				d.kind = fgoOwned
 			case OpArg:
@@ -1467,19 +1866,47 @@ func (p *fgoRCPass) escapeAt(root *Value, b *Block, slot int) {
 	p.reqs = append(p.reqs, &fgoReq{b: b, slot: slot, order: fgoOrderInc, escape: true, v: root})
 }
 
-// rcFieldAt reports whether address a is a nogc pointer field of a nogc
-// object, which the counting pass tracks; anything else is GC managed.
+// fgoRCFieldAt reports whether address a is a nogc pointer field of a
+// nogc object, which the counting pass tracks; anything else is GC
+// managed. The field may be nested in struct fields and array elements
+// of the object, which counts it all the same (runtime.fgoRCDescOf).
 func fgoRCFieldAt(a *Value) bool {
 	if fgoTaggedAddr(a) != nil {
 		return true
 	}
 	base, off := fgoAddrBase(a)
-	if base == nil || off < 0 {
+	if base == nil {
 		return false
 	}
-	for _, f := range base.Type.Elem().Fields() {
-		if f.Offset == off {
-			return f.Type.FgoIsRCPtr()
+	if off < 0 {
+		// An array element at an index not known here.
+		return a.Type.IsPtr() && a.Type.Elem().FgoIsRCPtr() && fgoArrayRefs(base.Type.Elem())
+	}
+	path, _ := types.FgoRCPtrPath(base.Type.Elem(), off)
+	return path != nil
+}
+
+// fgoRCLeaf returns the field holding the nogc pointer at offset off of
+// struct type t (the pointer, or an array of them, maybe nested in other
+// struct fields and array elements) and the pointer's type, or nils.
+func fgoRCLeaf(t *types.Type, off int64) (*types.Field, *types.Type) {
+	if path, pt := types.FgoRCPtrPath(t, off); path != nil {
+		return path[len(path)-1].Field, pt
+	}
+	return nil, nil
+}
+
+// fgoArrayRefs reports whether a value of type t has an array holding
+// nogc pointers, in itself or nested in its struct fields.
+func fgoArrayRefs(t *types.Type) bool {
+	switch {
+	case t.IsArray():
+		return types.FgoHoldsRCPtr(t)
+	case t.IsStruct():
+		for _, f := range t.Fields() {
+			if fgoArrayRefs(f.Type) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1636,6 +2063,9 @@ func (p *fgoRCPass) use(u *Value, i int, root *Value, direct bool) {
 				p.addUse(root, fgoUse{b: w.Block, pos: p.opPos(w)})
 			}
 		}
+	case direct && u.Op == OpStructMake && fgoStructRefs(u.Type):
+		// Held in a struct value: used where the value goes.
+		p.structUses(root, u, map[*Value]bool{})
 	case direct && (u.Op == OpIMake || u.Op == OpStructMake || u.Op == OpArrayMake1 ||
 		u.Op == OpConvert || u.Op == OpCopy || u.Op == OpNilCheck && !u.Type.FgoIsRCPtr()):
 		// Into an interface, an aggregate, or another pointer type: GC
@@ -1686,6 +2116,63 @@ func (p *fgoRCPass) use(u *Value, i int, root *Value, direct bool) {
 			return
 		}
 		handOff(p.valPos(u), false)
+	}
+}
+
+// structUses records the uses of root, held in struct value sm (a
+// StructMake), where sm goes: returned from a nogc function (which takes
+// the reference), passed to one (which borrows it), or held in another
+// struct value. Anywhere else, root's object is handed to the GC.
+func (p *fgoRCPass) structUses(root, sm *Value, seen map[*Value]bool) {
+	for _, w := range p.users[sm] {
+		if seen[w] {
+			continue
+		}
+		seen[w] = true
+		for j, a := range w.Args {
+			if a == sm {
+				p.structSink(root, w, j, seen)
+			}
+		}
+	}
+}
+
+// structSink records the use of root, held in the struct value that is
+// argument j of w.
+func (p *fgoRCPass) structSink(root, w *Value, j int, seen map[*Value]bool) {
+	b := w.Block
+	switch {
+	case w.Op == OpStructMake && fgoStructRefs(w.Type):
+		p.structUses(root, w, seen)
+		return
+	case w.Op == OpMakeResult && p.nogcABI:
+		p.addUse(root, fgoUse{b: b, pos: fgoEnd, consuming: true})
+		return
+	case w.Op == OpStaticLECall && fgoNogcCallee(w.Aux.(*AuxCall).Fn) && int64(j) < w.Aux.(*AuxCall).NArgs():
+		// Struct parameters are borrowed.
+		pos := p.opPos(w)
+		p.addUse(root, fgoUse{b: b, pos: pos, noreturn: pos >= fgoEnd, call: true})
+		return
+	}
+	cur := p.cur
+	p.cur = w
+	defer func() { p.cur = cur }()
+	switch {
+	case w.Op == OpPhi:
+		pred := b.Preds[j].b
+		p.escapeAt(root, pred, p.endSlot(pred))
+		p.addUse(root, fgoUse{b: pred, pos: fgoEnd})
+	case w.Op == OpMakeResult:
+		p.escapeAt(root, b, p.slotBefore(b, fgoEnd))
+		p.addUse(root, fgoUse{b: b, pos: fgoEnd})
+	case w.Type.IsMemory() || fgoIsCall(w):
+		pos := p.opPos(w)
+		p.escapeAt(root, b, p.slotBefore(b, pos))
+		p.addUse(root, fgoUse{b: b, pos: pos, noreturn: pos >= fgoEnd && fgoIsCall(w)})
+	default:
+		pos := p.valPos(w)
+		p.escapeAt(root, b, p.slotAfter(b, pos))
+		p.addUse(root, fgoUse{b: b, pos: pos})
 	}
 }
 
@@ -1890,7 +2377,7 @@ func (p *fgoRCPass) fromNogc(v *Value, seen map[*Value]bool) bool {
 				return true
 			}
 		}
-	case OpCopy, OpConvert, OpNilCheck:
+	case OpCopy, OpConvert, OpNilCheck, OpStructSelect:
 		return p.fromNogc(v.Args[0], seen)
 	case OpLoad:
 		b := fgoAddrRoot(v.Args[0])
@@ -2603,6 +3090,9 @@ func fgoImmutableField(t *types.Type, off int64) bool {
 			return types.FgoFieldImmutable(t, fld)
 		}
 	}
+	if _, pt := fgoRCLeaf(t, off); pt != nil {
+		return fgoNestedImmutable(t, off, pt)
+	}
 	return false
 }
 
@@ -2902,14 +3392,30 @@ func fgoRCOnlyPtrs(t *types.Type) int64 {
 	if !t.IsStruct() {
 		return 0
 	}
+	ptr := int64(types.PtrSize)
 	var m int64
-	for _, fd := range t.Fields() {
+	ok := true
+	var walk func(t *types.Type, off int64)
+	walk = func(t *types.Type, off int64) {
 		switch {
-		case fd.Type.FgoIsRCPtr() && fd.Offset/int64(types.PtrSize) < int64(types.PtrSize*8):
-			m |= 1 << (fd.Offset / int64(types.PtrSize))
-		case fd.Type.HasPointers():
-			return 0
+		case !ok || !t.HasPointers():
+		case t.FgoIsRCPtr() && off/ptr < ptr*8:
+			m |= 1 << (off / ptr)
+		case t.IsStruct():
+			for _, fd := range t.Fields() {
+				walk(fd.Type, off+fd.Offset)
+			}
+		case t.IsArray():
+			for i := int64(0); i < t.NumElem(); i++ {
+				walk(t.Elem(), off+i*t.Elem().Size())
+			}
+		default:
+			ok = false
 		}
+	}
+	walk(t, 0)
+	if !ok {
+		return 0
 	}
 	return m
 }
@@ -3082,17 +3588,13 @@ func fgoBool(b bool) int {
 }
 
 // fgoRCPtrFieldAt reports whether struct t has a nogc pointer field of
-// type ft at offset off.
+// type ft at offset off, maybe nested in a struct field or array element.
 func fgoRCPtrFieldAt(t *types.Type, off int64, ft *types.Type) bool {
 	if !t.IsStruct() {
 		return false
 	}
-	for _, fd := range t.Fields() {
-		if fd.Offset == off {
-			return fd.Type.FgoIsRCPtr() && types.Identical(fd.Type, ft)
-		}
-	}
-	return false
+	_, pt := fgoRCLeaf(t, off)
+	return pt != nil && types.Identical(pt, ft)
 }
 
 func (p *fgoRCPass) shadowOf(d *fgoDef) *ir.Name {

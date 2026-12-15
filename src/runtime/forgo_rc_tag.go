@@ -5,7 +5,6 @@
 package runtime
 
 import (
-	"internal/abi"
 	"internal/goarch"
 	"internal/runtime/atomic"
 	"internal/runtime/sys"
@@ -228,59 +227,5 @@ func fgoTagDrain() {
 		next := fgoHdrOf(unsafe.Pointer(p)).rc
 		fgoRCRelease(unsafe.Pointer(p), true)
 		p = next
-	}
-}
-
-// fgoTagNogc reports whether struct tag tag has fgo:"nogc".
-func fgoTagNogc(tag string) bool {
-	const want = `fgo:"nogc"`
-	for i := 0; i+len(want) <= len(tag); i++ {
-		if (i == 0 || tag[i-1] == ' ') && tag[i:i+len(want)] == want {
-			return true
-		}
-	}
-	return false
-}
-
-// fgoTagCount counts the tagged fields nested in a value of type t, a
-// field of a counted object.
-func fgoTagCount(t *_type) uintptr {
-	n := uintptr(0)
-	switch t.Kind() {
-	case abi.Struct:
-		for _, f := range (*structtype)(unsafe.Pointer(t)).Fields {
-			if f.Typ.Kind() == abi.Pointer && fgoIsRCPtrType(f.Typ) && fgoTagNogc(f.Name.Tag()) {
-				n++
-			} else {
-				n += fgoTagCount(f.Typ)
-			}
-		}
-	case abi.Array:
-		if at := (*arraytype)(unsafe.Pointer(t)); at.Elem.PtrBytes != 0 {
-			n = uintptr(at.Len) * fgoTagCount(at.Elem)
-		}
-	}
-	return n
-}
-
-// fgoTagFill adds to d the offsets of the tagged fields nested in a value
-// of type t at offset off of a counted object.
-func fgoTagFill(t *_type, off uintptr, d *fgoRCDesc) {
-	switch t.Kind() {
-	case abi.Struct:
-		for _, f := range (*structtype)(unsafe.Pointer(t)).Fields {
-			if f.Typ.Kind() == abi.Pointer && fgoIsRCPtrType(f.Typ) && fgoTagNogc(f.Name.Tag()) {
-				d.offs[d.n] = off + f.Offset
-				d.n++
-			} else {
-				fgoTagFill(f.Typ, off+f.Offset, d)
-			}
-		}
-	case abi.Array:
-		if at := (*arraytype)(unsafe.Pointer(t)); at.Elem.PtrBytes != 0 && fgoTagCount(at.Elem) != 0 {
-			for i := uintptr(0); i < uintptr(at.Len); i++ {
-				fgoTagFill(at.Elem, off+i*at.Elem.Size_, d)
-			}
-		}
 	}
 }
