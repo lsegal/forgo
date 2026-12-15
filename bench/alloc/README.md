@@ -116,9 +116,9 @@ back in within a GC cycle or two:
 | `-n 24`, goal held at its 2 s maximum  | 411 MiB               | 105,602          | 6.0 s      | 52.6 MiB       | 60.9 MiB       |
 
 With a ~58 MiB peak heap, the default policy released and refaulted 43×
-the heap over 87 s, and the rate was the same at 6 iterations and at
-24 (87 s), about 4 MiB per GC cycle in both, so this is steady-state behaviour of a long-running process, not a
-start-up or exit effect.
+the heap over 87 s. The rate was the same at 6 iterations and at 24, about
+4 MiB per GC cycle in both, so this is the steady-state behaviour of a
+long-running process, not a start-up or exit effect.
 
 The cause is in `gcPaceScavenger`. The retained goal is
 `1.1 × lastHeapInUse × heapGoal/lastHeapGoal`, recomputed from that one

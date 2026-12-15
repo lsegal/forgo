@@ -12,6 +12,10 @@ machine:
   same workloads: see [Best-effort forgo versions](#best-effort-forgo-versions).
 - `harness/` is the command that builds every side, runs them all and
   writes the results as JSON.
+- `alloc/` is separate from the comparison: general allocation-heavy
+  workloads for studying the runtime allocator's slow paths, with the
+  findings of [#194](https://github.com/lsegal/forgo/issues/194) in its
+  [README](alloc/README.md).
 
 ```bash
 cd bench
