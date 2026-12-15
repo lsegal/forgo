@@ -1960,6 +1960,12 @@ func (p *fgoRCPass) collectDefs() {
 				}
 			case OpLoad:
 				// classified once uses are known
+			case OpSlicePtr, OpSlicePtrUnchecked:
+				if v.Args[0].Op != OpLoad {
+					p.external(d)
+				}
+				// else: the array of a slice loaded from memory,
+				// classified once uses are known (classifyLoads)
 			default:
 				p.external(d)
 			}
@@ -3170,7 +3176,17 @@ func (p *fgoRCPass) classifyLoads() {
 	done := map[*fgoDef]bool{}
 	var classify func(d *fgoDef)
 	classify = func(d *fgoDef) {
-		if d.v.Op != OpLoad || done[d] {
+		if done[d] {
+			return
+		}
+		if d.v.Op == OpSlicePtr || d.v.Op == OpSlicePtrUnchecked {
+			if d.v.Args[0].Op == OpLoad {
+				done[d] = true
+				p.classifyArray(d, classify)
+			}
+			return
+		}
+		if d.v.Op != OpLoad {
 			return
 		}
 		done[d] = true
@@ -3228,6 +3244,100 @@ func (p *fgoRCPass) classifyLoads() {
 	for _, d := range p.order {
 		if d.kind == fgoDerived && d.owner.kind == fgoOwned {
 			d.owner.extra = append(d.owner.extra, d.uses...)
+		}
+	}
+}
+
+// classifyArray classifies d, the array of a slice loaded from a field
+// of a nogc object (kids := t.Kids; kids[m].Ch): a buffer that object
+// owns. When no use takes it over or passes it to a call, and every use
+// runs under the memory state the slice was loaded under, nothing has
+// stored into the field or freed anything since: the holder's
+// reference keeps the array alive, as for a load from an immutable
+// field, so d is borrowed from the holder (fgoDerived), whose lifetime
+// is extended over d's uses. Otherwise it is counted like any pointer
+// read from memory the pass does not follow (external). Counting it
+// cost a count and a release per element read in a binary search over
+// a slice of structs holding references (#201).
+func (p *fgoRCPass) classifyArray(d *fgoDef, classify func(*fgoDef)) {
+	L := d.v.Args[0]
+	if owner := p.arrayOwner(d, L, classify); owner != nil {
+		d.kind = fgoDerived
+		d.owner = owner
+		return
+	}
+	p.external(d)
+}
+
+// arrayOwner returns the def d, the array of slice L, can be borrowed
+// from, or nil (see classifyArray).
+func (p *fgoRCPass) arrayOwner(d *fgoDef, L *Value, classify func(*fgoDef)) *fgoDef {
+	base, off := fgoAddrBase(L.Args[0])
+	if base == nil || off < 0 {
+		return nil
+	}
+	bd := p.defs[base]
+	if bd == nil {
+		return nil
+	}
+	classify(bd)
+	owner := bd
+	if bd.kind == fgoDerived {
+		owner = bd.owner
+	}
+	if owner == nil || owner.kind != fgoParam && owner.kind != fgoOwned {
+		return nil
+	}
+	m := L.MemoryArg()
+	for _, u := range d.uses {
+		if u.consuming || u.call || u.noreturn || p.memAt(u.b, u.pos) != m {
+			return nil
+		}
+	}
+	return owner
+}
+
+// memAt is the memory state a non-memory use at position pos of b reads
+// under, or nil for a position of a memory operation itself.
+func (p *fgoRCPass) memAt(b *Block, pos int) *Value {
+	ch := p.chain[b]
+	switch {
+	case pos >= fgoEnd:
+		if len(ch) > 0 {
+			return ch[len(ch)-1]
+		}
+		return p.entryMem(b)
+	case pos%2 == 0:
+		return nil
+	case pos == 1:
+		return p.entryMem(b)
+	}
+	i := (pos - 1) / 2
+	if i > len(ch) {
+		return nil
+	}
+	return ch[i-1]
+}
+
+// entryMem is the memory state at the start of b: its memory phi, or
+// else the state at the end of its immediate dominator (without a phi,
+// every path into b brings the same state).
+func (p *fgoRCPass) entryMem(b *Block) *Value {
+	for {
+		for _, v := range b.Values {
+			if v.Op == OpPhi && v.Type.IsMemory() {
+				return v
+			}
+		}
+		if b == p.f.Entry {
+			return p.initMem
+		}
+		b = p.f.Idom()[b.ID]
+		if b == nil {
+			return nil
+		}
+		if ch := p.chain[b]; len(ch) > 0 {
+			return ch[len(ch)-1]
 		}
 	}
 }
