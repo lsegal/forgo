@@ -3691,7 +3691,7 @@ func (p *fgoRCPass) fullInits() (inits map[*Value]bool, zeros map[*Block]map[int
 			}
 			switch {
 			case whole:
-			case none && fgoZeroable(fd.Type):
+			case none && (fgoZeroable(fd.Type) || fgoZeroWords(fd.Type)):
 				missing = append(missing, fd)
 			default:
 				goto next
@@ -3744,18 +3744,35 @@ func (p *fgoRCPass) fullInits() (inits map[*Value]bool, zeros map[*Block]map[int
 			}
 			pos := res.Pos.WithNotStmt()
 			for _, fd := range missing {
-				addr := b.NewValue1I(pos, OpOffPtr, types.NewPtr(fd.Type), fd.Offset, res)
-				z := b.NewValue3A(pos, OpStore, types.TypeMem, fd.Type, addr, p.zeroOf(fd.Type), p.initMem)
-				if p.f.fgoNoWB == nil {
-					p.f.fgoNoWB = map[ID]bool{}
+				// A string or slice is zeroed a word at a time: nil
+				// and zero lengths, which own no buffer.
+				ft, offs := fd.Type, []int64{fd.Offset}
+				if fgoZeroWords(ft) {
+					ft, offs = p.f.Config.Types.Uintptr, nil
+					for off := fd.Offset; off < fd.Offset+fd.Type.Size(); off += ft.Size() {
+						offs = append(offs, off)
+					}
 				}
-				p.f.fgoNoWB[z.ID] = true // a new object: nothing sees it yet
-				zeros[b][slot] = append(zeros[b][slot], z)
+				for _, off := range offs {
+					addr := b.NewValue1I(pos, OpOffPtr, types.NewPtr(ft), off, res)
+					z := b.NewValue3A(pos, OpStore, types.TypeMem, ft, addr, p.zeroOf(ft), p.initMem)
+					if p.f.fgoNoWB == nil {
+						p.f.fgoNoWB = map[ID]bool{}
+					}
+					p.f.fgoNoWB[z.ID] = true // a new object: nothing sees it yet
+					zeros[b][slot] = append(zeros[b][slot], z)
+				}
 			}
 		}
 	next:
 	}
 	return inits, zeros
+}
+
+// fgoZeroWords reports whether a zero of t is all zero words that fullInits
+// can store one by one: a string or slice field, whose zero owns no buffer.
+func fgoZeroWords(t *types.Type) bool {
+	return t.IsString() || t.IsSlice()
 }
 
 // fgoZeroable reports whether a zero of t is one constant.
