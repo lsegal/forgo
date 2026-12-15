@@ -74,8 +74,13 @@ func (s *state) fgoStringStore(left ir.Node, right *ssa.Value, deref bool) bool 
 	addr, base := s.fgoFieldAddr(left)
 	if types.FgoPtrSliceType(t) {
 		// right was built by fgoPtrsMake (see walk's fgoBuildPtrSlices),
-		// or is nil: the field takes it over.
+		// or is nil: the field takes it over. A store into a field
+		// through which the object can reach itself again hands the
+		// object to the GC if it closes a reference cycle.
 		fn := typecheck.LookupRuntimeFunc("fgoPtrsPut")
+		if st, fld := ir.FgoRCField(left); fld != nil && types.FgoRecursiveField(st, fld) {
+			fn = typecheck.LookupRuntimeFunc("fgoPtrsPutRec")
+		}
 		s.rtcall(fn, true, nil, addr, right, base)
 		return true
 	}
