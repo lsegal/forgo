@@ -119,14 +119,12 @@ func (c *checker) assigned(lhs ir.Node) {
 	}
 	if t, f := rcFieldOf(lhs); f != nil {
 		types.FgoMutableFields[f] = true
-		if types.FgoRecursiveField(t, f) {
-			// Assigning it hands the object and the value to the GC.
-			c.gcTypes = append(c.gcTypes, t)
-			if ft := f.Type; types.FgoPtrSliceType(ft) {
-				c.gcTypes = append(c.gcTypes, ft.Elem().Elem())
-			} else {
-				c.gcTypes = append(c.gcTypes, ft.Elem())
-			}
+		if f.Type.FgoIsRCPtr() && types.FgoRecursiveField(t, f) {
+			// Assigning it hands the object and the value to the GC
+			// (fgoRCStoreGC). A slice of them is different: storing one
+			// hands the object off only when it closes a cycle, so its
+			// type stays counted.
+			c.gcTypes = append(c.gcTypes, t, f.Type.Elem())
 		}
 	}
 	// Assigning a field of a struct, or an element of an array, held in

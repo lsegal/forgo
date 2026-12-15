@@ -52,8 +52,9 @@ var FgoGCTypes = map[*Type]bool{}
 
 // FgoAllocGC reports whether nogc code allocates objects of struct type t
 // on the GC heap. Those are the types of the objects nogc code would hand
-// to the GC anyway: types with a field through which they can reach
-// themselves again that nogc code assigns after construction (which
+// to the GC anyway: types with a struct pointer field (not a slice of
+// them) through which they can reach themselves again that nogc code
+// assigns after construction (which
 // hands the object, and what it stores there, to the GC), and every type
 // such an object points to (handed off with it). Counting them until then
 // only costs: once handed off, every count of theirs is an atomic slow

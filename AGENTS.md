@@ -1003,7 +1003,8 @@ Reference counted (`//fgo:nogc`) code lives in:
 
 - Types nogc code would hand off anyway: `fgorc.Check` records, in
   `types.FgoGCTypes` (`types.FgoAllocGC`), each struct type with a
-  recursive field (`FgoRecursiveField`) that nogc code assigns, the type
+  recursive struct pointer field (`FgoRecursiveField`; not a `[]*T`,
+  whose stores hand off only on a cycle) that nogc code assigns, the type
   it points to, and everything those point to, minus pinned types and
   types a `with` statement frees (its `_fgoWithBegin` call). ssagen's
   `fgoNewObject` leaves their allocations to `runtime.newobject`

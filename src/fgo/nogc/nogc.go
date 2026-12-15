@@ -39,11 +39,12 @@
 // of a nogc object, and assigning a field through which the object can
 // reach itself again (outside a composite literal), hand the object off
 // the same way, so that reference cycles are the collector's to free.
-// A struct type whose field of that kind nogc code assigns, and every
-// struct type it points to, is not counted at all: its package's nogc
-// code allocates it on the garbage collected heap, as the assignment
-// would hand it off anyway. Strict code, and nogc code for a type that a
-// with statement frees, still allocate it as a nogc object.
+// A struct type whose struct pointer field of that kind nogc code
+// assigns, and every struct type it points to, is not counted at all:
+// its package's nogc code allocates it on the garbage collected heap, as
+// the assignment would hand it off anyway. Strict code, and nogc code
+// for a type that a with statement frees, still allocate it as a nogc
+// object.
 //
 // A string field of a nogc object owns its bytes, outside the GC heap:
 // storing into it copies the string, and the bytes are freed with the

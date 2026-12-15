@@ -1350,7 +1350,7 @@ when nogc code:
 
 Because assigning such a field hands the object off anyway, nogc code
 doesn't count the types it edits that way at all: a struct type with a
-field through which it can reach itself again, which nogc code in its
+struct pointer field through which it can reach itself again, which nogc code in its
 package assigns outside a composite literal, is allocated on the GC heap
 by that package's nogc code, and so is every struct type it points to.
 Code that edits a tree in place (`t.Left = ins(t.Left, k)`, rotations)
