@@ -547,6 +547,12 @@ func (p *fgoRCPass) lowerStores() {
 		if !fgoIsCall(call) || !p.isNew(call.Aux.(*AuxCall).Fn) {
 			return nil
 		}
+		// Storing the object into its own field makes a cycle: the
+		// store hands it off like any recursive one (an earlier such
+		// store, or one into another new object, is caught below).
+		if v := st.Args[1]; fgoAlias(v) == base || fgoAddrBaseOrNil(v) == base {
+			return nil
+		}
 		// Everything since the allocation must only have written into
 		// the object (or allocated and filled in others): nothing else
 		// has seen it yet.
