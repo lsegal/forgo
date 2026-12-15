@@ -238,3 +238,40 @@ func (c *checker) storedToField(n, parent ir.Node) bool {
 	}
 	return false
 }
+
+// NoteStrictAllocs records in types.FgoStrictAllocTypes the types of
+// types.FgoGCTypes that strict nogc code in target allocates on the heap:
+// strict code allocates them as counted objects, so other nogc code must
+// keep counting their pointers (see types.FgoUncounted). It looks at the
+// allocations left after inlining and escape analysis, so it must run
+// after them and before any function is compiled. Closures in strict
+// code are not strict, and allocate on the GC heap.
+func NoteStrictAllocs(target *ir.Package) {
+	if len(types.FgoGCTypes) == 0 {
+		return
+	}
+	note := func(t *types.Type) {
+		if t != nil && types.FgoGCTypes[t] {
+			types.FgoStrictAllocTypes[t] = true
+		}
+	}
+	for _, fn := range target.Funcs {
+		if !fn.FgoNogcStrict() {
+			continue
+		}
+		// Variables moved to the heap, including captured ones.
+		for _, n := range fn.Dcl {
+			if n.Esc() == ir.EscHeap {
+				note(n.Type())
+			}
+		}
+		ir.VisitList(fn.Body, func(n ir.Node) {
+			switch n.Op() {
+			case ir.ONEW, ir.OPTRLIT:
+				if n.Esc() != ir.EscNone {
+					note(n.Type().Elem())
+				}
+			}
+		})
+	}
+}

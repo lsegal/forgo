@@ -257,8 +257,25 @@ func work(nodes []node) uint64 {
 
 func main() { println(work(make([]node, 4))) }
 `
+	funcs := forgoAsm(t, src)
+	for _, fn := range []string{"_fgonogc_walk", "_fgonogc_sum", "_fgonogc_tail", "_fgonogc_grow", "work"} {
+		asm, ok := funcs[fn]
+		if !ok {
+			t.Errorf("no assembly for %s", fn)
+			continue
+		}
+		if strings.Contains(asm, "runtime.fgoRC") {
+			t.Errorf("%s counts references:\n%s", fn, asm)
+		}
+	}
+}
+
+// forgoAsm builds src, the main package, and returns the assembly of
+// each of its functions, by name.
+func forgoAsm(t *testing.T, src string) map[string]string {
+	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module slab\n\ngo 1.27\n"), 0o666); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module asm\n\ngo 1.27\n"), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(src), 0o666); err != nil {
@@ -283,15 +300,102 @@ func main() { println(work(make([]node, 4))) }
 			funcs[name] += line + "\n"
 		}
 	}
-	for _, fn := range []string{"_fgonogc_walk", "_fgonogc_sum", "_fgonogc_tail", "_fgonogc_grow", "work"} {
+	return funcs
+}
+
+// TestForgoNogcGCHeapUncounted checks that nogc code emits no count
+// operations, not even the check for a counted object, for pointers to
+// the types it allocates on the GC heap (a tree it edits in place), and
+// that it counts them again once strict code allocates the type as a
+// counted object.
+func TestForgoNogcGCHeapUncounted(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+
+	const src = `package main
+
+type RB struct {
+	Red         bool
+	Key, Val    int
+	Left, Right *RB
+}
+
+func isRed(t *RB) bool { return t != nil && t.Red }
+
+func rbIns(t *RB, key, val int) *RB {
+	if t == nil {
+		return &RB{Red: true, Key: key, Val: val}
+	}
+	switch {
+	case key < t.Key:
+		t.Left = rbIns(t.Left, key, val)
+		return rbBalance(t)
+	case key > t.Key:
+		t.Right = rbIns(t.Right, key, val)
+		return rbBalance(t)
+	}
+	t.Val = val
+	return t
+}
+
+func rbBalance(t *RB) *RB {
+	if t.Red {
+		return t
+	}
+	if l := t.Left; isRed(l) {
+		if x := l.Left; isRed(x) {
+			x.Red = false
+			t.Left = l.Right
+			l.Right = t
+			return l
+		}
+	}
+	return t
+}
+
+func rbSum(t *RB) int {
+	if t == nil {
+		return 0
+	}
+	return t.Val + rbSum(t.Left) + rbSum(t.Right)
+}
+
+//fgo:nogc
+func work(n int) int {
+	var t *RB
+	for i := range n {
+		t = rbIns(t, i*7919%n, i)
+		t.Red = false
+	}
+	return rbSum(t)
+}
+`
+	const strict = `
+func mk() *RB { return &RB{Key: 1} }
+
+//fgo:nogc strict
+func counted() int { return rbSum(mk()) }
+
+func main() { println(work(100), counted()) }
+`
+	fns := []string{"_fgonogc_rbIns", "_fgonogc_rbBalance", "_fgonogc_isRed", "work"}
+	funcs := forgoAsm(t, src+"\nfunc main() { println(work(100)) }\n")
+	for _, fn := range fns {
 		asm, ok := funcs[fn]
 		if !ok {
-			t.Errorf("no assembly for %s in:\n%s", fn, out)
+			t.Errorf("no assembly for %s", fn)
 			continue
 		}
-		if strings.Contains(asm, "runtime.fgoRC") {
-			t.Errorf("%s counts references:\n%s", fn, asm)
+		if strings.Contains(asm, "runtime.fgoRC") || strings.Contains(asm, "runtime.fgoArena") {
+			t.Errorf("%s counts GC heap pointers:\n%s", fn, asm)
 		}
+	}
+
+	// Strict code allocating RB makes RB objects counted ones: the
+	// other nogc code must count them too.
+	funcs = forgoAsm(t, src+strict)
+	if asm := funcs["_fgonogc_rbIns"]; !strings.Contains(asm, "runtime.fgoArena") {
+		t.Errorf("_fgonogc_rbIns does not count RB pointers that strict code allocates:\n%s", asm)
 	}
 }
 

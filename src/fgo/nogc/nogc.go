@@ -42,9 +42,13 @@
 // A struct type whose struct pointer field of that kind nogc code
 // assigns, and every struct type it points to, is not counted at all:
 // its package's nogc code allocates it on the garbage collected heap, as
-// the assignment would hand it off anyway. Strict code, and nogc code
-// for a type that a with statement frees, still allocate it as a nogc
-// object.
+// the assignment would hand it off anyway, and does not count its
+// pointers either. Strict code, and nogc code for a type that a with
+// statement frees, still allocate it as a nogc object; where strict code
+// does, the package's other nogc code counts its pointers again. The
+// nogc objects such a garbage collected object points to are still
+// counted: storing one into it hands that object to the garbage
+// collector, as storing it into any garbage collected object does.
 //
 // A string field of a nogc object owns its bytes, outside the GC heap:
 // storing into it copies the string, and the bytes are freed with the
