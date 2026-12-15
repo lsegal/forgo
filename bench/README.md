@@ -67,25 +67,25 @@ the harness runs it as two more implementations: `forgo-nogc-opt` (its
 `//fgo:nogc` build) and `forgo-gc-opt` (the same binary with `-gc`). The
 report shows all five sides.
 
-nogc and garbage collected code want different things, so the two
-builds do not always run the same code. Editing a structure in place
+Both builds run the in-place rewrites. Editing a structure in place
 means assigning a pointer field through which a node can reach its own
-type again, and nogc code hands such objects to the garbage collector
-(that is how nogc leaves reference cycles to the collector; see
-`fgo/nogc`). In nogc code, the fast way to update a tree is nogc's own
-idiom: build the new version persistently and let nogc reuse the dying
-nodes' memory, which is what `examples/nogcbench` does. So `runNogcOpt`
-in `nogcopt/main.fgo` picks, per workload, the faster code for nogc,
-and the gc build always runs the in-place rewrite:
+type again, which nogc code hands to the garbage collector (that is how
+nogc leaves reference cycles to the collector; see `fgo/nogc`). Since
+#175, nogc code allocates such types on the garbage collected heap from
+the start instead of counting them until the hand-off, so the in-place
+`rbtree` and `chunks` run in nogc code at close to the gc build's speed,
+and about twice as fast as `examples/nogcbench`'s persistent versions.
+`runNogcOpt` in `nogcopt/main.fgo` only falls back to `examples/nogcbench`'s
+code where a compiler bug still blocks the rewrite:
 
 | workload | gc-opt runs | nogc-opt runs | why |
 |---|---|---|---|
 | `binarytrees` | A slab: nodes live in one reused `[]node` and refer to their children by `int32` index; dropping a tree truncates the slab. This is the forgo form of Rust's bump arena. | the same | No allocation per node in either build. nogc code still counts references to the slab on every call, which makes the nogc build several times slower than the gc one (#171). |
-| `rbtree` | Okasaki's insert and balance done in place: the rotation moves the existing nodes, so an insert allocates only its new leaf, as Rust's does. | `examples/nogcbench`'s persistent tree | In place, nogc code hands the whole tree to the garbage collector and then counts references to it on a slow path, so it runs several times slower than the persistent version, whose path copies reuse the dying path's memory (#175). |
+| `rbtree` | Okasaki's insert and balance done in place: the rotation moves the existing nodes, so an insert allocates only its new leaf, as Rust's does. | the same | nogc code allocates the node type on the garbage collected heap, since editing it in place would hand it off anyway (#175). That runs about 2× faster than `examples/nogcbench`'s persistent tree, and within about 1.6× of the gc build; what remains is nogc's inline count checks (#177). |
 | `deriv` | `examples/nogcbench`'s code | the same | Already the same work as Rust: shared immutable subtrees, freed on last use (Rust's `Rc`). No rewrite needed. What remains between nogc and Rust is mostly nogc's out-of-line reference counting calls (#177). |
 | `wordfreq` | A `map[string]int` sized for the vocabulary up front; the words built by appending to one reused byte buffer with `strconv.AppendInt` instead of `fmt`; the top ten from one pass over the map that keeps the best ten in order (a partial selection). | the same | The original's string-keyed binary search tree does about 30 pointer-chasing string compares per word and copies the path on each new word. |
 | `mandeltree` | Rust's layout: a split node's four children in one `quads` struct, one allocation per split. The escape loop, nearly all the time, is unchanged. | `examples/nogcbench`'s four-pointer quadtree | Under nogc the one-allocation layout leaks (#170); nogc-opt runs the original until that is fixed. |
-| `chunks` | The tree is edited in place: an insert walks to its leaf and shifts the keys above it; a leaf's keys are a fixed `[65]int32` array, allocated once, so leaves never reallocate; the range count is branch-free. | `examples/nogcbench`'s persistent chunk tree | In place, nogc code hands the tree to the garbage collector and runs slower than the persistent version with reuse (#175). |
+| `chunks` | The tree is edited in place: an insert walks to its leaf and shifts the keys above it; a leaf's keys are a fixed `[65]int32` array, allocated once, so leaves never reallocate; the range count is branch-free. | the same | As with `rbtree`, the chunk tree's nodes, and the leaves they point to, are garbage collected from the start (#175): about 2.4× faster than the persistent chunk tree, and within about 1.25× of the gc build. |
 | `trie` | Inserts in place: walk the existing nodes, increment the last one's count, and change a parent's children only for a new child. Children are stored inline in a `[]Trie` and placed with `slices.Insert`, Rust's `Vec<Trie>` layout, and found by binary search, in lookups too. | the same | The inline layout needs no allocation per child. It also avoids storing into a `[]*Trie` field, which nogc code gets wrong today (#169). |
 
 Where a nogc-opt row still runs `examples/nogcbench`'s code because of a
