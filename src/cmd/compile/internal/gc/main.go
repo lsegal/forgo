@@ -308,6 +308,7 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	// because large values may contain pointers, it must happen early.
 	base.Timer.Start("fe", "escapes")
 	escape.Funcs(typecheck.Target.Funcs)
+	fgorc.NoteStrictAllocs(typecheck.Target)
 
 	slice.Funcs(typecheck.Target.Funcs)
 

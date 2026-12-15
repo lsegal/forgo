@@ -321,6 +321,8 @@ jobs:
           # Macros that run comptime functions, and both exported to other modules.
           forgo test -count=1 -run 'TestScript/build_fgo_(library|macro)' cmd/go
           forgo test -count=1 -run 'TestForgo|TestGenerate' go/types
+          # Write barriers: bulk barriers for copies, and the fresh-object elision boundary.
+          forgo test -count=1 -run 'TestForgoWriteBarrier' cmd/compile/internal/test
 
       - name: Compiler unit tests (Windows)
         if: runner.os == 'Windows'
@@ -336,6 +338,9 @@ jobs:
           forgo test -count=1 -run 'TestScript/build_fgo_(library|macro)' cmd/go
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           forgo test -count=1 -run 'TestForgo' go/types
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Write barriers: bulk barriers for copies, and the fresh-object elision boundary.
+          forgo test -count=1 -run 'TestForgoWriteBarrier' cmd/compile/internal/test
 
       # Files read through comptime/embed are tracked build inputs: changing
       # one rebuilds the package, in the compiler and in vet.

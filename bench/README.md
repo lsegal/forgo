@@ -12,10 +12,12 @@ machine:
   same workloads: see [Best-effort forgo versions](#best-effort-forgo-versions).
 - `harness/` is the command that builds every side, runs them all and
   writes the results as JSON.
-- `alloc/` is separate from the comparison: general allocation-heavy
-  workloads for studying the runtime allocator's slow paths, with the
-  findings of [#194](https://github.com/lsegal/forgo/issues/194) in its
-  [README](alloc/README.md).
+- `gcshape/` checks how the garbage collector's workers and assists
+  behave in serial and many-goroutine programs, with the results of #195:
+  see [gcshape/README.md](gcshape/README.md).
+- `alloc/` runs general allocation-heavy workloads to measure the
+  runtime allocator's slow paths, with the results of #194:
+  see [alloc/README.md](alloc/README.md).
 
 ```bash
 cd bench
