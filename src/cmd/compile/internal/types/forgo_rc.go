@@ -165,14 +165,19 @@ type FgoFieldStep struct {
 	Field  *Field
 }
 
-// FgoRCPtrPath returns the fields selected, outermost first, to reach the
-// nogc pointer at byte offset off of a value of struct (or array) type t,
-// through its struct fields and array elements, or nil if no nogc pointer
-// starts there. The last step's field is the pointer.
-func FgoRCPtrPath(t *Type, off int64) []FgoFieldStep {
-	var path []FgoFieldStep
+// FgoRCPtrPath returns the type of the nogc pointer at byte offset off
+// of a value of struct (or array) type t, nested in its struct fields and
+// array elements, and the fields selected to reach it, outermost first.
+// The last field is the pointer, or an array holding it. It returns nil
+// if no nogc pointer starts there.
+func FgoRCPtrPath(t *Type, off int64) (path []FgoFieldStep, pt *Type) {
 	for {
 		switch {
+		case t.FgoIsRCPtr():
+			if off != 0 || len(path) == 0 {
+				return nil, nil
+			}
+			return path, t
 		case t.IsStruct():
 			var next *Field
 			for _, f := range t.Fields() {
@@ -182,45 +187,38 @@ func FgoRCPtrPath(t *Type, off int64) []FgoFieldStep {
 				}
 			}
 			if next == nil {
-				return nil
+				return nil, nil
 			}
 			path = append(path, FgoFieldStep{t, next})
-			if next.Type.FgoIsRCPtr() {
-				if off != next.Offset {
-					return nil
-				}
-				return path
-			}
 			off -= next.Offset
 			t = next.Type
 		case t.IsArray():
 			es := t.Elem().Size()
 			if es == 0 {
-				return nil
+				return nil, nil
 			}
 			off %= es
 			t = t.Elem()
 		default:
-			return nil
+			return nil, nil
 		}
 	}
 }
 
-// FgoPathImmutable reports whether the nogc pointer reached by path from
-// a counted object of struct type t never changes after construction:
-// either it is recursive (storing into it hands the object to the GC
-// first), or every field on the way is one of a local type that nogc
-// code never assigns (assigning a field nested in another counts as
+// FgoPathImmutable reports whether the nogc pointer of type pt reached by
+// path from a counted object of struct type t never changes after
+// construction: either it is recursive (storing into it hands the object
+// to the GC first), or every field on the way is one of a local type that
+// nogc code never assigns (assigning a field nested in another counts as
 // assigning the outer one, see cmd/compile/internal/fgorc).
-func FgoPathImmutable(t *Type, path []FgoFieldStep) bool {
+func FgoPathImmutable(t *Type, path []FgoFieldStep, pt *Type) bool {
 	if len(path) == 0 {
 		return false
 	}
-	leaf := path[len(path)-1].Field
-	if FgoTagged(leaf) {
+	if leaf := path[len(path)-1].Field; leaf.Type.FgoIsRCPtr() && FgoTagged(leaf) {
 		return false
 	}
-	if FgoRecursiveField(t, leaf) {
+	if FgoRecursivePtr(t, pt) {
 		return true
 	}
 	for _, st := range path {

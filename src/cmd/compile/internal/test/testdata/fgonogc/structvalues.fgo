@@ -1,0 +1,220 @@
+// Struct values holding nogc pointers count them, as counted objects do
+// their fields: what only they reach is released at its last use, right
+// when a nogc root returns, not handed off to the GC (#179). This covers
+// results (used, partly used and ignored), parameters, struct values
+// stored into fields of new and existing objects, nested in other struct
+// values, and the hand-offs that remain (globals, maps, fields through
+// which an object can reach itself).
+package main
+
+import (
+	"fmt"
+	"runtime"
+
+	"fgo/nogc"
+)
+
+type Quad struct {
+	Iter int32
+	Kids *quads
+}
+
+type quads struct{ A, B Quad }
+
+func build(d int) Quad {
+	return Quad{Iter: 1} if d == 0
+	return Quad{Iter: int32(d), Kids: &quads{A: build(d - 1), B: build(d - 1)}}
+}
+
+func leaves(q Quad) int {
+	return 1 if q.Kids == nil
+	return leaves(q.Kids.A) + leaves(q.Kids.B)
+}
+
+func sum(q Quad) int {
+	return int(q.Iter) if q.Kids == nil
+	return int(q.Iter) + sum(q.Kids.A) + sum(q.Kids.B)
+}
+
+// Pair nests struct values holding nogc pointers in another.
+type Pair struct{ L, R Quad }
+
+func mkPair(d int) Pair { return Pair{L: build(d), R: build(d + 1)} }
+
+// swap returns the borrowed pointers of its parameter.
+func swap(p Pair) Pair { return Pair{L: p.R, R: p.L} }
+
+// Named holds a string next to the pointer: objects holding it are
+// mixed, and still count the pointer.
+type Named struct {
+	Name string
+	Node *quads
+}
+
+type holder struct {
+	n   Named
+	tag int
+}
+
+type box struct {
+	q Quad
+	n int
+}
+
+// arr holds nogc pointers in an array, stored at indexes not known at
+// compile time.
+type arr struct{ kids [2]*quads }
+
+func (b *box) set(q Quad) { b.q = q }
+
+func (b *box) setKids(k *quads) { b.q.Kids = k }
+
+func fill(a *arr, i int, q Quad) { a.kids[i] = q.Kids }
+
+// first and passOn return what their borrowed parameter holds: each
+// result takes a reference of its own.
+//
+//go:noinline
+func first(q Quad) *quads { return q.Kids }
+
+//go:noinline
+func passOn(q Quad) Quad { return q }
+
+//fgo:nogc
+func runLeaves(d int) int { return leaves(build(d)) }
+
+//fgo:nogc
+func runPair(d int) int {
+	p := swap(mkPair(d))
+	return leaves(p.L)*100 + leaves(p.R)
+}
+
+//fgo:nogc
+func runIgnored(d int) int {
+	build(d)
+	_ = mkPair(d)
+	return int(build(d).Iter) // Kids is never read
+}
+
+//fgo:nogc
+func runBorrowed(d int) int {
+	q := build(d)
+	k := first(q)
+	r := passOn(q)
+	return nogc.Count(k)*100 + leaves(r)
+}
+
+//fgo:nogc
+func runFresh(d int) int {
+	h := &holder{n: Named{Name: "n", Node: build(d).Kids}, tag: 1}
+	b := &box{q: build(d), n: 2}
+	return leaves(Quad{Kids: h.n.Node}) + leaves(b.q)
+}
+
+//fgo:nogc
+func runSet(d int) (n, mid int) {
+	b := &box{q: build(d)}
+	b.set(build(d + 1)) // frees the first tree right away
+	mid = nogc.Live()
+	b.setKids(nil)
+	return leaves(b.q), mid
+}
+
+//fgo:nogc
+func runArr(d int) int {
+	a := &arr{}
+	for i := range 2 {
+		fill(a, i, build(d))
+	}
+	fill(a, 1, build(d)) // replaces the tree at index 1
+	return leaves(Quad{Kids: a.kids[0]}) + leaves(Quad{Kids: a.kids[1]})
+}
+
+var global Quad
+
+//fgo:nogc
+func runGlobal(d int) { global = build(d) }
+
+//fgo:nogc
+func runMap(d int) int {
+	m := map[int]Quad{}
+	m[0] = build(d)
+	return leaves(m[0])
+}
+
+// graft stores into a field through which t's object can reach itself:
+// t is handed off first.
+//
+//go:noinline
+func graft(t *quads, q Quad) { t.A = q }
+
+//fgo:nogc
+func runGraft(d int) bool {
+	q := build(d)
+	graft(q.Kids, build(d))
+	return nogc.HandedOff(q.Kids)
+}
+
+// collect runs the GC until n nogc objects are live, or gives up.
+func collect(n int) int {
+	for range 10 {
+		runtime.GC()
+		if nogc.Live() == n {
+			break
+		}
+	}
+	return nogc.Live()
+}
+
+func check(what string, got, want int) {
+	if got != want {
+		panic(fmt.Sprintf("%s: got %d, want %d", what, got, want))
+	}
+}
+
+func main() {
+	base := nogc.Live()
+	live := func() int { return nogc.Live() - base }
+
+	check("leaves", runLeaves(3), 8)
+	check("live after leaves", live(), 0)
+
+	check("pair", runPair(2), 8*100+4)
+	check("live after pair", live(), 0)
+
+	check("ignored", runIgnored(3), 3)
+	check("live after ignored", live(), 0)
+
+	check("borrowed", runBorrowed(3), 2*100+8)
+	check("live after borrowed", live(), 0)
+
+	check("fresh", runFresh(3), 16)
+	check("live after fresh", live(), 0)
+
+	n, mid := runSet(2)
+	check("set", n, 1)
+	check("live during set", mid-base, 1+7) // the box and the second tree
+	check("live after set", live(), 0)
+
+	check("arr", runArr(2), 8)
+	check("live after arr", live(), 0)
+
+	for range 100 {
+		runLeaves(4)
+		runPair(3)
+		runFresh(2)
+		runSet(3)
+		runArr(3)
+	}
+	check("live after loops", live(), 0)
+
+	// Hand-offs that remain: the GC frees what is no longer reachable.
+	runGlobal(3)
+	check("global", leaves(global), 8)
+	check("map", runMap(3), 8)
+	if !runGraft(2) {
+		panic("graft not handed off")
+	}
+	global = Quad{}
+	check("live after hand-offs", collect(base)-base, 0)
+}

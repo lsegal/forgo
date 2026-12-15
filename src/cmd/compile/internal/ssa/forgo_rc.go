@@ -338,9 +338,10 @@ func (p *fgoRCPass) stripFreshZero() {
 // fgoStructRefs reports whether t is a struct type holding nogc pointers
 // in its fields, or nested in its struct fields: the counting pass
 // follows each of those pointers in a value of t on its own (see
-// splitStructs). Pointers in arrays are not followed.
+// splitStructs). Pointers in arrays are not followed, nor those in
+// structs too large to be SSA values, which live in memory.
 func fgoStructRefs(t *types.Type) bool {
-	if !t.IsStruct() || t.IsFuncArgStruct() {
+	if !t.IsStruct() || t.IsFuncArgStruct() || !CanSSA(t) {
 		return false
 	}
 	for _, f := range t.Fields() {
@@ -436,6 +437,9 @@ func (p *fgoRCPass) splitStructs() {
 					continue
 				}
 				x := canon(a)
+				if x.Op == OpDereference {
+					continue // in memory
+				}
 				if x.Op == OpStructMake {
 					if x != a {
 						u.SetArg(i, x)
@@ -557,11 +561,25 @@ func (p *fgoRCPass) lowerStores() {
 				continue
 			case OpStore, OpMove, OpZero:
 				// Into the object, or into another new one.
-				if b2, _ := fgoAddrBase(m.Args[0]); b2 != base && !(b2 != nil && b2.Op == OpSelectN && fgoIsCall(b2.Args[0]) && p.isNew(b2.Args[0].Aux.(*AuxCall).Fn)) {
+				b2, off2 := fgoAddrBase(m.Args[0])
+				if b2 != base && !(b2 != nil && b2.Op == OpSelectN && fgoIsCall(b2.Args[0]) && p.isNew(b2.Args[0].Aux.(*AuxCall).Fn)) {
 					return nil
 				}
 				if m.Op == OpStore && fgoAlias(m.Args[1]) == base || m.Op == OpMove && fgoAddrBaseOrNil(m.Args[1]) == base {
 					return nil
+				}
+				if b2 == base && m.Op != OpZero && !(m.Op == OpStore && m.Args[1].Op == OpConstNil) {
+					// An earlier store into the same field leaves a
+					// reference there for this one to release.
+					var size int64
+					if m.Op == OpStore {
+						size = m.Aux.(*types.Type).Size()
+					} else {
+						size = m.AuxInt
+					}
+					if off2 < 0 || off2 < off+f.Config.PtrSize && off < off2+size {
+						return nil
+					}
 				}
 				continue
 			case OpSelectN:
@@ -616,7 +634,7 @@ func (p *fgoRCPass) lowerStores() {
 			fn := p.syms.store
 			var fld *types.Field
 			if base != nil && off >= 0 {
-				fld = fgoRCLeaf(base.Type.Elem(), off) // maybe nested in a field or array element
+				fld, _ = fgoRCLeaf(base.Type.Elem(), off) // maybe nested in a field or array element
 			}
 			if tf := fgoTaggedAddr(st.Args[0]); tf != nil {
 				fld = tf // maybe nested in a field or array element
@@ -626,11 +644,11 @@ func (p *fgoRCPass) lowerStores() {
 				base = st.Args[0] // a tagged field of memory nogc code does not count
 			}
 			fromNogc := p.fromNogc(base, map[*Value]bool{})
-			recursive := fld != nil && base.Type.Elem().IsStruct() && types.FgoRecursiveField(base.Type.Elem(), fld)
-			if fld == nil && off < 0 && fgoIsRef(base) {
-				// An array element at an index not known here.
-				recursive = base.Type.Elem().IsStruct() && types.FgoRecursivePtr(base.Type.Elem(), st.Aux.(*types.Type))
-			}
+			// Whether the object can reach itself through the field
+			// (maybe nested, or an array element at an index not known
+			// here), from the type of the pointer stored.
+			recursive := (fld != nil || off < 0 && fgoIsRef(base)) && base.Type.Elem().IsStruct() &&
+				types.FgoRecursivePtr(base.Type.Elem(), st.Aux.(*types.Type))
 			if recursive {
 				fn = p.syms.storeGC
 				if tagged {
@@ -1267,11 +1285,11 @@ func fgoImmutableAt(t *types.Type, off int64, lt *types.Type) bool {
 // in a struct field or array element of struct type t, at offset off, is
 // never reassigned after construction.
 func fgoNestedImmutable(t *types.Type, off int64, lt *types.Type) bool {
-	path := types.FgoRCPtrPath(t, off)
-	if len(path) < 2 || !types.Identical(path[len(path)-1].Field.Type, lt) {
-		return false
+	path, pt := types.FgoRCPtrPath(t, off)
+	if path == nil || !types.Identical(pt, lt) || len(path) == 1 && path[0].Field.Type.FgoIsRCPtr() {
+		return false // not nested (fgoImmutableAt looks at those)
 	}
-	return types.FgoPathImmutable(t, path)
+	return types.FgoPathImmutable(t, path, pt)
 }
 
 // hoistLoads lets loads (and nil checks) from an existing nogc object read
@@ -1644,16 +1662,18 @@ func fgoRCFieldAt(a *Value) bool {
 		// An array element at an index not known here.
 		return a.Type.IsPtr() && a.Type.Elem().FgoIsRCPtr() && fgoArrayRefs(base.Type.Elem())
 	}
-	return types.FgoRCPtrPath(base.Type.Elem(), off) != nil
+	path, _ := types.FgoRCPtrPath(base.Type.Elem(), off)
+	return path != nil
 }
 
-// fgoRCLeaf returns the nogc pointer field at offset off of struct type t,
-// nested in its struct fields and array elements, or nil.
-func fgoRCLeaf(t *types.Type, off int64) *types.Field {
-	if path := types.FgoRCPtrPath(t, off); path != nil {
-		return path[len(path)-1].Field
+// fgoRCLeaf returns the field holding the nogc pointer at offset off of
+// struct type t (the pointer, or an array of them, maybe nested in other
+// struct fields and array elements) and the pointer's type, or nils.
+func fgoRCLeaf(t *types.Type, off int64) (*types.Field, *types.Type) {
+	if path, pt := types.FgoRCPtrPath(t, off); path != nil {
+		return path[len(path)-1].Field, pt
 	}
-	return nil
+	return nil, nil
 }
 
 // fgoArrayRefs reports whether a value of type t has an array holding
@@ -2850,8 +2870,8 @@ func fgoImmutableField(t *types.Type, off int64) bool {
 			return types.FgoFieldImmutable(t, fld)
 		}
 	}
-	if leaf := fgoRCLeaf(t, off); leaf != nil {
-		return fgoNestedImmutable(t, off, leaf.Type)
+	if _, pt := fgoRCLeaf(t, off); pt != nil {
+		return fgoNestedImmutable(t, off, pt)
 	}
 	return false
 }
@@ -3353,8 +3373,8 @@ func fgoRCPtrFieldAt(t *types.Type, off int64, ft *types.Type) bool {
 	if !t.IsStruct() {
 		return false
 	}
-	leaf := fgoRCLeaf(t, off)
-	return leaf != nil && types.Identical(leaf.Type, ft)
+	_, pt := fgoRCLeaf(t, off)
+	return pt != nil && types.Identical(pt, ft)
 }
 
 func (p *fgoRCPass) shadowOf(d *fgoDef) *ir.Name {
