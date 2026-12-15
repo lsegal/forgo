@@ -188,18 +188,6 @@ func fgoBorrowable(fn *ir.Func, p *ir.Name, f *types.Field) string {
 		callee := ir.StaticCalleeName(call.Fun)
 		return callee != nil && callee == self
 	}
-	// fieldOf reports the field of p that n selects, if n is p.f.
-	fieldOf := func(n ir.Node) *types.Field {
-		if n.Op() != ir.ODOTPTR {
-			return nil
-		}
-		sel := n.(*ir.SelectorExpr)
-		if sel.X != p {
-			return nil
-		}
-		return sel.Selection
-	}
-
 	// Part 1: every use of p only reads through it.
 	why := ""
 	var uses func(n ir.Node) bool
@@ -304,16 +292,21 @@ func fgoBorrowable(fn *ir.Func, p *ir.Name, f *types.Field) string {
 		if n.Op() == ir.OCLOSURE {
 			return
 		}
-		if n.Op() == ir.OCALLFUNC {
-			call := n.(*ir.CallExpr)
-			if isSelf(call) && idx < len(call.Args) {
-				arg := call.Args[idx]
-				if fld := fieldOf(arg); fld != nil {
-					calls++
-					if stmt != nil && ir.Any(stmt, func(m ir.Node) bool { return m != arg && fieldOf(m) == fld }) {
-						keeps++
-					}
-				}
+		var arg ir.Node
+		switch n.Op() {
+		case ir.OCALLFUNC:
+			if call := n.(*ir.CallExpr); isSelf(call) && idx < len(call.Args) {
+				arg = call.Args[idx]
+			}
+		case ir.OINLCALL:
+			// fn inlined into itself, one level deep: the argument is
+			// assigned to the inlined copy of p.
+			arg = fgoInlinedArg(n.(*ir.InlinedCallExpr), self, idx)
+		}
+		if fld := fgoFieldOfOrNil(arg, p); fld != nil {
+			calls++
+			if stmt != nil && ir.Any(stmt, func(m ir.Node) bool { return m != arg && fgoFieldOfOrNil(m, p) == fld }) {
+				keeps++
 			}
 		}
 		ir.DoChildren(n, func(m ir.Node) bool { walk(m, stmt); return false })
@@ -328,6 +321,43 @@ func fgoBorrowable(fn *ir.Func, p *ir.Name, f *types.Field) string {
 		return "its recursive calls may get the last references to the fields of " + p.Sym().Name
 	}
 	return ""
+}
+
+// fgoFieldOfOrNil returns the field of p that n selects, if n is p.f,
+// and nil otherwise (also for a nil n).
+func fgoFieldOfOrNil(n ir.Node, p *ir.Name) *types.Field {
+	if n == nil || n.Op() != ir.ODOTPTR {
+		return nil
+	}
+	sel := n.(*ir.SelectorExpr)
+	if sel.X != p {
+		return nil
+	}
+	return sel.Selection
+}
+
+// fgoInlinedArg returns the argument inlined call n of self passes as
+// its parameter idx, or nil if n inlines another function.
+func fgoInlinedArg(n *ir.InlinedCallExpr, self *ir.Name, idx int) ir.Node {
+	isSelf := false
+	var as *ir.AssignListStmt
+	for _, x := range n.Init() {
+		switch x.Op() {
+		case ir.OINLMARK:
+			isSelf = base.Ctxt.InlTree.InlinedFunction(int(x.(*ir.InlineMarkStmt).Index)) == self.Linksym()
+		case ir.OAS2:
+			if a := x.(*ir.AssignListStmt); a.Def && len(a.Lhs) == len(a.Rhs) {
+				as = a
+			}
+		}
+	}
+	if !isSelf || as == nil || idx >= len(as.Lhs) {
+		return nil
+	}
+	if l, ok := as.Lhs[idx].(*ir.Name); !ok || !l.InlFormal() {
+		return nil
+	}
+	return as.Rhs[idx]
 }
 
 // fgoRootedAt reports whether n addresses memory inside the object p
