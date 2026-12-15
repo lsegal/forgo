@@ -1,0 +1,156 @@
+// A trie whose children are stored inline in a slice of structs that
+// themselves hold slices (bench/nogcopt's trie). nogc code reads the
+// children through a slice loaded from the parent's field, searching it
+// without counting its array while nothing can change the field (#201),
+// shifts them with slices.Insert, and walks down through pointers into
+// the array. Reads after the field is reassigned, or after a call that
+// may reassign it, still see the old array.
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"slices"
+
+	"fgo/nogc"
+)
+
+type Trie struct {
+	Ch    byte
+	Count int
+	Kids  []Trie
+}
+
+// child returns the index of t's child for c, or where it would go.
+func (t *Trie) child(c byte) (int, bool) {
+	kids := t.Kids
+	lo, hi := 0, len(kids)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if kids[m].Ch < c {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo, lo < len(kids) && kids[lo].Ch == c
+}
+
+func insertWord(t *Trie, w string) {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			t.Kids = slices.Insert(t.Kids, j, Trie{Ch: w[i]})
+		}
+		t = &t.Kids[j]
+	}
+	t.Count++
+}
+
+func lookup(t *Trie, w string) int {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		return 0 if !ok
+		t = &t.Kids[j]
+	}
+	return t.Count
+}
+
+func trieSum(t *Trie) uint64 {
+	s := uint64(t.Ch)*31 + uint64(t.Count)
+	for i := range t.Kids {
+		s = s*1_000_003 + trieSum(&t.Kids[i])
+	}
+	return s
+}
+
+// words inserts in an order that shifts existing children right (each
+// later letter sorts before earlier ones) as well as appending.
+var words = []string{"zeta", "zero", "alpha", "alps", "zest", "beta", "al", "alpha", "be", "zz", "a", "ab", "zeta"}
+
+// replaced reads a child through a slice loaded before t.Kids is
+// replaced.
+//
+//go:noinline
+func replaced(t *Trie) byte {
+	kids := t.Kids
+	t.Kids = nil
+	return kids[len(kids)-1].Ch
+}
+
+//go:noinline
+func regrow(t *Trie) {
+	t.Kids = append(slices.Clone(t.Kids), Trie{Ch: '~'})
+}
+
+// called reads a child through a slice loaded before a call that
+// replaces t.Kids.
+//
+//go:noinline
+func called(t *Trie) byte {
+	kids := t.Kids
+	regrow(t)
+	return kids[0].Ch + kids[len(kids)-1].Ch
+}
+
+// run builds a trie and checks it, all in nogc code, which holds the
+// only reference to the root.
+//
+//fgo:nogc
+func run(base int) (string, string) {
+	t := &Trie{}
+	for _, w := range words {
+		insertWord(t, w)
+	}
+	if n := nogc.Count(t); n != 1 {
+		panic(fmt.Sprint("count after inserts: ", n))
+	}
+	if n := nogc.Live() - base; n != 1 {
+		panic(fmt.Sprint("live after inserts: ", n))
+	}
+	var s string
+	for _, w := range append(words, "alp", "q", "zetas") {
+		s += fmt.Sprint(lookup(t, w), " ")
+	}
+	s += fmt.Sprint(trieSum(t))
+	if n := nogc.Count(t); n != 1 {
+		panic(fmt.Sprint("count after lookups: ", n))
+	}
+	c := called(t)
+	n := len(t.Kids)
+	r := replaced(t)
+	if n := nogc.Live() - base; n != 1 {
+		panic(fmt.Sprint("live after edits: ", n))
+	}
+	return s, fmt.Sprint(c, " ", n, " ", r, " ", len(t.Kids))
+}
+
+func gcRun() (string, string) {
+	t := &Trie{}
+	for _, w := range words {
+		insertWord(t, w)
+	}
+	var s string
+	for _, w := range append(words, "alp", "q", "zetas") {
+		s += fmt.Sprint(lookup(t, w), " ")
+	}
+	s += fmt.Sprint(trieSum(t))
+	c := called(t)
+	n := len(t.Kids)
+	r := replaced(t)
+	return s, fmt.Sprint(c, " ", n, " ", r, " ", len(t.Kids))
+}
+
+func main() {
+	runtime.GC()
+	base := nogc.Live()
+	want, wantEdits := gcRun()
+	got, gotEdits := run(base)
+	if got != want || gotEdits != wantEdits {
+		panic(fmt.Sprintf("nogc: %s / %s\ngc:   %s / %s", got, gotEdits, want, wantEdits))
+	}
+	if n := nogc.Live() - base; n != 0 {
+		panic(fmt.Sprint("leaked ", n))
+	}
+	fmt.Println(got, gotEdits)
+}
