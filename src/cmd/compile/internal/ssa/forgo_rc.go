@@ -916,9 +916,8 @@ func (p *fgoRCPass) countedAt(b *Block, pos src.XPos, ptr, m *Value, nv func(*Va
 // fgoRCDecAll, fgoRCDropReuseKeep, fgoRCDropReuseAll) and fgoRCDropReuse
 // into inline code for their common case, a counted object (see
 // inlineCounts) whose count is above one, so that nothing is freed: count
-// the kept fields, with fgoRCInc calls that inlineCounts then inlines,
-// and decrement the count. A reuse token is then nil. Anything else still
-// calls the runtime. It runs before inlineCounts.
+// the kept fields and decrement the count, as runtime.fgoDecKept does. A
+// reuse token is then nil. Anything else still calls the runtime.
 func (p *fgoRCPass) inlineDrops() {
 	f := p.f
 	if f.Config.PtrSize != 8 {
@@ -939,6 +938,7 @@ func (p *fgoRCPass) inlineDrops() {
 		}
 	}
 	ts := f.Config.Types
+	incSlow := p.lookup("fgoRCIncSlow")
 	for _, call := range calls {
 		b := call.Block
 		pos := call.Pos.WithNotStmt()
@@ -1000,13 +1000,35 @@ func (p *fgoRCPass) inlineDrops() {
 		_, smem, sres := p.callAt(slow, pos, fn, args, results, m)
 		slow.AddEdgeTo(cont)
 
-		// A counted object's nogc pointer fields hold only nogc objects
-		// (or nil), which keep the references they had.
+		// Count the kept fields, as runtime.fgoIncObj does: a counted
+		// object's nogc pointer fields hold only nogc objects (or nil), so
+		// a field needs no arena check, and only one whose count is
+		// held or shared (marked in its top two bits) changes it
+		// atomically, in fgoRCIncSlow.
 		mem := m
 		for k := keep; k != 0; k &= k - 1 {
 			off := int64(bits.TrailingZeros64(k)) * 8
 			fld := shared.NewValue2(pos, OpLoad, ts.BytePtr, shared.NewValue1I(pos, OpOffPtr, ts.BytePtrPtr, off, ptr), mem)
-			_, mem, _ = p.callAt(shared, pos, p.syms.inc, []*Value{fld}, nil, mem)
+			nn, plain, atomic, next := f.NewBlock(BlockIf), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain), f.NewBlock(BlockPlain)
+			nn.Pos, plain.Pos, atomic.Pos, next.Pos = pos, pos, pos, pos
+			shared.Kind = BlockIf
+			shared.SetControl(shared.NewValue1(pos, OpIsNonNil, ts.Bool, fld))
+			shared.AddEdgeTo(nn)
+			shared.AddEdgeTo(next)
+			fh := nn.NewValue1I(pos, OpOffPtr, ts.UintptrPtr, -16, fld)
+			frc := nn.NewValue2(pos, OpLoad, ts.Uintptr, fh, mem)
+			marked := nn.NewValue2(pos, OpAnd64, ts.Uintptr, frc, p.uintptrConst(-1<<62))
+			nn.SetControl(nn.NewValue2(pos, OpEq64, ts.Bool, marked, p.uintptrConst(0)))
+			nn.Likely = BranchLikely
+			nn.AddEdgeTo(plain)
+			nn.AddEdgeTo(atomic)
+			pmem := plain.NewValue3A(pos, OpStore, types.TypeMem, ts.Uintptr, fh, plain.NewValue2(pos, OpAdd64, ts.Uintptr, frc, p.uintptrConst(1)), mem)
+			plain.AddEdgeTo(next)
+			_, amem, _ := p.callAt(atomic, pos, incSlow, []*Value{fld}, nil, mem)
+			atomic.AddEdgeTo(next)
+			// next's predecessors: shared, plain, atomic.
+			mem = next.NewValue3(pos, OpPhi, types.TypeMem, mem, pmem, amem)
+			shared = next
 		}
 		mem = shared.NewValue3A(pos, OpStore, types.TypeMem, ts.Uintptr, hdr, shared.NewValue2(pos, OpSub64, ts.Uintptr, rc, p.uintptrConst(1)), mem)
 		shared.AddEdgeTo(cont)
