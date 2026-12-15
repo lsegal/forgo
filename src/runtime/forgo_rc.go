@@ -1044,10 +1044,12 @@ func fgoRCHandoff(p unsafe.Pointer) {
 	}
 	fgoHandOne(p)
 	work := []unsafe.Pointer{p}
+	handed := []unsafe.Pointer{p}
 	hand := func(c unsafe.Pointer) {
 		if s := fgoState(c); s == fgoCounted || s == fgoShared {
 			fgoHandOne(c)
 			work = append(work, c)
+			handed = append(handed, c)
 		}
 	}
 	for len(work) > 0 {
@@ -1097,6 +1099,29 @@ func fgoRCHandoff(p unsafe.Pointer) {
 			}
 		}
 	}
+	fgoShadeHanded(handed)
+}
+
+// fgoShadeHanded shades the pointers held by objs, objects just handed
+// off, if the GC is marking. A hand-off during marking counts the object
+// as reached in this cycle (fgoHandOne), as an allocation then is, so
+// the GC does not scan it until the next one. But a counted object can
+// hold GC pointers that no write barrier saw (the stores that fill in a
+// new object have none), and that nothing else may hold any more: the
+// GC would free those objects while the handed-off one still points to
+// them.
+func fgoShadeHanded(objs []unsafe.Pointer) {
+	if !writeBarrier.enabled {
+		return
+	}
+	mp := acquirem()
+	gcw := &mp.p.ptr().gcw
+	for _, x := range objs {
+		if typ := fgoHdrOf(x).typ; typ != nil && typ.PtrBytes != 0 {
+			scanblock(uintptr(x), typ.PtrBytes, getGCMask(typ), gcw, nil)
+		}
+	}
+	releasem(mp)
 }
 
 // fgoHandBuf hands buffer data, which a field of an object being handed

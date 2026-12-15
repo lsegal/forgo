@@ -62,6 +62,27 @@ var FgoGCTypes = map[*Type]bool{}
 // which its inline checks pass over with one comparison.
 func FgoAllocGC(t *Type) bool { return FgoGCTypes[t] }
 
+// FgoStrictAllocTypes records the types of FgoGCTypes that strict nogc
+// code allocates anyway, as counted objects (it never hands off). The
+// nogc checker fills it in after escape analysis, before any function is
+// compiled.
+var FgoStrictAllocTypes = map[*Type]bool{}
+
+// FgoUncounted reports whether nogc code that is not strict leaves the
+// pointers to struct type t uncounted: no increments, decrements or
+// count checks for them, as for any other GC pointer. That holds for the
+// types it allocates on the GC heap (FgoAllocGC) that strict code does
+// not allocate as counted objects: the package's other nogc code then
+// never makes a counted object of the type, and what other code passes
+// in is handed off already, or borrowed for a call that only reads it.
+//
+// Only the pointer itself goes uncounted: the nogc pointers such an
+// object holds are counted as ever. Storing a counted object into one
+// hands it to the GC, as storing it into any GC object does, and storing
+// a pointer of type t into a counted object still goes through the
+// runtime, which hands the counted object off.
+func FgoUncounted(t *Type) bool { return FgoGCTypes[t] && !FgoStrictAllocTypes[t] }
+
 // FgoFieldImmutable reports whether field f of struct type t never changes
 // in a counted object after construction: recursive pointer fields never
 // do (assigning one hands the object to the GC first), and other fields of
