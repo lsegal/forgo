@@ -1,0 +1,28 @@
+---
+title: `throw` — fail a function out with a new error
+nav: `throw`
+description: Return a new error from a function in one statement, with zero values filled in for the other results.
+legacy: throw
+---
+<p><code>throw EXPR</code> returns immediately from the enclosing function, passing <code>EXPR</code> through as the last (error) result and a zero value for every other result. <code>throw "some text"</code> is sugar for <code>throw errors.New("some text")</code> — the two forms are exactly equivalent.</p>
+  <pre>func makeThing(s string) (*Thing, error) {
+	if s == "" {
+		<span style="color:var(--color-accent-2-700);font-weight:600">throw</span> errors.New(<span style="color:var(--color-accent-700)">"empty"</span>)     <span style="color:var(--color-neutral-600)">// same as: return nil, errors.New("empty")</span>
+	}
+	return &amp;Thing{name: s}, nil
+}
+
+<span style="color:var(--color-neutral-600)">// throw "text" (a bare string literal) is sugar for throw errors.New("text")</span>
+func makeThing2(s string) (*Thing, error) {
+	if s == "" {
+		<span style="color:var(--color-accent-2-700);font-weight:600">throw</span> <span style="color:var(--color-accent-700)">"empty"</span>                 <span style="color:var(--color-neutral-600)">// same as: throw errors.New("empty")</span>
+	}
+	return &amp;Thing{name: s}, nil
+}</pre>
+  <ul>
+    <li><code>throw</code> works in any function (or func literal) whose <strong>last result's type is spelled <code>error</code></strong> — unlike <code>?</code>, it doesn't need that result to be named, since it builds the <code>return</code>'s value list directly instead of relying on Go's naked-return zero-initialization.</li>
+    <li>Every result before the last needs a zero value the compiler can work out from its syntax alone: pointer, slice, map, chan, func, interface (including <code>any</code>/<code>error</code>), or a basic type. A named struct, array, or other defined type isn't nil-able and can't be zeroed without a type checker, so <code>throw</code> there is a compile error — <code>no default value for &lt;result&gt;</code> — naming exactly which result couldn't be zeroed; fall back to a manual <code>return</code> for that function.</li>
+    <li><code>throw "literal text"</code> requires the file to already have <code>import "errors"</code> (under any name, or <code>.</code>) — a package's import graph is computed from the literal source text before the compiler runs, so an import added only during compilation wouldn't be visible to it. <code>throw errors.New(...)</code> has no such requirement since you're already spelling out the import yourself.</li>
+    <li><code>throw</code> is a <strong>contextual</strong> keyword, not a reserved word — plain Go code that uses <code>throw</code> as an ordinary identifier or function name (like <code>runtime.throw</code> in the standard library) is completely unaffected. <code>throw</code> is only read as the statement when immediately followed by a new operand; <code>throw(x)</code>, <code>throw.field</code>, <code>throw = x</code>, and a bare <code>throw</code> all still parse as the identifier <code>throw</code>.</li>
+  </ul>
+  <p>Runnable: <code>examples/tryop/chain.fgo</code> for a version using both <code>throw</code> forms.</p>

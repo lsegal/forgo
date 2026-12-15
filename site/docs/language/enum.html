@@ -1,0 +1,36 @@
+---
+title: `enum` — sum types with exhaustive `switch`
+nav: `enum` sum types
+description: Declare sum types whose switch statements the compiler checks for exhaustiveness.
+legacy: enum
+---
+<p>An enum is a closed set of variants, each of which can carry its own fields, like Rust's <code>enum</code>. Values are taken apart with an ordinary type switch, and the compiler rejects a switch that doesn't handle every variant.</p>
+  <pre>type Shape enum {
+	Circle(radius float64)
+	Rect(w, h float64)
+	Empty
+}
+
+func area(s Shape) float64 {
+	switch v := s.(type) {
+	case Shape.Circle:
+		return math.Pi * v.radius * v.radius
+	case Shape.Rect:
+		return v.w * v.h
+	case Shape.Empty:
+		return 0
+	}
+}
+
+area(Shape.Circle(2))
+<span style="color:var(--color-neutral-600)">// Leave out a case:
+// switch on Shape is not exhaustive: missing case Shape.Empty</span></pre>
+  <ul>
+    <li>Variants are a name, optionally followed by fields written like parameters: named (<code>Rect(w, h float64)</code>) or positional (<code>Some(T)</code>). Enums can be generic (<code>type Option[T any] enum { Some(T); None }</code>) and have methods.</li>
+    <li>Build values with constructors, type-checked like calls: <code>Shape.Circle(2)</code>, <code>Shape.Empty</code>. A generic enum infers its type arguments (<code>Option.Some(1)</code> is an <code>Option[int]</code>), or spell them out: <code>Option[int].None</code>.</li>
+    <li>Match with <code>switch v := x.(type)</code>. In a case naming one variant with fields, <code>v</code> holds its fields (<code>v.radius</code>; positional ones are <code>v._0</code>, <code>v._1</code>, ...). In a case naming several variants, a unit variant, or <code>default</code>, <code>v</code> is the enum value.</li>
+    <li>A switch without <code>default</code> must name every variant, so adding a variant breaks every switch that misses it. An expression switch over an enum of unit variants is checked the same way.</li>
+    <li>Values are a tag plus each variant's fields, stored inline: no interface boxing. The zero value is the first variant with zero fields; values compare with <code>==</code> when all fields are comparable; <code>%v</code> prints <code>Circle{2}</code>, <code>%+v</code> <code>Rect{w:1 h:2}</code>, <code>%#v</code> <code>main.Shape.Rect(1, 2)</code>.</li>
+    <li>Reflection and encoders see the representation: a struct whose first field <code>_tag</code> carries the tag <code>fgo:"enum"</code>, then one field per variant. Give an enum <code>MarshalJSON</code> methods to control its encoding.</li>
+  </ul>
+  <p>Runnable: <code>examples/enum</code></p>

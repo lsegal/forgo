@@ -1,0 +1,44 @@
+---
+title: `forgo run --watch` — hot reload
+nav: Hot reload
+description: Patch changed functions into a running program without restarting it.
+legacy: hotreload
+---
+<pre>$ forgo run --watch ./examples/hotreload
+pid 44081 — edit render() in examples/hotreload/main.fgo and save
+tick 1
+tick 2
+...                                    <span style="color:var(--color-neutral-600)"># edit render(), save</span>
+<span style="color:var(--color-accent-2-700);font-weight:600">forgo: reloaded 1 function in 11.9s</span>
+GEN1 tick 104 (worker beat 51, 104 in history, up 51s)
+GEN1 tick 105</pre>
+  <p>Edit a function, save, and the running program picks up the new code without restarting. Its goroutines keep running, its heap is untouched, and every package-level variable keeps the value it had — counters keep counting, caches stay warm, open files and connections stay open. This is the same thing Dart and Flutter do, done for an ahead-of-time compiled language. Note the tick count and the uptime above: same process, new code.</p>
+
+  <h2 id="how-it-works">How it works</h2>
+  <p>A Go binary is fully linked ahead of time, so "inject new code" has to mean something concrete:</p>
+  <ol>
+    <li>The first build is an ordinary one, except the linker also writes down a <strong>record</strong> of everything it linked: for each symbol, its address in the binary and a digest of its contents together with the names its relocations point at.</li>
+    <li>The program starts with a small agent (<code>runtime/fgohot</code>) linked in. The agent reserves half a gigabyte of address space within reach of the program's own code and tells the watcher where it is.</li>
+    <li>On save, the whole program is linked again, against that record. Any symbol whose digest is unchanged is <strong>pinned</strong>: it keeps the address it already occupies in the running process, and is left out of the output entirely. Only what changed, plus anything genuinely new, is laid out into the reserved region. This is the step that preserves state — nothing is copied, migrated, or re-initialized, because nothing moved.</li>
+    <li>The agent maps the resulting image, registers its <code>moduledata</code> with the runtime, runs the initializers of packages that are new, and finally overwrites the first five bytes of each changed function with a jump to its new body, with the world stopped.</li>
+  </ol>
+  <p>A function already executing finishes its current call in the old code; the next call runs the new code. Dart's hot reload makes the same bargain.</p>
+  <p><strong>A change inside a function that is already running and never returns doesn't take effect</strong>, because the patch only redirects future calls, and there is no future call. The most common way to hit this is editing code written directly in <code>main()</code>'s own loop body — move logic you want to be reloadable into an ordinary function that gets called repeatedly, and edit that instead. (Flutter's hot reload has the identical rule for a <code>State.build()</code> that's already mid-execution.)</p>
+
+  <h2 id="changing-types">Changing types, signatures and initialization</h2>
+  <p>No edit needs a restart. When an edit changes a type, the type is thrown away and rebuilt: the reload carries a fresh type descriptor, and everything that refers to the type is rebuilt against it, so the new code sees the new type throughout. Values already in the process keep the descriptor they were built with, and package-level variables keep their values.</p>
+  <ul>
+    <li><strong>A function's signature changed.</strong> The function is redirected to its new body, and everything that refers to it is rebuilt with it.</li>
+    <li><strong>A package's initialization changed.</strong> A new <code>init</code> function runs once; ones the program already ran are not run again. Variable initialization is not re-run, since that would reset the program's state, and the watcher prints a note.</li>
+  </ul>
+
+  <h2 id="limits">Limits</h2>
+  <ul>
+    <li>linux, macOS, and windows.</li>
+    <li>On Windows, the watched build always uses <code>-buildmode=exe</code>, overriding the toolchain's PIE-by-default on windows/amd64, so a hot link's addresses stay meaningful from one run to the next. The linker refuses to hot-link a PIE binary outright rather than silently producing bad relocations.</li>
+    <li>Windows images are never handed to the OS's PE loader — the agent maps them itself, resolving the image's own Import Address Table by walking the PE import directory and calling <code>GetProcAddress</code> directly.</li>
+    <li>The watched build compiles with inlining disabled (<code>-gcflags=all=-l</code>), so changing a function cannot leave stale copies of its body inside callers that are not being replaced. Watch mode is therefore slower than a normal build — it is a development mode, not a production one.</li>
+    <li>Each reload consumes a slice of the reserved region; after a few hundred reloads the program must be restarted. It says so when that happens.</li>
+    <li>A reload links the whole program, so it costs about as long as a link, not as long as a build from scratch — under a second to a couple of seconds for a small program on a native filesystem.</li>
+    <li><code>--watch</code> runs the package with default build flags; other build flags passed alongside it are not yet forwarded to the watched build.</li>
+  </ul>

@@ -1,0 +1,28 @@
+---
+title: `//fgo:macro` functions — AST macros
+nav: `//fgo:macro` AST macros
+description: Write macros in Go that receive and return syntax trees at compile time.
+legacy: macros
+---
+<p>A function marked <code>//fgo:macro</code> receives the <em>unevaluated</em> syntax tree of each of its call-site arguments and returns a syntax tree that is spliced into the caller's code in place of the macro call — before type checking runs. Macro functions are never type-checked or compiled themselves; they exist purely at compile time and are removed from the AST once expanded.</p>
+  <pre><span style="color:var(--color-accent-2-700);font-weight:600">//fgo:macro</span>
+func double(x Node) Node {
+	return Quote(func() {
+		Splice(x) + Splice(x)
+	})
+}
+
+double(compute()) <span style="color:var(--color-neutral-600)">// expands to: compute() + compute()</span></pre>
+  <ul>
+    <li><code>Quote(func(){ ... })</code> captures the function literal's body as an AST template without evaluating it. A single-expression template unwraps so the macro can be used in expression position; anything else is treated as a statement-position macro.</li>
+    <li><code>Splice(x)</code> marks a point in a quoted template where the tree bound to local variable <code>x</code> (a macro parameter, or something quoted) is substituted in. A computed int, float, string or bool is substituted as an untyped literal.</li>
+    <li><code>Literal(x)</code> is the value of an argument that is a string or number literal; anything else is a compile error at that argument.</li>
+    <li>Macro bodies can use the control flow and locals comptime functions support, and call <code>//fgo:comptime</code> functions, imported ones included, <code>fmt.Sprintf</code>, <code>strconv.Itoa</code>, <code>comptime/embed</code> and <code>comptime/json</code>, so a macro can parse a string literal and expand to different code depending on the result.</li>
+    <li>Macro bodies and the comptime functions they call can use package-level constants, including those of imported packages. A constant whose value depends on the macro using it is a compile error, and so is one of the package being compiled whose value needs something comptime functions can’t do, such as <code>unsafe.Sizeof</code>.</li>
+    <li><code>Node</code> is <code>ast.Node</code> from <code>comptime/ast</code>. Import that package to look into an argument (its kind, children, names, literal values and position) or to build any expression, type, statement or declaration out of computed parts. <code>ast.Declare</code> adds package-level types, functions, variables and constants next to the code that replaces the call.</li>
+    <li>Macros are hygienic: what a macro declares gets a new name in each expansion, so it never collides with the caller's names or another expansion's. <code>ast.CallerIdent("name")</code> is the explicit way to use or declare a name the caller sees.</li>
+    <li>A macro reports errors in its arguments with <code>n.Error(msg)</code>, and errors inside a string literal with <code>n.ErrorAt(offset, msg)</code> or <code>n.ErrorRange(start, end, msg)</code>. The compiler and <code>forgo vet</code> report them at the exact line and column in the source, also in raw strings of several lines and after escape sequences. One call can report several.</li>
+    <li><code>n.Parts()</code> splits a string literal at its <code>${expr}</code> holes into text, hole, text, …, text. A hole holds any one Go expression, with the caller’s names; errors in it are reported at their line and column inside the literal, and <code>$${</code> is <code>${</code> as text. <code>${</code> means nothing in any other string. <a href="#embedded">Embedded languages</a> shows a library built on it.</li>
+    <li>Macro calls are expanded in every kind of expression and statement, recursively into the result, and in package-level <code>var</code>/<code>const</code> initializers. A macro is called by its name, or as <code>pkg.Macro(...)</code> if another package exports it; names in an exported macro's template, unexported ones included, then mean what they mean in the macro's own file.</li>
+    <li>A macro marked <code>//fgo:macro typed</code> expands during type checking and can ask about types, with <code>x.Type()</code>, <code>x.Mode()</code> and <code>ast.Lookup</code> from <code>comptime/ast</code>. It works for the holes of a string too: <code>text.Parts()[1].Type()</code>. The call has the type of what it expands to, so its result can be passed to another typed macro, and <code>macro(...)?</code> works. Typed macros can be exported like ordinary ones, and forgopls expands them too.</li>
+  </ul>

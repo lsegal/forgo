@@ -1,0 +1,23 @@
+---
+title: Struct literal arguments — `f({...})`
+nav: Struct literal arguments
+description: Pass a struct literal argument, or a pointer to one, without repeating its type name.
+legacy: structargs
+---
+<p>When a parameter's type is a struct type <code>T</code> or a pointer type <code>*T</code>, a call can leave the type off a composite literal argument, the same way Go already lets a slice or map literal leave it off its elements.</p>
+  <pre>type options struct {
+	Name    string
+	Retries int
+}
+
+func run(o *options) { ... }
+
+run(&amp;{Name: <span style="color:var(--color-accent-700)">"job"</span>}) <span style="color:var(--color-neutral-600)">// same as: run(&amp;options{Name: "job"})</span>
+run({Name: <span style="color:var(--color-accent-700)">"job"</span>})  <span style="color:var(--color-neutral-600)">// same as: run(&amp;options{Name: "job"})</span></pre>
+  <ul>
+    <li><code>{...}</code> takes the parameter's type: <code>T</code> for a <code>T</code> parameter, and <code>&amp;T{...}</code> for a <code>*T</code> parameter. <code>&amp;{...}</code> needs a <code>*T</code> parameter.</li>
+    <li>The literal is checked exactly as if <code>T</code> had been written, so an unknown field or a mistyped value is reported against <code>T</code>.</li>
+    <li>It applies to each argument of an ordinary function or method call, including the extra arguments of a variadic one — not to parameters of other types, to generic calls whose type arguments still need inferring, or to builtins and conversions.</li>
+    <li><code>{...}</code> and <code>&amp;{...}</code> are only accepted as a whole call argument: <code>x := &amp;{A: 1}</code> is still a syntax error.</li>
+  </ul>
+  <p>Runnable: <code>examples/tryop/structargs.fgo</code></p>

@@ -1,0 +1,17 @@
+---
+title: Install & upgrade
+nav: Install & upgrade
+description: Install a prebuilt forgo release on Linux, macOS or Windows, and keep it current with forgo upgrade.
+legacy: install
+---
+<pre><span style="color:var(--color-neutral-600)"># Linux / macOS</span>
+curl -fsSL https://github.com/lsegal/forgo/releases/latest/download/install.sh | sh
+
+<span style="color:var(--color-neutral-600)"># Windows</span>
+irm https://github.com/lsegal/forgo/releases/latest/download/install.ps1 | iex</pre>
+  <ul>
+    <li>Both scripts install the latest GitHub release to <code>~/.forgo</code> by default. Pass a specific version (<code>sh install.sh v0.2.0</code>, or <code>-Version v0.2.0</code> on Windows) to install that release instead of latest.</li>
+    <li>Set <code>FORGO_INSTALL_DIR</code> / <code>FORGO_REPO</code> to change the install location or fork.</li>
+    <li>After installing, point <code>GOROOT</code> at the install directory and add its <code>bin/</code> to <code>PATH</code> — the script prints the exact commands — then run <code>forgo build</code>, <code>forgo run</code>, and so on.</li>
+    <li><code>forgo upgrade</code> (alias <code>forgo update</code>) re-runs the same install script over the current installation. Pass a version to install that instead of latest (<code>forgo upgrade v0.4.0</code>); it honors the same environment variables.</li>
+  </ul>

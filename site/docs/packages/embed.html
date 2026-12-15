@@ -1,0 +1,20 @@
+---
+title: `comptime/embed` — compile-time file reads
+nav: `comptime/embed`
+description: Read files into constants and values at compile time.
+legacy: packages
+---
+<p>A small stdlib package for reading files and inspecting the filesystem at compile time, so a file's contents (or a directory listing, or an existence check) can be folded into a <code>const</code> the same way a <code>//fgo:comptime</code> function's result can.</p>
+  <pre>import <span style="color:var(--color-accent-700)">"comptime/embed"</span>
+
+const banner = embed.ReadFile(<span style="color:var(--color-accent-700)">"banner.txt"</span>)   <span style="color:var(--color-neutral-600)">// read entirely by the compiler</span>
+const hasConfig&#32;= embed.Exists(<span style="color:var(--color-accent-700)">"config.json"</span>)
+const assetNames&#32;= embed.ReadDir(<span style="color:var(--color-accent-700)">"assets"</span>)    <span style="color:var(--color-neutral-600)">// newline-joined entry names</span></pre>
+  <p>It provides <code>ReadFile</code>, <code>ReadFileRange(path, offset, length)</code>, <code>Exists</code>, <code>IsDir</code>, <code>ReadDir</code>, and <code>Getwd</code>. A relative path is resolved against the directory of the package being compiled, not the compiler's working directory. In a macro or comptime function of another package, that is the calling package, so a library can read its caller's files, as the <a href="#embedded">checked SQL example</a> reads its caller's migrations. Everything read, listed or tested for existence is a tracked build input: changing it rebuilds the package, and an unchanged tree is a cache hit. Apart from <code>Exists</code> and <code>IsDir</code>, which report false for a missing path, every function panics on error rather than returning one — a missing file surfaces as a compile error pointing at the <code>const</code> line, not a runtime panic.</p>
+  <p><code>Load(patterns ...string) FS</code> goes further and embeds a whole tree of files into an <code>FS</code> value, the way <code>//go:embed</code> populates an <code>embed.FS</code> — folded through a <code>const</code> initializer instead of a directive.</p>
+  <pre>const content = embed.Load(<span style="color:var(--color-accent-700)">"image"</span>, <span style="color:var(--color-accent-700)">"template"</span>, <span style="color:var(--color-accent-700)">"html/index.html"</span>)
+
+data, _ := content.ReadFile(<span style="color:var(--color-accent-700)">"image/hello.jpg"</span>)
+http.Handle(<span style="color:var(--color-accent-700)">"/static/"</span>, http.StripPrefix(<span style="color:var(--color-accent-700)">"/static/"</span>, http.FileServer(http.FS(content))))</pre>
+  <p>A pattern naming a directory embeds every file in that directory's subtree (skipping names beginning with <code>.</code> or <code>_</code>); a plain path embeds exactly that one file. <code>FS</code> implements <code>io/fs.FS</code>, <code>io/fs.ReadFileFS</code>, and <code>io/fs.ReadDirFS</code> — <code>content</code> above is a genuine compile-time constant (see <a href="#consts">non-scalar consts</a>), not a value rebuilt from disk at every reference.</p>
+  <p>Runnable: <code>examples/embedfile/main.fgo</code>, and <code>examples/embedfs/main.fgo</code> for embedding a small file tree and serving it over HTTP.</p>

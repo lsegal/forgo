@@ -1,0 +1,21 @@
+---
+title: `?` — Rust-style error propagation
+nav: `?` error propagation
+description: Propagate errors with a postfix ? instead of if err != nil chains.
+legacy: try
+---
+<p><code>expr?</code> evaluates <code>expr</code>, and if it produced a non-nil error, returns immediately from the enclosing function with that error; otherwise it evaluates to the non-error value, so it chains.</p>
+  <pre>func loadConfig(path string) (name string, err error) {
+	f := open(path)<span style="color:var(--color-accent-2-700);font-weight:600">?</span>      <span style="color:var(--color-neutral-600)">// returns early if open fails</span>
+	cfg := parse(f)<span style="color:var(--color-accent-2-700);font-weight:600">?</span>.normalize()<span style="color:var(--color-accent-2-700);font-weight:600">?</span>
+	name = cfg.Name
+	return
+}</pre>
+  <ul>
+    <li><code>?</code> only works inside a function (or func literal) whose <strong>last result is a named <code>error</code></strong>. On error it assigns to that named result and does a naked return, relying on Go’s zero-initialization of the other named results.</li>
+    <li>Used where a value is expected (<code>x := f()?</code>, <code>f()?.g()</code>), it assumes <code>expr</code> returns exactly <code>(value, error)</code>. Used as a whole statement, it assumes <code>expr</code> returns only <code>error</code>; to discard a value explicitly, write <code>_ = f()?</code>.</li>
+    <li>Chaining works because <code>?</code> is parsed as a postfix operator at the same precedence as <code>.</code> and <code>(...)</code>: <code>foo()?.bar()?</code> parses as <code>(foo()?).bar()?</code>.</li>
+    <li>It works in an <code>if</code>/<code>for</code> init clause and in a <code>for</code> loop’s Cond/Post clauses. Such a loop is rewritten with the condition checked (and <code>break</code> on failure) at the top of the body and the post statement moved to the bottom; <code>continue</code> targeting that loop is redirected to run the post statement first, so nested loops are unaffected.</li>
+    <li><code>?</code> is lowered before type-checking, so it can’t verify its assumption about <code>expr</code>’s results — a mismatch surfaces as an ordinary type-checking error. It also can’t be used directly inside a labeled statement if that would require hoisting code before the label; move the fallible call above the label instead.</li>
+  </ul>
+  <p>Runnable: <code>examples/tryop/main.fgo</code>, and <code>examples/tryop/loops.fgo</code> for loop headers and labels.</p>
