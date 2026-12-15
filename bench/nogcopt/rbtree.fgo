@@ -1,0 +1,95 @@
+package main
+
+// rbtree: insert keys into a red-black tree map, then overwrite every key,
+// and sum the values.
+//
+// The original builds a persistent tree, rebuilding each insert's path.
+// Nothing keeps old versions, so this version owns the tree and
+// rebalances it in place, as the Rust version does: Okasaki's insert and
+// balance, rotating the existing nodes into their new places, so an insert
+// allocates only its new leaf and an overwrite allocates nothing.
+
+type RB struct {
+	Red         bool
+	Key, Val    int
+	Left, Right *RB
+}
+
+func isRed(t *RB) bool { return t != nil && t.Red }
+
+func rbIns(t *RB, key, val int) *RB {
+	if t == nil {
+		return &RB{Red: true, Key: key, Val: val}
+	}
+	switch {
+	case key < t.Key:
+		t.Left = rbIns(t.Left, key, val)
+		return rbBalance(t)
+	case key > t.Key:
+		t.Right = rbIns(t.Right, key, val)
+		return rbBalance(t)
+	}
+	t.Val = val
+	return t
+}
+
+// rbBalance fixes a black node with a red child and a red grandchild by
+// rotating the three nodes involved: the result is a red node with two
+// black children.
+func rbBalance(t *RB) *RB {
+	return t if t.Red
+	if l := t.Left; isRed(l) {
+		if x := l.Left; isRed(x) { // ((a x b) y c) z d
+			x.Red = false
+			t.Left = l.Right
+			l.Right = t
+			return l
+		}
+		if y := l.Right; isRed(y) { // (a x (b y c)) z d
+			l.Red = false
+			l.Right = y.Left
+			t.Left = y.Right
+			y.Left, y.Right = l, t
+			return y
+		}
+	}
+	if r := t.Right; isRed(r) {
+		if y := r.Left; isRed(y) { // a x ((b y c) z d)
+			r.Red = false
+			t.Right = y.Left
+			r.Left = y.Right
+			y.Left, y.Right = t, r
+			return y
+		}
+		if z := r.Right; isRed(z) { // a x (b y (c z d))
+			z.Red = false
+			t.Right = r.Left
+			r.Left = t
+			return r
+		}
+	}
+	return t
+}
+
+func rbInsert(t *RB, key, val int) *RB {
+	t = rbIns(t, key, val)
+	t.Red = false
+	return t
+}
+
+func rbSum(t *RB) int {
+	return 0 if t == nil
+	return t.Val + rbSum(t.Left) + rbSum(t.Right)
+}
+
+func rbTree(scale int) uint64 {
+	n := 100_000 * scale
+	var t *RB
+	for i := range n {
+		t = rbInsert(t, i*7919%n, i)
+	}
+	for i := range n {
+		t = rbInsert(t, i, 2*i)
+	}
+	return uint64(rbSum(t))
+}
