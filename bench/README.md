@@ -15,6 +15,9 @@ machine:
 - `gcshape/` checks how the garbage collector's workers and assists
   behave in serial and many-goroutine programs, with the results of #195:
   see [gcshape/README.md](gcshape/README.md).
+- `alloc/` runs general allocation-heavy workloads to measure the
+  runtime allocator's slow paths, with the results of #194:
+  see [alloc/README.md](alloc/README.md).
 
 ```bash
 cd bench
