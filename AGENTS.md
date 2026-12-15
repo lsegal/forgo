@@ -981,8 +981,9 @@ Reference counted (`//fgo:nogc`) code lives in:
   `fgoShared`/`fgoSharedBit`, `fgoShare`, `fgoTagStore` for GC code,
   `fgoRCStoreTag`/`fgoRCStoreTagGC` for nogc code, `fgoTagLoad`, and the
   `_KindSpecialFgoTag` heap special whose `fgoTagDead` the sweeper calls,
-  queueing releases for `fgoTagDrain`); `fgoRCDescOf` also counts tagged
-  fields nested in struct and array fields (`fgoTagFill`).
+  queueing releases for `fgoTagDrain`); `fgoRCDescOf` counts the struct
+  pointers nested in struct and array fields, tagged or not
+  (`fgoNestFill`).
   `noder/forgo_pin.go` rejects copies of pinned structs and misplaced
   tags; `escape/forgo_rc.go` keeps pinned values and slices on the heap;
   `ssagen/forgo_rc.go` (`fgoTagStore`, `fgoTagRead`, `fgoCompared`) adds
@@ -1033,10 +1034,23 @@ Reference counted (`//fgo:nogc`) code lives in:
   replaces the pass's `fgoRCInc`/`fgoRCDec` calls with inline code for
   counted objects. Both read `runtime.fgoArena` (`lo`, `size`, `chunks`)
   at fixed offsets.
+- Struct values (SSA-able structs holding struct pointers, also in
+  nested struct fields; `fgoStructRefs`) count those pointers, like the
+  fields of an object (#179). `splitStructs` makes each pointer a
+  `StructSelect` of the call result or parameter, made once where the
+  value is, turns every other whole use into a `StructMake` of those, and
+  splits stores of struct values into field stores. Results of copies own
+  their pointers (all are read, to be released); struct parameters are
+  borrowed. `structUses` follows a pointer through `StructMake`s to where
+  the value goes: a copy's result consumes it, a copy's call borrows it,
+  anything else hands it off. Nested fields are found by offset
+  (`types.FgoRCPtrPath`, `fgoRCLeaf`); they are immutable when recursive
+  or when no field on the way is ever assigned (`fgorc` marks the outer
+  field when nogc code assigns into a nested one).
 - Anything the pass can't follow (a pointer into an object stored,
-  returned, merged or passed on; whole-struct copies holding struct
-  pointers; unknown uses) hands the object off (`handOff` in `use`)
-  instead of failing to compile.
+  returned, merged or passed on; whole-struct copies of structs in
+  memory or arrays holding struct pointers; unknown uses) hands the
+  object off (`handOff` in `use`) instead of failing to compile.
 - Runtime states: a pointer in the arena points to a counted object unless
   its 64 KiB chunk is flagged in `fgoArena.chunks` (holds handed-off
   objects), where `fgoArena.state` marks handed-off objects' starts and
@@ -1064,7 +1078,9 @@ Reference counted (`//fgo:nogc`) code lives in:
   counted object can count (`fgoPtrsTaint`), and ssagen's store hook
   hands the result to `runtime.fgoPtrsPut`. `takeElems` replaces an
   element passed to an owned parameter with `runtime.fgoPtrsTake`.
-- Mixed types (`types.FgoMixed`: fields holding GC values) allocate with
+- Mixed types (`types.FgoMixed`: fields holding GC values; struct
+  pointers nested in struct and array fields are counted, not GC values)
+  allocate with
   `runtime.fgoRCNewMixed`: two link words before the header put each live
   one on `fgoMixed`, which the GC scans as a root (`fixedRootFgoMixed` in
   `mgcmark.go`). Its links are `uintptr`s, so the GC's scan of globals

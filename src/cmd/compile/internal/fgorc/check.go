@@ -129,6 +129,26 @@ func (c *checker) assigned(lhs ir.Node) {
 			}
 		}
 	}
+	// Assigning a field of a struct, or an element of an array, held in
+	// a nogc object's field changes that field too (the counting pass
+	// reads nogc pointers nested in it as fields of the object).
+	for n := lhs; ; {
+		switch n.Op() {
+		case ir.ODOT:
+			n = n.(*ir.SelectorExpr).X
+		case ir.OINDEX:
+			ix := n.(*ir.IndexExpr)
+			if !ix.X.Type().IsArray() {
+				return
+			}
+			n = ix.X
+		default:
+			return
+		}
+		if _, f := rcFieldOf(n); f != nil {
+			types.FgoMutableFields[f] = true
+		}
+	}
 }
 
 func (c *checker) node(n, parent ir.Node) {

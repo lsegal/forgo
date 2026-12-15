@@ -166,7 +166,8 @@ type fgoRCCache struct {
 }
 
 // fgoRCDesc lists where a type holds what a counted object's release
-// must drop: the offset of each nogc pointer field, and of each string
+// must drop: the offset of each nogc pointer field (also those nested in
+// struct fields and array elements), and of each string
 // field with its low bit set (offsets are pointer aligned). Slice fields
 // are listed like string fields: both start with a data pointer and a
 // length. Slices of nogc pointers have bit 1 set instead: each element
@@ -200,16 +201,17 @@ func fgoRCDescOf(mp *m, typ *_type) *fgoRCDesc {
 		fields := (*structtype)(unsafe.Pointer(typ)).Fields
 		n := uintptr(len(fields))
 		for _, f := range fields {
-			n += fgoTagCount(f.Typ)
+			n += fgoNestCount(f.Typ)
 		}
 		d = (*fgoRCDesc)(persistentalloc(unsafe.Offsetof(fgoRCDesc{}.offs)+n*goarch.PtrSize, goarch.PtrSize, &memstats.other_sys))
 		d.typ = typ
 		for _, f := range fields {
 			switch f.Typ.Kind() {
 			case abi.Struct, abi.Array:
-				// Tagged fields nested in it are counted too (see
-				// forgo_rc_tag.go); the rest holds GC values.
-				fgoTagFill(f.Typ, f.Offset, d)
+				// The nogc pointers nested in it are counted too
+				// (tagged ones as well, see forgo_rc_tag.go); the rest
+				// holds GC values.
+				fgoNestFill(f.Typ, f.Offset, d)
 			case abi.Pointer:
 				if fgoIsRCPtrType(f.Typ) {
 					d.offs[d.n] = f.Offset
@@ -236,6 +238,49 @@ func fgoRCDescOf(mp *m, typ *_type) *fgoRCDesc {
 	unlock(&fgoRCDescs.lock)
 	*slot = d
 	return d
+}
+
+// fgoNestCount counts the nogc pointers nested in a value of type t, a
+// struct or array field of a counted object.
+func fgoNestCount(t *_type) uintptr {
+	n := uintptr(0)
+	switch t.Kind() {
+	case abi.Pointer:
+		if fgoIsRCPtrType(t) {
+			n = 1
+		}
+	case abi.Struct:
+		for _, f := range (*structtype)(unsafe.Pointer(t)).Fields {
+			n += fgoNestCount(f.Typ)
+		}
+	case abi.Array:
+		if at := (*arraytype)(unsafe.Pointer(t)); at.Elem.PtrBytes != 0 {
+			n = uintptr(at.Len) * fgoNestCount(at.Elem)
+		}
+	}
+	return n
+}
+
+// fgoNestFill adds to d the offsets of the nogc pointers nested in a
+// value of type t at offset off of a counted object.
+func fgoNestFill(t *_type, off uintptr, d *fgoRCDesc) {
+	switch t.Kind() {
+	case abi.Pointer:
+		if fgoIsRCPtrType(t) {
+			d.offs[d.n] = off
+			d.n++
+		}
+	case abi.Struct:
+		for _, f := range (*structtype)(unsafe.Pointer(t)).Fields {
+			fgoNestFill(f.Typ, off+f.Offset, d)
+		}
+	case abi.Array:
+		if at := (*arraytype)(unsafe.Pointer(t)); at.Elem.PtrBytes != 0 && fgoNestCount(at.Elem) != 0 {
+			for i := uintptr(0); i < uintptr(at.Len); i++ {
+				fgoNestFill(at.Elem, off+i*at.Elem.Size_, d)
+			}
+		}
+	}
 }
 
 // fgoIsRCPtrType reports whether t is a nogc pointer type: a pointer to a

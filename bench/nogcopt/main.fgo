@@ -48,20 +48,8 @@ func run(name string, scale int) uint64 {
 	panic("unknown workload " + name)
 }
 
-// runNogcOpt is run for the nogc build. Where the rewrite trips a
-// compiler bug in nogc code (mandeltree: #170), it runs
-// examples/nogcbench's code until the bug is fixed. bench/README.md has
-// the details.
-func runNogcOpt(name string, scale int) uint64 {
-	switch name {
-	case "mandeltree":
-		return pMandelTree(scale)
-	}
-	return run(name, scale)
-}
-
 //fgo:nogc
-func runNogc(name string, scale int) uint64 { return runNogcOpt(name, scale) }
+func runNogc(name string, scale int) uint64 { return run(name, scale) }
 
 func runGC(name string, scale int) uint64 { return run(name, scale) }
 

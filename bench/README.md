@@ -75,8 +75,7 @@ nogc leaves reference cycles to the collector; see `fgo/nogc`). Since
 the start instead of counting them until the hand-off, so the in-place
 `rbtree` and `chunks` run in nogc code at close to the gc build's speed,
 and about twice as fast as `examples/nogcbench`'s persistent versions.
-`runNogcOpt` in `nogcopt/main.fgo` only falls back to `examples/nogcbench`'s
-code where a compiler bug still blocks the rewrite:
+Every nogc-opt workload now runs the same rewrite as gc-opt:
 
 | workload | gc-opt runs | nogc-opt runs | why |
 |---|---|---|---|
@@ -84,13 +83,13 @@ code where a compiler bug still blocks the rewrite:
 | `rbtree` | Okasaki's insert and balance done in place: the rotation moves the existing nodes, so an insert allocates only its new leaf, as Rust's does. | the same | nogc code allocates the node type on the garbage collected heap, since editing it in place would hand it off anyway (#175). That runs about 2× faster than `examples/nogcbench`'s persistent tree, and within about 1.6× of the gc build; what remains is nogc's inline count checks (#177). |
 | `deriv` | `examples/nogcbench`'s code | the same | Already the same work as Rust: shared immutable subtrees, freed on last use (Rust's `Rc`). No rewrite needed. What remains between nogc and Rust is mostly nogc's out-of-line reference counting calls (#177). |
 | `wordfreq` | A `map[string]int` sized for the vocabulary up front; the words built by appending to one reused byte buffer with `strconv.AppendInt` instead of `fmt`; the top ten from one pass over the map that keeps the best ten in order (a partial selection). | the same | The original's string-keyed binary search tree does about 30 pointer-chasing string compares per word and copies the path on each new word. |
-| `mandeltree` | Rust's layout: a split node's four children in one `quads` struct, one allocation per split. The escape loop, nearly all the time, is unchanged. | `examples/nogcbench`'s four-pointer quadtree | Under nogc the one-allocation layout leaks (#170); nogc-opt runs the original until that is fixed. |
+| `mandeltree` | Rust's layout: a split node's four children in one `quads` struct, one allocation per split. The escape loop, nearly all the time, is unchanged. | the same | Struct values count the nogc pointers they hold (#179), so each frame's tree is freed as soon as it has been measured, as Rust drops its `Box`es. |
 | `chunks` | The tree is edited in place: an insert walks to its leaf and shifts the keys above it; a leaf's keys are a fixed `[65]int32` array, allocated once, so leaves never reallocate; the range count is branch-free. | the same | As with `rbtree`, the chunk tree's nodes, and the leaves they point to, are garbage collected from the start (#175): about 2.4× faster than the persistent chunk tree, and within about 1.25× of the gc build. |
 | `trie` | Inserts in place: walk the existing nodes, increment the last one's count, and change a parent's children only for a new child. Children are stored inline in a `[]Trie` and placed with `slices.Insert`, Rust's `Vec<Trie>` layout, and found by binary search, in lookups too. | the same | The inline layout needs no allocation per child. It also avoids storing into a `[]*Trie` field, which nogc code gets wrong today (#169). |
 
-Where a nogc-opt row still runs `examples/nogcbench`'s code because of a
-compiler bug, the code is not bent around the bug: once the issue is
-fixed, `runNogcOpt` should call the rewrite. The remaining gaps that come
+If a compiler bug blocks a rewrite in nogc code again, the rewrite is
+not bent around the bug: the nogc build runs `examples/nogcbench`'s code
+for that workload until the issue is fixed. The remaining gaps that come
 from forgo itself, rather than from the algorithm, are filed as their own
 issues and linked from #167.
 
