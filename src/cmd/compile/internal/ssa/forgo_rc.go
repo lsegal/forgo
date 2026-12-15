@@ -267,6 +267,7 @@ func (p *fgoRCPass) run() {
 	p.planReuse()
 	p.planReuseAcross()
 	p.planSink()
+	p.sinkIncs()
 	p.planKeep()
 	p.planTokens()
 	p.planShadows()
@@ -3458,6 +3459,63 @@ func (p *fgoRCPass) sinkable(b *Block, slot int) bool {
 		}
 	}
 	return true
+}
+
+// sinkIncs moves the count of a load out of a branching block into its
+// successors, when a successor releases the load right away: there the
+// count and the release cancel out, and in the others the count moves
+// next to the uses, where planKeep can fold it into a release of the
+// object the load reads from. Without it, a load hoisted above a branch
+// (t.Left read by a nil test, then passed on in one arm) is counted in
+// both arms, and the arm that reuses t's memory counts its fields up
+// and then down again instead of taking them.
+//
+// Nothing between the count and the end of the block calls out, so
+// nothing can drop or look at the loaded object's count in between.
+func (p *fgoRCPass) sinkIncs() {
+	type at struct {
+		b *Block
+		v *Value
+	}
+	rels := map[at]*fgoReq{}
+	for _, r := range p.reqs {
+		if r.order == fgoOrderRelease && r.slot == 0 && r.shadow == nil && r.v != nil &&
+			!r.inc && !r.clone && !r.escape && r.reuse == nil && r.keepOf == 0 {
+			rels[at{r.b, r.v}] = r
+		}
+	}
+	if len(rels) == 0 {
+		return
+	}
+	dropped := map[*fgoReq]bool{}
+	for _, r := range p.reqs {
+		if !r.inc || r.fused || r.order != fgoOrderInc || r.v.Op != OpLoad || r.v.Block != r.b ||
+			!p.sinkable(r.b, r.slot) {
+			continue
+		}
+		var cancel []*fgoReq
+		for _, e := range r.b.Succs {
+			if q := rels[at{e.b, r.v}]; q != nil && !dropped[q] {
+				cancel = append(cancel, q)
+			}
+		}
+		if len(cancel) == 0 {
+			continue
+		}
+		for _, q := range cancel {
+			dropped[q] = true
+		}
+		dropped[r] = true
+		for _, e := range r.b.Succs {
+			if e.b.Kind == BlockExit || rels[at{e.b, r.v}] != nil && slices.Contains(cancel, rels[at{e.b, r.v}]) {
+				continue
+			}
+			p.reqs = append(p.reqs, &fgoReq{b: e.b, slot: 0, order: fgoOrderInc, inc: true, v: r.v})
+		}
+	}
+	if len(dropped) > 0 {
+		p.reqs = slices.DeleteFunc(p.reqs, func(r *fgoReq) bool { return dropped[r] })
+	}
 }
 
 // planKeep folds the counting of loads of an object's nogc pointer
