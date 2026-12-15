@@ -522,9 +522,25 @@ func fgoRCDecKeep(p unsafe.Pointer, keep uintptr) {
 		fgoTakeFields(p, keep)
 		fgoRCRelease(p, true)
 		return
+	} else if s == fgoCounted {
+		fgoDecKept(p, keep)
+		return
 	}
 	fgoIncFields(p, keep)
 	fgoRCDec(p)
+}
+
+// fgoDecKept is what fgoRCDecKeep and its kin do with p, a counted
+// object whose count is above one, so that dropping a reference leaves
+// it alive: it counts the nogc pointers in p's words set in keep, and
+// drops the reference. A counted object's nogc pointer fields hold only
+// nogc objects (or nil), so they need no checking, and p needs none
+// either: the caller has just classified it with fgoQuick.
+func fgoDecKept(p unsafe.Pointer, keep uintptr) {
+	for ; keep != 0; keep &= keep - 1 {
+		fgoIncObj(*(*unsafe.Pointer)(add(p, uintptr(sys.TrailingZeros64(uint64(keep)))*goarch.PtrSize)))
+	}
+	fgoHdrOf(p).rc--
 }
 
 // fgoTakeFields clears p's words set in keep, whose references the
@@ -592,6 +608,9 @@ func fgoDecChild(c unsafe.Pointer, pending uintptr) uintptr {
 // threading objects whose counts also reach zero through their (now
 // unused) rc words, so dropping a long list does not grow the stack.
 func fgoRCRelease(p unsafe.Pointer, free bool) {
+	if !free && fgoHdrOf(p).typ.PtrBytes == 0 {
+		return // nothing to drop and nothing to free: leave the M alone
+	}
 	mp := acquirem()
 	var pending uintptr
 	var d *fgoRCDesc
@@ -654,13 +673,18 @@ func fgoReleaseBuf(mp *m, f unsafe.Pointer, ptrs bool, pending uintptr) uintptr 
 // scans the objects on that list as roots (fgoMarkMixed), and an object
 // freed while it is marking first shades the values it held, as the
 // deletion half of the write barrier would.
+//
+// The links are uintptrs, not pointers: the GC scans globals, and would
+// otherwise reach the newest mixed object through fgoMixed.head (and
+// write barriers would shade the objects being linked), keeping objects
+// handed off to it alive, and everything they point to, for good.
 type fgoMixedLink struct {
-	prev, next unsafe.Pointer // the neighbouring live objects
+	prev, next uintptr // the neighbouring live objects
 }
 
 var fgoMixed struct {
 	lock mutex
-	head unsafe.Pointer
+	head uintptr
 }
 
 func fgoMixedLinkOf(p unsafe.Pointer) *fgoMixedLink {
@@ -694,10 +718,10 @@ func fgoRCNewMixed(typ *_type) unsafe.Pointer {
 	l := (*fgoMixedLink)(b)
 	lock(&fgoMixed.lock)
 	l.next = fgoMixed.head
-	if l.next != nil {
-		fgoMixedLinkOf(l.next).prev = p
+	if l.next != 0 {
+		fgoMixedLinkOf(unsafe.Pointer(l.next)).prev = uintptr(p)
 	}
-	fgoMixed.head = p
+	fgoMixed.head = uintptr(p)
 	unlock(&fgoMixed.lock)
 	return p
 }
@@ -711,13 +735,13 @@ func fgoRCFreeMixed(mp *m, p unsafe.Pointer) {
 	l := fgoMixedLinkOf(p)
 	b := unsafe.Pointer(l)
 	lock(&fgoMixed.lock)
-	if l.prev != nil {
-		fgoMixedLinkOf(l.prev).next = l.next
+	if l.prev != 0 {
+		fgoMixedLinkOf(unsafe.Pointer(l.prev)).next = l.next
 	} else {
 		fgoMixed.head = l.next
 	}
-	if l.next != nil {
-		fgoMixedLinkOf(l.next).prev = l.prev
+	if l.next != 0 {
+		fgoMixedLinkOf(unsafe.Pointer(l.next)).prev = l.prev
 	}
 	unlock(&fgoMixed.lock)
 	h.typ = nil
@@ -726,11 +750,21 @@ func fgoRCFreeMixed(mp *m, p unsafe.Pointer) {
 
 // fgoMarkMixed scans the live mixed objects, and the handed-off objects
 // that counted references keep alive, as GC roots.
+//
+// A mixed object handed off to the GC stays linked into fgoMixed until
+// the sweeper frees it, but it is no root: the GC scans it when it
+// reaches it (fgoEscReach), or when nogc code still counts it
+// (fgoMarkCounted). Scanning it here would keep it, and everything it
+// points to, alive for good.
 func fgoMarkMixed(gcw *gcWork) {
 	lock(&fgoMixed.lock)
-	for p := fgoMixed.head; p != nil; p = fgoMixedLinkOf(p).next {
+	for a := fgoMixed.head; a != 0; a = fgoMixedLinkOf(unsafe.Pointer(a)).next {
+		p := unsafe.Pointer(a)
+		if fgoQuick(p) == fgoMaybe && fgoKindOf(a) == fgoHanded {
+			continue
+		}
 		typ := fgoHdrOf(p).typ
-		scanblock(uintptr(p), typ.PtrBytes, getGCMask(typ), gcw, nil)
+		scanblock(a, typ.PtrBytes, getGCMask(typ), gcw, nil)
 	}
 	unlock(&fgoMixed.lock)
 	fgoMarkCounted(gcw)
@@ -1441,8 +1475,10 @@ func fgoEscSweeper() {
 // the last reference it keeps p's memory and returns it as a reuse token
 // for a following fgoRCNewAt. Otherwise it returns nil.
 func fgoRCDropReuse(p unsafe.Pointer) unsafe.Pointer {
-	if fgoState(p) != fgoCounted {
-		fgoRCDec(p)
+	if s := fgoQuick(p); s == fgoNone {
+		return nil
+	} else if s == fgoMaybe && fgoStateSlow(uintptr(p)) != fgoCounted {
+		fgoRCDecSlow(p)
 		return nil
 	}
 	h := fgoHdrOf(p)
@@ -1462,6 +1498,9 @@ func fgoRCDropReuse(p unsafe.Pointer) unsafe.Pointer {
 func fgoRCDropReuseAll(p unsafe.Pointer, keep uintptr) unsafe.Pointer {
 	if s := fgoQuick(p); s == fgoCounted && fgoHdrOf(p).rc == 1 || s == fgoMaybe && fgoUniqueSlow(p) {
 		return p
+	} else if s == fgoCounted {
+		fgoDecKept(p, keep)
+		return nil
 	}
 	fgoIncFields(p, keep)
 	fgoRCDec(p)
@@ -1474,6 +1513,9 @@ func fgoRCDecAll(p unsafe.Pointer, keep uintptr) {
 		fgoRCFree(mp, p)
 		releasem(mp)
 		return
+	} else if s == fgoCounted {
+		fgoDecKept(p, keep)
+		return
 	}
 	fgoIncFields(p, keep)
 	fgoRCDec(p)
@@ -1483,6 +1525,10 @@ func fgoRCDecAll(p unsafe.Pointer, keep uintptr) {
 // in keep, as in fgoRCDecKeep.
 func fgoRCDropReuseKeep(p unsafe.Pointer, keep uintptr) unsafe.Pointer {
 	if s := fgoQuick(p); !(s == fgoCounted && fgoHdrOf(p).rc == 1 || s == fgoMaybe && fgoUniqueSlow(p)) {
+		if s == fgoCounted {
+			fgoDecKept(p, keep)
+			return nil
+		}
 		fgoIncFields(p, keep)
 		fgoRCDec(p)
 		return nil

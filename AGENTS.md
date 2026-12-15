@@ -969,7 +969,9 @@ Reference counted (`//fgo:nogc`) code lives in:
   fields nogc code reassigns.
 - `src/cmd/compile/internal/ssa/forgo_rc.go` — the SSA pass (before call
   expansion) that inserts increments, releases and reuse; runs only in
-  nogc code (`fgoRCNeeded`). In strict code, `escapeAt` (every hand-off
+  nogc code (`fgoRCNeeded`). It never counts slice arrays of
+  pointer-free structs (`fgoSliceArray`: slice data pointers, growslice
+  results, phis of them), which nogc code never allocates. In strict code, `escapeAt` (every hand-off
   the pass inserts) and `lowerStores` (stores whose hand-off is decided at
   run time) report errors through `refuseAt`, for objects `fromNogc` says
   nogc code allocated or was given. `cmd/compile/internal/test`'s
@@ -1065,7 +1067,9 @@ Reference counted (`//fgo:nogc`) code lives in:
 - Mixed types (`types.FgoMixed`: fields holding GC values) allocate with
   `runtime.fgoRCNewMixed`: two link words before the header put each live
   one on `fgoMixed`, which the GC scans as a root (`fixedRootFgoMixed` in
-  `mgcmark.go`).
+  `mgcmark.go`). Its links are `uintptr`s, so the GC's scan of globals
+  doesn't reach them, and `fgoMarkMixed` skips handed-off ones, which the
+  GC scans only when it reaches them (otherwise they leak, #170).
 - `planKeep` drops the increments of loads of an object's struct pointer
   fields that reach its release with no memory write in between, and the
   release becomes `runtime.fgoRCDecKeep`/`fgoRCDropReuseKeep` with a word
