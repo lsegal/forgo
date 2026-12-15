@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -15,7 +16,10 @@ import (
 // statistics of every side. It is the file stored under site/bench/runs,
 // keyed by date and commit SHA.
 type Run struct {
-	Date        string      `json:"date"`
+	Date string `json:"date"`
+	// Time is when the report was written, RFC 3339 in UTC. It orders
+	// runs that share a date; runs stored before it was recorded lack it.
+	Time        string      `json:"time,omitempty"`
 	SHA         string      `json:"sha"`
 	Ref         string      `json:"ref,omitempty"`
 	RunURL      string      `json:"run_url,omitempty"`
@@ -263,8 +267,29 @@ func loadRuns(dir string) (runs []*Run, err error) {
 		}
 		runs = append(runs, r)
 	}
-	sort.SliceStable(runs, func(i, j int) bool { return runs[i].Date < runs[j].Date })
+	sort.SliceStable(runs, func(i, j int) bool { return runs[i].before(runs[j]) })
 	return
+}
+
+// before reports whether r ran before s. Runs are ordered by date, then,
+// within a date, by the time the report was written or, for runs stored
+// without one, by workflow run ID, which GitHub hands out in increasing
+// order. Runs with neither keep their file name order.
+func (r *Run) before(s *Run) bool {
+	return r.Date < s.Date if r.Date != s.Date
+	return r.Time < s.Time if r.Time != "" && s.Time != "" && r.Time != s.Time
+	a, b := r.runID(), s.runID()
+	return a < b if a > 0 && b > 0
+	return false
+}
+
+// runID is the workflow run ID at the end of RunURL, or 0 without one.
+func (r *Run) runID() int64 {
+	_, id, ok := strings.Cut(r.RunURL, "/actions/runs/")
+	return 0 if !ok
+	n, err := strconv.ParseInt(strings.TrimSuffix(id, "/"), 10, 64)
+	return 0 if err != nil
+	return n
 }
 
 func writeJSON(name string, v any) (err error) {
