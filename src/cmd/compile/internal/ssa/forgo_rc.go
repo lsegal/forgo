@@ -1277,15 +1277,68 @@ func fgoAlias(v *Value) *Value {
 // object, a global or the stack. SelectNAddr is the stack slot of a
 // call result passed in memory (amd64 has fewer result registers than
 // arm64, so more structs go there), which the caller copies right away.
+//
+// Nor is the data pointer of a slice of pointer-free structs
+// (fgoSliceArray).
 func fgoIsRef(v *Value) bool {
 	if !v.Type.FgoIsRCPtr() {
 		return false
 	}
-	switch fgoAlias(v).Op {
-	case OpOffPtr, OpAddPtr, OpPtrIndex, OpAddr, OpLocalAddr, OpSelectNAddr, OpSP, OpSB, OpGetClosurePtr:
+	if fgoAddrOp(fgoAlias(v).Op) {
 		return false
 	}
-	return true
+	return !fgoSliceArray(v, nil)
+}
+
+// fgoAddrOp reports whether op computes an address into some other
+// object, a global or the stack, which fgoIsRef never counts.
+func fgoAddrOp(op Op) bool {
+	switch op {
+	case OpOffPtr, OpAddPtr, OpPtrIndex, OpAddr, OpLocalAddr, OpSelectNAddr, OpSP, OpSB, OpGetClosurePtr:
+		return true
+	}
+	return false
+}
+
+// fgoSliceArray reports whether v, a pointer to a struct without
+// pointers, is the array of a slice: a slice's data pointer, an array
+// growslice made for append, or a phi of those (and of nil and stack
+// arrays, which append uses for small slices that do not escape). Nogc code allocates
+// structs one at a time (&T{}, new(T)), never as a slice's array, which
+// lives in GC managed memory or in a buffer a nogc object owns (see
+// view); and a nogc object made into a slice's array (unsafe.Slice) is
+// handed to the GC when the slice is made. So counting such a pointer
+// only costs time (#171).
+func fgoSliceArray(v *Value, seen map[*Value]bool) bool {
+	if v.Type.Elem().HasPointers() {
+		return false
+	}
+	v = fgoAlias(v)
+	switch v.Op {
+	case OpSlicePtr, OpSlicePtrUnchecked:
+		return true
+	case OpSelectN:
+		if !fgoIsCall(v.Args[0]) || v.AuxInt != 0 {
+			return false
+		}
+		aux, ok := v.Args[0].Aux.(*AuxCall)
+		return ok && aux.Fn != nil && aux.Fn.Name == "runtime.growslice"
+	case OpPhi:
+		if seen[v] {
+			return true // a loop: decided by the phi's other arguments
+		}
+		if seen == nil {
+			seen = map[*Value]bool{}
+		}
+		seen[v] = true
+		for _, a := range v.Args {
+			if a.Op != OpConstNil && !fgoAddrOp(fgoAlias(a).Op) && !fgoSliceArray(a, seen) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // fgoAddrBase returns the nogc pointer an address is computed from and
