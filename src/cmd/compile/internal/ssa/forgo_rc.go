@@ -52,17 +52,17 @@ func fgoRCNeeded(f *Func) bool {
 	}
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
-			if v.Type.FgoIsRCPtr() || fgoStructRefs(v.Type) {
+			if fgoCounted(f, v.Type) || fgoStructRefs(v.Type) {
 				return true
 			}
-			if v.Op == OpStore && (v.Aux.(*types.Type).FgoIsRCPtr() || fgoStructRefs(v.Aux.(*types.Type))) {
+			if v.Op == OpStore && (fgoCounted(f, v.Aux.(*types.Type)) || fgoStructRefs(v.Aux.(*types.Type))) {
 				return true
 			}
 			if fgoIsCall(v) {
 				// A nogc result the caller ignores still needs releasing.
 				aux := v.Aux.(*AuxCall)
 				for i := int64(0); i < aux.NResults(); i++ {
-					if t := aux.TypeOfResult(i); t.FgoIsRCPtr() || fgoStructRefs(t) {
+					if t := aux.TypeOfResult(i); fgoCounted(f, t) || fgoStructRefs(t) {
 						return true
 					}
 				}
@@ -622,6 +622,14 @@ func (p *fgoRCPass) lowerStores() {
 		for _, st := range slices.Clone(b.Values) {
 			if st.Op != OpStore || !st.Aux.(*types.Type).FgoIsRCPtr() || !fgoRCFieldAt(st.Args[0]) {
 				continue
+			}
+			if t := st.Aux.(*types.Type); !fgoCounted(f, t) && st.Args[1].Op != OpConstNil {
+				// A pointer of a type this function leaves uncounted:
+				// nothing holds a reference for the store to take, so
+				// take one (which does nothing for an object on the GC
+				// heap, as it nearly always is).
+				_, mem, _ := p.callAt(b, st.Pos, p.syms.inc, []*Value{st.Args[1]}, nil, st.MemoryArg())
+				st.SetArg(2, mem)
 			}
 			base, off := fgoAddrBase(st.Args[0])
 			v := fgoAlias(st.Args[1])
@@ -1764,7 +1772,8 @@ func (p *fgoRCPass) slotBefore(b *Block, pos int) int {
 }
 
 func fgoAlias(v *Value) *Value {
-	for (v.Op == OpCopy || v.Op == OpNilCheck) && v.Type.FgoIsRCPtr() && v.Args[0].Type.FgoIsRCPtr() {
+	for (v.Op == OpCopy || v.Op == OpNilCheck) && v.Type.FgoIsRCPtr() && v.Args[0].Type.FgoIsRCPtr() &&
+		fgoCounted(v.Block.Func, v.Type) == fgoCounted(v.Block.Func, v.Args[0].Type) {
 		v = v.Args[0]
 	}
 	return v
@@ -1777,15 +1786,31 @@ func fgoAlias(v *Value) *Value {
 // arm64, so more structs go there), which the caller copies right away.
 //
 // Nor is the data pointer of a slice of pointer-free structs
-// (fgoSliceArray).
+// (fgoSliceArray), nor a pointer of a type left uncounted (fgoCounted).
 func fgoIsRef(v *Value) bool {
-	if !v.Type.FgoIsRCPtr() {
+	if !fgoCounted(v.Block.Func, v.Type) {
 		return false
 	}
 	if fgoAddrOp(fgoAlias(v).Op) {
 		return false
 	}
 	return !fgoSliceArray(v, nil)
+}
+
+// fgoCounted reports whether f counts the pointers of type t: nogc
+// pointers, except those to the types nogc code that is not strict
+// allocates on the GC heap (types.FgoUncounted), which it treats like
+// any other GC pointer. Strict code counts them all, as it allocates
+// them as counted objects.
+func fgoCounted(f *Func, t *types.Type) bool {
+	if !t.FgoIsRCPtr() {
+		return false
+	}
+	if !types.FgoUncounted(t.Elem()) {
+		return true
+	}
+	fn := f.fe.Func()
+	return fn != nil && fn.FgoNogcStrict()
 }
 
 // fgoAddrOp reports whether op computes an address into some other
@@ -1877,7 +1902,7 @@ func (p *fgoRCPass) collectDefs() {
 			d := &fgoDef{v: v, block: b}
 			switch v.Op {
 			case OpCopy, OpNilCheck:
-				if v.Args[0].Type.FgoIsRCPtr() {
+				if fgoCounted(p.f, v.Args[0].Type) {
 					continue
 				}
 				p.external(d) // converted from a shape or other pointer type
@@ -2781,7 +2806,7 @@ func (p *fgoRCPass) discardedResults() {
 				}
 			}
 			for i := int64(0); i < aux.NResults(); i++ {
-				if t := aux.TypeOfResult(i); t.FgoIsRCPtr() && !have[i] {
+				if t := aux.TypeOfResult(i); fgoCounted(p.f, t) && !have[i] {
 					b.NewValue1I(call.Pos, OpSelectN, t, i, call)
 				}
 			}
@@ -2805,7 +2830,7 @@ func (p *fgoRCPass) takeElems() {
 				continue
 			}
 			for i, E := range C.Args {
-				if E.Op != OpLoad || !E.Type.FgoIsRCPtr() || !fgoArgOwnedAt(C, i) {
+				if E.Op != OpLoad || !fgoCounted(p.f, E.Type) || !fgoArgOwnedAt(C, i) {
 					continue
 				}
 				P0, J, jc := fgoElemAddr(E.Args[0])
