@@ -416,6 +416,10 @@ func fgoRCAllocZ(typ *_type, zero bool) unsafe.Pointer {
 func fgoRCFree(mp *m, p unsafe.Pointer) {
 	h := fgoHdrOf(p)
 	c := fgoRCClass(fgoHdr + h.typ.Size_)
+	if debug.fgorcpoison != 0 {
+		fgoPoison(mp, p, c)
+		return
+	}
 	h.typ = nil
 	fgoRCFreeClass(mp, unsafe.Pointer(h), c)
 }
@@ -1624,6 +1628,13 @@ func fgoRCNewAt(token unsafe.Pointer, typ *_type) unsafe.Pointer {
 		return fgoRCAllocZ(typ, true)
 	}
 	fgoRCCacheOf(mp).reuses++
+	if debug.fgorcpoison != 0 {
+		// Poison the dying object instead of reusing it, so that a
+		// reference to it that was dropped too early faults.
+		fgoRCFree(mp, token)
+		releasem(mp)
+		return fgoRCAllocZ(typ, true)
+	}
 	releasem(mp)
 	memclrNoHeapPointers(token, typ.Size_)
 	h.rc = 1
@@ -1649,6 +1660,13 @@ func fgoRCNewAtInit(token unsafe.Pointer, typ *_type) unsafe.Pointer {
 		return fgoRCAllocZ(typ, false)
 	}
 	fgoRCCacheOf(mp).reuses++
+	if debug.fgorcpoison != 0 {
+		// Poison the dying object instead of reusing it, so that a
+		// reference to it that was dropped too early faults.
+		fgoRCFree(mp, token)
+		releasem(mp)
+		return fgoRCAllocZ(typ, false)
+	}
 	releasem(mp)
 	h.rc = 1
 	h.typ = typ
@@ -2079,6 +2097,7 @@ func fgoRCStats() (live, reuses int64) {
 //go:linkname fgo_nogc_Live fgo/nogc.Live
 func fgo_nogc_Live() int {
 	fgoTagDrain()
+	fgoPoisonCheck()
 	live, _ := fgoRCStats()
 	return int(live)
 }

@@ -1,0 +1,177 @@
+// Borrow inference (#192): deriv's parameter is borrowed rather than
+// owned, so its callers keep their references across the call, and the
+// recursion passes fields down without counting them. The trees here
+// share subtrees (aliasing), are passed as the last reference to a
+// borrowing function (the caller must still free them after the call),
+// and are rewritten by functions that call back into each other
+// (re-entrancy) while a borrowed parameter is still in use. Every result
+// is compared with the garbage collected run of the same code, every
+// count a borrowed call must leave alone is checked, and every object
+// must be freed at the end. TestForgoNogcBorrowVerify also runs this
+// with GODEBUG=fgorcpoison=1, with and without inference.
+package main
+
+import (
+	"fmt"
+
+	"fgo/nogc"
+)
+
+const (
+	opConst = iota
+	opVar
+	opAdd
+	opMul
+)
+
+type Expr struct {
+	Op   int
+	Val  int
+	L, R *Expr
+}
+
+func num(v int) *Expr { return &Expr{Op: opConst, Val: v} }
+
+func isConst(e *Expr, v int) bool { return e.Op == opConst && e.Val == v }
+
+func add(a, b *Expr) *Expr {
+	switch {
+	case a.Op == opConst && b.Op == opConst:
+		return num(a.Val + b.Val)
+	case isConst(a, 0):
+		return b
+	case isConst(b, 0):
+		return a
+	}
+	return &Expr{Op: opAdd, L: a, R: b}
+}
+
+func mul(a, b *Expr) *Expr {
+	switch {
+	case a.Op == opConst && b.Op == opConst:
+		return num(a.Val * b.Val)
+	case isConst(a, 0), isConst(b, 0):
+		return num(0)
+	case isConst(a, 1):
+		return b
+	case isConst(b, 1):
+		return a
+	}
+	return &Expr{Op: opMul, L: a, R: b}
+}
+
+// deriv's parameter is borrowed (inferred): it only reads e, and its
+// recursive calls keep e.L and e.R for the products.
+func deriv(e *Expr) *Expr {
+	switch e.Op {
+	case opConst:
+		return num(0)
+	case opVar:
+		return num(1)
+	case opAdd:
+		return add(deriv(e.L), deriv(e.R))
+	}
+	return add(mul(deriv(e.L), e.R), mul(e.L, deriv(e.R)))
+}
+
+// twist and turn call each other on the same tree, each holding its
+// borrowed parameter while the other runs: twist reads e again after
+// turn returns, and turn passes e's fields straight back to twist.
+func twist(e *Expr, d int) *Expr {
+	if d == 0 || e.L == nil {
+		return num(e.Val + 1)
+	}
+	t := turn(e.L, d-1)
+	return &Expr{Op: opAdd, Val: e.Val, L: t, R: twist(e.R, d-1)}
+}
+
+func turn(e *Expr, d int) *Expr {
+	if d == 0 || e.L == nil {
+		return num(e.Val * 2)
+	}
+	return &Expr{Op: opMul, L: twist(e.R, d-1), R: deriv(e.L)}
+}
+
+func eval(e *Expr, x int) int {
+	switch e.Op {
+	case opConst:
+		return e.Val
+	case opVar:
+		return x
+	case opAdd:
+		return eval(e.L, x) + eval(e.R, x)
+	}
+	return eval(e.L, x) * eval(e.R, x)
+}
+
+func size(e *Expr) int {
+	if e.Op == opConst || e.Op == opVar {
+		return 1
+	}
+	return 1 + size(e.L) + size(e.R)
+}
+
+// gen builds an expression of the given depth whose subtrees are shared:
+// both operands of some nodes are the same object.
+func gen(s *uint64, depth int) *Expr {
+	*s ^= *s << 13
+	*s ^= *s >> 7
+	*s ^= *s << 17
+	if depth == 0 {
+		if *s%3 == 0 {
+			return num(int(*s%9) + 1)
+		}
+		return &Expr{Op: opVar}
+	}
+	op := opAdd
+	if *s%2 == 0 {
+		op = opMul
+	}
+	l := gen(s, depth-1)
+	if *s%5 == 0 {
+		return &Expr{Op: op, L: l, R: l} // shared
+	}
+	return &Expr{Op: op, L: l, R: gen(s, depth-1)}
+}
+
+func work(n int) (sum int, counts []int) {
+	s := uint64(7)
+	for i := range n {
+		e := gen(&s, 6+i%3)
+		before := nogc.Count(e)
+		d := deriv(e)
+		// deriv borrowed e: its count is what it was.
+		counts = append(counts, nogc.Count(e)-before)
+		sum += size(d) + eval(d, 2)
+		// The last reference to a temporary, to a borrowing function:
+		// the caller frees it after the call.
+		sum += size(deriv(gen(&s, 4)))
+		for range 3 {
+			e = deriv(e)
+			sum += size(e) + eval(e, 3)
+		}
+		sum += size(twist(e, 5)) + eval(turn(d, 5), 1)
+	}
+	return sum, counts
+}
+
+//fgo:nogc
+func nogcWork(n int) (int, []int) { return work(n) }
+
+func main() {
+	base := nogc.Live()
+	got, counts := nogcWork(12)
+	want, _ := work(12)
+	if got != want {
+		panic(fmt.Sprintf("nogc result %d, gc result %d", got, want))
+	}
+	for i, c := range counts {
+		if c != 0 {
+			panic(fmt.Sprintf("tree %d: a borrowed call changed its count by %d", i, c))
+		}
+	}
+	if live := nogc.Live() - base; live != 0 {
+		panic(fmt.Sprintf("%d objects not freed", live))
+	}
+	fmt.Println("ok", got)
+}

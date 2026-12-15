@@ -41,6 +41,8 @@ type DebugFlags struct {
 	EscapeAlias           int    `help:"print information about alias analysis" concurrent:"ok"`
 	EscapeAliasCheck      int    `help:"enable additional validation for alias analysis" concurrent:"ok"`
 	Export                int    `help:"print export data"`
+	FgoBorrow             int    `help:"print the nogc borrow inference decision for each nogc pointer parameter"`
+	FgoNoBorrow           int    `help:"disable nogc borrow inference: parameters stay owned wherever the function could reuse their memory (to check the inference against)"`
 	FIPSHash              string `help:"hash value for FIPS debugging" concurrent:"ok"`
 	Fmahash               string `help:"hash value for use in debugging platform-dependent multiply-add use" concurrent:"ok"`
 	FreeAppend            int    `help:"insert frees of append results when proven safe (0 disabled, 1 enabled, 2 enabled + log)" concurrent:"ok"`

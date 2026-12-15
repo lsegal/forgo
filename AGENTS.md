@@ -1001,7 +1001,15 @@ Reference counted (`//fgo:nogc`) code lives in:
   `testdata/fgonogc/inplace.fgo` tests this.
 - Owned-parameter inference is `fgoParamTag` in `escape/forgo_rc.go`, for
   copies only; it replaces the parameter's escape tag with
-  `types.FgoOwnedTag`. Panic unwinding uses `FUNCDATA_FgoShadow` (emitted
+  `types.FgoOwnedTag`. Borrow inference (`fgoBorrowable`, #192) keeps a
+  parameter that would be owned only for memory reuse borrowed when every
+  use only reads through it and a recursive call keeps the field it is
+  passed. Either tag is safe (the callee counts what it keeps); the tag
+  only moves counting. `-gcflags=-d=fgoborrow` prints each decision,
+  `-d=fgonoborrow` turns inference off, and `GODEBUG=fgorcpoison=1`
+  (`runtime/forgo_rc_poison.go`) poisons freed objects instead of reusing
+  them. `TestForgoNogcBorrowVerify` and `FuzzForgoNogcBorrow` run programs
+  both ways under poison. Panic unwinding uses `FUNCDATA_FgoShadow` (emitted
   from `ssagen/forgo_rc.go`, declared in `gc/forgo_rc.go`, read by
   `runtime/forgo_rc.go`).
 - Calls: results of copies and of the runtime's allocators are owned;
