@@ -1,6 +1,11 @@
 // Storing a just-allocated object into one of its own fields makes a
 // reference cycle, which only the GC can free. The store once counted as
 // initializing the object, so the object was never handed off and leaked.
+//
+// Assigning those fields makes nogc code allocate loop and pair on the GC
+// heap from the start (types.FgoAllocGC), so they are the GC's without a
+// hand-off. wloop stays counted, as a with statement frees it, so its
+// self-store must hand it off.
 package main
 
 import (
@@ -21,11 +26,34 @@ type pair struct {
 	other *pair
 }
 
+// wloop is loop for a type that stays counted.
+type wloop struct {
+	n    int
+	self *wloop
+}
+
+// gcs reports whether p is the GC's: handed off, or never counted.
+func gcs[T any](p *T) bool { return nogc.HandedOff(p) || nogc.Count(p) == 0 }
+
 //fgo:nogc
 func self() bool {
 	l := &loop{n: 1}
 	l.self = l
+	return gcs(l)
+}
+
+//fgo:nogc
+func selfCounted() bool {
+	l := &wloop{n: 1}
+	l.self = l
 	return nogc.HandedOff(l)
+}
+
+//fgo:nogc
+func freedWith() int {
+	with l := (&wloop{n: 5}) {
+		return l.n
+	}
 }
 
 //fgo:nogc
@@ -34,7 +62,7 @@ func selfAfterFields() bool {
 	p.left = &pair{n: 2}
 	p.n = 3
 	p.other = p
-	return nogc.HandedOff(p)
+	return gcs(p)
 }
 
 // viaOther makes the cycle through a second new object, in both orders.
@@ -49,11 +77,11 @@ func viaOther() (bool, bool) {
 	d := &loop{n: 4}
 	c.self = d
 	d.self = c
-	return nogc.HandedOff(a) || nogc.HandedOff(b), nogc.HandedOff(c) || nogc.HandedOff(d)
+	return gcs(a) || gcs(b), gcs(c) || gcs(d)
 }
 
-// noCycle stores another new object: it stays counted and is freed on
-// return.
+// noCycle stores another new object: nothing is handed off, and nothing
+// is left behind on return.
 //
 //fgo:nogc
 func noCycle() bool {
@@ -82,10 +110,15 @@ func expect(what string, got, want any) {
 func main() {
 	base := nogc.Live()
 
-	expect("self handed off", self(), true)
+	expect("self the GC's", self(), true)
 	expect("live after self", collect(base)-base, 0)
 
-	expect("selfAfterFields handed off", selfAfterFields(), true)
+	expect("counted self handed off", selfCounted(), true)
+	expect("live after counted self", collect(base)-base, 0)
+	expect("with", freedWith(), 5)
+	expect("live after with", nogc.Live()-base, 0)
+
+	expect("selfAfterFields the GC's", selfAfterFields(), true)
 	expect("live after selfAfterFields", collect(base)-base, 0)
 
 	ab, cd := viaOther()
@@ -98,6 +131,7 @@ func main() {
 
 	for i := range 1000 {
 		self()
+		selfCounted()
 		selfAfterFields()
 		if i%100 == 0 {
 			_ = make([]byte, 1<<20) // more GC cycles, under GOGC=10

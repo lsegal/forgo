@@ -1,0 +1,135 @@
+// A tree that nogc code edits in place: assigning a field through which a
+// node can reach itself again would hand the node to the GC, so nogc code
+// allocates the node type, and the types it points to, on the GC heap
+// from the start. They are neither counted nor handed off, and stay
+// alive through collections while nogc code and counted objects hold
+// them. Other types stay counted, and so do the objects strict code
+// allocates.
+package main
+
+import (
+	"fmt"
+	"runtime"
+
+	"fgo/nogc"
+)
+
+type item struct{ v int }
+
+type node struct {
+	key         int
+	it          *item
+	left, right *node
+}
+
+// holder is counted: nogc code never assigns its field.
+type holder struct{ root *node }
+
+// cell is counted: nogc code builds lists of it, but never edits one.
+type cell struct {
+	v    int
+	next *cell
+}
+
+func insert(t *node, k int) *node {
+	if t == nil {
+		return &node{key: k, it: &item{v: k}}
+	}
+	if k < t.key {
+		t.left = insert(t.left, k)
+	} else {
+		t.right = insert(t.right, k)
+	}
+	if l := t.left; l != nil && l.left != nil && l.right == nil {
+		// Rotate right, moving the existing nodes.
+		t.left = nil
+		l.right = t
+		return l
+	}
+	return t
+}
+
+func sum(t *node) int {
+	if t == nil {
+		return 0
+	}
+	return t.it.v + sum(t.left) + sum(t.right)
+}
+
+func cells(n int) *cell {
+	var l *cell
+	for i := range n {
+		l = &cell{v: i, next: l}
+	}
+	return l
+}
+
+func length(l *cell) int {
+	n := 0
+	for ; l != nil; l = l.next {
+		n++
+	}
+	return n
+}
+
+func expect(what string, got, want int) {
+	if got != want {
+		panic(fmt.Sprintf("%s: got %d, want %d", what, got, want))
+	}
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+//fgo:nogc
+func run(base int) {
+	var t *node
+	for i := range 2000 {
+		t = insert(t, i*7919%2000)
+		if i%500 == 0 {
+			runtime.GC()
+		}
+	}
+	expect("sum", sum(t), 1999000)
+	expect("live with the tree", nogc.Live()-base, 0)
+	expect("tree handed off", b2i(nogc.HandedOff(t)), 0)
+	expect("tree counted", nogc.Count(t), 0)
+	expect("item counted", nogc.Count(t.it), 0)
+
+	// A counted object holding a node is handed to the GC, which then
+	// sees the node through it.
+	h := &holder{root: t}
+	t = nil
+	runtime.GC()
+	runtime.GC()
+	expect("holder handed off", b2i(nogc.HandedOff(h)), 1)
+	expect("sum through the holder", sum(h.root), 1999000)
+
+	before := nogc.Live()
+	l := cells(10)
+	expect("live with a list", nogc.Live()-before, 10)
+	expect("list handed off", b2i(nogc.HandedOff(l)), 0)
+	expect("list", length(l), 10)
+}
+
+//fgo:nogc strict
+func strict(base int) int {
+	n := &node{key: 1}
+	live := nogc.Live() - base
+	expect("strict node counted", nogc.Count(n), 1)
+	return live
+}
+
+func main() {
+	base := nogc.Live()
+	run(base)
+	runtime.GC()
+	runtime.GC()
+	expect("live after run", nogc.Live()-base, 0)
+	expect("live in strict code", strict(base), 1)
+	expect("live after strict code", nogc.Live()-base, 0)
+}

@@ -507,10 +507,15 @@ func checksum(d int) int {
   global, closure or channel, one whose field address escapes, and one
   given a pointer to itself outside a composite literal (a cycle). That's
   always correct, but those objects are then freed by the GC, later.
-- **Rebuild instead of mutating linked fields.** To "change" a tree,
-  rebuild the path (`&Node{Val: t.Val, Left: insert(t.Left, v), Right:
-  t.Right}`), which reuses the dying nodes' memory for the new ones when
-  the old tree isn't shared.
+- **Rebuild, or edit in place knowing the type is then the GC's.** To
+  "change" a tree, rebuild the path (`&Node{Val: t.Val, Left:
+  insert(t.Left, v), Right: t.Right}`), which reuses the dying nodes'
+  memory for the new ones when the old tree isn't shared. Editing it in
+  place instead (`t.Left = insert(t.Left, v)`, rotations) makes nogc
+  code allocate that node type, and every struct type it points to, on
+  the GC heap from the start: about as fast as garbage collected code,
+  but not counted or freed early. Do that when the structure lives
+  long and is edited a lot; rebuild when it is short-lived.
 - **`//fgo:nogc strict`** makes each of those hand-offs a compile error
   (in the root and everything it calls), naming the object and where it
   goes. Use it where the code must never fall back on the GC, and to find
@@ -980,6 +985,20 @@ Reference counted (`//fgo:nogc`) code lives in:
   heap, header in front of each object), inc/dec/release/reuse, hand-off
   to the GC.
 
+- Types nogc code would hand off anyway: `fgorc.Check` records, in
+  `types.FgoGCTypes` (`types.FgoAllocGC`), each struct type with a
+  recursive struct pointer field (`FgoRecursiveField`; not a `[]*T`,
+  whose stores hand off only on a cycle) that nogc code assigns, the type
+  it points to, and everything those point to, minus pinned types and
+  types a `with` statement frees (its `_fgoWithBegin` call). ssagen's
+  `fgoNewObject` leaves their allocations to `runtime.newobject`
+  except in strict code. Their pointers are outside the arena, so the
+  inline count checks (`inlineCounts`, which tests the arena range
+  before the chunk flag) skip them, and `inlineStores` turns
+  `fgoRCStore`/`fgoRCStoreGC` calls whose object and value are both
+  outside the arena into plain stores (with a write barrier);
+  `runtime.fgoOutside` is the same check in the runtime.
+  `testdata/fgonogc/inplace.fgo` tests this.
 - Owned-parameter inference is `fgoParamTag` in `escape/forgo_rc.go`, for
   copies only; it replaces the parameter's escape tag with
   `types.FgoOwnedTag`. Panic unwinding uses `FUNCDATA_FgoShadow` (emitted
