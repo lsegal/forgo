@@ -1,0 +1,107 @@
+// Storing a just-allocated object into one of its own fields makes a
+// reference cycle, which only the GC can free. The store once counted as
+// initializing the object, so the object was never handed off and leaked.
+package main
+
+import (
+	"fmt"
+	"runtime"
+
+	"fgo/nogc"
+)
+
+type loop struct {
+	n    int
+	self *loop
+}
+
+type pair struct {
+	n     int
+	left  *pair
+	other *pair
+}
+
+//fgo:nogc
+func self() bool {
+	l := &loop{n: 1}
+	l.self = l
+	return nogc.HandedOff(l)
+}
+
+//fgo:nogc
+func selfAfterFields() bool {
+	p := &pair{n: 1}
+	p.left = &pair{n: 2}
+	p.n = 3
+	p.other = p
+	return nogc.HandedOff(p)
+}
+
+// viaOther makes the cycle through a second new object, in both orders.
+//
+//fgo:nogc
+func viaOther() (bool, bool) {
+	a := &loop{n: 1}
+	b := &loop{n: 2}
+	b.self = a
+	a.self = b
+	c := &loop{n: 3}
+	d := &loop{n: 4}
+	c.self = d
+	d.self = c
+	return nogc.HandedOff(a) || nogc.HandedOff(b), nogc.HandedOff(c) || nogc.HandedOff(d)
+}
+
+// noCycle stores another new object: it stays counted and is freed on
+// return.
+//
+//fgo:nogc
+func noCycle() bool {
+	l := &loop{n: 1}
+	l.self = &loop{n: 2}
+	return nogc.HandedOff(l)
+}
+
+// collect runs the GC until n nogc objects are live, or gives up.
+func collect(n int) int {
+	for range 10 {
+		runtime.GC()
+		if nogc.Live() == n {
+			break
+		}
+	}
+	return nogc.Live()
+}
+
+func expect(what string, got, want any) {
+	if got != want {
+		panic(fmt.Sprintf("%s: got %v, want %v", what, got, want))
+	}
+}
+
+func main() {
+	base := nogc.Live()
+
+	expect("self handed off", self(), true)
+	expect("live after self", collect(base)-base, 0)
+
+	expect("selfAfterFields handed off", selfAfterFields(), true)
+	expect("live after selfAfterFields", collect(base)-base, 0)
+
+	ab, cd := viaOther()
+	expect("a/b handed off", ab, true)
+	expect("c/d handed off", cd, true)
+	expect("live after viaOther", collect(base)-base, 0)
+
+	expect("noCycle handed off", noCycle(), false)
+	expect("live after noCycle", nogc.Live()-base, 0)
+
+	for i := range 1000 {
+		self()
+		selfAfterFields()
+		if i%100 == 0 {
+			_ = make([]byte, 1<<20) // more GC cycles, under GOGC=10
+		}
+	}
+	expect("live after stress", collect(base)-base, 0)
+}

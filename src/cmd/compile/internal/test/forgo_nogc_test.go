@@ -69,6 +69,13 @@ func cycle(a, b *Node) {
 }
 
 //fgo:nogc strict
+func selfCycle() int {
+	n := &Node{Val: 1}
+	n.Next = n // ERROR "assigned to field Next, through which the object can reach itself"
+	return n.Val
+}
+
+//fgo:nogc strict
 type Stack struct{ top *Node }
 
 func (s *Stack) Push(v int) { s.top = &Node{Val: v, Next: s.top} } // ERROR "stored in an object nogc code did not allocate"
@@ -125,6 +132,7 @@ func main() {
 	var s Stack
 	s.Push(1)
 	cycle(&Node{}, nil)
+	selfCycle()
 	structGlobal()
 	fmt.Println(leaks(3), viaCallee(), returns().Val, counted(4), structs(5))
 }
