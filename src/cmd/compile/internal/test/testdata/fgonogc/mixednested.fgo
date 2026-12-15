@@ -1,6 +1,8 @@
-// Objects of a mixed type (here quads, whose nested Quad.Kids nothing
-// counts) handed off to the GC are freed once nothing reaches them, and
-// kept, intact, while something does (#170).
+// Struct values holding nogc pointers (Quad) nested in nogc objects
+// (quads): the objects count them, so a tree dies with its last use, right
+// when the nogc root returns (#179). Handed off to the GC, the objects are
+// freed once nothing reaches them, and kept, intact, while something does
+// (#170).
 package main
 
 import (
@@ -60,8 +62,9 @@ func check(what string, got, want int) {
 func main() {
 	base := nogc.Live()
 
-	// Dead after run returns: the GC frees them.
+	// Dead after run returns: freed by then.
 	check("leaves", run(3), 8)
+	check("live after run", nogc.Live()-base, 0)
 	check("live after GC", collect(base)-base, 0)
 
 	// Kept by a global: the GC must not free them, nor what they point to.
@@ -79,6 +82,7 @@ func main() {
 	// Many trees, dying while the GC runs.
 	for i := range 200 {
 		check("leaves", run(5), 32)
+		check("live after run", nogc.Live()-base, 0)
 		if i%50 == 0 {
 			runtime.GC()
 		}
