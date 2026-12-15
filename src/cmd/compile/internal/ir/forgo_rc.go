@@ -6,6 +6,7 @@ package ir
 
 import (
 	"strings"
+	"sync"
 
 	"cmd/compile/internal/types"
 )
@@ -64,4 +65,19 @@ func FgoBufField(n Node) bool {
 func FgoPtrSliceField(n Node) bool {
 	_, f := FgoRCField(n)
 	return f != nil && types.FgoPtrSliceType(f.Type)
+}
+
+// fgoInitStores holds the field selectors of stores that fill in a new
+// object from a composite literal (see walk's fixedlit).
+var fgoInitStores sync.Map
+
+// FgoMarkInitStore records that the store into field selector n fills in
+// a new object from a composite literal. Such a store cannot form a
+// reference cycle: nothing else can reach the object yet.
+func FgoMarkInitStore(n Node) { fgoInitStores.Store(n, true) }
+
+// FgoInitStore reports whether FgoMarkInitStore recorded n.
+func FgoInitStore(n Node) bool {
+	_, ok := fgoInitStores.Load(n)
+	return ok
 }
