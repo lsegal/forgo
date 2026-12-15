@@ -1,7 +1,7 @@
 // Command report turns the forgo-vs-Rust harness JSON into a comparison
 // report, and publishes it to the docs site.
 //
-//	report -in results.json -out report [-date ... -warmups ... -run-url ...]
+//	report -in results.json -out report [-date ... -time ... -warmups ... -run-url ...]
 //	report -publish report/report.json -site ../../site
 //	report -site ../../site    # re-render the pages from the stored runs
 //
@@ -44,6 +44,7 @@ func run(args []string) (err error) {
 	minReps := fs.Int("min-reps", 5, "fewest timed repetitions per benchmark per side")
 	r := &Run{}
 	fs.StringVar(&r.Date, "date", time.Now().UTC().Format("2006-01-02"), "date of the run (YYYY-MM-DD)")
+	fs.StringVar(&r.Time, "time", time.Now().UTC().Format(time.RFC3339), "when the run's report was written (RFC 3339)")
 	fs.StringVar(&r.SHA, "sha", "", "commit SHA that was benchmarked")
 	fs.StringVar(&r.Ref, "ref", "", "git ref that was benchmarked")
 	fs.StringVar(&r.RunURL, "run-url", "", "URL of the workflow run")
@@ -74,6 +75,9 @@ func run(args []string) (err error) {
 func makeReport(in, out string, minReps int, r *Run) (err error) {
 	if _, err := time.Parse("2006-01-02", r.Date); err != nil {
 		throw fmt.Errorf("bad -date %q: %w", r.Date, err)
+	}
+	if _, err := time.Parse(time.RFC3339, r.Time); err != nil {
+		throw fmt.Errorf("bad -time %q: %w", r.Time, err)
 	}
 	s := newSamples()
 	readHarness(in, s, r)?

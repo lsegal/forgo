@@ -221,3 +221,8 @@ The headline numbers are the geometric means of each build's ratios, so a
 forgo-nogc,rust`) has no columns for it. `report.json` holds the same numbers plus every timed
 run (`samples_ns`) and the standard deviation; the artifact also has the
 harness's raw `results.json`.
+
+The site's history stores one `report.json` per date and commit under
+`site/bench/runs`. Runs are ordered by date, then by `time`, when the
+report was written. Older runs without `time` are ordered by the workflow
+run ID in `run_url`. The last run is the one the pages headline.
