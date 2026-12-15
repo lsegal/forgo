@@ -92,11 +92,41 @@ func counted(n int) int {
 	return sum(head)
 }
 
+// Ref holds a nogc pointer in a struct value, which counts it.
+type Ref struct {
+	Tag  int
+	Node *Node
+}
+
+//go:noinline
+func wrap(n *Node, tag int) Ref { return Ref{Tag: tag, Node: n} }
+
+//go:noinline
+func unwrap(r Ref) *Node { return r.Node }
+
+var kept Ref
+
+// structs passes and returns struct values holding nogc pointers, and
+// stores them into objects: all counted, no errors.
+//
+//fgo:nogc strict
+func structs(n int) int {
+	r := wrap(&Node{Val: n}, 1)
+	h := &Node{Val: r.Tag, Next: unwrap(r)}
+	return sum(h)
+}
+
+//fgo:nogc strict
+func structGlobal() {
+	kept = wrap(&Node{}, 2) // ERROR "stored in global kept"
+}
+
 func main() {
 	var s Stack
 	s.Push(1)
 	cycle(&Node{}, nil)
-	fmt.Println(leaks(3), viaCallee(), returns().Val, counted(4))
+	structGlobal()
+	fmt.Println(leaks(3), viaCallee(), returns().Val, counted(4), structs(5))
 }
 `
 	forgoExpectErrors(t, src, "nogc: strict: ")
@@ -269,7 +299,8 @@ func forgoExpectErrors(t *testing.T, src, prefix string) {
 	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(src), 0o666); err != nil {
 		t.Fatal(err)
 	}
-	cmd := testenv.Command(t, testenv.GoToolPath(t), "build", "-o", os.DevNull, ".")
+	// -e: report every error, not just the first ten.
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "build", "-gcflags=-e", "-o", os.DevNull, ".")
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err == nil {
