@@ -101,6 +101,9 @@ func trie() int {
 	expect("trie roots", len(t.Kids), 4)
 	expect("trie first", int(t.Kids[0].B), 'a')
 	expect("trie last", int(t.Kids[3].B), 't')
+	if nogc.HandedOff(t) {
+		panic("trie handed off") // no insert can form a cycle
+	}
 	return t.count()*100 + t.nodes()
 }
 

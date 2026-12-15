@@ -1934,6 +1934,85 @@ func fgoPtrsPut(dst *[]unsafe.Pointer, ns []unsafe.Pointer, base unsafe.Pointer)
 	releasem(mp)
 }
 
+// fgoPtrsPutRec is fgoPtrsPut for a field through which base's object can
+// reach itself again. If base is a counted object and an element ns adds
+// (one the field did not hold already) can reach it, the store closes a
+// reference cycle, which counting would never free: base is handed off to
+// the GC, as a store into a recursive pointer field hands it off
+// (fgoRCStoreGC). Other stores, like a trie insert, keep it counted.
+func fgoPtrsPutRec(dst *[]unsafe.Pointer, ns []unsafe.Pointer, base unsafe.Pointer) {
+	cycle := fgoState(base) == fgoCounted && fgoPtrsReach(*dst, ns, base)
+	fgoPtrsPut(dst, ns, base)
+	if cycle {
+		fgoRCHandoff(base)
+	}
+}
+
+// fgoPtrsReach reports whether an element of ns that old does not hold
+// can reach the counted object target. (An element old holds cannot:
+// counted objects form no cycles.)
+func fgoPtrsReach(old, ns []unsafe.Pointer, target unsafe.Pointer) bool {
+	var work, seen []unsafe.Pointer
+outer:
+	for i, c := range ns {
+		if i < len(old) && old[i] == c {
+			continue
+		}
+		for _, o := range old {
+			if o == c {
+				continue outer
+			}
+		}
+		if c == nil {
+			continue
+		}
+		work = append(work[:0], c)
+	walk:
+		for len(work) > 0 {
+			x := work[len(work)-1]
+			work = work[:len(work)-1]
+			if x == target {
+				return true
+			}
+			if fgoState(x) != fgoCounted {
+				continue // handed off: it reaches no counted object
+			}
+			if fgoHdrOf(x).rc != 1 {
+				// It may be reached again along another path.
+				for _, s := range seen {
+					if s == x {
+						continue walk
+					}
+				}
+				seen = append(seen, x)
+			}
+			typ := fgoHdrOf(x).typ
+			if typ.PtrBytes == 0 {
+				continue
+			}
+			mp := acquirem()
+			d := fgoRCDescOf(mp, typ)
+			releasem(mp)
+			for _, off := range d.offs[:d.n] {
+				f := add(x, off&^3)
+				switch {
+				case off&3 == 0:
+					if c := *(*unsafe.Pointer)(f); c != nil {
+						work = append(work, c)
+					}
+				case off&2 != 0:
+					for _, c := range *(*[]unsafe.Pointer)(f) {
+						if c != nil {
+							work = append(work, c)
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // fgoRCStats sums the per-M counters. It is a diagnostic: counts kept
 // by an M that has exited are lost.
 func fgoRCStats() (live, reuses int64) {

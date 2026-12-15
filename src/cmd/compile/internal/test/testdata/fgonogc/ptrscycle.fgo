@@ -1,0 +1,91 @@
+// Storing a slice into a recursive []*T field of a counted object can
+// close a reference cycle (t.Kids = append(t.Kids, t)), which counting
+// never frees: such a store hands the object to the GC when a new element
+// can reach it. Stores that cannot form a cycle keep the object counted.
+package main
+
+import (
+	"fmt"
+	"runtime"
+
+	"fgo/nogc"
+)
+
+type T struct {
+	N    int
+	Kids []*T
+}
+
+func expect(what string, got, want int) {
+	if got != want {
+		panic(fmt.Sprintf("%s: got %d, want %d", what, got, want))
+	}
+}
+
+func expectHanded(what string, handed, want bool) {
+	if handed != want {
+		panic(fmt.Sprintf("%s: handed off %v, want %v", what, handed, want))
+	}
+}
+
+//fgo:nogc
+func self() {
+	t := &T{N: 1}
+	t.Kids = append(t.Kids, t)
+	expect("self len", len(t.Kids), 1)
+	expect("self kid", t.Kids[0].N, 1)
+	expectHanded("self", nogc.HandedOff(t), true)
+}
+
+//fgo:nogc
+func twoNodes() {
+	a := &T{N: 1}
+	b := &T{N: 2}
+	a.Kids = append(a.Kids, b)
+	expectHanded("two before", nogc.HandedOff(a), false)
+	b.Kids = append(b.Kids, a) // b -> a -> b
+	expectHanded("two b", nogc.HandedOff(b), true)
+	expect("two loop", b.Kids[0].Kids[0].N, 2)
+}
+
+//fgo:nogc
+func deep() {
+	a := &T{N: 1}
+	b := &T{N: 2}
+	c := &T{N: 3}
+	b.Kids = append(b.Kids, c)
+	a.Kids = append(a.Kids, b)
+	c.Kids = append(c.Kids, &T{N: 4}, a) // c -> a -> b -> c
+	expectHanded("deep c", nogc.HandedOff(c), true)
+	expect("deep loop", c.Kids[1].Kids[0].Kids[0].N, 3)
+}
+
+//fgo:nogc
+func noCycle() {
+	// A child shared by two siblings, and an existing child moved to the
+	// front: no new element can reach t, so t stays counted.
+	t := &T{N: 1}
+	shared := &T{N: 2}
+	t.Kids = append(t.Kids, &T{N: 3, Kids: []*T{shared}}, &T{N: 4, Kids: []*T{shared}})
+	t.Kids = append([]*T{t.Kids[1]}, t.Kids[0])
+	t.Kids = append(t.Kids, &T{N: 5, Kids: []*T{shared}})
+	expect("no cycle len", len(t.Kids), 3)
+	expect("no cycle first", t.Kids[0].N, 4)
+	expectHanded("no cycle", nogc.HandedOff(t), false)
+}
+
+func main() {
+	base := nogc.Live()
+	noCycle()
+	if live := nogc.Live() - base; live != 0 {
+		panic(fmt.Sprintf("live after noCycle: %d", live))
+	}
+	self()
+	twoNodes()
+	deep()
+	runtime.GC()
+	runtime.GC()
+	if live := nogc.Live() - base; live != 0 {
+		panic(fmt.Sprintf("live after cycles and GC: %d", live))
+	}
+}
