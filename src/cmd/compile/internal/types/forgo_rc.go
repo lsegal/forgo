@@ -51,7 +51,8 @@ var FgoMutableFields = map[*Field]bool{}
 // changes counted objects; a pointer read from an object that has been
 // handed off is on the stack, where the GC sees it.) A recursive slice
 // field is like any other field: storing a new slice into it keeps the
-// object counted (see runtime.fgoPtrsPut), so it changes in place.
+// object counted unless that closes a cycle (see runtime.fgoPtrsPutRec),
+// so it changes in place.
 func FgoFieldImmutable(t *Type, f *Field) bool {
 	if FgoTagged(f) {
 		return false // any code may store into it
@@ -68,7 +69,9 @@ func FgoFieldImmutable(t *Type, f *Field) bool {
 // code sets such a field of a counted object only when the object is
 // constructed, which makes every counted object's children older than it
 // and so rules out reference cycles; it hands the object to the GC
-// before assigning one anywhere else.
+// before assigning a pointer field anywhere else, and when a store into
+// a slice field adds an element that can reach the object
+// (runtime.fgoPtrsPutRec).
 func FgoRecursiveField(t *Type, f *Field) bool {
 	ft := f.Type
 	if FgoPtrSliceType(ft) {

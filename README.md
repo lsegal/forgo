@@ -1340,7 +1340,11 @@ when nogc code:
   method that only changes numbers (`n.mu.Lock()` is fine);
 - assigns a field through which the object can reach itself again
   (`l.Next = m`) outside a composite literal, which could form a cycle:
-  the GC collects those;
+  the GC collects those. A store into such a slice field
+  (`t.Kids = append(t.Kids, k)`) keeps the object counted unless a new
+  element can reach the object (`t.Kids = append(t.Kids, t)`): that
+  closes a cycle, so the store hands the object off. This is checked
+  when the store runs, so strict mode does not report it;
 - stores a garbage collected pointer into it: a counted object can only
   count nogc objects.
 
