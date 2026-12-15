@@ -48,23 +48,8 @@ func run(name string, scale int) uint64 {
 	panic("unknown workload " + name)
 }
 
-// runNogcOpt is run for the nogc build. Where editing a structure in place
-// would hand it to the garbage collector (rbtree, chunks; #175), nogc's own
-// idiom is faster: build the new version persistently and let nogc reuse
-// the dying nodes' memory, so it runs examples/nogcbench's code.
-// bench/README.md has the details.
-func runNogcOpt(name string, scale int) uint64 {
-	switch name {
-	case "rbtree":
-		return pRbTree(scale)
-	case "chunks":
-		return pChunks(scale)
-	}
-	return run(name, scale)
-}
-
 //fgo:nogc
-func runNogc(name string, scale int) uint64 { return runNogcOpt(name, scale) }
+func runNogc(name string, scale int) uint64 { return run(name, scale) }
 
 func runGC(name string, scale int) uint64 { return run(name, scale) }
 

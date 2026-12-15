@@ -1348,6 +1348,17 @@ when nogc code:
 - stores a garbage collected pointer into it: a counted object can only
   count nogc objects.
 
+Because assigning such a field hands the object off anyway, nogc code
+doesn't count the types it edits that way at all: a struct type with a
+struct pointer field through which it can reach itself again, which nogc code in its
+package assigns outside a composite literal, is allocated on the GC heap
+by that package's nogc code, and so is every struct type it points to.
+Code that edits a tree in place (`t.Left = ins(t.Left, k)`, rotations)
+then runs at close to garbage collected speed, instead of paying an
+atomic count on every node it touches after the hand-off. Strict code
+still counts these types, and so does nogc code for a type a `with`
+statement frees.
+
 ```go
 //fgo:nogc
 func index(words []string) map[string]*Entry {
@@ -1539,7 +1550,8 @@ an object holding them is alive, the GC scans it as a root.
 
 - Generic functions aren't copied: calls to them leave nogc code.
 - A cycle has to go through the GC: an object that can reach itself is
-  handed off when the cycle is made.
+  handed off when the cycle is made, and a type whose cycle-forming
+  fields nogc code assigns is garbage collected from the start.
 - A handed-off object is freed after a GC cycle, not at its last use.
 - Weak pointers to nogc objects hand them off; finalizers and cleanups
   on them aren't supported.
