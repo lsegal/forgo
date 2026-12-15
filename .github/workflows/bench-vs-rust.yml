@@ -86,16 +86,17 @@ jobs:
       # warms the page cache, the CPU and both build caches.
       - name: Warm up
         working-directory: bench
-        run: forgo run ./harness -impl forgo-nogc,forgo-gc,rust -scale "$SCALE" -runs 1 -out ""
+        run: forgo run ./harness -impl forgo-nogc,forgo-gc,forgo-nogc-opt,forgo-gc-opt,rust -scale "$SCALE" -runs 1 -out ""
 
-      # The harness alternates forgo nogc, forgo gc and Rust run by run, so
-      # drift on the runner falls on every side.
+      # The harness alternates forgo nogc, forgo gc, the best-effort forgo
+      # versions (nogc-opt, gc-opt) and Rust run by run, so drift on the
+      # runner falls on every side.
       - name: Run the benchmarks
         working-directory: bench
         run: |
           set -euo pipefail
           mkdir -p "$OUT/report"
-          forgo run ./harness -impl forgo-nogc,forgo-gc,rust -scale "$SCALE" -runs "$RUNS" -out "$OUT/report/results.json" | tee "$OUT/report/harness.md"
+          forgo run ./harness -impl forgo-nogc,forgo-gc,forgo-nogc-opt,forgo-gc-opt,rust -scale "$SCALE" -runs "$RUNS" -out "$OUT/report/results.json" | tee "$OUT/report/harness.md"
 
       - name: Write the report
         run: |

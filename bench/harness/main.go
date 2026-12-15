@@ -1,9 +1,11 @@
 // Command harness runs forgo's nogc benchmarks (examples/nogcbench, as
-// nogc and as garbage collected code) and their Rust counterparts
+// nogc and as garbage collected code), their best-effort forgo versions
+// (bench/nogcopt, built the same two ways) and their Rust counterparts
 // (bench/rust) on this machine and writes the results as JSON.
 //
 //	cd bench
 //	forgo run ./harness                     # scale 4, median of 5 runs, results.json
+//	forgo run ./harness -impl forgo-nogc-opt,forgo-gc-opt,rust
 //	forgo run ./harness -scale 8 -runs 9 -out /tmp/r.json
 //	forgo run ./harness -check              # scale 1, one run, checksums only
 //
@@ -43,7 +45,7 @@ var (
 
 var (
 	workloads = []string{"binarytrees", "rbtree", "deriv", "wordfreq", "mandeltree", "chunks", "trie"}
-	allImpls  = []string{"forgo-nogc", "forgo-gc", "rust"}
+	allImpls  = []string{"forgo-nogc", "forgo-gc", "forgo-nogc-opt", "forgo-gc-opt", "rust"}
 )
 
 // Results is the JSON document the harness writes.
@@ -160,14 +162,23 @@ func run() error {
 	}
 	bins := map[string][]string{}
 	if slices.ContainsFunc(impls, func(s string) bool { return strings.HasPrefix(s, "forgo-") }) {
-		bin, b, err := buildForgo(root, tmp)
+		res.Toolchains["forgo"] = firstLine(output(root, nil, *forgoCmd, "version"))
+	}
+	for _, f := range []struct{ key, dir, suffix string }{
+		{"forgo", "examples/nogcbench", ""},
+		{"forgo-opt", "bench/nogcopt", "-opt"},
+	} {
+		nogcImpl, gcImpl := "forgo-nogc"+f.suffix, "forgo-gc"+f.suffix
+		if !slices.Contains(impls, nogcImpl) && !slices.Contains(impls, gcImpl) {
+			continue
+		}
+		bin, b, err := buildForgo(root, tmp, f.dir)
 		if err != nil {
 			return err
 		}
-		res.Build["forgo"] = b
-		res.Toolchains["forgo"] = firstLine(output(root, nil, *forgoCmd, "version"))
-		bins["forgo-nogc"] = []string{bin}
-		bins["forgo-gc"] = []string{bin, "-gc"}
+		res.Build[f.key] = b
+		bins[nogcImpl] = []string{bin}
+		bins[gcImpl] = []string{bin, "-gc"}
 	}
 	if slices.Contains(impls, "rust") {
 		bin, b, err := buildRust(root)
@@ -192,9 +203,9 @@ func run() error {
 				}
 				samples[impl] = append(samples[impl], r)
 				if *check || *runs == 1 {
-					fmt.Fprintf(os.Stderr, "%-10s %-12s %9.1f ms  checksum %s\n", impl, w, float64(r.WallNs)/1e6, r.Checksum)
+					fmt.Fprintf(os.Stderr, "%-14s %-12s %9.1f ms  checksum %s\n", impl, w, float64(r.WallNs)/1e6, r.Checksum)
 				} else {
-					fmt.Fprintf(os.Stderr, "%-10s %-12s run %d/%d %9.1f ms\n", impl, w, i+1, *runs, float64(r.WallNs)/1e6)
+					fmt.Fprintf(os.Stderr, "%-14s %-12s run %d/%d %9.1f ms\n", impl, w, i+1, *runs, float64(r.WallNs)/1e6)
 				}
 			}
 		}
@@ -252,22 +263,24 @@ func cpuEnv() map[string]string {
 	return nil
 }
 
-func buildForgo(root, tmp string) (string, Build, error) {
-	bin := filepath.Join(tmp, "nogcbench"+exe())
+// buildForgo builds the forgo benchmark program in dir, relative to the
+// checkout.
+func buildForgo(root, tmp, dir string) (string, Build, error) {
+	bin := filepath.Join(tmp, filepath.Base(dir)+exe())
 	env := cpuEnv()
 	args := []string{"build", "-trimpath", "-o", bin, "."}
 	cmd := exec.Command(*forgoCmd, args...)
-	cmd.Dir = filepath.Join(root, "examples", "nogcbench")
+	cmd.Dir = filepath.Join(root, filepath.FromSlash(dir))
 	cmd.Env = os.Environ()
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-	fmt.Fprintln(os.Stderr, "building examples/nogcbench:", *forgoCmd, strings.Join(args, " "), env)
+	fmt.Fprintf(os.Stderr, "building %s: %s %s %v\n", dir, *forgoCmd, strings.Join(args, " "), env)
 	if err := cmd.Run(); err != nil {
-		return "", Build{}, fmt.Errorf("forgo build: %v", err)
+		return "", Build{}, fmt.Errorf("forgo build %s: %v", dir, err)
 	}
-	return bin, Build{Command: "forgo build -trimpath -o <tmp>/nogcbench .", Env: env, Flags: "default gc flags (forgo has no LTO switch)"}, nil
+	return bin, Build{Command: "forgo build -trimpath -o <tmp>/" + filepath.Base(dir) + " . (in " + dir + ")", Env: env, Flags: "default gc flags (forgo has no LTO switch)"}, nil
 }
 
 func buildRust(root string) (string, Build, error) {
