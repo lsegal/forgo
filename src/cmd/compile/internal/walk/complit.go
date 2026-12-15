@@ -242,6 +242,9 @@ func (w *walkState) fixedlit(kind initKind, n *ir.CompLitExpr, var_ ir.Node, ini
 		ir.SetPos(a)
 		as := ir.NewAssignStmt(base.Pos, a, value)
 		as = typecheck.Stmt(w.curfunc, as).(*ir.AssignStmt)
+		if n.Op() == ir.OSTRUCTLIT && kind != initKindStatic && ir.FgoPtrSliceField(as.X) {
+			ir.FgoMarkInitStore(as.X) // forgo: no cycle check (see ssagen's fgoStringStore)
+		}
 		switch kind {
 		case initKindStatic:
 			genAsStatic(as)

@@ -1322,7 +1322,7 @@ func fgoFillCall(call *Value) bool {
 	}
 	switch call.Aux.(*AuxCall).Fn.Name {
 	case "runtime.typedmemmove", "runtime.wbMove", "runtime.memmove", "runtime.typedmemclr", "runtime.memclrNoHeapPointers",
-		"runtime.fgoStrSet", "runtime.fgoSliceSet", "runtime.fgoPtrsPut", "runtime.fgoStrPut", "runtime.fgoSlicePut",
+		"runtime.fgoStrSet", "runtime.fgoSliceSet", "runtime.fgoPtrsPut", "runtime.fgoPtrsPutRec", "runtime.fgoStrPut", "runtime.fgoSlicePut",
 		"runtime.fgoRCNew", "runtime.fgoRCNewMixed":
 		return true
 	}
