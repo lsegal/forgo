@@ -1,0 +1,87 @@
+{
+  "sections": [
+    {
+      "title": "Getting started",
+      "id": "getting-started",
+      "description": "Install forgo, set up an editor, and learn how forgo sources fit into a Go module.",
+      "pages": [
+        "start/overview",
+        "start/install",
+        "start/fgo-files",
+        "start/editors",
+        "start/building",
+        "start/versioning"
+      ]
+    },
+    {
+      "title": "Language",
+      "id": "language",
+      "description": "The syntax forgo adds to Go.",
+      "pages": [
+        "language/try",
+        "language/throw",
+        "language/with",
+        "language/postfix-if",
+        "language/struct-args",
+        "language/enum",
+        "language/consts"
+      ]
+    },
+    {
+      "title": "Comptime & macros",
+      "id": "comptime",
+      "description": "Code that runs inside the compiler: comptime functions, AST macros, and libraries built on them.",
+      "pages": [
+        "comptime/functions",
+        "comptime/macros",
+        "comptime/macro-syntax",
+        "comptime/cross-package",
+        "comptime/macro-errors",
+        "comptime/interpolated-strings",
+        "comptime/typed-macros",
+        "comptime/embedded-languages"
+      ]
+    },
+    {
+      "title": "Standard library",
+      "id": "packages",
+      "description": "The packages forgo adds to the standard library.",
+      "pages": [
+        "packages/embed",
+        "packages/json"
+      ]
+    },
+    {
+      "title": "Runtime & performance",
+      "id": "runtime",
+      "description": "GPU code, garbage-collector-free memory, hot reload, and multiple runtimes in one process.",
+      "pages": [
+        "runtime/gpu",
+        "runtime/nogc",
+        "runtime/hot-reload",
+        "runtime/plugins"
+      ]
+    },
+    {
+      "title": "Examples",
+      "id": "examples",
+      "description": "Runnable programs from the repository's examples/ directory.",
+      "pages": [
+        "examples/overview",
+        "examples/nogc-benchmarks",
+        "examples/simd-mandelbrot"
+      ]
+    },
+    {
+      "title": "Go reference",
+      "id": "reference",
+      "description": "The Go documents forgo inherits from its upstream release: the language spec, memory model, assembler guide and GODEBUG settings.",
+      "pages": [
+        "reference/spec",
+        "reference/memory-model",
+        "reference/asm",
+        "reference/godebug"
+      ]
+    }
+  ]
+}

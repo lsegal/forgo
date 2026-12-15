@@ -1,0 +1,16 @@
+{
+  "name": "forgo-site",
+  "private": true,
+  "type": "module",
+  "description": "Builds the forgo website (site/) into _site/, including the multi-page docs from site/docs/.",
+  "scripts": {
+    "build": "node build/build.mjs",
+    "test": "node --test build/site.test.mjs"
+  },
+  "dependencies": {
+    "marked": "18.4.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
