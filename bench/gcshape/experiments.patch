@@ -1,0 +1,64 @@
+diff --git a/src/runtime/mgc.go b/src/runtime/mgc.go
+index 2d309616aa..30eddffbdc 100644
+--- a/src/runtime/mgc.go
++++ b/src/runtime/mgc.go
+@@ -187,6 +187,13 @@ func gcinit() {
+ 	// Use the environment variable GOGC for the initial gcPercent value.
+ 	// Use the environment variable GOMEMLIMIT for the initial memoryLimit value.
+ 	gcController.init(readGOGC(), readGOMEMLIMIT())
++	gcExp = gogetenv("FORGOGCEXP")
++	switch gcExp {
++	case "assist16k":
++		gcOverAssistWorkExp = 16 << 10
++	case "assist256k":
++		gcOverAssistWorkExp = 256 << 10
++	}
+ 
+ 	// Set up the cleanup block ptr mask.
+ 	for i := range cleanupBlockPtrMask {
+@@ -2349,3 +2356,9 @@ func gcTestPointerClass(p unsafe.Pointer) string {
+ 	KeepAlive(p)
+ 	return "other"
+ }
++
++// Scratch experiment knobs for #195 (not for merge).
++var (
++	gcExp               string
++	gcOverAssistWorkExp int64 = gcOverAssistWork
++)
+diff --git a/src/runtime/mgcmark.go b/src/runtime/mgcmark.go
+index 9fe3036de2..7455b9917a 100644
+--- a/src/runtime/mgcmark.go
++++ b/src/runtime/mgcmark.go
+@@ -568,8 +568,8 @@ retry:
+ 	assistBytesPerWork := gcController.assistBytesPerWork.Load()
+ 	debtBytes := -gp.gcAssistBytes
+ 	scanWork := int64(assistWorkPerByte * float64(debtBytes))
+-	if scanWork < gcOverAssistWork {
+-		scanWork = gcOverAssistWork
++	if scanWork < gcOverAssistWorkExp {
++		scanWork = gcOverAssistWorkExp
+ 		debtBytes = int64(assistBytesPerWork * float64(scanWork))
+ 	}
+ 
+diff --git a/src/runtime/mgcpacer.go b/src/runtime/mgcpacer.go
+index b62f6404a5..f2b9f894a6 100644
+--- a/src/runtime/mgcpacer.go
++++ b/src/runtime/mgcpacer.go
+@@ -448,6 +448,16 @@ func (c *gcControllerState) startCycle(markStartTime int64, procs int, trigger g
+ 		// N.B. gomaxprocs and dedicatedMarkWorkersNeeded are guaranteed not to
+ 		// change during a GC cycle.
+ 		c.setMaxIdleMarkWorkers(int32(procs) - int32(dedicatedMarkWorkersNeeded))
++		switch gcExp {
++		case "noidle":
++			if dedicatedMarkWorkersNeeded > 0 {
++				c.setMaxIdleMarkWorkers(0)
++			} else {
++				c.setMaxIdleMarkWorkers(1)
++			}
++		case "idle1":
++			c.setMaxIdleMarkWorkers(1)
++		}
+ 	}
+ 
+ 	// Compute initial values for controls that are updated
