@@ -958,7 +958,10 @@ Reference counted (`//fgo:nogc`) code lives in:
   results, phis of them), which nogc code never allocates. A loop phi
   walking down from a parameter through pointers into slice arrays read
   from fields (`t = &t.Kids[j]`) is borrowed, not owned (`borrowDescents`,
-  #211): those arrays are GC memory the phi keeps alive. In strict code, `escapeAt` (every hand-off
+  #211): those arrays are GC memory the phi keeps alive. The walk may
+  also start at an address inside a parameter or inside a call result
+  defined before the loop (`&p.A` once `count` is inlined, #219); the phi
+  then borrows that object, which is kept alive over the walk. In strict code, `escapeAt` (every hand-off
   the pass inserts) and `lowerStores` (stores whose hand-off is decided at
   run time) report errors through `refuseAt`, for objects `fromNogc` says
   nogc code allocated or was given. `cmd/compile/internal/test`'s
