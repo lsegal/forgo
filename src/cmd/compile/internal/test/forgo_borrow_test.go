@@ -19,7 +19,9 @@ import (
 // TestForgoNogcBorrowSinks checks borrow inference's decision for each
 // kind of use that may keep a parameter (#192): every function below
 // would own e, to reuse its memory, and only one with no such use, whose
-// recursion keeps e's fields, borrows it.
+// recursion keeps e's fields, borrows it. The inlined* functions check
+// that a call inlined with e as an argument consumes e only if the
+// inlined body does (#216).
 func TestForgoNogcBorrowSinks(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
 	t.Parallel()
@@ -211,13 +213,38 @@ func lastRef(e *Expr) *Expr { // BORROW "not proven borrowable: its recursive ca
 	return &Expr{L: lastRef(e.L), R: lastRef(e.R)}
 }
 
+func (e *Expr) left() *Expr { return e.L }
+
+func (e *Expr) self() *Expr { return e }
+
+func (e *Expr) keep() { global = e }
+
+func inlinedRead(e *Expr) int { // BORROW "borrowed"
+	n := 0
+	for e != nil {
+		n += e.Val
+		e = e.left()
+	}
+	return n
+}
+
+func inlinedReturn(e *Expr) *Expr { // BORROW "owned: consumed"
+	return e.self()
+}
+
+func inlinedStore(e *Expr) int { // BORROW "owned: consumed"
+	e.keep()
+	return e.Val
+}
+
 //fgo:nogc
 func run() {
 	e := &Expr{L: &Expr{Val: 1}, R: &Expr{Val: 2}}
 	fmt.Println(borrowed(e).Val, toGlobal(e).Val, toField(e).Val, returned(e).Val,
 		closure(e).Val, deferred(e).Val, deferredClosure(e).Val, sent(e).Val, goroutine(e).Val,
 		iface(e).Val, funcValue(e).Val, unsafePtr(e).Val, reflected(e).Val, otherFunc(e).Val,
-		addrOf(e).Val, copied(e).Val, reassigned(e).Val, notSelf(e).Val, lastRef(e).Val)
+		addrOf(e).Val, copied(e).Val, reassigned(e).Val, notSelf(e).Val, lastRef(e).Val,
+		inlinedRead(e), inlinedReturn(e).Val, inlinedStore(e))
 }
 
 func main() { run() }
