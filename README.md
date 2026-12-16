@@ -1576,7 +1576,11 @@ free. It is slower where every allocation is tiny and short-lived
 where rebuilding copies string fields (`wordfreq`, 1.4x).
 [bench/](bench) has idiomatic Rust versions of the same workloads, with
 matching checksums, and one harness that runs both languages and writes
-JSON results.
+JSON results. The daily results against Rust, with their history and
+methodology, are published on the
+[benchmarks page](https://lsegal.github.io/forgo/docs/runtime/benchmarks.html)
+and in the Performance section of the
+[front page](https://lsegal.github.io/forgo/#performance).
 
 | workload (scale 4) | gc wall, all cores | nogc wall | gc cpu | nogc cpu | gc wall, 1 core | nogc wall, 1 core | gc peak RSS | nogc peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

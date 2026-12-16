@@ -1,7 +1,9 @@
 # Runs forgo's nogc benchmarks, reference counted (nogc) and garbage
 # collected (gc), against their Rust counterparts (bench/) in one job on one
 # runner, writes a report, and, on the default branch,
-# publishes it to the docs site (site/benchmarks.html and the front page).
+# publishes it to the docs site (site/benchmarks.html, the front page's
+# Performance section, and docs/runtime/benchmarks.html, which the site
+# build takes from benchmarks.html).
 #
 # There is deliberately no schedule here: an Aviary scheduled task
 # dispatches this workflow daily. Dispatch it by hand with

@@ -161,8 +161,10 @@ falls on all of them. CPU time and peak RSS come from `getrusage` and are
 
 [`.github/workflows/bench-vs-rust.yml`](../.github/workflows/bench-vs-rust.yml)
 runs the timed comparison on a GitHub-hosted runner and publishes it to the
-docs site's [benchmarks page](https://lsegal.github.io/forgo/benchmarks.html)
-and front page. It has no schedule of its own: an Aviary scheduled task
+docs site: the [benchmarks page](https://lsegal.github.io/forgo/benchmarks.html),
+the front page's [Performance section](https://lsegal.github.io/forgo/#performance)
+and the docs page
+[Benchmarks — forgo against Rust](https://lsegal.github.io/forgo/docs/runtime/benchmarks.html). It has no schedule of its own: an Aviary scheduled task
 dispatches it once a day. In one job on one runner it:
 
 1. builds the forgo toolchain, the Rust workspace and the report tool;
@@ -177,9 +179,13 @@ dispatches it once a day. In one job on one runner it:
    fails;
 5. only if every step passed and the run is on the default branch, stores
    the run in [`site/bench/runs`](../site/bench/runs) as
-   `<date>-<sha>.json`, regenerates the charts in `site/benchmarks.html`
-   and `site/index.html` from every stored run, commits that, and
-   dispatches `pages.yml` to deploy the site. A failed run, or a run of
+   `<date>-<sha>.json`, regenerates the results in `site/benchmarks.html`
+   and the front page's Performance section in `site/index.html` (one
+   rendering, written to both) from every stored run, commits that, and
+   dispatches `pages.yml` to deploy the site. The docs page
+   `site/docs/runtime/benchmarks.html` has no copy of its own: the site
+   build takes it from `benchmarks.html`'s results and methodology
+   sections, so all three always match. A failed run, or a run of
    another branch, commits and deploys nothing.
 
 ### Running it by hand

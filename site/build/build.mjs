@@ -42,7 +42,7 @@ export function build({ siteDir = SITE_DIR, outDir = path.resolve(siteDir, "../_
 	for (const page of pages) {
 		const render = (src, kind) => (kind === "md" ? renderMarkdown(src) : src);
 		let raw = render(page.content, page.kind);
-		if (page.includeDir) raw = rebaseRelativeLinks(raw, page.includeDir);
+		if (page.includeDir) raw = rebaseRelativeLinks(raw, page.includeDir, page.url);
 		if (page.goPath) raw = linkGrammar(raw);
 		if (page.intro) raw = `<div class="docs-intro">\n${render(page.intro, page.introKind)}</div>\n${raw}`;
 		const { html, headings } = normalizeHeadings(raw);

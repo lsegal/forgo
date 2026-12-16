@@ -9,6 +9,7 @@ import vm from "node:vm";
 import { SITE_DIR, build } from "./build.mjs";
 import {
 	collectIds,
+	extractSections,
 	highlight,
 	htmlToText,
 	inlineTitle,
@@ -245,6 +246,66 @@ test("rebaseRelativeLinks points an included README's relative links at GitHub",
 		rebaseRelativeLinks('<a href="../mandelbrot">m</a><a href="#x">x</a><a href="bench.sh">b</a>', "examples/nogcbench"),
 		'<a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/mandelbrot">m</a><a href="#x">x</a><a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/nogcbench/bench.sh">b</a>',
 	);
+});
+
+test("rebaseRelativeLinks keeps an included site page's links on the site", () => {
+	assert.equal(
+		rebaseRelativeLinks('<a href="index.html#performance">p</a><a href="docs/runtime/nogc.html">n</a><a href="#x">x</a>', "site", "docs/runtime/benchmarks.html"),
+		'<a href="../../index.html#performance">p</a><a href="nogc.html">n</a><a href="#x">x</a>',
+	);
+});
+
+test("extractSections takes the named sections of an included page, in order", () => {
+	const page = '<header>h</header><section id="a" style="x"><p>A</p></section><section id="b"><p>B</p></section>';
+	assert.equal(extractSections(page, ["b", "a"]), "<p>B</p>\n<p>A</p>");
+	assert.throws(() => extractSections(page, ["c"]), /no <section id="c">/);
+});
+
+// The benchmark results render once (bench/report writes the same region
+// into benchmarks.html and the front page), and the docs page is built from
+// benchmarks.html, so the three cannot drift.
+const benchRegion = (html, file) => {
+	const m = /<!-- bench:results -->([\s\S]*?)<!-- \/bench:results -->/.exec(html);
+	assert.ok(m, `${file} has a bench:results region`);
+	return m[1].trim();
+};
+
+test("the front page shows the benchmark results under a Performance header", () => {
+	const front = read("index.html");
+	const results = benchRegion(read("benchmarks.html"), "benchmarks.html");
+	assert.match(front, /<section id="performance"[\s\S]*?<h2[^>]*>Performance<\/h2>[\s\S]*?<!-- bench:results -->/);
+	assert.equal(benchRegion(front, "index.html"), results, "index.html shows what benchmarks.html shows");
+	assert.match(front, /href="#performance"/, "the front page links to its Performance section");
+});
+
+test("the benchmarks are a docs page in the sidebar and the search index", () => {
+	const page = site.pages.find((p) => p.url === "docs/runtime/benchmarks.html");
+	assert.ok(page, "docs/runtime/benchmarks.html is in nav.json");
+	const html = read(page.url);
+	const standalone = read("benchmarks.html");
+	const results = benchRegion(standalone, "benchmarks.html");
+	if (/<svg/.test(results)) {
+		const charts = results.match(/<svg[\s\S]*?<\/svg>/g);
+		for (const svg of charts) assert.ok(html.includes(svg), "the docs page has benchmarks.html's charts");
+	}
+	assert.ok(html.includes(extractSections(standalone, ["methodology"]).slice(-200)), "the docs page has the methodology");
+	for (const p of site.pages) {
+		assert.ok(read(p.url).includes(`href="${path.posix.relative(path.posix.dirname(p.url), page.url)}"`), `${p.url} sidebar links to the benchmarks`);
+	}
+	const index = JSON.parse(read("docs/search-index.json"));
+	const { rank } = loadSearch();
+	assert.equal(rank(index, "benchmarks rust", 1)[0].u.split("#")[0], page.url);
+	assert.ok(rank(index, "methodology", 5).some((e) => e.u.startsWith(page.url)));
+});
+
+test("pages that make performance claims link to the benchmarks", () => {
+	const links = {
+		"index.html": "docs/runtime/benchmarks.html",
+		"docs/runtime/nogc.html": "benchmarks.html",
+		"docs/examples/nogc-benchmarks.html": "../runtime/benchmarks.html",
+		"benchmarks.html": "docs/runtime/benchmarks.html",
+	};
+	for (const [u, href] of Object.entries(links)) assert.ok(read(u).includes(`href="${href}`), `${u} links to ${href}`);
 });
 
 test("text helpers", () => {
