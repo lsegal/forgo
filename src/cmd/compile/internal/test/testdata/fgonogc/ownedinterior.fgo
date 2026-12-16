@@ -41,10 +41,9 @@ func insertWord(t *Trie, w string) {
 	t.Count++
 }
 
-// count is not inlined, so its owned parameter is a call's too. (An
-// inlined walk from &p.A leaks p: #219.)
-//
-//go:noinline
+// count is inlined: its walk starts at &p.A inside body, and borrows p
+// rather than handing it to the GC and releasing &p.A, p's own address,
+// which it never counted (#219).
 func count(t *Trie, w string) int {
 	for i := 0; i < len(w); i++ {
 		j, ok := t.child(w[i])
