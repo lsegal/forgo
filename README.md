@@ -1511,9 +1511,10 @@ workloads (`chunks`, `trie`) are faster with nogc even with all cores
 free. It is slower where every allocation is tiny and short-lived
 (`binarytrees`, 1.3x the GC build's wall time with cores to spare) and
 where rebuilding copies string fields (`wordfreq`, 1.4x).
-[bench/](bench) has idiomatic Rust versions of the same workloads, with
-matching checksums, and one harness that runs both languages and writes
-JSON results.
+[bench/](bench) compares forgo with idiomatic Rust on the same workloads,
+each written for speed in both languages ([bench/forgo](bench/forgo), built
+nogc and garbage collected), with matching checksums; examples/nogcbench
+itself is not part of that comparison.
 
 | workload (scale 4) | gc wall, all cores | nogc wall | gc cpu | nogc cpu | gc wall, 1 core | nogc wall, 1 core | gc peak RSS | nogc peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
