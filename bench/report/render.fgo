@@ -131,7 +131,9 @@ func barChart(r *Run) string {
 		for j, side := range ss {
 			by := y + float64(j)*(barH+gap)
 			scale := func(v float64) float64 { return x0 + v/max*plotW }
-			tip := fmt.Sprintf("%s · %s: median %s (min %s, max %s, %d runs)", x.Name, side.name, ms(side.st.Median), ms(side.st.Min), ms(side.st.Max), len(side.st.Samples))
+			tail := ""
+			tail = ", p99 " + ms(side.st.P99) if side.st.P99 > 0
+			tip := fmt.Sprintf("%s · %s: median %s%s (min %s, max %s, %d runs)", x.Name, side.name, ms(side.st.Median), tail, ms(side.st.Min), ms(side.st.Max), len(side.st.Samples))
 			fmt.Fprintf(&b, `<g><title>%s</title><rect x="%.0f" y="%.1f" width="%.0f" height="%.1f" fill="transparent"/>`, esc(tip), x0, by-1, plotW+92, barH+2)
 			fmt.Fprintf(&b, `<path d="%s" style="fill:%s"/>`, barPath(x0, by, scale(side.st.Median)-x0, barH), side.fill)
 			cy := by + barH/2
@@ -316,8 +318,26 @@ func runMeta(r *Run) string {
 	link = fmt.Sprintf(`<a href="https://github.com/lsegal/forgo/commit/%s">%s</a>`, esc(r.SHA), link) if r.SHA != ""
 	job := ""
 	job = fmt.Sprintf(`, <a href="%s">workflow run</a>`, esc(r.RunURL)) if r.RunURL != ""
-	return fmt.Sprintf("Run of %s at commit %s%s, on %s (%s). %s, %s. %d warm-up run(s) discarded, then %d timed repetitions per benchmark per side.",
-		esc(r.Date), link, job, esc(r.Host.CPU), esc(r.Host.OS), esc(r.Toolchains.Forgo), esc(r.Toolchains.Rustc), r.Warmups, r.Repetitions)
+	return fmt.Sprintf("Run of %s at commit %s%s, on %s (%s). %s, %s. %d warm-up run(s) discarded, then %d timed repetitions per benchmark per side. %s",
+		esc(r.Date), link, job, esc(r.Host.CPU), esc(r.Host.OS), esc(r.Toolchains.Forgo), esc(r.Toolchains.Rustc), r.Warmups, r.Repetitions, esc(p99Note(r)))
+}
+
+// p99Note says how the run's p99 figures were computed, or why it has
+// none.
+func p99Note(r *Run) string {
+	return fmt.Sprintf("p99 is the nearest-rank 99th percentile of those %d runs’ wall times, the same for every side.", r.Repetitions) if r.hasP99()
+	return fmt.Sprintf("This run has too few repetitions for a meaningful p99 (it takes at least %d), so none is shown.", p99MinSamples)
+}
+
+// p99Lead introduces the table's p99 figures, when the run has them.
+func p99Lead(r *Run) string {
+	return "" if !r.hasP99()
+	return " In the table, the small figure under each median is that side’s p99, the time 99% of its runs stayed within, and the one under each ratio is the ratio of the p99s: the tails compared the way the medians are."
+}
+
+// p99Line is the p99 figure set under a table cell's main number.
+func p99Line(s string) string {
+	return `<span class="bench-p99" style="display:block;font-size:13px;line-height:18px;color:` + mutedInk + `">p99 ` + esc(s) + `</span>`
 }
 
 // spread is how far st's slowest or fastest timed run strayed from its
@@ -332,8 +352,11 @@ func spread(st Stats) string {
 // htmlTable is the latest run's table. It has to fit the page: the
 // ratios and winners come right after the benchmark name, since they are
 // what the table is for, and each median carries its spread as a compact
-// ±% with the exact min–max in its hover title. Where the page is too
-// narrow anyway the table scrolls with the benchmark name pinned.
+// ±% with the exact min–max in its hover title. A run with a p99 sets
+// the p99 under each median and each ratio instead of beside it, so the
+// columns get no wider, and moves the spread into the hover title. Where
+// the page is too narrow anyway the table scrolls with the benchmark name
+// pinned.
 func htmlTable(r *Run) string {
 	type cell struct {
 		html, title string
@@ -345,9 +368,13 @@ func htmlTable(r *Run) string {
 	}
 	text := func(s string) cell { return cell{esc(s), ""} }
 	median := func(name string, st Stats) cell {
+		title := fmt.Sprintf("%s: min %s, max %s, %d runs", name, ms(st.Min), ms(st.Max), len(st.Samples))
+		if st.P99 > 0 {
+			return cell{esc(ms(st.Median)) + p99Line(ms(st.P99)), fmt.Sprintf("%s: median %s, p99 %s, %s; %s", name, ms(st.Median), ms(st.P99), spread(st), title[len(name)+2:])}
+		}
 		return cell{
 			esc(ms(st.Median)) + `<span class="bench-spread" style="margin-left:6px;font-size:13px;color:` + mutedInk + `">` + esc(spread(st)) + `</span>`,
-			fmt.Sprintf("%s: min %s, max %s, %d runs", name, ms(st.Min), ms(st.Max), len(st.Samples)),
+			title,
 		}
 	}
 	bds := r.builds()
@@ -358,7 +385,12 @@ func htmlTable(r *Run) string {
 		head = "forgo/Rust" if !many
 		cols = append(cols, col{head, false, func(x *Benchmark) cell {
 			_, ratio, _ := x.side(bd.Impl)
-			return text(fmt.Sprintf("%.2f×", *ratio))
+			c := text(fmt.Sprintf("%.2f×", *ratio))
+			if q, ok := x.p99Ratio(bd.Impl); ok {
+				c.html += p99Line(fmt.Sprintf("%.2f×", q))
+				c.title = fmt.Sprintf("%s: median ratio %.2f×, p99 ratio %.2f×", head, *ratio, q)
+			}
+			return c
 		}})
 	}
 	for _, bd := range bds {
@@ -421,7 +453,7 @@ func resultsHTML(runs []*Run) string {
 	fmt.Fprintf(&b, "<p %s><strong>%s</strong></p>\n", pStyle, esc(headline(r)))
 	fmt.Fprintf(&b, "<p %s>%s</p>\n", pStyle, runMeta(r))
 	fmt.Fprintf(&b, "<h2 id=\"latest\" %s>Latest run</h2>\n", hStyle)
-	fmt.Fprintf(&b, "<p %s>Median wall time per benchmark of forgo’s nogc build, the same code garbage collected (gc), and Rust; the whiskers span the fastest and slowest timed repetition. Each benchmark has its own scale, since the workloads take very different times. Hover a bar for its numbers.</p>\n", pStyle)
+	fmt.Fprintf(&b, "<p %s>Median wall time per benchmark of forgo’s nogc build, the same code garbage collected (gc), and Rust; the whiskers span the fastest and slowest timed repetition. Each benchmark has its own scale, since the workloads take very different times. Hover a bar for its numbers.%s</p>\n", pStyle, p99Lead(r))
 	fmt.Fprintf(&b, "<figure style=\"margin:24px 0 0\">%s</figure>\n", barChart(r))
 	b.WriteString(htmlTable(r) + "\n")
 	fmt.Fprintf(&b, "<h2 id=\"history\" %s>History</h2>\n", hStyle)
