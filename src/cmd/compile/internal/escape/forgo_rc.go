@@ -56,7 +56,8 @@ func fgoHeapAllocReason(fn *ir.Func, n ir.Node) string {
 // in other packages count by.
 //
 // A parameter is owned if fn consumes it anyway (returns or stores it, or
-// passes it to an owned parameter of a function compiled before fn), or if
+// passes it to an owned parameter of a function compiled before fn; an
+// inlined call consumes it only if its inlined body does), or if
 // fn allocates a nogc object of the same size, so the parameter's
 // memory can be reused when fn holds the last reference, unless borrow
 // inference proves fn never keeps it and finds that the reuse would
@@ -77,11 +78,23 @@ func fgoParamTag(fn *ir.Func, f *types.Field) string {
 	}
 	class := fgoSizeClass(f.Type.Elem())
 	consumed, reuse := false, false
+	// copies holds the inlined copies of p: the parameters of calls
+	// inlined into fn that p (or another copy) is passed to, such as the
+	// receiver of an inlined t.child(c). Passing p to an inlined call
+	// only copies it into such a parameter, which consumes nothing by
+	// itself; the inlined body consumes p only if it consumes the copy,
+	// which counts as consuming p below.
+	copies := map[ir.Node]bool{}
 	is := func(n ir.Node) bool {
 		for n != nil && n.Op() == ir.OCONVNOP {
 			n = n.(*ir.ConvExpr).X
 		}
-		return n == p
+		return n == p || n != nil && copies[n]
+	}
+	// copied reports whether assigning r to l only makes l an inlined
+	// copy of p, or discards it.
+	copied := func(l, r ir.Node) bool {
+		return is(r) && (copies[l] || ir.IsBlank(l))
 	}
 	var visit func(n ir.Node) bool
 	visit = func(n ir.Node) bool {
@@ -90,11 +103,17 @@ func fgoParamTag(fn *ir.Func, f *types.Field) string {
 			for _, r := range n.(*ir.ReturnStmt).Results {
 				consumed = consumed || is(r)
 			}
+		case ir.OINLCALL:
+			for _, x := range n.Init() {
+				fgoInlinedCopies(x, is, copies)
+			}
 		case ir.OAS:
-			consumed = consumed || is(n.(*ir.AssignStmt).Y)
+			as := n.(*ir.AssignStmt)
+			consumed = consumed || is(as.Y) && !copied(as.X, as.Y)
 		case ir.OAS2:
-			for _, r := range n.(*ir.AssignListStmt).Rhs {
-				consumed = consumed || is(r)
+			as := n.(*ir.AssignListStmt)
+			for i, r := range as.Rhs {
+				consumed = consumed || is(r) && !(len(as.Lhs) == len(as.Rhs) && copied(as.Lhs[i], r))
 			}
 		case ir.OSTRUCTKEY:
 			consumed = consumed || is(n.(*ir.StructKeyExpr).Value)
@@ -137,6 +156,37 @@ func fgoParamTag(fn *ir.Func, f *types.Field) string {
 		base.WarnfAt(p.Pos(), "nogc: parameter %v %s", p, why)
 	}
 	return tag
+}
+
+// fgoInlinedCopies records in copies the parameters of an inlined call
+// that x, a statement of the call's init, initializes from p (is reports
+// whether a node is p or one of its copies). Only the inliner's
+// declaration of its parameter temporaries counts: its results, which
+// are inlined formals too, are assigned in the inlined body, where
+// assigning p to one returns it.
+func fgoInlinedCopies(x ir.Node, is func(ir.Node) bool, copies map[ir.Node]bool) {
+	var lhs, rhs []ir.Node
+	switch x.Op() {
+	case ir.OAS2:
+		as := x.(*ir.AssignListStmt)
+		if !as.Def || len(as.Lhs) != len(as.Rhs) {
+			return
+		}
+		lhs, rhs = as.Lhs, as.Rhs
+	case ir.OAS:
+		as := x.(*ir.AssignStmt)
+		if !as.Def {
+			return
+		}
+		lhs, rhs = []ir.Node{as.X}, []ir.Node{as.Y}
+	default:
+		return
+	}
+	for i, l := range lhs {
+		if l, ok := l.(*ir.Name); ok && l.InlFormal() && is(rhs[i]) {
+			copies[l] = true
+		}
+	}
 }
 
 // fgoBorrowable is borrow inference for parameter p of fn, which fn
