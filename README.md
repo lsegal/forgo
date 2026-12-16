@@ -1577,7 +1577,11 @@ where rebuilding copies string fields (`wordfreq`, 1.4x).
 [bench/](bench) compares forgo with idiomatic Rust on the same workloads,
 each written for speed in both languages ([bench/forgo](bench/forgo), built
 nogc and garbage collected), with matching checksums; examples/nogcbench
-itself is not part of that comparison.
+itself is not part of that comparison. The daily results against Rust, with
+their history and methodology, are published on the
+[benchmarks page](https://lsegal.github.io/forgo/docs/runtime/benchmarks.html)
+and in the Performance section of the
+[front page](https://lsegal.github.io/forgo/#performance).
 
 | workload (scale 4) | gc wall, all cores | nogc wall | gc cpu | nogc cpu | gc wall, 1 core | nogc wall, 1 core | gc peak RSS | nogc peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

@@ -38,7 +38,13 @@ Other front matter:
   relative to the page source (for example `../../../doc/go_spec.html`), so
   that file stays the single source. Any body in the page itself is shown
   above the included document. Relative links in an included README point at
-  GitHub.
+  GitHub; relative links in an included site page (under `site/`) stay on
+  the site.
+- `sections: <id>, <id>` (with `include:`) keeps only the contents of those
+  `<section id="...">` elements of the included page, in that order.
+  `runtime/benchmarks.html` uses it to show `site/benchmarks.html`'s results
+  and methodology, so the benchmark results have one rendering, written by
+  `bench/report`.
 - `legacy: <id>, <id>` lists anchors of the old single-page `docs.html` that
   this page now holds; `docs.html#<id>` redirects here.
 
