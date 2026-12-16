@@ -95,12 +95,28 @@ func (x *Benchmark) setStats(impl string, st *Stats) {
 }
 
 // Stats summarizes the timed repetitions of one side, in nanoseconds.
+// P99 is the 99th percentile of Samples (see p99Of), present only when
+// there are at least p99MinSamples of them: runs stored before #213 have
+// seven, and their p99 would just be their slowest run.
 type Stats struct {
 	Samples []float64 `json:"samples_ns"`
 	Median  float64   `json:"median_ns"`
+	P99     float64   `json:"p99_ns,omitempty"`
 	Min     float64   `json:"min_ns"`
 	Max     float64   `json:"max_ns"`
 	Stddev  float64   `json:"stddev_ns"`
+}
+
+// p99MinSamples is the fewest timed runs a p99 is computed from. With
+// fewer, the nearest-rank 99th percentile is the slowest run; with 100 it
+// is the second slowest, so one outlier no longer sets it.
+const p99MinSamples = 100
+
+// p99Of is the nearest-rank 99th percentile of the sorted samples s: the
+// smallest sample at least 99% of the samples are no larger than, which is
+// s[ceil(0.99·n)−1]. It is always one of the measured times.
+func p99Of(s []float64) float64 {
+	return s[(99*len(s)+99)/100-1]
 }
 
 // Winner is who was faster on one workload. Medians within tieBand of
@@ -152,7 +168,28 @@ func newStats(samples []float64) Stats {
 	if n > 1 {
 		st.Stddev = math.Sqrt(ss / float64(n-1))
 	}
+	st.P99 = p99Of(s) if n >= p99MinSamples
 	return st
+}
+
+// p99Ratio is the build impl's p99 over Rust's, like the median ratio;
+// ok is false when either side has no p99.
+func (x *Benchmark) p99Ratio(impl string) (ratio float64, ok bool) {
+	st, _, _ := x.side(impl)
+	return 0, false if st == nil || st.P99 <= 0 || x.Rust.P99 <= 0
+	return st.P99 / x.Rust.P99, true
+}
+
+// hasP99 reports whether every side of every benchmark in the run has a
+// p99, which only runs with at least p99MinSamples repetitions do.
+func (r *Run) hasP99() bool {
+	for i := range r.Benchmarks {
+		for _, b := range r.builds() {
+			_, ok := r.Benchmarks[i].p99Ratio(b.Impl)
+			return false if !ok
+		}
+	}
+	return len(r.Benchmarks) > 0
 }
 
 // compare builds the per-benchmark comparison from the samples of each
@@ -284,47 +321,59 @@ func writeJSON(name string, v any) (err error) {
 	return os.WriteFile(name, append(data, '\n'), 0o644)
 }
 
-// table renders the comparison as a Markdown table.
+// table renders the comparison as a Markdown table. Runs with a p99 get
+// a p99 column after each side's median and a p99 ratio after each
+// median ratio.
 func (r *Run) table() string {
 	var b strings.Builder
 	bds := r.builds()
-	if len(bds) == 1 {
-		fmt.Fprintf(&b, "| benchmark | forgo median | forgo min–max | Rust median | Rust min–max | ratio (forgo/Rust) | winner |\n")
-		fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---:|---|\n")
-		for _, x := range r.Benchmarks {
-			fmt.Fprintf(&b, "| %s | %s | %s–%s | %s | %s–%s | %.2f× | %s |\n", x.Name,
-				ms(x.Forgo.Median), ms(x.Forgo.Min), ms(x.Forgo.Max),
-				ms(x.Rust.Median), ms(x.Rust.Min), ms(x.Rust.Max), x.Ratio, x.Winner)
-		}
-		return b.String()
+	p99 := r.hasP99()
+	type col struct {
+		head, rule string
+		at         func(x *Benchmark) string
+	}
+	num := func(head string, at func(x *Benchmark) string) col { return col{head, "---:", at} }
+	var cols []col
+	stats := func(name string, st func(x *Benchmark) *Stats) {
+		cols = append(cols, num(name+" median", func(x *Benchmark) string { return ms(st(x).Median) }))
+		cols = append(cols, num(name+" p99", func(x *Benchmark) string { return ms(st(x).P99) })) if p99
+		cols = append(cols, num(name+" min–max", func(x *Benchmark) string { return ms(st(x).Min) + "–" + ms(st(x).Max) }))
+	}
+	single := len(bds) == 1
+	for _, bd := range bds {
+		name := bd.Name
+		name = "forgo" if single
+		stats(name, func(x *Benchmark) *Stats { st, _, _ := x.side(bd.Impl); return st })
+	}
+	stats("Rust", func(x *Benchmark) *Stats { return &x.Rust })
+	for _, bd := range bds {
+		head := bd.Name + "/Rust"
+		head = "ratio (forgo/Rust)" if single
+		cols = append(cols, num(head, func(x *Benchmark) string { _, ratio, _ := x.side(bd.Impl); return fmt.Sprintf("%.2f×", *ratio) }))
+		continue if !p99
+		head = bd.Name + "/Rust p99"
+		head = "p99 ratio" if single
+		cols = append(cols, num(head, func(x *Benchmark) string { q, _ := x.p99Ratio(bd.Impl); return fmt.Sprintf("%.2f×", q) }))
+	}
+	for _, bd := range bds {
+		head := bd.Name + " vs Rust"
+		head = "winner" if single
+		cols = append(cols, col{head, "---", func(x *Benchmark) string { _, _, w := x.side(bd.Impl); return *w }})
 	}
 	b.WriteString("| benchmark |")
-	for _, bd := range bds {
-		fmt.Fprintf(&b, " %s median | %s min–max |", bd.Name, bd.Name)
+	for _, c := range cols {
+		b.WriteString(" " + c.head + " |")
 	}
-	b.WriteString(" Rust median | Rust min–max |")
-	for _, bd := range bds {
-		fmt.Fprintf(&b, " %s/Rust |", bd.Name)
+	b.WriteString("\n|---|")
+	for _, c := range cols {
+		b.WriteString(c.rule + "|")
 	}
-	for _, bd := range bds {
-		fmt.Fprintf(&b, " %s vs Rust |", bd.Name)
-	}
-	b.WriteString("\n|---|" + strings.Repeat("---:|", 2*len(bds)+2+len(bds)) + strings.Repeat("---|", len(bds)) + "\n")
+	b.WriteString("\n")
 	for i := range r.Benchmarks {
 		x := &r.Benchmarks[i]
-		fmt.Fprintf(&b, "| %s |", x.Name)
-		for _, bd := range bds {
-			st, _, _ := x.side(bd.Impl)
-			fmt.Fprintf(&b, " %s | %s–%s |", ms(st.Median), ms(st.Min), ms(st.Max))
-		}
-		fmt.Fprintf(&b, " %s | %s–%s |", ms(x.Rust.Median), ms(x.Rust.Min), ms(x.Rust.Max))
-		for _, bd := range bds {
-			_, ratio, _ := x.side(bd.Impl)
-			fmt.Fprintf(&b, " %.2f× |", *ratio)
-		}
-		for _, bd := range bds {
-			_, _, w := x.side(bd.Impl)
-			fmt.Fprintf(&b, " %s |", *w)
+		b.WriteString("| " + x.Name + " |")
+		for _, c := range cols {
+			b.WriteString(" " + c.at(x) + " |")
 		}
 		b.WriteString("\n")
 	}
@@ -354,6 +403,11 @@ func (r *Run) markdown() string {
 	}
 	b.WriteString("\n" + r.table())
 	b.WriteString("\nTimes are the median wall time of the timed repetitions; min–max is their spread.")
+	if r.hasP99() {
+		fmt.Fprintf(&b, " p99 is the nearest-rank 99th percentile of the %d timed repetitions per side (each its own process, sides interleaved), the same method for every side; the p99 ratio compares the tails the way the ratio compares the medians.", r.Repetitions)
+	} else {
+		fmt.Fprintf(&b, " No p99 is shown: it needs at least %d timed repetitions per side, and this run has %d.", p99MinSamples, r.Repetitions)
+	}
 	if len(bds) > 1 {
 		b.WriteString(" nogc is forgo's reference counted build of bench/forgo, gc the same code garbage collected.")
 	}
