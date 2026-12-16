@@ -2347,12 +2347,8 @@ func (p *fgoRCPass) use(u *Value, i int, root *Value, direct bool) {
 			return
 		}
 		p.addUse(root, fgoUse{b: b, pos: pos, noreturn: pos >= fgoEnd, consuming: consuming})
-		if !direct && fgoArgOwnedAt(u, i) && !fgoRuntimeCallee(u) {
-			// An address inside root's object (&p.A) for a parameter the
-			// callee owns: it releases what it gets, and an address at
-			// offset 0 is root's own (#215). Give it a reference to
-			// release; elsewhere in the object the runtime ignores both.
-			p.reqs = append(p.reqs, &fgoReq{b: b, slot: p.slotBefore(b, pos), inc: true, v: u.Args[i]})
+		if !direct && fgoArgOwnedAt(u, i) && !fgoRuntimeCallee(u.Aux.(*AuxCall).Fn) {
+			p.ownedInterior(root, u, i, b, pos)
 		}
 	case u.Op == OpMakeResult:
 		if !direct || !p.nogcABI {
@@ -2389,6 +2385,23 @@ func (p *fgoRCPass) use(u *Value, i int, root *Value, direct bool) {
 		}
 		handOff(p.valPos(u), false)
 	}
+}
+
+// ownedInterior gives call, whose i'th parameter is owned, the reference
+// it will release when the argument is an address inside root's object
+// (&p.A) rather than root itself (#215). Counting assumes a nogc pointer
+// points to the start of its object, so at offset 0 the callee's release
+// is root's: count root once more for it. Anywhere else (or at an offset
+// not known), hand root's object to the GC first: the runtime then sees
+// an address inside it as no object at all and ignores both counts.
+func (p *fgoRCPass) ownedInterior(root, call *Value, i int, b *Block, pos int) {
+	slot := p.slotBefore(b, pos)
+	if base, off := fgoAddrBase(call.Args[i]); base == nil || off != 0 {
+		p.escapeAt(root, b, slot)
+	}
+	// After the hand-off at the same slot: requests keep their order
+	// within a slot and order.
+	p.reqs = append(p.reqs, &fgoReq{b: b, slot: slot, order: fgoOrderInc, inc: true, v: call.Args[i]})
 }
 
 // structUses records the uses of root, held in struct value sm (a
@@ -2805,13 +2818,6 @@ func fgoEscapeReason(u *Value) string {
 func fgoNogcPkgCallee(call *Value) bool {
 	aux, ok := call.Aux.(*AuxCall)
 	return ok && aux.Fn != nil && strings.HasPrefix(aux.Fn.Name, "fgo/nogc.")
-}
-
-// fgoRuntimeCallee reports whether call calls a runtime function, such
-// as the fgoRCStore family, which the pass itself emits.
-func fgoRuntimeCallee(call *Value) bool {
-	aux, ok := call.Aux.(*AuxCall)
-	return ok && aux.Fn != nil && strings.HasPrefix(aux.Fn.Name, "runtime.")
 }
 
 // onlyToNogcPkg reports whether u, a pointer conversion, flows only into

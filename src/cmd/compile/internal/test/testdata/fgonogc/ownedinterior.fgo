@@ -41,6 +41,10 @@ func insertWord(t *Trie, w string) {
 	t.Count++
 }
 
+// count is not inlined, so its owned parameter is a call's too. (An
+// inlined walk from &p.A leaks p: #219.)
+//
+//go:noinline
 func count(t *Trie, w string) int {
 	for i := 0; i < len(w); i++ {
 		j, ok := t.child(w[i])
@@ -59,25 +63,26 @@ func last() int {
 	return 1
 }
 
-// check panics unless p, counted, has one reference.
-func check(counted bool, p *Pair, what string) {
-	if n := nogc.Count(p); counted && n != 1 {
-		panic(fmt.Sprint(what, ": count ", n, ", want 1"))
-	}
-}
-
 func body(counted bool) string {
 	p := &Pair{}
 	p.B.Count = 5
-	check(counted, p, "before")
+	if n := nogc.Count(p); counted && n != 1 {
+		panic(fmt.Sprint("before: count ", n))
+	}
 	insertWord(&p.A, "abc")
-	check(counted, p, "after &p.A")
+	if n := nogc.Count(p); counted && n != 1 {
+		panic(fmt.Sprint("after &p.A: count ", n))
+	}
 	insertWord(&p.A, "abd")
 	insertWord(&p.B, "ab")
-	check(counted, p, "after &p.B")
+	if n := nogc.Count(p); counted && n != 1 {
+		panic(fmt.Sprint("after &p.B: count ", n))
+	}
 	q := p
 	insertWord(&q.A, "abc")
-	check(counted, p, "after alias")
+	if n := nogc.Count(p); counted && n != 1 {
+		panic(fmt.Sprint("after alias: count ", n))
+	}
 	return fmt.Sprint(p.B.Count, " ", count(&p.A, "abc"), " ", count(&p.A, "abd"), " ",
 		count(&p.B, "ab"), " ", len(p.A.Kids[0].Kids[0].Kids), " ", last())
 }
