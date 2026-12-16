@@ -1,0 +1,119 @@
+// Inlined walks down a trie (t = &t.Kids[j]) that start at an address
+// inside a counted object (&p.A, &p.B) rather than at a parameter. The
+// walk borrows the object it starts in, which stays alive until the
+// walk ends (#219). Before, the walk owned its pointer: it handed the
+// object to the GC and then released &p.A, the object's own address, a
+// count it never took, which left the object uncollectable once
+// something else had handed it off too (here, &p.B passed to insertWord).
+//
+// The objects are built from literals, so they are counted; insertWord
+// makes nogc code allocate Trie itself on the GC heap.
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"slices"
+
+	"fgo/nogc"
+)
+
+type Trie struct {
+	Ch    byte
+	Count int
+	Kids  []Trie
+}
+
+type Pair struct{ A, B Trie }
+
+func (t *Trie) child(c byte) (int, bool) {
+	for i := range t.Kids {
+		if t.Kids[i].Ch == c {
+			return i, true
+		}
+	}
+	return len(t.Kids), false
+}
+
+func insertWord(t *Trie, w string) {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			t.Kids = slices.Insert(t.Kids, j, Trie{Ch: w[i]})
+		}
+		t = &t.Kids[j]
+	}
+	t.Count++
+}
+
+func count(t *Trie, w string) int {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			return 0
+		}
+		t = &t.Kids[j]
+	}
+	return t.Count
+}
+
+func newPair(n int) *Pair {
+	return &Pair{A: Trie{Kids: []Trie{{Ch: 'a', Kids: []Trie{{Ch: 'b', Count: n}}}}}}
+}
+
+// handed walks from &p.A after &p.B, passed to an owned parameter,
+// handed p to the GC.
+func handed() int {
+	p := newPair(3)
+	p.B.Count = 5
+	insertWord(&p.B, "ab")
+	return p.B.Count + count(&p.A, "ab") + count(&p.B, "ab")
+}
+
+// plain walks from &p.A and &p.B of a counted p nothing hands off.
+func plain() int {
+	p := newPair(4)
+	return count(&p.A, "ab") + count(&p.B, "a") + count(&p.A, "a")
+}
+
+// fresh walks from a new object each time round a loop.
+func fresh() int {
+	n := 0
+	for i := 1; i <= 3; i++ {
+		p := newPair(i)
+		n += count(&p.A, "ab")
+	}
+	return n
+}
+
+// param walks from inside a parameter.
+func param(p *Pair) int {
+	return count(&p.A, "ab") + count(&p.B, "")
+}
+
+func body() string {
+	q := newPair(7)
+	return fmt.Sprint(handed(), " ", plain(), " ", fresh(), " ", param(q))
+}
+
+//fgo:nogc
+func run() string {
+	return body()
+}
+
+func main() {
+	runtime.GC()
+	base := nogc.Live()
+	want := body()
+	got := run()
+	if got != want {
+		panic(fmt.Sprintf("nogc: %s\ngc:   %s", got, want))
+	}
+	for range 3 {
+		runtime.GC()
+	}
+	if n := nogc.Live() - base; n != 0 {
+		panic(fmt.Sprint("leaked ", n))
+	}
+	fmt.Println(got)
+}
