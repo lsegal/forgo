@@ -1993,6 +1993,12 @@ func (p *fgoRCPass) collectDefs() {
 // the phi's uses (fgoDerived; a phi reaching two owned parameters stays
 // owned). Only a parameter, a single object for the whole call, can start
 // a walk: a call result in a loop would be a new object each time round.
+// A walk can also start at an address inside a parameter, or inside a
+// call result defined before the walk's loop (&p.A, once count is
+// inlined): the phi is then derived from that object, which is kept alive
+// over the walk. Owning the phi there handed the object to the GC and
+// then released &p.A, the object's own address at offset 0, a count it
+// never took, which left it uncollectable (#219).
 // Owning the phi instead cost a hand-off of the array and a release of
 // an interior pointer at every step (#211).
 func (p *fgoRCPass) borrowDescents() {
@@ -2011,6 +2017,27 @@ func (p *fgoRCPass) borrowDescents() {
 		return d != nil && v.Op == OpArg && (d.kind == fgoParam || d.kind == fgoOwned)
 	}
 	ok := func(v *Value) bool { return v != nil && (cand[v] || start(v)) }
+	// interior returns the object phi argument a, an address inside a
+	// parameter or a call result, starts a walk in (&p.A), or nil. A call
+	// result must be defined before the walk's loop (its block strictly
+	// dominates the phi's), so it is one object for the whole walk (#219).
+	sdom := p.f.Sdom()
+	interior := func(phi, a *Value) *Value {
+		if fgoIsRef(a) || !a.Type.IsPtr() {
+			return nil
+		}
+		r, off := fgoAddrBase(a)
+		if r == nil || off < 0 || p.defs[r] == nil {
+			return nil
+		}
+		switch d := p.defs[r]; {
+		case r.Op == OpArg && (d.kind == fgoParam || d.kind == fgoOwned):
+		case r.Op == OpSelectN && d.kind == fgoOwned && r.Block != phi.Block && sdom.IsAncestorEq(r.Block, phi.Block):
+		default:
+			return nil
+		}
+		return r
+	}
 	// owners returns the owned parameters phi v takes values from.
 	owners := func(v *Value) map[*Value]bool {
 		own := map[*Value]bool{}
@@ -2020,6 +2047,12 @@ func (p *fgoRCPass) borrowDescents() {
 			w := work[len(work)-1]
 			work = work[:len(work)-1]
 			for _, a := range w.Args {
+				if r := interior(w, a); r != nil {
+					if p.defs[r].kind == fgoOwned {
+						own[r] = true
+					}
+					continue
+				}
 				if !fgoIsRef(a) {
 					continue
 				}
@@ -2043,7 +2076,7 @@ func (p *fgoRCPass) borrowDescents() {
 			}
 			keep := len(owners(v)) <= 1
 			for _, a := range v.Args {
-				keep = keep && p.descentArg(a, ok)
+				keep = keep && (interior(v, a) != nil || p.descentArg(a, ok))
 			}
 			if !keep {
 				delete(cand, v)
