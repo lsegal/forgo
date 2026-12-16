@@ -293,11 +293,17 @@ export function linkGrammar(html) {
 // rebaseRelativeLinks points the relative links of a document included from
 // elsewhere in the repository (an example's README) at that directory on
 // GitHub, since the docs site doesn't publish it.
-export function rebaseRelativeLinks(html, repoDir) {
+//
+// A page of the site itself (repoDir under site/) is published, so its
+// links stay on the site, made relative to fromUrl, the docs page that
+// includes it.
+export function rebaseRelativeLinks(html, repoDir, fromUrl = "") {
+	const onSite = repoDir === "site" || repoDir.startsWith("site/");
 	return html.replace(/(\s(?:href|src)\s*=\s*")([^"]*)(")/gi, (all, pre, href, post) => {
 		if (!href || /^([a-z][a-z0-9+.-]*:|#|\/)/i.test(href)) return all;
 		const target = posix.normalize(posix.join(repoDir, href)).replace(/\/$/, "");
 		if (target.startsWith("..")) return all;
+		if (onSite && fromUrl) return pre + relUrl(fromUrl, target.slice("site/".length)) + post;
 		return pre + `${GITHUB_TREE}/${target}` + post;
 	});
 }
@@ -348,6 +354,19 @@ function listSources(dir, prefix = "") {
 	return out;
 }
 
+// extractSections returns the contents of the <section id="..."> elements
+// of an included page, in the order asked for. It lets a docs page show
+// parts of a standalone site page (benchmarks.html) without a second copy.
+export function extractSections(html, ids, what = "include") {
+	return ids
+		.map((id) => {
+			const m = new RegExp(`<section\\s+id="${id}"[^>]*>([\\s\\S]*?)</section>`).exec(html);
+			if (!m) throw new Error(`${what}: the included page has no <section id="${id}">`);
+			return m[1].trim();
+		})
+		.join("\n");
+}
+
 function loadPage(docsDir, slug) {
 	if (!/^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-]*)*$/.test(slug) || slug === "index" || slug === "search") throw new Error(`nav.json: bad page name ${JSON.stringify(slug)}`);
 	let file = null;
@@ -384,6 +403,7 @@ function loadPage(docsDir, slug) {
 			content = content.slice(header[0].length);
 		}
 		if (kind === "md") content = parseFrontMatter(content).body.replace(/^\s*# .*\n/, "");
+		if (data.sections) content = extractSections(content, splitList(data.sections), slug);
 		includeDir = path.relative(path.resolve(docsDir, "../.."), path.dirname(source)).split(path.sep).join("/");
 	}
 	return {

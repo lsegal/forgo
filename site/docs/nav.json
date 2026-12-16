@@ -54,10 +54,11 @@
     {
       "title": "Runtime & performance",
       "id": "runtime",
-      "description": "GPU code, garbage-collector-free memory, hot reload, and multiple runtimes in one process.",
+      "description": "GPU code, garbage-collector-free memory and its benchmarks against Rust, hot reload, and multiple runtimes in one process.",
       "pages": [
         "runtime/gpu",
         "runtime/nogc",
+        "runtime/benchmarks",
         "runtime/hot-reload",
         "runtime/plugins"
       ]
