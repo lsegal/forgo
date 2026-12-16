@@ -267,6 +267,7 @@ func (p *fgoRCPass) run() {
 	p.planReuse()
 	p.planReuseAcross()
 	p.planSink()
+	p.sinkIncs()
 	p.planKeep()
 	p.planTokens()
 	p.planShadows()
@@ -3460,6 +3461,63 @@ func (p *fgoRCPass) sinkable(b *Block, slot int) bool {
 	return true
 }
 
+// sinkIncs moves the count of a load out of a branching block into its
+// successors, when a successor releases the load right away: there the
+// count and the release cancel out, and in the others the count moves
+// next to the uses, where planKeep can fold it into a release of the
+// object the load reads from. Without it, a load hoisted above a branch
+// (t.Left read by a nil test, then passed on in one arm) is counted in
+// both arms, and the arm that reuses t's memory counts its fields up
+// and then down again instead of taking them.
+//
+// Nothing between the count and the end of the block calls out, so
+// nothing can drop or look at the loaded object's count in between.
+func (p *fgoRCPass) sinkIncs() {
+	type at struct {
+		b *Block
+		v *Value
+	}
+	rels := map[at]*fgoReq{}
+	for _, r := range p.reqs {
+		if r.order == fgoOrderRelease && r.slot == 0 && r.shadow == nil && r.v != nil &&
+			!r.inc && !r.clone && !r.escape && r.reuse == nil && r.keepOf == 0 {
+			rels[at{r.b, r.v}] = r
+		}
+	}
+	if len(rels) == 0 {
+		return
+	}
+	dropped := map[*fgoReq]bool{}
+	for _, r := range p.reqs {
+		if !r.inc || r.fused || r.order != fgoOrderInc || r.v.Op != OpLoad || r.v.Block != r.b ||
+			!p.sinkable(r.b, r.slot) {
+			continue
+		}
+		var cancel []*fgoReq
+		for _, e := range r.b.Succs {
+			if q := rels[at{e.b, r.v}]; q != nil && !dropped[q] {
+				cancel = append(cancel, q)
+			}
+		}
+		if len(cancel) == 0 {
+			continue
+		}
+		for _, q := range cancel {
+			dropped[q] = true
+		}
+		dropped[r] = true
+		for _, e := range r.b.Succs {
+			if e.b.Kind == BlockExit || rels[at{e.b, r.v}] != nil && slices.Contains(cancel, rels[at{e.b, r.v}]) {
+				continue
+			}
+			p.reqs = append(p.reqs, &fgoReq{b: e.b, slot: 0, order: fgoOrderInc, inc: true, v: r.v})
+		}
+	}
+	if len(dropped) > 0 {
+		p.reqs = slices.DeleteFunc(p.reqs, func(r *fgoReq) bool { return dropped[r] })
+	}
+}
+
 // planKeep folds the counting of loads of an object's nogc pointer
 // fields into the releases of that object that follow them with nothing
 // writing memory in between (in the same slot, or at the start of
@@ -3633,7 +3691,7 @@ func (p *fgoRCPass) fullInits() (inits map[*Value]bool, zeros map[*Block]map[int
 			}
 			switch {
 			case whole:
-			case none && fgoZeroable(fd.Type):
+			case none && (fgoZeroable(fd.Type) || fgoZeroWords(fd.Type)):
 				missing = append(missing, fd)
 			default:
 				goto next
@@ -3686,18 +3744,35 @@ func (p *fgoRCPass) fullInits() (inits map[*Value]bool, zeros map[*Block]map[int
 			}
 			pos := res.Pos.WithNotStmt()
 			for _, fd := range missing {
-				addr := b.NewValue1I(pos, OpOffPtr, types.NewPtr(fd.Type), fd.Offset, res)
-				z := b.NewValue3A(pos, OpStore, types.TypeMem, fd.Type, addr, p.zeroOf(fd.Type), p.initMem)
-				if p.f.fgoNoWB == nil {
-					p.f.fgoNoWB = map[ID]bool{}
+				// A string or slice is zeroed a word at a time: nil
+				// and zero lengths, which own no buffer.
+				ft, offs := fd.Type, []int64{fd.Offset}
+				if fgoZeroWords(ft) {
+					ft, offs = p.f.Config.Types.Uintptr, nil
+					for off := fd.Offset; off < fd.Offset+fd.Type.Size(); off += ft.Size() {
+						offs = append(offs, off)
+					}
 				}
-				p.f.fgoNoWB[z.ID] = true // a new object: nothing sees it yet
-				zeros[b][slot] = append(zeros[b][slot], z)
+				for _, off := range offs {
+					addr := b.NewValue1I(pos, OpOffPtr, types.NewPtr(ft), off, res)
+					z := b.NewValue3A(pos, OpStore, types.TypeMem, ft, addr, p.zeroOf(ft), p.initMem)
+					if p.f.fgoNoWB == nil {
+						p.f.fgoNoWB = map[ID]bool{}
+					}
+					p.f.fgoNoWB[z.ID] = true // a new object: nothing sees it yet
+					zeros[b][slot] = append(zeros[b][slot], z)
+				}
 			}
 		}
 	next:
 	}
 	return inits, zeros
+}
+
+// fgoZeroWords reports whether a zero of t is all zero words that fullInits
+// can store one by one: a string or slice field, whose zero owns no buffer.
+func fgoZeroWords(t *types.Type) bool {
+	return t.IsString() || t.IsSlice()
 }
 
 // fgoZeroable reports whether a zero of t is one constant.
