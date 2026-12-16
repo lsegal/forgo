@@ -337,6 +337,99 @@ func main() { println(work()) }
 	}
 }
 
+// TestForgoNogcDescentBorrowed checks that nogc code walking down a trie
+// through pointers into its children arrays (t = &t.Kids[j]) borrows the
+// walking pointer instead of handing each array to the GC and releasing
+// the pointer at every step (#211), and still hands off the object when
+// the walk starts at an address inside a nogc object.
+// testdata/fgonogc/descent.fgo runs the same shapes.
+func TestForgoNogcDescentBorrowed(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+
+	const src = `package main
+
+import "slices"
+
+type Trie struct {
+	Ch    byte
+	Count int
+	Kids  []Trie
+}
+
+func (t *Trie) child(c byte) (int, bool) {
+	kids := t.Kids
+	lo, hi := 0, len(kids)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if kids[m].Ch < c {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo, lo < len(kids) && kids[lo].Ch == c
+}
+
+func insertWord(t *Trie, w string) {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			t.Kids = slices.Insert(t.Kids, j, Trie{Ch: w[i]})
+		}
+		t = &t.Kids[j]
+	}
+	t.Count++
+}
+
+func lookup(t *Trie, w string) int {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			return 0
+		}
+		t = &t.Kids[j]
+	}
+	return t.Count
+}
+
+type Pair struct{ A, B Trie }
+
+func inside(p *Pair, n int) int {
+	t := &p.A
+	for i := 0; i < n && len(t.Kids) > 0; i++ {
+		t = &t.Kids[0]
+	}
+	return t.Count
+}
+
+//fgo:nogc
+func work() int {
+	t := &Trie{}
+	insertWord(t, "ab")
+	return lookup(t, "ab") + lookup(&Trie{Kids: []Trie{{Ch: 1}}}, "a") + inside(&Pair{}, 2)
+}
+
+func main() { println(work()) }
+`
+	funcs := forgoAsm(t, src)
+	for fn, handoff := range map[string]bool{"_fgonogc_lookup": false, "_fgonogc_inside": true} {
+		asm, ok := funcs[fn]
+		if !ok {
+			t.Errorf("no assembly for %s", fn)
+			continue
+		}
+		if got := strings.Contains(asm, "runtime.fgoRCHandoff"); got != handoff {
+			t.Errorf("%s hands off: %v, want %v:\n%s", fn, got, handoff, asm)
+		}
+	}
+	// insertWord hands off only the array slices.Insert returns, when it
+	// stores it into t.Kids, not the one it steps into.
+	if asm := funcs["_fgonogc_insertWord"]; strings.Count(asm, "CALL\truntime.fgoRCHandoff") > 1 {
+		t.Errorf("_fgonogc_insertWord hands off more than the inserted array:\n%s", asm)
+	}
+}
+
 // TestForgoNogcReuseTakesFields checks that a persistent insert whose
 // nil test reads t.Left above the branch that passes it on still has
 // the reused node take its fields (fgoRCDropReuseKeep) rather than
