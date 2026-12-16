@@ -971,7 +971,10 @@ Reference counted (`//fgo:nogc`) code lives in:
   expansion) that inserts increments, releases and reuse; runs only in
   nogc code (`fgoRCNeeded`). It never counts slice arrays of
   pointer-free structs (`fgoSliceArray`: slice data pointers, growslice
-  results, phis of them), which nogc code never allocates. In strict code, `escapeAt` (every hand-off
+  results, phis of them), which nogc code never allocates. A loop phi
+  walking down from a parameter through pointers into slice arrays read
+  from fields (`t = &t.Kids[j]`) is borrowed, not owned (`borrowDescents`,
+  #211): those arrays are GC memory the phi keeps alive. In strict code, `escapeAt` (every hand-off
   the pass inserts) and `lowerStores` (stores whose hand-off is decided at
   run time) report errors through `refuseAt`, for objects `fromNogc` says
   nogc code allocated or was given. `cmd/compile/internal/test`'s
