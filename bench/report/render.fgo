@@ -386,62 +386,89 @@ func runMeta(r *Run) string {
 		esc(r.Date), link, job, esc(r.Host.CPU), esc(r.Host.OS), esc(r.Toolchains.Forgo), esc(r.Toolchains.Rustc), r.Warmups, r.Repetitions)
 }
 
+// spread is how far st's slowest or fastest timed run strayed from its
+// median, as a compact percentage for the table.
+func spread(st Stats) string {
+	return "" if st.Median <= 0
+	p := math.Max(st.Max-st.Median, st.Median-st.Min) / st.Median * 100
+	return fmt.Sprintf("±%.1f%%", p) if p < 9.95
+	return fmt.Sprintf("±%.0f%%", p)
+}
+
+// htmlTable is the latest run's table. It has to fit the page: the
+// ratios and winners come right after the benchmark name, since they are
+// what the table is for, and each median carries its spread as a compact
+// ±% with the exact min–max in its hover title. Where the page is too
+// narrow anyway the table scrolls with the benchmark name pinned.
 func htmlTable(r *Run) string {
-	var b strings.Builder
-	th := `style="text-align:%s;padding:8px 12px;border-bottom:2px solid var(--color-text);font-weight:600"`
-	td := `style="text-align:%s;padding:8px 12px;border-bottom:1px solid var(--color-divider);font-variant-numeric:tabular-nums;white-space:nowrap"`
-	bds := r.builds()
-	head := []string{"Benchmark", "forgo median", "forgo min–max", "Rust median", "Rust min–max", "Ratio (forgo/Rust)", "Winner"}
-	if len(bds) > 1 {
-		head = []string{"Benchmark"}
-		for _, bd := range bds {
-			head = append(head, bd.Name+" median")
-			head = append(head, bd.Name+" min–max")
-		}
-		head = append(head, "Rust median")
-		head = append(head, "Rust min–max")
-		for _, bd := range bds {
-			head = append(head, bd.Name+"/Rust")
-		}
-		for _, bd := range bds {
-			head = append(head, bd.Name+" vs Rust")
+	type cell struct {
+		html, title string
+	}
+	type col struct {
+		head string
+		left bool
+		at   func(x *Benchmark) cell
+	}
+	text := func(s string) cell { return cell{esc(s), ""} }
+	median := func(name string, st Stats) cell {
+		return cell{
+			esc(ms(st.Median)) + `<span class="bench-spread" style="margin-left:6px;font-size:13px;color:` + mutedInk + `">` + esc(spread(st)) + `</span>`,
+			fmt.Sprintf("%s: min %s, max %s, %d runs", name, ms(st.Min), ms(st.Max), len(st.Samples)),
 		}
 	}
-	left := func(i int) bool { return i == 0 || head[i] == "Winner" || strings.HasSuffix(head[i], "vs Rust") }
-	b.WriteString(`<div style="overflow-x:auto;margin:20px 0 0"><table style="border-collapse:collapse;font-size:15px;min-width:100%"><thead><tr>`)
-	for i, c := range head {
-		align := "right"
-		align = "left" if left(i)
-		fmt.Fprintf(&b, "<th "+th+">%s</th>", align, c)
+	bds := r.builds()
+	many := len(bds) > 1
+	cols := []col{{"Benchmark", true, func(x *Benchmark) cell { return text(x.Name) }}}
+	for _, bd := range bds {
+		head := bd.Name + "/Rust"
+		head = "forgo/Rust" if !many
+		cols = append(cols, col{head, false, func(x *Benchmark) cell {
+			_, ratio, _ := x.side(bd.Impl)
+			return text(fmt.Sprintf("%.2f×", *ratio))
+		}})
+	}
+	for _, bd := range bds {
+		head := bd.Name + " vs Rust"
+		head = "Winner" if !many
+		cols = append(cols, col{head, true, func(x *Benchmark) cell {
+			_, _, w := x.side(bd.Impl)
+			return text(*w)
+		}})
+	}
+	for _, bd := range bds {
+		name := bd.Name
+		name = "forgo" if !many
+		cols = append(cols, col{name + " median", false, func(x *Benchmark) cell {
+			st, _, _ := x.side(bd.Impl)
+			return median(name, *st)
+		}})
+	}
+	cols = append(cols, col{"Rust median", false, func(x *Benchmark) cell { return median("Rust", x.Rust) }})
+
+	// The first column stays put when the table scrolls sideways, so it
+	// needs the page's background to cover the cells passing under it.
+	pin := func(i int) string {
+		return ";position:sticky;left:0;z-index:1;background:" + surface if i == 0
+		return ""
+	}
+	align := func(c col) string {
+		return "left" if c.left
+		return "right"
+	}
+	var b strings.Builder
+	b.WriteString(`<div style="overflow-x:auto;margin:20px 0 0"><table style="border-collapse:collapse;font-size:15px;width:100%"><thead><tr>`)
+	for i, c := range cols {
+		fmt.Fprintf(&b, `<th style="text-align:%s;padding:8px 10px;border-bottom:2px solid %s;font-weight:600;white-space:nowrap%s">%s</th>`, align(c), textInk, pin(i), esc(c.head))
 	}
 	b.WriteString(`</tr></thead><tbody>`)
-	span := func(st Stats) string { return ms(st.Min) + "–" + ms(st.Max) }
 	for i := range r.Benchmarks {
 		x := &r.Benchmarks[i]
-		cells := []string{x.Name, ms(x.Forgo.Median), span(x.Forgo), ms(x.Rust.Median), span(x.Rust), fmt.Sprintf("%.2f×", x.Ratio), x.Winner}
-		if len(bds) > 1 {
-			cells = []string{x.Name}
-			for _, bd := range bds {
-				st, _, _ := x.side(bd.Impl)
-				cells = append(cells, ms(st.Median))
-				cells = append(cells, span(*st))
-			}
-			cells = append(cells, ms(x.Rust.Median))
-			cells = append(cells, span(x.Rust))
-			for _, bd := range bds {
-				_, ratio, _ := x.side(bd.Impl)
-				cells = append(cells, fmt.Sprintf("%.2f×", *ratio))
-			}
-			for _, bd := range bds {
-				_, _, w := x.side(bd.Impl)
-				cells = append(cells, *w)
-			}
-		}
 		b.WriteString("<tr>")
-		for i, c := range cells {
-			align := "right"
-			align = "left" if left(i)
-			fmt.Fprintf(&b, "<td "+td+">%s</td>", align, esc(c))
+		for j, c := range cols {
+			v := c.at(x)
+			title := ""
+			title = ` title="` + esc(v.title) + `"` if v.title != ""
+			fmt.Fprintf(&b, `<td%s style="text-align:%s;padding:8px 10px;border-bottom:1px solid %s;font-variant-numeric:tabular-nums;white-space:nowrap%s">%s</td>`, title, align(c), gridInk, pin(j), v.html)
 		}
 		b.WriteString("</tr>")
 	}
