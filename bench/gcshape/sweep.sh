@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs bench/nogcopt's gc build and every gcshape workload under each
+# Runs bench/forgo's gc build and every gcshape workload under each
 # variant, interleaved round by round, and appends one line per run to $OUT.
 # Summarize with: python3 gcshape/summarize.py "$OUT"
 #
@@ -12,7 +12,7 @@ OUT=${OUT:-/tmp/gcshape-sweep.txt}
 VARIANTS=${VARIANTS:-base P1 P2}
 cd "$(dirname "$0")/.."
 TMP=$(mktemp -d)
-forgo build -o "$TMP/nogcopt" ./nogcopt
+forgo build -o "$TMP/forgo" ./forgo
 forgo build -o "$TMP/gcshape" ./gcshape
 run() { # variant label cmd...
   local v=$1; shift; local label=$1; shift
@@ -38,7 +38,7 @@ PY
 }
 for r in $(seq 1 "$ROUNDS"); do
   for w in binarytrees rbtree deriv wordfreq mandeltree chunks trie; do
-    for v in $VARIANTS; do run $v "opt-$w" $TMP/nogcopt -gc -w $w -scale 4; done
+    for v in $VARIANTS; do run $v "forgo-$w" $TMP/forgo -gc -w $w -scale 4; done
   done
   for spec in "parse 1 6" "json 1 2" "maps 1 1" "parse 16 6" "json 16 2" "maps 16 1" "http 32 1"; do
     set -- $spec

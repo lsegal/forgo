@@ -15,8 +15,8 @@ was made to the runtime. The data follows.
 Two workload shapes, each on a GitHub-hosted runner with 4 CPUs
 (`ubuntu-latest`, amd64, and `ubuntu-24.04-arm`):
 
-- **Low parallelism.** `bench/nogcopt`'s gc build (`-gc`, scale 4), the
-  `forgo-gc-opt` side of the Rust comparison, and three ordinary serial
+- **Low parallelism.** `bench/forgo`'s gc build (`-gc`, scale 4), the
+  `forgo-gc` side of the Rust comparison, and three ordinary serial
   programs from `gcshape` (`-g 1`): `parse` runs `go/parser` over
   `$GOROOT/src/go` and keeps the last 64 ASTs live; `json` marshals and
   unmarshals small record trees; `maps` churns a string-keyed cache of
@@ -39,7 +39,7 @@ The runtime variants come from [`experiments.patch`](experiments.patch),
 which reads `FORGOGCEXP` at start-up. It is an experiment, not a proposed
 change. Five rounds ran, each running every workload under every variant
 in turn, so drift on the runner hits all variants alike; the tables show
-medians. The GC CPU split comes from `GODEBUG=gctrace=1` (for `nogcopt`)
+medians. The GC CPU split comes from `GODEBUG=gctrace=1` (for `bench/forgo`)
 and from `runtime/metrics` (for `gcshape`), which agree.
 
 The noise floor: `binarytrees` and `wordfreq` never collect, so their
@@ -56,13 +56,13 @@ in assists, in dedicated and fractional workers, and in idle workers.
 
 | workload | wall ms | CPU ms | GCs | assist / dedicated+fractional / idle ms | P1 | P2 | noidle | idle1 | assist16k | assist256k |
 |---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
-| opt-binarytrees | 48 | 48 | 0 | 0.0 / 0 / 0 | -1.3% | -0.2% | -1.5% | +0.2% | +0.8% | -0.6% |
-| opt-wordfreq | 33 | 34 | 0 | 0.0 / 0 / 0 | -1.2% | -1.5% | +0.3% | -0.6% | +0.3% | -0.6% |
-| opt-trie | 134 | 138 | 1 | 0.0 / 1 / 2 | +3.5% | -1.0% | +3.4% | +4.2% | +2.0% | +1.1% |
-| opt-chunks | 218 | 222 | 2 | 0.1 / 1 / 2 | -0.6% | -0.8% | +3.2% | -0.3% | -0.3% | +0.0% |
-| opt-rbtree | 294 | 324 | 3 | 0.7 / 10 / 18 | +13.6% | -2.1% | +1.9% | -2.8% | -4.4% | -4.3% |
-| opt-mandeltree | 4619 | 4676 | 34 | 1.4 / 10 / 15 | -1.6% | -0.5% | -0.3% | +0.0% | -0.0% | -0.3% |
-| opt-deriv | 5688 | 8927 | 89 | 20.3 / 1019 / 2007 | +38.8% | +11.3% | +13.1% | +4.6% | +3.7% | +4.1% |
+| forgo-binarytrees | 48 | 48 | 0 | 0.0 / 0 / 0 | -1.3% | -0.2% | -1.5% | +0.2% | +0.8% | -0.6% |
+| forgo-wordfreq | 33 | 34 | 0 | 0.0 / 0 / 0 | -1.2% | -1.5% | +0.3% | -0.6% | +0.3% | -0.6% |
+| forgo-trie | 134 | 138 | 1 | 0.0 / 1 / 2 | +3.5% | -1.0% | +3.4% | +4.2% | +2.0% | +1.1% |
+| forgo-chunks | 218 | 222 | 2 | 0.1 / 1 / 2 | -0.6% | -0.8% | +3.2% | -0.3% | -0.3% | +0.0% |
+| forgo-rbtree | 294 | 324 | 3 | 0.7 / 10 / 18 | +13.6% | -2.1% | +1.9% | -2.8% | -4.4% | -4.3% |
+| forgo-mandeltree | 4619 | 4676 | 34 | 1.4 / 10 / 15 | -1.6% | -0.5% | -0.3% | +0.0% | -0.0% | -0.3% |
+| forgo-deriv | 5688 | 8927 | 89 | 20.3 / 1019 / 2007 | +38.8% | +11.3% | +13.1% | +4.6% | +3.7% | +4.1% |
 | parse-g1 | 308 | 354 | 66 | 2.2 / 11 / 14 | +22.1% | -1.1% | +2.7% | +0.5% | +1.8% | -0.3% |
 | json-g1 | 535 | 590 | 90 | 2.7 / 10 / 13 | +21.9% | -0.7% | +2.0% | -0.1% | -0.7% | -0.9% |
 | maps-g1 | 713 | 766 | 8 | 0.4 / 14 / 27 | +3.0% | -4.3% | -0.1% | -2.3% | -0.3% | -5.8% |
@@ -77,13 +77,13 @@ http-g32 p99 latency (ms): base 323, P1 452, P2 273, noidle 313, idle1 308, assi
 
 | workload | wall ms | CPU ms | GCs | assist / dedicated+fractional / idle ms | P1 | P2 | noidle | idle1 | assist16k | assist256k |
 |---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
-| opt-binarytrees | 53 | 53 | 0 | 0.0 / 0 / 0 | -0.2% | -0.4% | -0.2% | +0.0% | +0.0% | +0.0% |
-| opt-wordfreq | 54 | 54 | 0 | 0.0 / 0 / 0 | -6.0% | +2.6% | +1.9% | +2.0% | -1.5% | +0.0% |
-| opt-trie | 177 | 181 | 1 | 0.0 / 1 / 2 | -2.5% | -2.5% | -2.0% | -4.9% | -1.6% | -1.0% |
-| opt-chunks | 270 | 275 | 2 | 0.1 / 2 / 2 | +4.9% | -0.4% | +2.1% | +2.1% | -0.6% | +1.8% |
-| opt-rbtree | 207 | 240 | 3 | 1.0 / 11 / 20 | +16.1% | -1.3% | +2.5% | +1.3% | +1.3% | +1.2% |
-| opt-mandeltree | 4366 | 4411 | 34 | 1.1 / 10 / 14 | +0.8% | -0.1% | +0.0% | -0.0% | -0.0% | +0.0% |
-| opt-deriv | 3842 | 6384 | 84 | 30.5 / 789 / 1535 | +52.2% | +19.0% | +16.2% | +3.5% | +0.6% | +0.5% |
+| forgo-binarytrees | 53 | 53 | 0 | 0.0 / 0 / 0 | -0.2% | -0.4% | -0.2% | +0.0% | +0.0% | +0.0% |
+| forgo-wordfreq | 54 | 54 | 0 | 0.0 / 0 / 0 | -6.0% | +2.6% | +1.9% | +2.0% | -1.5% | +0.0% |
+| forgo-trie | 177 | 181 | 1 | 0.0 / 1 / 2 | -2.5% | -2.5% | -2.0% | -4.9% | -1.6% | -1.0% |
+| forgo-chunks | 270 | 275 | 2 | 0.1 / 2 / 2 | +4.9% | -0.4% | +2.1% | +2.1% | -0.6% | +1.8% |
+| forgo-rbtree | 207 | 240 | 3 | 1.0 / 11 / 20 | +16.1% | -1.3% | +2.5% | +1.3% | +1.3% | +1.2% |
+| forgo-mandeltree | 4366 | 4411 | 34 | 1.1 / 10 / 14 | +0.8% | -0.1% | +0.0% | -0.0% | -0.0% | +0.0% |
+| forgo-deriv | 3842 | 6384 | 84 | 30.5 / 789 / 1535 | +52.2% | +19.0% | +16.2% | +3.5% | +0.6% | +0.5% |
 | parse-g1 | 386 | 432 | 65 | 1.7 / 9 / 13 | +3.9% | -5.9% | +1.4% | -0.6% | +0.2% | -2.8% |
 | json-g1 | 679 | 732 | 90 | 2.1 / 8 / 11 | +10.1% | -2.0% | +2.4% | +0.2% | +0.0% | -2.2% |
 | maps-g1 | 576 | 697 | 9 | 0.3 / 36 / 69 | +0.1% | -1.1% | +2.2% | -2.6% | -0.9% | -1.4% |
@@ -133,7 +133,7 @@ in a mostly idle program is the point. Neither assist quantum was a
 general benefit either. A program that would rather spend less CPU than
 finish sooner can lower `GOMAXPROCS` or raise `GOGC` itself.
 
-**The Rust comparison.** The `forgo-gc-opt` workloads collect little: 0–3
+**The Rust comparison.** The `forgo-gc` workloads collect little: 0–3
 times each except `mandeltree` (34) and `deriv` (84–89), and assists and
 pauses on the mutator's thread are well under 1% of wall time. The
 remaining gap to Rust is not the collector's workers or assists, and the

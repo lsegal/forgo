@@ -2,7 +2,7 @@
 // serial (one goroutine) and parallel (many goroutines), and reports wall
 // time, CPU time and how the garbage collector's CPU time splits between
 // assists, dedicated and idle mark workers. It is the general-workload half
-// of the GC investigation in README.md; bench/nogcopt's gc build is the
+// of the GC investigation in README.md; bench/forgo's gc build is the
 // other half.
 //
 //	forgo run ./gcshape -w parse -g 1 -n 6
