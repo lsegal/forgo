@@ -1,17 +1,20 @@
-// Command nogcopt runs best-effort versions of forgo's nogc benchmarks
-// (examples/nogcbench): the same problems, inputs, iteration counts and
-// checksums, written the way a forgo programmer would write them for
-// speed rather than to exercise nogc's memory reuse. bench/README.md says
-// why each one differs from the original.
+// Command forgo is the forgo side of the Rust comparison (bench/README.md):
+// seven allocation-heavy workloads, each written the way a forgo
+// programmer would write it for speed, held to the same rule as the Rust
+// versions in bench/rust: the same problems, inputs, iteration counts and
+// checksums. The workloads come from examples/nogcbench, a demonstration
+// of nogc's memory reuse that is not part of the comparison;
+// bench/README.md says where each one differs from it.
 //
-//	forgo run ./nogcopt                 # every workload, nogc
-//	forgo run ./nogcopt -gc             # the same, garbage collected
-//	forgo run ./nogcopt -w trie -scale 4 -cpuprofile /tmp/trie.prof
+//	forgo run ./forgo                   # every workload, nogc
+//	forgo run ./forgo -gc               # the same, garbage collected
+//	forgo run ./forgo -w trie -scale 4 -cpuprofile /tmp/trie.prof
 //
-// As in examples/nogcbench, every workload is compiled both ways into one
-// binary: runNogc is marked //fgo:nogc, so the workloads it calls get
-// nogc copies, while runGC calls the originals. The output line has the
-// same shape as examples/nogcbench's, so bench/harness reads both.
+// Every workload is compiled both ways into one binary: runNogc is marked
+// //fgo:nogc, so the workloads it calls get nogc copies, while runGC calls
+// the originals. The harness runs the binary as forgo-nogc and, with -gc,
+// as forgo-gc. The output line has the same shape as bench/rust's, so
+// bench/harness reads both.
 package main
 
 import (

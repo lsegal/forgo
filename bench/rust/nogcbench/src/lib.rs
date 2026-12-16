@@ -1,4 +1,4 @@
-//! Idiomatic Rust counterparts of forgo's `examples/nogcbench` workloads.
+//! Idiomatic Rust counterparts of forgo's `bench/forgo` workloads.
 //!
 //! Each module solves the same problem as its `.fgo` file, with the same
 //! inputs, sizes and iteration counts, and returns the same checksum, but
@@ -73,7 +73,7 @@ pub fn scale_bits(mut scale: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    /// The forgo checksums at scale 1, from `forgo run ./examples/nogcbench`.
+    /// The forgo checksums at scale 1, from `forgo run ./forgo` in `bench/`.
     /// The harness checks them against a live forgo build too.
     const SCALE1: [(&str, u64); 7] = [
         ("binarytrees", 3222190),

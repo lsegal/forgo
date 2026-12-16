@@ -366,10 +366,9 @@ jobs:
           forgo vet ./...
           forgo test -count=1 -v ./...
 
-      # The Rust counterparts of the nogc benchmarks (bench/rust) build,
-      # pass fmt and clippy, and produce the same checksums as forgo's
-      # examples/nogcbench and its best-effort versions in bench/nogcopt,
-      # each nogc and garbage collected. rustup installs the
+      # The Rust side of the benchmarks (bench/rust) builds, passes fmt and
+      # clippy, and produces the same checksums as the forgo program in
+      # bench/forgo, nogc and garbage collected. rustup installs the
       # toolchain pinned in bench/rust/rust-toolchain.toml. This is only a
       # correctness check: it runs each workload once at scale 1, untimed.
       - name: Rust benchmark checksums (Linux/macOS)

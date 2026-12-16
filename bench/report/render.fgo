@@ -12,14 +12,11 @@ import (
 // the site stays plain static HTML. Colors come from the design system's
 // CSS variables: forgo's nogc build is the accent, Rust the second
 // accent, and forgo's garbage collected build a darkened process yellow
-// (the system's own yellow is too light to read on the page). The
-// best-effort versions are darker shades of their build's color.
+// (the system's own yellow is too light to read on the page).
 const (
-	forgoFill   = "var(--color-accent)"
-	gcFill      = "#a07c00"
-	nogcOptFill = "var(--color-accent-800)"
-	gcOptFill   = "#5c4700"
-	rustFill    = "var(--color-accent-2)"
+	forgoFill = "var(--color-accent)"
+	gcFill    = "#a07c00"
+	rustFill  = "var(--color-accent-2)"
 	textInk   = "var(--color-text)"
 	mutedInk  = "var(--color-neutral-600)"
 	gridInk   = "var(--color-divider)"
@@ -54,19 +51,12 @@ type side struct {
 
 // fill is the build's chart color.
 func (b Build) fill() string {
-	switch b.Impl {
-	case "forgo-gc":
-		return gcFill
-	case "forgo-nogc-opt":
-		return nogcOptFill
-	case "forgo-gc-opt":
-		return gcOptFill
-	}
+	return gcFill if b.Impl == "forgo-gc"
 	return forgoFill
 }
 
 // sides are the benchmark's sides in chart order: the forgo builds timed
-// (nogc, gc, nogc-opt, gc-opt), then Rust.
+// (nogc, gc), then Rust.
 func sides(x Benchmark) (ss []side) {
 	for _, b := range builds {
 		st, _, _ := x.side(b.Impl)
@@ -336,17 +326,14 @@ func htmlTable(r *Run) string {
 	td := `style="text-align:%s;padding:8px 12px;border-bottom:1px solid var(--color-divider);font-variant-numeric:tabular-nums;white-space:nowrap"`
 	bds := r.builds()
 	head := []string{"Benchmark", "forgo median", "forgo min–max", "Rust median", "Rust min–max", "Ratio (forgo/Rust)", "Winner"}
-	// With more than two forgo builds the min–max columns make the table
-	// too wide to read; the bar chart's whiskers show the spread instead.
-	spread := len(bds) <= 2
 	if len(bds) > 1 {
 		head = []string{"Benchmark"}
 		for _, bd := range bds {
 			head = append(head, bd.Name+" median")
-			head = append(head, bd.Name+" min–max") if spread
+			head = append(head, bd.Name+" min–max")
 		}
 		head = append(head, "Rust median")
-		head = append(head, "Rust min–max") if spread
+		head = append(head, "Rust min–max")
 		for _, bd := range bds {
 			head = append(head, bd.Name+"/Rust")
 		}
@@ -371,10 +358,10 @@ func htmlTable(r *Run) string {
 			for _, bd := range bds {
 				st, _, _ := x.side(bd.Impl)
 				cells = append(cells, ms(st.Median))
-				cells = append(cells, span(*st)) if spread
+				cells = append(cells, span(*st))
 			}
 			cells = append(cells, ms(x.Rust.Median))
-			cells = append(cells, span(x.Rust)) if spread
+			cells = append(cells, span(x.Rust))
 			for _, bd := range bds {
 				_, ratio, _ := x.side(bd.Impl)
 				cells = append(cells, fmt.Sprintf("%.2f×", *ratio))
@@ -407,7 +394,7 @@ func resultsHTML(runs []*Run) string {
 	fmt.Fprintf(&b, "<p %s><strong>%s</strong></p>\n", pStyle, esc(headline(r)))
 	fmt.Fprintf(&b, "<p %s>%s</p>\n", pStyle, runMeta(r))
 	fmt.Fprintf(&b, "<h2 id=\"latest\" %s>Latest run</h2>\n", hStyle)
-	fmt.Fprintf(&b, "<p %s>Median wall time per benchmark of forgo’s nogc build, the same code garbage collected, the best-effort forgo versions built both ways (nogc-opt and gc-opt), and Rust; the whiskers span the fastest and slowest timed repetition. Each benchmark has its own scale, since the workloads take very different times. Hover a bar for its numbers.</p>\n", pStyle)
+	fmt.Fprintf(&b, "<p %s>Median wall time per benchmark of forgo’s nogc build, the same code garbage collected (gc), and Rust; the whiskers span the fastest and slowest timed repetition. Each benchmark has its own scale, since the workloads take very different times. Hover a bar for its numbers.</p>\n", pStyle)
 	fmt.Fprintf(&b, "<figure style=\"margin:24px 0 0\">%s</figure>\n", barChart(r))
 	b.WriteString(htmlTable(r) + "\n")
 	fmt.Fprintf(&b, "<h2 id=\"history\" %s>History</h2>\n", hStyle)

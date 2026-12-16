@@ -18,7 +18,7 @@ def load(path):
             continue
         variant, label, rest = m.groups()
         d = {}
-        # bench/nogcopt's line: "<wall> ms <cpu> ms cpu <n> GCs ..."
+        # bench/forgo's line: "<wall> ms <cpu> ms cpu <n> GCs ..."
         nm = re.search(r"([\d.]+) ms\s+([\d.]+) ms cpu\s+(\d+) GCs", rest)
         if nm:
             d.update(wall=float(nm[1]), cpu=float(nm[2]), gcs=float(nm[3]))
@@ -35,7 +35,7 @@ def med(runs, key):
 
 def main():
     rows = load(sys.argv[1])
-    labels = sorted({k[0] for k in rows}, key=lambda s: (not s.startswith("opt-"), "-g1" not in s, s))
+    labels = sorted({k[0] for k in rows}, key=lambda s: (not s.startswith("forgo-"), "-g1" not in s, s))
     present = [v for v in VARIANTS if any((l, v) in rows for l in labels)]
     print("| workload | wall ms | CPU ms | GCs | assist / dedicated+fractional / idle ms | " + " | ".join(present) + " |")
     print("|---|---:|---:|---:|---|" + "---:|" * len(present))

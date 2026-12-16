@@ -1,11 +1,12 @@
-// Command harness runs forgo's nogc benchmarks (examples/nogcbench, as
-// nogc and as garbage collected code), their best-effort forgo versions
-// (bench/nogcopt, built the same two ways) and their Rust counterparts
-// (bench/rust) on this machine and writes the results as JSON.
+// Command harness runs the forgo-vs-Rust benchmarks on this machine and
+// writes the results as JSON. There are three sides: the forgo program in
+// bench/forgo as nogc code (forgo-nogc) and as the same code garbage
+// collected (forgo-gc, the same binary with -gc), and the Rust program in
+// bench/rust (rust).
 //
 //	cd bench
 //	forgo run ./harness                     # scale 4, median of 5 runs, results.json
-//	forgo run ./harness -impl forgo-nogc-opt,forgo-gc-opt,rust
+//	forgo run ./harness -impl forgo-nogc,rust
 //	forgo run ./harness -scale 8 -runs 9 -out /tmp/r.json
 //	forgo run ./harness -check              # scale 1, one run, checksums only
 //
@@ -34,7 +35,7 @@ import (
 )
 
 var (
-	scale    = flag.Int("scale", 4, "workload size multiplier, as nogcbench's -scale")
+	scale    = flag.Int("scale", 4, "workload size multiplier, as bench/forgo's -scale")
 	runs     = flag.Int("runs", 5, "runs of each workload per implementation; the median is reported")
 	only     = flag.String("w", "", "comma-separated workloads to run (default all)")
 	implList = flag.String("impl", strings.Join(allImpls, ","), "comma-separated implementations to run")
@@ -45,7 +46,7 @@ var (
 
 var (
 	workloads = []string{"binarytrees", "rbtree", "deriv", "wordfreq", "mandeltree", "chunks", "trie"}
-	allImpls  = []string{"forgo-nogc", "forgo-gc", "forgo-nogc-opt", "forgo-gc-opt", "rust"}
+	allImpls  = []string{"forgo-nogc", "forgo-gc", "rust"}
 )
 
 // Results is the JSON document the harness writes.
@@ -144,7 +145,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.MkdirTemp("", "nogcbench-harness")
+	tmp, err := os.MkdirTemp("", "bench-harness")
 	if err != nil {
 		return err
 	}
@@ -164,21 +165,14 @@ func run() error {
 	if slices.ContainsFunc(impls, func(s string) bool { return strings.HasPrefix(s, "forgo-") }) {
 		res.Toolchains["forgo"] = firstLine(output(root, nil, *forgoCmd, "version"))
 	}
-	for _, f := range []struct{ key, dir, suffix string }{
-		{"forgo", "examples/nogcbench", ""},
-		{"forgo-opt", "bench/nogcopt", "-opt"},
-	} {
-		nogcImpl, gcImpl := "forgo-nogc"+f.suffix, "forgo-gc"+f.suffix
-		if !slices.Contains(impls, nogcImpl) && !slices.Contains(impls, gcImpl) {
-			continue
-		}
-		bin, b, err := buildForgo(root, tmp, f.dir)
+	if slices.Contains(impls, "forgo-nogc") || slices.Contains(impls, "forgo-gc") {
+		bin, b, err := buildForgo(root, tmp, "bench/forgo")
 		if err != nil {
 			return err
 		}
-		res.Build[f.key] = b
-		bins[nogcImpl] = []string{bin}
-		bins[gcImpl] = []string{bin, "-gc"}
+		res.Build["forgo"] = b
+		bins["forgo-nogc"] = []string{bin}
+		bins["forgo-gc"] = []string{bin, "-gc"}
 	}
 	if slices.Contains(impls, "rust") {
 		bin, b, err := buildRust(root)
