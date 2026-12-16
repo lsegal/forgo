@@ -270,6 +270,73 @@ func main() { println(work(make([]node, 4))) }
 	}
 }
 
+// TestForgoNogcSliceFieldBorrowed checks that nogc code reads a slice of
+// structs holding references through a slice loaded from a field without
+// counting its array while nothing can store into the field or free
+// anything (a binary search over a trie's inline children, #201), and
+// still counts it when a store or a call comes between the load and a
+// read.
+func TestForgoNogcSliceFieldBorrowed(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+
+	const src = `package main
+
+type Trie struct {
+	Ch   byte
+	Kids []Trie
+}
+
+func search(t *Trie, c byte) int {
+	kids := t.Kids
+	lo, hi := 0, len(kids)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if kids[m].Ch < c {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo
+}
+
+func replaced(t *Trie) byte {
+	kids := t.Kids
+	t.Kids = nil
+	return kids[0].Ch
+}
+
+//go:noinline
+func regrow(t *Trie) { t.Kids = append([]Trie(nil), Trie{Ch: 1}) }
+
+func called(t *Trie) byte {
+	kids := t.Kids
+	regrow(t)
+	return kids[0].Ch
+}
+
+//fgo:nogc
+func work() int {
+	t := &Trie{Kids: []Trie{{Ch: 1}, {Ch: 3}}}
+	return search(t, 2) + int(replaced(t)) + int(called(t))
+}
+
+func main() { println(work()) }
+`
+	funcs := forgoAsm(t, src)
+	for fn, counted := range map[string]bool{"_fgonogc_search": false, "_fgonogc_replaced": true, "_fgonogc_called": true} {
+		asm, ok := funcs[fn]
+		if !ok {
+			t.Errorf("no assembly for %s", fn)
+			continue
+		}
+		if got := strings.Contains(asm, "runtime.fgoRCInc"); got != counted {
+			t.Errorf("%s counts the array: %v, want %v:\n%s", fn, got, counted, asm)
+		}
+	}
+}
+
 // TestForgoNogcReuseTakesFields checks that a persistent insert whose
 // nil test reads t.Left above the branch that passes it on still has
 // the reused node take its fields (fgoRCDropReuseKeep) rather than
