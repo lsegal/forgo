@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -470,6 +471,112 @@ func TestSpread(t *testing.T) {
 	} {
 		if got := spread(c.st); got != c.want {
 			t.Errorf("spread(%+v) = %q, want %q", c.st, got, c.want)
+		}
+	}
+}
+
+// p99 is the nearest-rank 99th percentile, only from enough samples
+// (#213): from 7 it would just be the slowest run.
+func TestP99(t *testing.T) {
+	seq := func(n int) []float64 {
+		s := make([]float64, n)
+		for i := range s {
+			s[i] = float64(n - i) // descending, so newStats has to sort
+		}
+		return s
+	}
+	for n, want := range map[int]float64{100: 99, 101: 100, 150: 149, 200: 198, 1000: 990} {
+		if got := newStats(seq(n)).P99; got != want {
+			t.Errorf("p99 of 1..%d = %v, want %v", n, got, want)
+		}
+	}
+	for _, n := range []int{1, 7, 99} {
+		if got := newStats(seq(n)).P99; got != 0 {
+			t.Errorf("p99 of %d samples = %v, want none", n, got)
+		}
+	}
+	// One outlier in 100 runs does not set the p99.
+	s := seq(100)
+	s[0] = 1e9
+	if got := newStats(s).P99; got != 99 {
+		t.Errorf("p99 with one outlier = %v, want 99", got)
+	}
+}
+
+// A run with enough repetitions stores and shows p99 for every side, and
+// the stored samples reproduce it.
+func TestReportP99(t *testing.T) {
+	r := reportRun(t, harness(100, map[string]float64{"binarytrees": 100, "trie": 10}, map[string]float64{"binarytrees": 50, "trie": 20}))
+	if !r.hasP99() || r.Repetitions != 100 {
+		t.Fatalf("hasP99 = %v, repetitions %d", r.hasP99(), r.Repetitions)
+	}
+	bt := &r.Benchmarks[0]
+	// binarytrees nogc took 100–199 ms: p99 is the 99th, 198 ms; Rust 50–149.
+	if bt.Forgo.P99 != 198e6 || bt.GC.P99 != 248e6 || bt.Rust.P99 != 148e6 {
+		t.Errorf("p99 = %v, %v, %v", bt.Forgo.P99, bt.GC.P99, bt.Rust.P99)
+	}
+	for _, st := range []*Stats{&bt.Forgo, bt.GC, &bt.Rust} {
+		s := append([]float64(nil), st.Samples...)
+		sort.Float64s(s)
+		if len(s) != 100 || p99Of(s) != st.P99 {
+			t.Errorf("stored samples do not reproduce p99 %v", st.P99)
+		}
+	}
+	if q, ok := bt.p99Ratio("forgo-nogc"); !ok || math.Abs(q-198.0/148) > 1e-9 {
+		t.Errorf("p99 ratio = %v, %v", q, ok)
+	}
+
+	md := r.markdown()
+	for _, want := range []string{"| nogc median | nogc p99 | nogc min–max |", "| nogc/Rust | nogc/Rust p99 |", "| binarytrees | 150 ms | 198 ms | 100 ms–199 ms |", "| 1.50× | 1.34× |", "nearest-rank 99th percentile of the 100 timed repetitions"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report.md lacks %q:\n%s", want, md)
+		}
+	}
+
+	table := htmlTable(r)
+	for _, want := range []string{`150 ms<span class="bench-p99" style="display:block`, ">p99 198 ms</span>", "1.50×<span", ">p99 1.34×</span>", `title="nogc: median 150 ms, p99 198 ms, ±33%; min 100 ms, max 199 ms, 100 runs"`} {
+		if !strings.Contains(table, want) {
+			t.Errorf("table lacks %q", want)
+		}
+	}
+	if strings.Contains(table, "bench-spread") {
+		t.Error("table shows the ±% spread beside the median as well as the p99")
+	}
+	page := resultsHTML([]*Run{r})
+	for _, want := range []string{"nearest-rank 99th percentile of those 100 runs", "the small figure under each median is that side’s p99"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("results lack %q", want)
+		}
+	}
+}
+
+// Runs with too few repetitions, like every run stored before #213, get
+// no p99 anywhere: not in report.json, the table or the text.
+func TestNoP99FromFewRuns(t *testing.T) {
+	r := reportRun(t, harness(7, map[string]float64{"binarytrees": 100, "trie": 10}, map[string]float64{"binarytrees": 50, "trie": 20}))
+	if r.hasP99() || r.Benchmarks[0].Forgo.P99 != 0 || r.Benchmarks[0].Rust.P99 != 0 {
+		t.Fatalf("p99 from 7 runs: %+v", r.Benchmarks[0])
+	}
+	if md := r.markdown(); strings.Contains(md, " p99 |") || !strings.Contains(md, "No p99 is shown: it needs at least 100 timed repetitions per side, and this run has 7.") {
+		t.Errorf("report.md:\n%s", md)
+	}
+	if table := htmlTable(r); strings.Contains(table, "p99") {
+		t.Errorf("table shows a p99: %s", table)
+	}
+	if page := resultsHTML([]*Run{r}); !strings.Contains(page, "too few repetitions for a meaningful p99") {
+		t.Error("results do not say why there is no p99")
+	}
+	runs, err := loadRuns(filepath.Join("..", "..", "site", "bench", "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range runs {
+		for _, b := range run.Benchmarks {
+			for _, st := range []*Stats{&b.Forgo, b.GC, &b.Rust} {
+				if st != nil && st.P99 != 0 && len(st.Samples) < p99MinSamples {
+					t.Errorf("%s %s: p99 %v from %d samples", run.key(), b.Name, st.P99, len(st.Samples))
+				}
+			}
 		}
 	}
 }

@@ -165,8 +165,9 @@ dispatches it once a day. In one job on one runner it:
    warm-up;
 3. runs the harness again for the timed results: `forgo/`'s nogc build,
    the same code garbage collected (gc), and Rust, at `-scale 4` with
-   `-runs 7` by default (at least 5), the three sides taking turns run by
-   run;
+   `-runs 100` by default (at least 5), the three sides taking turns run by
+   run. 100 runs give each side a meaningful p99 (see "Reading the
+   report"); they take about 55 minutes on a GitHub-hosted runner;
 4. turns `results.json` into the report with [`report/`](report), and
    uploads it as the `bench-vs-rust-report` artifact, also when the run
    fails;
@@ -197,7 +198,7 @@ publishes nothing. To do the same locally:
 cd bench
 forgo run ./harness -runs 1 -out ""    # warm-up
 mkdir -p /tmp/bench
-forgo run ./harness -runs 7 -out /tmp/bench/results.json
+forgo run ./harness -runs 100 -out /tmp/bench/results.json   # about an hour; fewer runs give no p99
 forgo run ./report -in /tmp/bench/results.json -out /tmp/bench -warmups 1
 cat /tmp/bench/report.md
 ```
@@ -217,8 +218,10 @@ table with a row per benchmark:
 | column | meaning |
 |---|---|
 | nogc median, gc median, Rust median | the median wall time of each side's timed runs: the reference counted build of `forgo/`, the same code garbage collected, and Rust |
+| nogc p99, gc p99, Rust p99 | the 99th percentile of each side's timed runs: the tail, what a bad run looks like. Only in runs with at least 100 timed runs per side; see below. |
 | nogc min–max, gc min–max, Rust min–max | the fastest and slowest timed run: the spread. A wide spread means the runner was noisy, so trust that row less. |
 | nogc/Rust, gc/Rust | that forgo build's median divided by Rust's. Below 1 forgo was faster; above 1 Rust was, so 1.25× means forgo took 25% longer. |
+| nogc/Rust p99, gc/Rust p99 | that forgo build's p99 divided by Rust's: the tails compared the way the medians are |
 | nogc vs Rust, gc vs Rust | the faster of that forgo build and Rust, or `tie` when the medians are within 2% of each other |
 
 The headline numbers are the geometric means of each build's ratios, so a
@@ -226,6 +229,21 @@ The headline numbers are the geometric means of each build's ratios, so a
 forgo-nogc,rust`) has no columns for it. `report.json` holds the same numbers plus every timed
 run (`samples_ns`) and the standard deviation; the artifact also has the
 harness's raw `results.json`.
+
+The p99 is the nearest-rank 99th percentile of a side's timed runs, each
+its own process: sort the `samples_ns` of that side and take the one at
+position ⌈0.99·n⌉ (1-based), which is always a measured time. Every side
+of every benchmark uses the same method and the same number of runs,
+interleaved. The report computes a p99 (`p99_ns` in `report.json`) only
+from at least 100 runs: from fewer it is the slowest run, or nearly, and
+says nothing a max does not. With 100 runs it is the second slowest, so
+one stray run does not set it. Runs with fewer repetitions, which includes
+every run stored before #213 (7 each), have no `p99_ns` and the report says
+so instead of showing one; their samples are kept as they were.
+
+The site's table sets the p99 under each median and each ratio, in
+smaller type, so the table gets no wider, and moves the ±% spread into
+the median's hover title.
 
 The site's history stores one `report.json` per date and commit under
 `site/bench/runs`. Runs are ordered by date, then by `time`, when the
