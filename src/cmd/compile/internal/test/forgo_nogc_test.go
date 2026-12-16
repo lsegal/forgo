@@ -337,6 +337,31 @@ func main() { println(work()) }
 	}
 }
 
+// TestForgoNogcReuseTakesFields checks that a persistent insert whose
+// nil test reads t.Left above the branch that passes it on still has
+// the reused node take its fields (fgoRCDropReuseKeep) rather than
+// count them up and down again around a plain fgoRCDropReuse, and that
+// the rebuilt node, whose slice field the literal leaves out, is written
+// in full instead of cleared first (fgoRCNewAtInit, #202).
+// testdata/fgonogc/reusekeep.fgo runs the same code.
+func TestForgoNogcReuseTakesFields(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+	src, err := os.ReadFile(filepath.Join("testdata", "fgonogc", "reusekeep.fgo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm, ok := forgoAsm(t, string(src))["_fgonogc_insertKey"]
+	if !ok {
+		t.Fatal("no assembly for _fgonogc_insertKey")
+	}
+	for call, want := range map[string]int{"fgoRCDropReuseKeep": 2, "fgoRCNewAtInit": 2} {
+		if n := strings.Count(asm, "CALL\truntime."+call+"(SB)"); n < want {
+			t.Errorf("insertKey calls %s %d times, want at least %d (one per inner-node arm):\n%s", call, n, want, asm)
+		}
+	}
+}
+
 // forgoAsm builds src, the main package, and returns the assembly of
 // each of its functions, by name.
 func forgoAsm(t *testing.T, src string) map[string]string {
