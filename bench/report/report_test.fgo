@@ -90,8 +90,33 @@ func newSite(t *testing.T) string {
 	t.Helper()
 	site := t.TempDir()
 	os.WriteFile(filepath.Join(site, "benchmarks.html"), []byte("<main>\n<!-- bench:results -->\nold\n<!-- /bench:results -->\n<section id=\"methodology\"></section></main>\n"), 0o644)
-	os.WriteFile(filepath.Join(site, "index.html"), []byte("<p>nogc</p>\n<!-- bench:summary -->\n<!-- /bench:summary -->\n<footer></footer>\n"), 0o644)
+	os.WriteFile(filepath.Join(site, "index.html"), []byte("<p>nogc</p>\n<section id=\"performance\">\n<!-- bench:results -->\n<!-- /bench:results -->\n</section>\n<footer></footer>\n"), 0o644)
 	return site
+}
+
+// sameResults checks that the front page's Performance section shows
+// exactly what benchmarks.html shows, so the two cannot drift.
+func sameResults(t *testing.T, site string) {
+	t.Helper()
+	region := func(file string) string {
+		page := read(t, filepath.Join(site, file))
+		open, close := "<!-- bench:results -->", "<!-- /bench:results -->"
+		i, j := strings.Index(page, open), strings.Index(page, close)
+		if i < 0 || j < i {
+			t.Fatalf("%s has no results region", file)
+		}
+		return page[i+len(open) : j]
+	}
+	want := region("benchmarks.html")
+	if strings.TrimSpace(want) == "" {
+		t.Fatal("benchmarks.html results region is empty")
+	}
+	if got := region("index.html"); got != want {
+		t.Errorf("index.html results differ from benchmarks.html:\n%s\nwant:\n%s", got, want)
+	}
+	if front := read(t, filepath.Join(site, "index.html")); !strings.Contains(front, `<section id="performance">`) || !strings.Contains(front, "<footer>") {
+		t.Error("index.html lost the text around its results region")
+	}
 }
 
 func read(t *testing.T, name string) string {
@@ -150,12 +175,7 @@ func TestReportAndPublish(t *testing.T) {
 	if strings.Contains(page, "\nold\n") {
 		t.Error("benchmarks.html kept the old region")
 	}
-	front := read(t, filepath.Join(site, "index.html"))
-	for _, want := range []string{"bench-ratio-title", `href="benchmarks.html"`, "nogc: Rust 1.96× faster", "nogc: forgo 1.83× faster", "gc: Rust 2.92× faster", "gc: forgo 1.29× faster", "<footer>"} {
-		if !strings.Contains(front, want) {
-			t.Errorf("index.html lacks %q", want)
-		}
-	}
+	sameResults(t, site)
 
 	// A later run adds to the history; rerunning the same day and commit
 	// replaces it.
@@ -284,9 +304,7 @@ func TestRenderWithoutRuns(t *testing.T) {
 	if !strings.Contains(read(t, filepath.Join(site, "benchmarks.html")), "No benchmark runs yet") {
 		t.Error("benchmarks.html lacks the empty state")
 	}
-	if !strings.Contains(read(t, filepath.Join(site, "index.html")), `href="benchmarks.html"`) {
-		t.Error("index.html lacks the link")
-	}
+	sameResults(t, site)
 }
 
 func TestReplaceRegionNeedsMarkers(t *testing.T) {
@@ -297,9 +315,9 @@ func TestReplaceRegionNeedsMarkers(t *testing.T) {
 
 // The checked-in pages must have the markers the report fills in.
 func TestSitePagesHaveRegions(t *testing.T) {
-	for file, region := range map[string]string{"benchmarks.html": "results", "index.html": "summary"} {
+	for _, file := range sitePages {
 		page := read(t, filepath.Join("..", "..", "site", file))
-		if _, err := replaceRegion(page, region, ""); err != nil {
+		if _, err := replaceRegion(page, "results", ""); err != nil {
 			t.Errorf("%s: %v", file, err)
 		}
 	}
@@ -364,12 +382,7 @@ func TestReportWithOpt(t *testing.T) {
 	if strings.Contains(page, "gc-opt min–max") {
 		t.Error("benchmarks.html table has min–max columns with four forgo builds")
 	}
-	front := read(t, filepath.Join(site, "index.html"))
-	for _, want := range []string{"nogc-opt: Rust 1.19× faster", "gc-opt: forgo 1.04× faster", "gc-opt: forgo"} {
-		if !strings.Contains(front, want) {
-			t.Errorf("index.html lacks %q", want)
-		}
-	}
+	sameResults(t, site)
 }
 
 // Two runs on one date publish in the order they ran, the later with the

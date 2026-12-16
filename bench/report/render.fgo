@@ -280,72 +280,6 @@ func historyChart(runs []*Run) string {
 	return b.String()
 }
 
-// ratioChart is the front page's compact chart: per benchmark, a bar from
-// parity toward whichever side was faster, on a log scale, for forgo's
-// nogc build and, when timed, its garbage collected build.
-func ratioChart(r *Run) string {
-	const (
-		w      = 640.0
-		labelW = 100.0
-		barH   = 10.0
-	)
-	bds := r.builds()
-	many := len(bds) > 1
-	rowH := 10 + 14*float64(len(bds))
-	center := labelW + (w-labelW-180)/2
-	half := (w - labelW - 180) / 2
-	top := 22.0
-	top = 40 if many
-	h := rowH*float64(len(r.Benchmarks)) + top + 4
-	var b strings.Builder
-	fmt.Fprintf(&b, `<svg viewBox="0 0 %.0f %.0f" width="100%%" role="img" aria-labelledby="bench-ratio-title" style="display:block;max-width:%.0fpx;height:auto">`, w, h, w)
-	b.WriteString(`<title id="bench-ratio-title">Which side was faster on each benchmark, and by how much</title>`)
-	if many {
-		var ls []side
-		for _, bd := range bds {
-			ls = append(ls, side{bd.Name, bd.fill(), Stats{}})
-		}
-		b.WriteString(legend(labelW+8, 0, ls))
-	}
-	fmt.Fprintf(&b, `<text x="%.0f" y="%.0f" text-anchor="end" style="%s;font-size:12px;fill:%s">← forgo faster</text>`, center-6, top-10, chartFont, mutedInk)
-	fmt.Fprintf(&b, `<text x="%.0f" y="%.0f" style="%s;font-size:12px;fill:%s">Rust faster →</text>`, center+6, top-10, chartFont, mutedInk)
-	for i, x := range r.Benchmarks {
-		y := top + rowH*float64(i)
-		type bar struct {
-			name, fill, winner string
-			ratio              float64
-		}
-		var bars []bar
-		for _, bd := range bds {
-			_, ratio, winner := x.side(bd.Impl)
-			bars = append(bars, bar{bd.Name, bd.fill(), *winner, *ratio})
-		}
-		fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" text-anchor="end" style="%s;fill:%s">%s</text>`, labelW, y+(float64(len(bars))*(barH+4))/2+4, chartFont, textInk, esc(x.Name))
-		for j, bar := range bars {
-			by := y + 2 + float64(j)*(barH+4)
-			// log2 of the ratio, so 2× either way is the same length; capped at 16×.
-			l := math.Max(-4, math.Min(4, math.Log2(bar.ratio))) / 4 * half
-			label := fmt.Sprintf("Rust %.2f× faster", bar.ratio)
-			switch bar.winner {
-			case "forgo":
-				label = fmt.Sprintf("forgo %.2f× faster", 1/bar.ratio)
-			case "tie":
-				label = "tie"
-			}
-			label = bar.name + ": " + label if many
-			fmt.Fprintf(&b, `<g><title>%s · forgo %s: %s (ratio %.2f×)</title>`, esc(x.Name), bar.name, label, bar.ratio)
-			bx, bw := center, l
-			bx, bw = center+l, -l if l < 0
-			bw = 1.5 if bw < 1.5
-			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.0f" rx="2" style="fill:%s"/>`, bx, by, bw, barH, bar.fill)
-			fmt.Fprintf(&b, `<text x="%.0f" y="%.1f" style="%s;font-size:12px;fill:%s">%s</text></g>`, labelW+2*half+18, by+barH-1, chartFont, mutedInk, label)
-		}
-	}
-	fmt.Fprintf(&b, `<path d="M%.1f %.0fV%.0f" style="stroke:%s;stroke-width:1.5"/>`, center, top-4, h, textInk)
-	b.WriteString(`</svg>`)
-	return b.String()
-}
-
 func shortSHA(sha string) string {
 	return sha[:7] if len(sha) > 7
 	return sha
@@ -462,7 +396,8 @@ func htmlTable(r *Run) string {
 	return b.String()
 }
 
-// resultsHTML is the generated part of benchmarks.html.
+// resultsHTML is the generated part of benchmarks.html and of the front
+// page's Performance section.
 func resultsHTML(runs []*Run) string {
 	if len(runs) == 0 {
 		return `<p ` + pStyle + `>No benchmark runs yet. The first run of the <code style="` + codeCSS + `">bench-vs-rust.yml</code> workflow fills this page in.</p>`
@@ -479,15 +414,4 @@ func resultsHTML(runs []*Run) string {
 	fmt.Fprintf(&b, "<p %s>The ratio of forgo’s median time to Rust’s, per run, on a log scale. Below the parity line forgo was faster, above it Rust was. The thick lines are the geometric means of each build’s ratios over all benchmarks; the thin lines are the nogc build’s individual benchmarks. %d run(s) so far.</p>\n", pStyle, len(runs))
 	fmt.Fprintf(&b, "<figure style=\"margin:24px 0 0\">%s</figure>", historyChart(runs))
 	return b.String()
-}
-
-// summaryHTML is the generated part of the front page.
-func summaryHTML(runs []*Run) string {
-	link := `<p style="margin:20px 0 0"><a href="benchmarks.html" style="font-size:15.5px">Full benchmarks, history and methodology →</a></p>`
-	if len(runs) == 0 {
-		return `<p ` + pStyle + `>A daily CI job runs the nogc benchmarks, reference counted and garbage collected, and best-effort forgo versions of them, against idiomatic Rust on the same runner. Results appear here after its first run.</p>` + "\n" + link
-	}
-	r := runs[len(runs)-1]
-	return fmt.Sprintf("<p %s>%s</p>\n<p %s>Daily run of %s on %s.</p>\n<figure style=\"margin:24px 0 0\">%s</figure>\n%s",
-		pStyle, esc(headline(r)), pStyle, esc(r.Date), esc(r.Host.CPU), ratioChart(r), link)
 }

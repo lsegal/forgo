@@ -14,8 +14,8 @@
 // checksum matched.
 //
 // -publish stores a report.json in -site's bench/runs directory, keyed by
-// date and SHA, and regenerates the charts in benchmarks.html and
-// index.html from every stored run. See bench/README.md.
+// date and SHA, and regenerates the results in benchmarks.html and the
+// front page's Performance section from every stored run. See bench/README.md.
 package main
 
 import (
@@ -106,17 +106,21 @@ func publishRun(report, site string) (err error) {
 	return render(site)
 }
 
+// sitePages are the pages whose bench:results region render fills in. The
+// front page's Performance section and the benchmarks page show the same
+// generated results; the docs page docs/runtime/benchmarks.html is built
+// from benchmarks.html's sections (see site/docs/runtime/benchmarks.html).
+var sitePages = []string{"benchmarks.html", "index.html"}
+
 // render regenerates the generated regions of the site's pages from every
 // stored run.
 func render(site string) (err error) {
 	runs := loadRuns(filepath.Join(site, "bench", "runs"))?
-	for _, p := range []struct{ file, region, html string }{
-		{"benchmarks.html", "results", resultsHTML(runs)},
-		{"index.html", "summary", summaryHTML(runs)},
-	} {
-		name := filepath.Join(site, p.file)
+	results := resultsHTML(runs)
+	for _, file := range sitePages {
+		name := filepath.Join(site, file)
 		page := os.ReadFile(name)?
-		updated := replaceRegion(string(page), p.region, p.html)?
+		updated := replaceRegion(string(page), "results", results)?
 		os.WriteFile(name, []byte(updated), 0o644)?
 	}
 	return
