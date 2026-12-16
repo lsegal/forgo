@@ -250,6 +250,7 @@ func (p *fgoRCPass) run() {
 		return
 	}
 	p.collectDefs()
+	p.borrowDescents()
 	p.checkWithRoots()
 	p.collectUses()
 	if p.failed {
@@ -1976,6 +1977,111 @@ func (p *fgoRCPass) collectDefs() {
 	}
 }
 
+// borrowDescents borrows each phi that only walks down from a parameter
+// through the arrays of slices read from fields of the objects it walks
+// (t = &t.Kids[j] in a loop): every argument is a parameter, nil, another
+// such phi, or an address into the array of a slice loaded from a field
+// of one of those. Such an array is never a counted object: nogc code
+// allocates structs one at a time, never as a slice's array, and keeps
+// buffers of its own only for slices of scalars and of nogc pointers
+// (see view), which are left out; a slice made over a nogc object is
+// handed to the GC when it is stored. So the array is GC managed, and
+// the phi, a pointer the GC sees, keeps it alive whatever later stores
+// replace the field that held it (insertWord's slices.Insert). Where the
+// walk starts, a borrowed parameter is kept alive by the caller
+// (fgoParam), and an owned one by its own reference, which is kept over
+// the phi's uses (fgoDerived; a phi reaching two owned parameters stays
+// owned). Only a parameter, a single object for the whole call, can start
+// a walk: a call result in a loop would be a new object each time round.
+// Owning the phi instead cost a hand-off of the array and a release of
+// an interior pointer at every step (#211).
+func (p *fgoRCPass) borrowDescents() {
+	cand := map[*Value]bool{}
+	for _, d := range p.order {
+		if d.v.Op == OpPhi && d.kind == fgoOwned {
+			cand[d.v] = true
+		}
+	}
+	if len(cand) == 0 {
+		return
+	}
+	// start reports whether v, not a phi, is where a walk can start.
+	start := func(v *Value) bool {
+		d := p.defs[v]
+		return d != nil && v.Op == OpArg && (d.kind == fgoParam || d.kind == fgoOwned)
+	}
+	ok := func(v *Value) bool { return v != nil && (cand[v] || start(v)) }
+	// owners returns the owned parameters phi v takes values from.
+	owners := func(v *Value) map[*Value]bool {
+		own := map[*Value]bool{}
+		seen := map[*Value]bool{v: true}
+		work := []*Value{v}
+		for len(work) > 0 {
+			w := work[len(work)-1]
+			work = work[:len(work)-1]
+			for _, a := range w.Args {
+				if !fgoIsRef(a) {
+					continue
+				}
+				switch r := fgoAlias(a); {
+				case cand[r] && !seen[r]:
+					seen[r] = true
+					work = append(work, r)
+				case !cand[r] && start(r) && p.defs[r].kind == fgoOwned:
+					own[r] = true
+				}
+			}
+		}
+		return own
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, d := range p.order {
+			v := d.v
+			if !cand[v] {
+				continue
+			}
+			keep := len(owners(v)) <= 1
+			for _, a := range v.Args {
+				keep = keep && p.descentArg(a, ok)
+			}
+			if !keep {
+				delete(cand, v)
+				changed = true
+			}
+		}
+	}
+	for _, d := range p.order {
+		if !cand[d.v] {
+			continue
+		}
+		d.kind = fgoParam
+		for o := range owners(d.v) {
+			d.kind = fgoDerived
+			d.owner = p.defs[o]
+		}
+	}
+}
+
+// descentArg reports whether phi argument a keeps a phi borrowed (see
+// borrowDescents), given which values ok allows.
+func (p *fgoRCPass) descentArg(a *Value, ok func(*Value) bool) bool {
+	if fgoIsRef(a) {
+		r := fgoAlias(a)
+		return r.Op == OpConstNil || ok(r)
+	}
+	root, _ := fgoAddrBase(a)
+	if root == nil || root.Op != OpSlicePtr && root.Op != OpSlicePtrUnchecked {
+		return false
+	}
+	L := root.Args[0]
+	if L.Op != OpLoad || !L.Type.IsSlice() || types.FgoScalar(L.Type.Elem()) || types.FgoPtrSliceType(L.Type) {
+		return false
+	}
+	holder, off := fgoAddrBase(L.Args[0])
+	return off >= 0 && ok(holder)
+}
+
 // external makes d, a pointer taken from GC managed data (an interface,
 // a conversion), a counted reference, if it is a nogc object at all: the
 // GC keeps the object alive until then.
@@ -2249,6 +2355,10 @@ func (p *fgoRCPass) use(u *Value, i int, root *Value, direct bool) {
 			return
 		}
 		p.addUse(root, fgoUse{b: b, pos: fgoEnd, consuming: true})
+	case u.Op == OpPhi && p.defs[u] != nil && (p.defs[u].kind == fgoParam || p.defs[u].kind == fgoDerived):
+		// A borrowed descent (borrowDescents): neither the parameter nor
+		// the array the address points into is taken over or handed off.
+		p.addUse(root, fgoUse{b: b.Preds[i].b, pos: fgoEnd})
 	case u.Op == OpPhi:
 		if !direct || !fgoIsRef(u) {
 			p.escapeAt(root, b.Preds[i].b, p.endSlot(b.Preds[i].b))

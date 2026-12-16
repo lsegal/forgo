@@ -1,0 +1,184 @@
+// Walks down a trie whose children are stored inline in a []Trie through
+// pointers into the children arrays (t = &t.Kids[j]). nogc code borrows
+// the walking pointer from the root instead of handing every array to
+// the GC and releasing the pointer at each step (#211). The root here is
+// sometimes a temporary holding its only reference, the walk sometimes
+// starts inside another nogc object, and a node found by a walk is kept
+// across inserts that replace the array holding it.
+//
+// Programs that insert into a Trie make nogc code allocate Trie on the
+// GC heap (it edits it in place), so Node, a trie built only from
+// literals, is the counted case: walk's parameter is owned (the inlined
+// method call takes it), and must stay alive until the walk ends. If it
+// were freed before, scratch would get its memory and the walk would
+// see no children.
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"slices"
+
+	"fgo/nogc"
+)
+
+type Trie struct {
+	Ch    byte
+	Count int
+	Kids  []Trie
+}
+
+type Pair struct {
+	A, B Trie
+}
+
+func (t *Trie) child(c byte) (int, bool) {
+	kids := t.Kids
+	lo, hi := 0, len(kids)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if kids[m].Ch < c {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo, lo < len(kids) && kids[lo].Ch == c
+}
+
+func insertWord(t *Trie, w string) {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			t.Kids = slices.Insert(t.Kids, j, Trie{Ch: w[i]})
+		}
+		t = &t.Kids[j]
+	}
+	t.Count++
+}
+
+func lookup(t *Trie, w string) int {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			return 0
+		}
+		t = &t.Kids[j]
+	}
+	return t.Count
+}
+
+// lookupAt is lookup where it is not inlined into its caller, so its
+// walk starts at a parameter rather than at the caller's call result.
+//
+//go:noinline
+func lookupAt(t *Trie, w string) int { return lookup(t, w) }
+
+// find returns the node for w, or nil.
+func find(t *Trie, w string) *Trie {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			return nil
+		}
+		t = &t.Kids[j]
+	}
+	return t
+}
+
+// first follows the first child n times, starting inside p.
+func first(p *Pair, n int) int {
+	t := &p.A
+	if n < 0 {
+		t = &p.B
+	}
+	for i := 0; i < n && len(t.Kids) > 0; i++ {
+		t = &t.Kids[0]
+	}
+	return int(t.Ch) + t.Count
+}
+
+func build(ws []string) *Trie {
+	t := &Trie{}
+	for _, w := range ws {
+		insertWord(t, w)
+	}
+	return t
+}
+
+type Node struct {
+	Ch    byte
+	Count int
+	Kids  []Node
+}
+
+func (t *Node) child(c byte) int {
+	for k := range t.Kids {
+		if t.Kids[k].Ch == c {
+			return k
+		}
+	}
+	return -1
+}
+
+func walk(t *Node, w string) int {
+	for i := 0; i < len(w); i++ {
+		scratchN += scratch(w[i]).Count
+		j := t.child(w[i])
+		if j < 0 {
+			return 0
+		}
+		t = &t.Kids[j]
+	}
+	return t.Count
+}
+
+var scratchN int
+
+//go:noinline
+func scratch(c byte) *Node { return &Node{Ch: c, Count: 99} }
+
+func mkNode() *Node {
+	return &Node{Kids: []Node{{Ch: 'a', Kids: []Node{{Ch: 'b', Count: 3}, {Ch: 'c', Count: 4}}}}}
+}
+
+var words = []string{"alpha", "alp", "beta", "bet", "zeta", "alpha", "al", "b", "zetas", "q"}
+
+func body() string {
+	var s string
+	for _, w := range []string{"alpha", "alp", "x", "zetas", "be"} {
+		s += fmt.Sprint(lookup(build(words), w), " ", lookupAt(build(words), w), " ")
+	}
+	t := build(words)
+	n := find(t, "be")
+	for _, w := range []string{"bea", "beb", "bec", "bed", "a", "c", "d"} {
+		insertWord(t, w)
+		runtime.GC()
+	}
+	s += fmt.Sprint(n.Ch, " ", n.Count, " ", len(n.Kids), " ", lookup(t, "bed"), " ")
+	p := &Pair{}
+	p.A.Ch = 7
+	p.A.Kids = []Trie{{Ch: 1, Kids: []Trie{{Ch: 2, Count: 3}, {Ch: 4}}}, {Ch: 5}}
+	s += fmt.Sprint(first(p, 2), " ", first(p, 9), " ", first(p, -1))
+	root := mkNode()
+	s += fmt.Sprint(" ", walk(mkNode(), "ab"), " ", walk(mkNode(), "ac"), " ", walk(root, "ac"), " ", walk(root, "x"))
+	return s
+}
+
+//fgo:nogc
+func run() string { return body() }
+
+func main() {
+	runtime.GC()
+	base := nogc.Live()
+	want := body()
+	got := run()
+	if got != want {
+		panic(fmt.Sprintf("nogc: %s\ngc:   %s", got, want))
+	}
+	runtime.GC()
+	if n := nogc.Live() - base; n != 0 {
+		panic(fmt.Sprint("leaked ", n))
+	}
+	fmt.Println(got)
+}
