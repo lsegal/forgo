@@ -5,6 +5,13 @@
 // sometimes a temporary holding its only reference, the walk sometimes
 // starts inside another nogc object, and a node found by a walk is kept
 // across inserts that replace the array holding it.
+//
+// Programs that insert into a Trie make nogc code allocate Trie on the
+// GC heap (it edits it in place), so Node, a trie built only from
+// literals, is the counted case: walk's parameter is owned (the inlined
+// method call takes it), and must stay alive until the walk ends. If it
+// were freed before, scratch would get its memory and the walk would
+// see no children.
 package main
 
 import (
@@ -99,6 +106,42 @@ func build(ws []string) *Trie {
 	return t
 }
 
+type Node struct {
+	Ch    byte
+	Count int
+	Kids  []Node
+}
+
+func (t *Node) child(c byte) int {
+	for k := range t.Kids {
+		if t.Kids[k].Ch == c {
+			return k
+		}
+	}
+	return -1
+}
+
+func walk(t *Node, w string) int {
+	for i := 0; i < len(w); i++ {
+		scratchN += scratch(w[i]).Count
+		j := t.child(w[i])
+		if j < 0 {
+			return 0
+		}
+		t = &t.Kids[j]
+	}
+	return t.Count
+}
+
+var scratchN int
+
+//go:noinline
+func scratch(c byte) *Node { return &Node{Ch: c, Count: 99} }
+
+func mkNode() *Node {
+	return &Node{Kids: []Node{{Ch: 'a', Kids: []Node{{Ch: 'b', Count: 3}, {Ch: 'c', Count: 4}}}}}
+}
+
 var words = []string{"alpha", "alp", "beta", "bet", "zeta", "alpha", "al", "b", "zetas", "q"}
 
 func body() string {
@@ -117,6 +160,8 @@ func body() string {
 	p.A.Ch = 7
 	p.A.Kids = []Trie{{Ch: 1, Kids: []Trie{{Ch: 2, Count: 3}, {Ch: 4}}}, {Ch: 5}}
 	s += fmt.Sprint(first(p, 2), " ", first(p, 9), " ", first(p, -1))
+	root := mkNode()
+	s += fmt.Sprint(" ", walk(mkNode(), "ab"), " ", walk(mkNode(), "ac"), " ", walk(root, "ac"), " ", walk(root, "x"))
 	return s
 }
 
