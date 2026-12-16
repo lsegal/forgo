@@ -2347,6 +2347,13 @@ func (p *fgoRCPass) use(u *Value, i int, root *Value, direct bool) {
 			return
 		}
 		p.addUse(root, fgoUse{b: b, pos: pos, noreturn: pos >= fgoEnd, consuming: consuming})
+		if !direct && fgoArgOwnedAt(u, i) && !fgoRuntimeCallee(u) {
+			// An address inside root's object (&p.A) for a parameter the
+			// callee owns: it releases what it gets, and an address at
+			// offset 0 is root's own (#215). Give it a reference to
+			// release; elsewhere in the object the runtime ignores both.
+			p.reqs = append(p.reqs, &fgoReq{b: b, slot: p.slotBefore(b, pos), inc: true, v: u.Args[i]})
+		}
 	case u.Op == OpMakeResult:
 		if !direct || !p.nogcABI {
 			// A pointer into the object, or a result for code that
@@ -2798,6 +2805,13 @@ func fgoEscapeReason(u *Value) string {
 func fgoNogcPkgCallee(call *Value) bool {
 	aux, ok := call.Aux.(*AuxCall)
 	return ok && aux.Fn != nil && strings.HasPrefix(aux.Fn.Name, "fgo/nogc.")
+}
+
+// fgoRuntimeCallee reports whether call calls a runtime function, such
+// as the fgoRCStore family, which the pass itself emits.
+func fgoRuntimeCallee(call *Value) bool {
+	aux, ok := call.Aux.(*AuxCall)
+	return ok && aux.Fn != nil && strings.HasPrefix(aux.Fn.Name, "runtime.")
 }
 
 // onlyToNogcPkg reports whether u, a pointer conversion, flows only into
