@@ -387,3 +387,71 @@ func TestRunOrderWithoutTime(t *testing.T) {
 		t.Error("time does not come before run ID")
 	}
 }
+
+// reportRun runs the report on h and returns the run it wrote.
+func reportRun(t *testing.T, h map[string]any) *Run {
+	t.Helper()
+	tmp := t.TempDir()
+	in, out := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out")
+	writeHarness(t, in, h)
+	if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-15")...)); err != nil {
+		t.Fatal(err)
+	}
+	var r Run
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(out, "report.json"))), &r); err != nil {
+		t.Fatal(err)
+	}
+	return &r
+}
+
+// The page's table must fit the page (#209): ratios and winners first,
+// the spread a compact ±% beside each median with min–max on hover, and
+// the benchmark name pinned when it has to scroll anyway.
+func TestTableLeadsWithRatios(t *testing.T) {
+	ms := map[string]float64{"binarytrees": 100, "trie": 10}
+	table := htmlTable(reportRun(t, harness(5, ms, map[string]float64{"binarytrees": 50, "trie": 20})))
+	order := []string{">Benchmark</th>", ">nogc/Rust</th>", ">gc/Rust</th>", ">nogc vs Rust</th>", ">gc vs Rust</th>", ">nogc median</th>", ">gc median</th>", ">Rust median</th>"}
+	last := -1
+	for _, h := range order {
+		i := strings.Index(table, h)
+		if i <= last {
+			t.Fatalf("header %q missing or out of order in %s", h, table)
+		}
+		last = i
+	}
+	// binarytrees nogc took 100–104 ms, median 102 ms: 2 ms is 1.96%.
+	for _, want := range []string{`title="nogc: min 100 ms, max 104 ms, 5 runs"`, `102 ms<span class="bench-spread"`, ">±2.0%</span>", "position:sticky;left:0", "width:100%"} {
+		if !strings.Contains(table, want) {
+			t.Errorf("table lacks %q", want)
+		}
+	}
+	if strings.Contains(table, "min–max") || strings.Contains(table, "min-width") {
+		t.Errorf("table still has min–max columns or a forced width: %s", table)
+	}
+
+	single := htmlTable(reportRun(t, without(harness(5, ms, ms), "forgo-gc")))
+	last = -1
+	for _, h := range []string{">forgo/Rust</th>", ">Winner</th>", ">forgo median</th>", ">Rust median</th>"} {
+		i := strings.Index(single, h)
+		if i <= last {
+			t.Fatalf("header %q missing or out of order without gc: %s", h, single)
+		}
+		last = i
+	}
+}
+
+func TestSpread(t *testing.T) {
+	for _, c := range []struct {
+		st   Stats
+		want string
+	}{
+		{Stats{Median: 100, Min: 99, Max: 103}, "±3.0%"},
+		{Stats{Median: 100, Min: 80, Max: 101}, "±20%"},
+		{Stats{Median: 100, Min: 100, Max: 100}, "±0.0%"},
+		{Stats{}, ""},
+	} {
+		if got := spread(c.st); got != c.want {
+			t.Errorf("spread(%+v) = %q, want %q", c.st, got, c.want)
+		}
+	}
+}
