@@ -368,13 +368,13 @@ func htmlTable(r *Run) string {
 	}
 	text := func(s string) cell { return cell{esc(s), ""} }
 	median := func(name string, st Stats) cell {
-		title := fmt.Sprintf("%s: min %s, max %s, %d runs", name, ms(st.Min), ms(st.Max), len(st.Samples))
+		minMax := fmt.Sprintf("min %s, max %s, %d runs", ms(st.Min), ms(st.Max), len(st.Samples))
 		if st.P99 > 0 {
-			return cell{esc(ms(st.Median)) + p99Line(ms(st.P99)), fmt.Sprintf("%s: median %s, p99 %s, %s; %s", name, ms(st.Median), ms(st.P99), spread(st), title[len(name)+2:])}
+			return cell{esc(ms(st.Median)) + p99Line(ms(st.P99)), fmt.Sprintf("%s: median %s, p99 %s, %s; %s", name, ms(st.Median), ms(st.P99), spread(st), minMax)}
 		}
 		return cell{
 			esc(ms(st.Median)) + `<span class="bench-spread" style="margin-left:6px;font-size:13px;color:` + mutedInk + `">` + esc(spread(st)) + `</span>`,
-			title,
+			name + ": " + minMax,
 		}
 	}
 	bds := r.builds()
