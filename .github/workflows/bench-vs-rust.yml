@@ -20,8 +20,8 @@ on:
         description: Workload scale (the harness's -scale)
         default: "4"
       runs:
-        description: Timed runs per benchmark per side (at least 5)
-        default: "7"
+        description: Timed runs per benchmark per side (at least 5; p99 needs 100)
+        default: "100"
 
 permissions:
   contents: read
@@ -40,7 +40,7 @@ jobs:
       actions: write # dispatch pages.yml
     env:
       SCALE: ${{ inputs.scale || '4' }}
-      RUNS: ${{ inputs.runs || '7' }}
+      RUNS: ${{ inputs.runs || '100' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -91,7 +91,8 @@ jobs:
         run: forgo run ./harness -impl forgo-nogc,forgo-gc,rust -scale "$SCALE" -runs 1 -out ""
 
       # The harness alternates forgo nogc, forgo gc and Rust run by run, so
-      # drift on the runner falls on every side.
+      # drift on the runner falls on every side. 100 runs per side (about
+      # 55 minutes) are what the report needs for a p99 (bench/README.md).
       - name: Run the benchmarks
         working-directory: bench
         run: |

@@ -36,7 +36,7 @@ import (
 
 var (
 	scale    = flag.Int("scale", 4, "workload size multiplier, as bench/forgo's -scale")
-	runs     = flag.Int("runs", 5, "runs of each workload per implementation; the median is reported")
+	runs     = flag.Int("runs", 5, "runs of each workload per implementation; the median is reported, and the report's p99 needs at least 100")
 	only     = flag.String("w", "", "comma-separated workloads to run (default all)")
 	implList = flag.String("impl", strings.Join(allImpls, ","), "comma-separated implementations to run")
 	out      = flag.String("out", "results.json", `JSON results file ("-" for standard output, "" for none)`)
