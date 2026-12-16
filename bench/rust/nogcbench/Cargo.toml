@@ -3,7 +3,7 @@ name = "nogcbench"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Idiomatic Rust counterparts of forgo's examples/nogcbench workloads"
+description = "Idiomatic Rust counterparts of forgo's bench/forgo workloads"
 build = "build.rs"
 
 [dependencies]

@@ -1,5 +1,5 @@
 //! Runs the Rust counterparts of forgo's nogc benchmarks, with the same
-//! flags as `examples/nogcbench` (`-scale N`, `-w workload`) and an output
+//! flags as `bench/forgo` (`-scale N`, `-w workload`) and an output
 //! line in the same shape:
 //!
 //!     rust  binarytrees   12.3 ms   12.3 ms cpu   3.1 MB peak RSS  checksum 3222190
