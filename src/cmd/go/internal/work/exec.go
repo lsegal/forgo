@@ -1615,6 +1615,12 @@ type exportConfig struct {
 	PackageFile map[string]string // maps package path to file of type information
 	Output      string            // where to write file of type information
 	TrimPath    string            // rewrites for source file paths, as in -trimpath
+
+	// forgo: Dir is the package directory, which relative paths in
+	// comptime evaluation are relative to. ComptimeInputs, if not empty,
+	// names the file to write what comptime evaluation read to.
+	Dir            string
+	ComptimeInputs string
 }
 
 // A vetModule describes the module to which a package belongs, in the
@@ -2137,7 +2143,13 @@ cachemiss:
 func (b *Builder) export(ctx context.Context, a *Action) error {
 	// Build input, hash it, and check for cache hit.
 	ecfg := b.buildExportConfig(a)
-	aid := b.exportActionID(a, ecfg)
+	sourceID := b.exportActionID(a, ecfg)
+	// forgo: the export tool evaluates comptime code, so the comptime
+	// inputs it read are part of the action ID; see forgo_comptime.go.
+	aid := b.addComptimeInputs(sourceID, a.Package, a.Package.Dir)
+	if tracksComptimeInputs(a.Package) {
+		ecfg.ComptimeInputs = a.Objdir + "export." + comptimeInputsFile
+	}
 	if b.useCache(a, aid, a.Target, !b.IsCmdList) {
 		e, err := cache.Default().Get(aid)
 		if err != nil {
@@ -2166,6 +2178,11 @@ func (b *Builder) export(ctx context.Context, a *Action) error {
 	// Use b.WorkDir since a.Package.Dir might not exist on disk (e.g. for overlay packages).
 	if err := sh.run(b.WorkDir, a.Package.ImportPath, nil, cfg.BuildToolexec, tool, in); err != nil {
 		return err
+	}
+	// forgo: the tool has now reported the comptime inputs it used.
+	if id := b.recordComptimeInputs(sourceID, ecfg.ComptimeInputs); id != aid {
+		aid = id
+		a.actionID = id
 	}
 	// Update a.buildID and a.built.
 	if err := b.updateBuildID(a, a.Target); err != nil {
@@ -2205,6 +2222,7 @@ func (b *Builder) buildExportConfig(a *Action) *exportConfig {
 		PackageFile: make(map[string]string),
 		Output:      a.Target,
 		TrimPath:    a.trimpath(),
+		Dir:         a.Package.Dir, // forgo
 	}
 	for i, s := range a.Package.Internal.RawImports {
 		if s != "C" {
@@ -2222,7 +2240,43 @@ func (b *Builder) buildExportConfig(a *Action) *exportConfig {
 			ecfg.PackageFile[dep.Package.ImportPath] = dep.built
 		}
 	}
+	// forgo: the macros and comptime functions of imported packages may
+	// refer to packages this one doesn't import, which the compiler finds
+	// through its import config. Give the tool the export data of every
+	// package this one depends on, as for vet.
+	for _, dep := range forgoExportDeps(a) {
+		if _, ok := ecfg.PackageFile[dep.Package.ImportPath]; !ok {
+			ecfg.PackageFile[dep.Package.ImportPath] = dep.built
+		}
+	}
 	return ecfg
+}
+
+// forgoExportDeps returns the export actions of the packages a's package
+// depends on indirectly, outside the standard library.
+func forgoExportDeps(a *Action) []*Action {
+	if a.Package.Standard {
+		return nil
+	}
+	var list []*Action
+	seen := map[*Action]bool{}
+	var walk func(deps []*Action)
+	walk = func(deps []*Action) {
+		for _, dep := range deps {
+			if dep.Mode != "export" || seen[dep] {
+				continue
+			}
+			seen[dep] = true
+			walk(dep.Deps)
+			list = append(list, dep)
+		}
+	}
+	for _, dep := range a.Deps {
+		if dep.Mode == "export" {
+			walk(dep.Deps)
+		}
+	}
+	return list
 }
 
 func (b *Builder) exportActionID(a *Action, ecfg *exportConfig) cache.ActionID {
@@ -2244,6 +2298,10 @@ func (b *Builder) exportActionID(a *Action, ecfg *exportConfig) cache.ActionID {
 		if dep.Mode == "export" {
 			fmt.Fprintf(h, "packageFile %s=%s\n", dep.Package.ImportPath, buildExportID(dep.buildID))
 		}
+	}
+	// forgo: and the indirect ones the tool is given.
+	for _, dep := range forgoExportDeps(a) {
+		fmt.Fprintf(h, "indirectPackageFile %s=%s\n", dep.Package.ImportPath, buildExportID(dep.buildID))
 	}
 	return cache.ActionID(h.Sum())
 }
