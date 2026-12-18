@@ -2126,7 +2126,7 @@ you get by forking golang/go. Build it like upstream Go:
 
 ```bash
 cd src
-GOROOT_BOOTSTRAP=/path/to/a/go1.24+/install ./make.bash   # Linux/macOS
+GOROOT_BOOTSTRAP=/path/to/a/go1.26+/install ./make.bash   # Linux/macOS
 # or ./make.bat on Windows, ./make.rc on Plan 9
 ```
 
