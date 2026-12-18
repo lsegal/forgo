@@ -694,7 +694,8 @@ var depsRules = `
 	# x/tools
 	# These are the only allowed dependencies of x/tools/internal/exportdata.
 	# Any change here must be mirrored in x/tools/deps_test.go.
-	FMT, STR, crypto/md5, encoding/binary, encoding/json, go/analysis, go/build, go/token, go/types
+	FMT, STR, crypto/md5, encoding/binary, encoding/json, go/analysis, go/build, go/token, go/types,
+	go/types/exportdata
 	< golang.org/x/tools/go/types/objectpath
 	< golang.org/x/tools/internal/exportdata;
 

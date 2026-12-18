@@ -59,8 +59,8 @@ package unitchecker
 
 import (
 	"archive/zip"
-	"encoding/binary"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
 	"errors" // forgo

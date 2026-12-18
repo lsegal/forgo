@@ -64,7 +64,7 @@ golang.org/x/telemetry/internal/upload
 # golang.org/x/term v0.48.0
 ## explicit; go 1.26.0
 golang.org/x/term
-# golang.org/x/text v0.44.1-0.20261117190556-9e7a977af666
+# golang.org/x/text v0.45.0
 ## explicit; go 1.26.0
 golang.org/x/text/cases
 golang.org/x/text/internal
