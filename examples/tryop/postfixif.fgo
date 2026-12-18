@@ -22,7 +22,7 @@ func classify(x int) string {
 
 func sumOdds(upto int) int {
 	total := 0
-	for i := 0; i < upto; i++ {
+	for i := range upto {
 		continue if i%2 == 0
 		total += i
 	}

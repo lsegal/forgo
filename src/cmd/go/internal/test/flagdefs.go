@@ -54,6 +54,7 @@ var passAnalyzersToVet = map[string]bool{
 	"copylocks":        true,
 	"defers":           true,
 	"directive":        true,
+	"enumdefault":      true,
 	"errorsas":         true,
 	"framepointer":     true,
 	"hostport":         true,

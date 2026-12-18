@@ -63,8 +63,8 @@ func sumWithSkip(start, count int) (sum int, err error) {
 // while `?` is used inside the inner loop's body.
 func labeledContinue(limit int) (total int, err error) {
 Outer:
-	for i := 0; i < limit; i++ {
-		for j := 0; j < 3; j++ {
+	for i := range limit {
+		for j := range 3 {
 			v := step(i + j)?
 			if v%2 == 0 {
 				continue Outer

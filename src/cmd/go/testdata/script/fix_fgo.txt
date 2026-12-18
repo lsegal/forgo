@@ -1,0 +1,109 @@
+# forgo: 'go fix' modernizes ordinary code in .fgo files, forgo syntax
+# and all, but leaves the code of //fgo:comptime functions, //fgo:macro
+# templates and //fgo:nogc functions as written. The interpreter that
+# runs the first two may not support what a fix introduces (such as a
+# strings.Builder), and the third's allocations are reference counted.
+
+! go fix -diff m/p
+
+# Ordinary code is modernized, forgo syntax and all.
+stdout '^\+	for i := range n \{$'
+stdout '^ 		total \+= step\(i\)\?$'
+stdout '^\+	var s strings.Builder$'
+
+# The others are not.
+! stdout 'range count'
+! stdout 'range size'
+! stdout 'range depth'
+! stdout 'var t strings.Builder'
+
+# Without -diff, the files are left unchanged in those functions too.
+go fix m/p
+grep 'for i := range n \{' p/p.fgo
+grep 'for i := 0; i < count; i\+\+ \{' p/p.fgo
+grep 'for i := 0; i < size; i\+\+ \{' p/p.fgo
+grep 'for i := 0; i < depth; i\+\+ \{' p/p.fgo
+grep 't \+= "b"' p/p.fgo
+
+# The result still builds and runs.
+go run ./cmd
+stdout '^3 aa 5 bb 6$'
+
+-- go.mod --
+module m
+
+go 1.28
+-- p/p.fgo --
+package p
+
+import "strconv"
+
+func step(i int) (int, error) { return strconv.Atoi(strconv.Itoa(i)) }
+
+func Sum(n int) (total int, err error) {
+	for i := 0; i < n; i++ {
+		total += step(i)?
+	}
+	return
+}
+
+func Repeat(n int) string {
+	s := ""
+	for i := 0; i < n; i++ {
+		s += "a"
+	}
+	return s
+}
+
+//fgo:comptime
+func repeatB(count int) string {
+	t := ""
+	for i := 0; i < count; i++ {
+		t += "b"
+	}
+	return t
+}
+
+var B = repeatB(2)
+
+//fgo:macro
+func twice(x Node) Node {
+	size := 0
+	for i := 0; i < size; i++ {
+	}
+	return Quote(func() {
+		Splice(x) + Splice(x)
+	})
+}
+
+type node struct{ next *node }
+
+//fgo:nogc
+func Chain(depth int) int {
+	var head *node
+	for i := 0; i < depth; i++ {
+		head = &node{next: head}
+	}
+	n := 0
+	for ; head != nil; head = head.next {
+		n++
+	}
+	return n
+}
+
+func Five() int { return twice(2) + 1 }
+-- cmd/main.go --
+package main
+
+import (
+	"fmt"
+	"m/p"
+)
+
+func main() {
+	n, err := p.Sum(3)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(n, p.Repeat(2), p.Five(), p.B, p.Chain(6))
+}

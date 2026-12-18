@@ -353,6 +353,24 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/bin:$PATH"
           forgo test -count=1 -v -run 'TestScript/(build|vet)_fgo_comptime' cmd/go
 
+      # forgo fmt, vet and fix on forgo syntax: the tools' own tests, and the
+      # examples come out unchanged and without findings. forgo fix leaves
+      # comptime functions, macros, nogc functions and GPU kernels as written.
+      - name: fmt, vet and fix tests
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          forgo test -count=1 cmd/vet cmd/gofmt go/printer go/format
+          forgo test -count=1 -run 'TestScript/(fix|vet)_fgo$' cmd/go
+          test -z "$(forgofmt -l examples)" || { forgofmt -l examples; exit 1; }
+          for mod in $(find examples -name go.mod -exec dirname {} \; | sort); do
+            (cd "$mod" && forgo vet ./... && forgo fix -diff ./...)
+          done
+
       # Languages that libraries check in strings at compile time, and the
       # errors that the compiler and vet report in them.
       - name: Embedded language tests
