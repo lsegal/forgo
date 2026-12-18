@@ -47,6 +47,17 @@ var (
 	_cgo_forgo_m0_exit  unsafe.Pointer
 )
 
+// _cgo_forgo_lib_hooks is set by the pure Go runtime/cgo
+// (GOEXPERIMENT=runtimecgopurego), whose hooks are Go functions, to a
+// function that fills in _cgo_forgo_lib_init and the other hooks the C
+// implementation sets statically. libInit calls it before anything else
+// uses them; it is only reachable from there, so executables link neither
+// the hooks nor the C library functions they call. See
+// runtime/cgo/forgo_purego_multiruntime.go.
+//
+//go:linkname _cgo_forgo_lib_hooks _cgo_forgo_lib_hooks
+var _cgo_forgo_lib_hooks unsafe.Pointer
+
 // forgoUnloading is set once the unload has begun. An M that sees it at a
 // parking point exits.
 var forgoUnloading atomic.Bool

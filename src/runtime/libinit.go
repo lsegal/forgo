@@ -27,6 +27,13 @@ var rt0LibGoFn uintptr
 //go:nowritebarrierrec
 //go:nosplit
 func libInit() {
+	// forgo: the pure Go runtime/cgo fills in its hooks for libraries
+	// first, before libpreinit installs signal handlers. Only libraries
+	// call this, so executables link neither the hooks nor what they use.
+	if _cgo_forgo_lib_hooks != nil {
+		asmcgocall_no_g(_cgo_forgo_lib_hooks, nil)
+	}
+
 	// On Darwin, Mach-O __mod_init_func runs go.o's _rt0_*_darwin_lib
 	// before host object constructors such as _cgo_sanitizer_init. Probe
 	// for C/C++ TSAN synchronously before libpreinit and runtime startup.
