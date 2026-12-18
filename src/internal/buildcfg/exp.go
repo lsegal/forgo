@@ -87,11 +87,7 @@ func ParseGOEXPERIMENT(goos, goarch, goexp string) (*ExperimentFlags, error) {
 		JSONv2:                true,
 		MapSplitGroup:         true,
 		GoListExportNewFormat: true,
-		// forgo: off by default. ForGo's c-shared library unloading and
-		// multi-runtime support hook into the C implementation of
-		// runtime/cgo; GOEXPERIMENT=runtimecgopurego still selects the
-		// pure Go one, without those features.
-		RuntimeCgoPurego: false,
+		RuntimeCgoPurego:      true,
 		SIMDStable:            true,
 		TrimBuildCache:        true,
 	}
