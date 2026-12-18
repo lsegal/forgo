@@ -2294,14 +2294,17 @@ func (b *Builder) exportActionID(a *Action, ecfg *exportConfig) cache.ActionID {
 		fmt.Fprintf(h, "goFile %s %s\n", file, b.fileHash(file))
 	}
 	// Any export dependencies.
+	// forgo: by content. Export data has no build ID, so a dependency
+	// taken from the cache has an empty one, and one just exported has a
+	// placeholder: hashing those made every importer miss the cache.
 	for _, dep := range a.Deps {
 		if dep.Mode == "export" {
-			fmt.Fprintf(h, "packageFile %s=%s\n", dep.Package.ImportPath, buildExportID(dep.buildID))
+			fmt.Fprintf(h, "packageFile %s=%s\n", dep.Package.ImportPath, b.fileHash(dep.built))
 		}
 	}
 	// forgo: and the indirect ones the tool is given.
 	for _, dep := range forgoExportDeps(a) {
-		fmt.Fprintf(h, "indirectPackageFile %s=%s\n", dep.Package.ImportPath, buildExportID(dep.buildID))
+		fmt.Fprintf(h, "indirectPackageFile %s=%s\n", dep.Package.ImportPath, b.fileHash(dep.built))
 	}
 	return cache.ActionID(h.Sum())
 }

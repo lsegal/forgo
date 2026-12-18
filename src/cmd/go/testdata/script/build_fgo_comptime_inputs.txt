@@ -138,6 +138,19 @@ cp one.txt lib/data.txt
 go test ./uselib
 stdout '^ok'
 
+# 'go list -export' evaluates the same constants with the export tool, and
+# its export data follows the file too.
+go list -export -f '{{.Export}}' ./lib
+cp stdout libexport1
+go list -x -export -f '{{.Export}}' ./lib
+! stderr 'export\.cfg'
+cp two.txt lib/data.txt
+go list -export -f '{{.Export}}' ./lib
+! cmp stdout libexport1
+cp one.txt lib/data.txt
+go list -export -f '{{.Export}}' ./lib
+cmp stdout libexport1
+
 # A library reading its caller's files makes them inputs of the caller, which
 # need not import comptime/embed, and not of the library.
 go build -v -o prog$GOEXE ./usereader

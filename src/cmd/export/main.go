@@ -101,8 +101,9 @@ func export(configFile string) error {
 			return err
 		}
 		name = objabi.AbsFile("", name, cfg.TrimPath) // name is an absolute path
-		// forgo: comments, for //fgo: directives.
-		f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution|parser.ParseComments)
+		// forgo: comments, for //fgo: directives, and objects, for macro
+		// expansion.
+		f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
 		if err != nil {
 			return err
 		}

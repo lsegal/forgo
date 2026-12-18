@@ -16,6 +16,11 @@ go test . ./renamed
 exec ./app$GOEXE
 cmp stdout ../want1.txt
 
+# 'go list -export' type-checks with the export tool, which expands the
+# library's macros and runs its comptime functions too.
+go list -export -f '{{if and (not .Export) (ne .ImportPath "unsafe")}}no export data for {{.ImportPath}}{{end}}' -deps . ./renamed
+! stdout .
+
 # Nothing is rebuilt without a change, and the library can come from the
 # build cache.
 go build -x -o app$GOEXE .
@@ -62,6 +67,8 @@ stderr 'unused.go:3:8: "example.com/lib" imported and not used'
 ! go build ./badarg
 stderr 'macros.go:49:3: .*mismatched types int and untyped string'
 ! go vet ./badarg
+stderr 'macros.go:49:3: .*mismatched types int and untyped string'
+! go list -export ./badarg
 stderr 'macros.go:49:3: .*mismatched types int and untyped string'
 
 -- want1.txt --
