@@ -16,9 +16,9 @@ import (
 
 // forgoAddrLitTarget returns the target for the operand of the unary
 // expression e, given the target T of e itself: the base type of a
-// pointer target when e is &{...}, nil otherwise.
+// pointer target when e is &{...} passed to a function, nil otherwise.
 func forgoAddrLitTarget(e *ast.UnaryExpr, T *target) *target {
-	if T == nil || e.Op != token.AND {
+	if T == nil || T.desc != "function parameter" || e.Op != token.AND {
 		return nil
 	}
 	if lit, _ := ast.Unparen(e.X).(*ast.CompositeLit); lit == nil || lit.Type != nil {

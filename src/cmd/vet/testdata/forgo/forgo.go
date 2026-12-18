@@ -49,7 +49,7 @@ func Try(s string) (n int, err error) {
 }
 
 func LostCancelThrow(s string) (err error) {
-	ctx, cancel := context.WithCancel(context.Background()) // ERROR "the cancel function is not used on all paths \(possible context leak\)"
+	ctx, cancel := context.WithCancel(context.Background()) // ERROR `the cancel function is not used on all paths \(possible context leak\)`
 	throw "empty" if s == ""                                // ERROR "this return statement may be reached without using the cancel var defined on line 52"
 	defer cancel()
 	_ = ctx
@@ -57,7 +57,7 @@ func LostCancelThrow(s string) (err error) {
 }
 
 func LostCancelTry(s string) (n int, err error) {
-	ctx, cancel := context.WithCancel(context.Background()) // ERROR "the cancel function is not used on all paths \(possible context leak\)"
+	ctx, cancel := context.WithCancel(context.Background()) // ERROR `the cancel function is not used on all paths \(possible context leak\)`
 	n = strconv.Atoi(s)?                                    // ERROR "this return statement may be reached without using the cancel var defined on line 60"
 	defer cancel()
 	_ = ctx

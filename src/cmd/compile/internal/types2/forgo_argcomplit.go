@@ -13,9 +13,9 @@ import "cmd/compile/internal/syntax"
 
 // forgoAddrLitTarget returns the target for the operand of the unary
 // expression e, given the target T of e itself: the base type of a
-// pointer target when e is &{...}, nil otherwise.
+// pointer target when e is &{...} passed to a function, nil otherwise.
 func forgoAddrLitTarget(e *syntax.Operation, T *target) *target {
-	if T == nil || e.Op != syntax.And {
+	if T == nil || T.desc != "function parameter" || e.Op != syntax.And {
 		return nil
 	}
 	if lit, _ := syntax.Unparen(e.X).(*syntax.CompositeLit); lit == nil || lit.Type != nil {

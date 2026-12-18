@@ -24,15 +24,17 @@ func _() {
 }
 
 // argument to function call
+// (forgo: allowed before Go 1.28 for a struct or pointer-to-struct parameter)
 func _() {
         f := func(_ int, _ T) {}
-        f(42, { /* ERROR "requires go1.28 or later" */ })
+        f(42, {})
 }
 
 // argument to function call with variadic arguments
+// (forgo: allowed before Go 1.28 for a struct or pointer-to-struct parameter)
 func _() {
         f := func(_ int, _ ...T) {}
-        f(42, { /* ERROR "requires go1.28 or later" */ }, { /* ERROR "requires go1.28 or later" */ })
+        f(42, {}, {})
 }
 
 // map index expression

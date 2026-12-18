@@ -310,10 +310,10 @@ func (p *fgoRCPass) splitCritical() {
 			}
 			d := f.NewBlock(block.BlockPlain)
 			d.Pos = s.Pos
-			d.Preds = append(d.Preds, ssa.Edge{b, si})
-			d.Succs = append(d.Succs, ssa.Edge{s, e.I})
-			b.Succs[si] = ssa.Edge{d, 0}
-			s.Preds[e.I] = ssa.Edge{d, 0}
+			d.Preds = append(d.Preds, ssa.Edge{B: b, I: si})
+			d.Succs = append(d.Succs, ssa.Edge{B: s, I: e.I})
+			b.Succs[si] = ssa.Edge{B: d, I: 0}
+			s.Preds[e.I] = ssa.Edge{B: d, I: 0}
 		}
 	}
 	f.InvalidateCFG()
@@ -925,7 +925,7 @@ func (p *fgoRCPass) splitAt(b *ssa.Block, skip map[*ssa.Value]bool, seeds ...*ss
 	cont.Pos, cont.Likely, cont.AuxInt, cont.Aux = b.Pos, b.Likely, b.AuxInt, b.Aux
 	for i, e := range b.Succs {
 		cont.Succs = append(cont.Succs, e)
-		e.B.Preds[e.I] = ssa.Edge{cont, i}
+		e.B.Preds[e.I] = ssa.Edge{B: cont, I: i}
 	}
 	cont.CopyControls(b)
 	b.ResetControls()

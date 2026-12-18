@@ -4,7 +4,8 @@
 
 // forgo: an untyped composite literal call argument {...} or &{...} takes
 // its type from the parameter it is passed to, when that parameter is a
-// struct type S or a pointer type *S.
+// struct type S or a pointer type *S. Since Go 1.28, {...} also takes any
+// other type from its target, as in Go.
 
 package argcomplit
 
@@ -54,9 +55,10 @@ func _() {
 	ptr(&{A: "a" /* ERROR "cannot use \"a\"" */})
 	val({1, 2 /* ERROR "too many values" */})
 
-	// only struct types (and pointers to them) are inferred
+	// &{...} needs a pointer parameter; {...} takes any type (Go 1.28),
+	// but not a type parameter's
 	val(&{ /* ERROR "missing type in composite literal" */ A: 1})
-	slice({ /* ERROR "missing type in composite literal" */ 1, 2})
+	slice({1, 2})
 	generic({ /* ERROR "missing type in composite literal" */ A: 1})
-	two({ /* ERROR "missing type in composite literal" */ }, {})
+	two({ /* ERROR "invalid composite literal type int" */ }, {})
 }

@@ -700,12 +700,14 @@ var depsRules = `
 
 	# The vendored golang.org/x/tools analysis framework (passes and
 	# unitchecker), for cmd/vet and cmd/fix (via internal/analysis/...).
+	# (forgo: unitchecker expands macros with internal/forgo/macrotypes.)
 	# Its packages that have no rule of their own form a single node,
 	# golang.org/x/tools/... (see TestDependencies): imports among them
 	# are x/tools' business; only their imports of other packages, and
 	# their importers, are policy.
 	FMT, archive/zip, crypto/sha256, encoding/gob, flag, go/format, log,
-	golang.org/x/tools/internal/exportdata
+	golang.org/x/tools/internal/exportdata,
+	internal/forgo/macrotypes
 	< golang.org/x/tools/...
 	< internal/analysis/fipsdit, internal/analysis/suite/fix, internal/analysis/suite/vet, internal/analysis/unitchecker;
 

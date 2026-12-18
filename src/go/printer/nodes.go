@@ -1661,7 +1661,12 @@ func (p *printer) stmt(stmt ast.Stmt, nextIsRBrace bool) {
 		p.print(&ast.Ident{NamePos: s.With, Name: "with"}, blank)
 		p.expr(s.Name)
 		p.print(blank, token.DEFINE, blank)
-		p.expr(stripParens(s.Value))
+		// As in an if header: a { starts the body, so composite
+		// literals in the value keep (or get) their parentheses.
+		lev := p.exprLev
+		p.exprLev = -1
+		p.expr0cc(s.Value, 1, true)
+		p.exprLev = lev
 		p.print(blank)
 		p.block(s.Body, 1)
 
