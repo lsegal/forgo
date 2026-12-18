@@ -80,6 +80,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices" // forgo
 	"sort"
 	"strings"
 	"sync"
@@ -470,6 +471,9 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 	// the compiler's export data, which carries them for the compiler).
 	forgoLibs := macrotypes.Libraries(fset, cfg.ImportPath, forgoSrcs, importer)
 
+	// forgo: the functions whose code suggested fixes leave as written.
+	forgoNoFix := forgo.NoFix(files)
+
 	tc := &types.Config{
 		Importer:  importer,
 		Sizes:     types.SizesFor("gc", build.Default.GOARCH),
@@ -656,6 +660,13 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 					if d.Pos.IsValid() && forgo.InLibrary(fset, d.Pos) {
 						return
 					}
+					// forgo: drop fixes that would edit comptime functions,
+					// macros, nogc functions or GPU kernels.
+					d.SuggestedFixes = slices.DeleteFunc(d.SuggestedFixes, func(fix analysis.SuggestedFix) bool {
+						return slices.ContainsFunc(fix.TextEdits, func(e analysis.TextEdit) bool {
+							return forgoNoFix.Overlaps(e.Pos, e.End)
+						})
+					})
 					// Unitchecker doesn't apply fixes, but it does report them in the JSON output.
 					if err := driverutil.ValidateFixes(fset, a, d.SuggestedFixes); err != nil {
 						// Since we have diagnostics, the exit code will be nonzero,
