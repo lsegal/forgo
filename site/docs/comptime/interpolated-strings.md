@@ -51,4 +51,4 @@ A [typed macro](typed-macros.html) can ask for the type of a hole:
 `text.Parts()[1].Type()`. [Embedded languages](embedded-languages.html) shows a
 library built on holes.
 
-Runnable: [examples/macroparts](https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/macroparts/main.fgo).
+Runnable: [examples/macroparts](https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/macroparts/main.fgo).

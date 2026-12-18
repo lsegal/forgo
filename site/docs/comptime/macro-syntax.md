@@ -34,14 +34,14 @@ var r = record("ID", "Name") // r.ID and r.Name are strings
 - A `Node` has a `Kind`, `Children`, an identifier's `Name`, an operator's
   `Op`, a literal's `Value`, and a source position (`File`, `Line`,
   `Column`). There is a constructor for every kind of expression, type,
-  statement and declaration. The [package documentation](https://github.com/lsegal/forgo/blob/release-branch.go1.27/src/comptime/ast/ast.go)
+  statement and declaration. The [package documentation](https://github.com/lsegal/forgo/blob/release-branch.go1.28/src/comptime/ast/ast.go)
   lists them all.
 - `ast.Declare` adds package-level types, functions, variables and constants
   to the package that calls the macro.
 - `Splice` takes any node, and `Quote` returns one, so templates and
   constructors mix.
 
-Runnable: [examples/macronodes](https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/macronodes/main.fgo)
+Runnable: [examples/macronodes](https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/macronodes/main.fgo)
 makes a struct and a parser for it from a column list.
 
 ## Names {#macro-names}

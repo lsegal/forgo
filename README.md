@@ -1,6 +1,6 @@
 # forgo
 
-`forgo` is a fork of Go (currently synced to the 1.27 release branch) that adds
+`forgo` is a fork of Go (currently synced to the 1.28 release branch) that adds
 Nim-style compile-time execution and AST macros, plus Rust-style `?`
 error-propagation, `throw` for failing a function out with a new error,
 a Ruby/Perl-style postfix `if` for one-line guard clauses, and struct
@@ -862,13 +862,14 @@ run({Name: "job"})  // same as: run(&options{Name: "job"})
 - The literal is then checked exactly as if `T` had been written, so an
   unknown field or a mistyped value is reported against `T`.
 - It applies to each argument of an ordinary function or method call,
-  including the extra arguments of a variadic one. It does not apply to
-  parameters of other types (slices, maps, interfaces), to calls of a
-  generic function whose type arguments still need inferring, or to
-  builtins and conversions; those report `missing type in composite
-  literal`.
-- `{...}` and `&{...}` are only accepted as a whole call argument, not as
-  an operand elsewhere (`x := &{A: 1}` is still a syntax error).
+  including the extra arguments of a variadic one, but not to calls of a
+  generic function whose type arguments still need inferring.
+- Since Go 1.28, Go itself accepts `{...}` wherever its type is known (a
+  typed variable, a return value, a parameter of any composite type), in
+  modules that require `go 1.28` or later. forgo accepts struct and
+  pointer-to-struct call arguments whatever the module's Go version.
+- `&{...}` is only accepted as a whole call argument: `x := &{A: 1}`
+  reports `missing type in composite literal`.
 
 See [examples/tryop/structargs.fgo](examples/tryop/structargs.fgo) for a
 runnable version.
@@ -2092,7 +2093,7 @@ code.
 benchmark with matching scalar and SIMD kernels. It validates the two
 checksums (with a tight ARM64 boundary-rounding tolerance), then reports
 calibrated frame time, pixel throughput, and speedup.
-Forgo enables Go 1.27's experimental `simd/archsimd` package by default as a
+Forgo enables Go 1.28's experimental `simd/archsimd` package by default as a
 language feature: the example uses eight-lane AVX2 on AMD64 and four-lane Neon
 on ARM64 without requiring callers to set `GOEXPERIMENT`.
 

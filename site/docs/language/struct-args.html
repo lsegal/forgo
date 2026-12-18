@@ -17,7 +17,8 @@ run({Name: <span style="color:var(--color-accent-700)">"job"</span>})  <span sty
   <ul>
     <li><code>{...}</code> takes the parameter's type: <code>T</code> for a <code>T</code> parameter, and <code>&amp;T{...}</code> for a <code>*T</code> parameter (as <code>[]*T{{...}}</code> does for slice elements). <code>&amp;{...}</code> needs a <code>*T</code> parameter.</li>
     <li>The literal is checked exactly as if <code>T</code> had been written, so an unknown field or a mistyped value is reported against <code>T</code>.</li>
-    <li>It applies to each argument of an ordinary function or method call, including the extra arguments of a variadic one . It does not apply to parameters of other types (slices, maps, interfaces), to calls of a generic function whose type arguments still need inferring, or to builtins and conversions; those report <code>missing type in composite literal</code>.</li>
-    <li><code>{...}</code> and <code>&amp;{...}</code> are only accepted as a whole call argument, not as an operand elsewhere: <code>x := &amp;{A: 1}</code> is still a syntax error.</li>
+    <li>It applies to each argument of an ordinary function or method call, including the extra arguments of a variadic one, but not to calls of a generic function whose type arguments still need inferring.</li>
+    <li>Since Go 1.28, Go itself accepts <code>{...}</code> wherever its type is known (a typed variable, a return value, a parameter of any composite type), in modules that require <code>go 1.28</code> or later. forgo accepts struct and pointer-to-struct call arguments whatever the module's Go version.</li>
+    <li><code>&amp;{...}</code> is only accepted as a whole call argument: <code>x := &amp;{A: 1}</code> reports <code>missing type in composite literal</code>.</li>
   </ul>
-  <p>Runnable: <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/tryop/structargs.fgo"><code>examples/tryop/structargs.fgo</code></a>.</p>
+  <p>Runnable: <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/tryop/structargs.fgo"><code>examples/tryop/structargs.fgo</code></a>.</p>

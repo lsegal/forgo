@@ -19,4 +19,4 @@ return errors.New(<span style="color:var(--color-accent-700)">"bad"</span>) <spa
     <li><code>fallthrough if cond</code> is not allowed either, since <code>fallthrough</code> must remain the last statement of its <code>switch</code> case, not the body of a synthesized <code>if</code>.</li>
     <li>Unambiguous by construction: a statement must always be followed by <code>;</code> (explicit, or automatically inserted at a newline) before the next statement can begin, so <code>if</code> appearing immediately after a just-completed statement on the same line was always a syntax error before — there's no existing program this could misparse.</li>
   </ul>
-  <p>Runnable: <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/tryop/postfixif.fgo"><code>examples/tryop/postfixif.fgo</code></a>.</p>
+  <p>Runnable: <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/tryop/postfixif.fgo"><code>examples/tryop/postfixif.fgo</code></a>.</p>

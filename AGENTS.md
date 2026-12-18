@@ -1,7 +1,7 @@
 # forgo — agent instructions
 
 This repository is **forgo**, a real git fork of [golang/go](https://github.com/golang/go)
-(currently synced to the Go 1.27 release branch — see [README.md](README.md) for
+(currently synced to the Go 1.28 release branch — see [README.md](README.md) for
 the full design writeup and how the daily upstream sync works). Code in
 this repo is **not plain Go** — it compiles with a custom `forgo`/`compile`
 binary (built under `bin/`, `pkg/tool/`) that understands nine extra
@@ -218,12 +218,14 @@ draw(point{X: 1, Y: 2})
 For a parameter of struct type `T`, `{...}` means `T{...}`; for a
 parameter of type `*T`, both `{...}` and `&{...}` mean `&T{...}` (prefer
 `&{...}`, which keeps the pointer visible). Constraints:
-- Only a whole call argument can be written this way — not `x := &{...}`,
-  a return value, or an operand of a larger expression.
-- Only struct and pointer-to-struct parameters. Not slices, maps, or
-  interfaces, and not a generic function whose type arguments are still
-  being inferred (instantiate it explicitly, `f[T]({...})`, or name the
-  type), builtins (`append`), or conversions.
+- `&{...}` works only as a whole call argument — not `x := &{...}`, a
+  return value, or an operand of a larger expression.
+- Since Go 1.28, Go itself accepts `{...}` wherever the type it gets is
+  known (a variable with a type, a return value, any parameter type),
+  in modules whose `go.mod` says `go 1.28` or later. forgo also accepts
+  it for struct and pointer-to-struct call arguments in older modules.
+- Not a generic function whose type arguments are still being inferred
+  (instantiate it explicitly, `f[T]({...})`, or name the type).
 
 ## Rule 1e: scope a resource's Close to a block with `with`
 
@@ -675,6 +677,19 @@ checking whether it's actually a few days behind upstream and about to sync.
 Users install a release via `install/install.sh` (Linux/macOS) or
 `install/install.ps1` (Windows) — see README.md.
 
+forgo moved from Go 1.27 to Go 1.28 (`release-branch.go1.28`; the
+`release-branch.go1.27` line is kept as it was). Upstream 1.28 changes that
+forgo works around, so check these when syncing:
+- `cmd/go` has its own copy of `go/build` (`cmd/go/internal/build`), which
+  needs forgo's `.fgo` support too.
+- `GOEXPERIMENT=runtimecgopurego` and `golistexportnewformat` are on in
+  upstream's baseline and off in forgo's (`internal/buildcfg/exp.go`): the
+  c-shared unload and multi-runtime hooks need the C runtime/cgo, and the
+  go/types-based `go list -export` tool doesn't expand macros or read
+  comptime inputs.
+- A package build is an export action and an object action; comptime input
+  tracking (`work/forgo_comptime.go`) spans both.
+
 ## Where the implementation lives (only relevant if you're editing the compiler, not writing forgo code)
 
 - `src/cmd/compile/internal/forgo/` — the comptime/macro interpreter.
@@ -691,7 +706,7 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `NAME := _fgoWithBegin(VALUE)` and `_fgoWithEnd(NAME)` at each exit,
   generic markers it declares once per package; it reports copies of
   NAME into outer variables and function literals itself. The nogc pass
-  (`ssa/forgo_rc.go`, `findWithEnds`) treats the begin call's result as
+  (`ssacompile/forgo_rc.go`, `findWithEnds`) treats the begin call's result as
   the object, reports every use of it that keeps a reference, removes
   the begin call, and turns each end call into `runtime.fgoWithEnd`, a
   run-time check that the reference is the only one. Its
@@ -700,10 +715,13 @@ Users install a release via `install/install.sh` (Linux/macOS) or
 - `src/cmd/compile/internal/noder/forgo_postfixif.go` — lowers postfix
   `if` (`STMT if COND`) to a plain `if COND { STMT }`; runs before
   `forgo_throw.go`/`forgo_try.go`.
-- `src/cmd/compile/internal/{syntax,types2}/forgo_argcomplit.go` — struct
-  literal arguments (`f({...})`, `f(&{...})`): the parser accepts them as
-  call arguments, and types2 passes the parameter type down as the
-  literal's type hint. `go/{parser,types}/forgo_argcomplit.go` mirror them.
+- `src/cmd/compile/internal/types2/forgo_argcomplit.go` — struct literal
+  arguments (`f({...})`, `f(&{...})`). Since Go 1.28 the parser accepts
+  untyped composite literals and types2 gives them their target type;
+  forgo passes a pointer parameter's base type through `&{...}` in call
+  arguments (`forgoAddrLitTarget`) and skips the go1.28 version check for
+  struct call arguments (`forgoArgLit`). `go/types/forgo_argcomplit.go`
+  mirrors it.
 - `src/cmd/compile/internal/noder/forgo_pragma.go` — parses
   `//fgo:comptime`/`//fgo:macro`.
 - `src/cmd/compile/internal/noder/forgo_macro.go` — macro expansion pass.
@@ -861,13 +879,18 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `cd forgopls && FORGOPLS=$GOROOT/bin/forgopls forgo test ./...`.
 - `src/cmd/compile/internal/syntax/{tokens,scanner,parser,nodes}.go` — the
   `?` token/operator and `//fgo:` pragma parsing.
-- `src/cmd/vendor/golang.org/x/tools` — `go vet`/`go fix` walk the
-  `go/ast` nodes for `?`, `throw`, `with`, and postfix `if` through patched
-  copies of `go/ast/{inspector,edge,astutil}`, `go/cfg`,
-  `refactor/satisfy`, and the `unreachable` and `httpresponse` passes,
-  marked `// forgo`. `go/analysis/unitchecker` expands `//fgo:macro`
-  calls with `internal/forgo` before type checking. `go mod vendor` would
-  drop these patches; reapply them after re-vendoring.
+- `src/vendor/golang.org/x/tools` (vendored into std since Go 1.28) —
+  `go vet`/`go fix` walk the `go/ast` nodes for `?`, `throw`, `with`, and
+  postfix `if` through patched copies of `go/ast/{inspector,edge,astutil}`,
+  `go/cfg`, `refactor/satisfy`, and the `unreachable` and `httpresponse`
+  passes, marked `// forgo`. `go/analysis/unitchecker` expands `//fgo:macro`
+  calls with `internal/forgo` before type checking. Since Go 1.28 vet
+  reads its own vetx files, not compiler export data, so unitchecker adds
+  a package's macros and comptime functions and its import list after the
+  facts, and `internal/exportdata` encodes composite constants and, for
+  such packages, unexported objects; cmd/go gives vet every dependency's
+  vetx file. `go mod vendor` would drop these patches; reapply them after
+  re-vendoring.
   `cmd/vet/testdata/forgo` and `cmd/vet/testdata/comptime` cover them.
 
 GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
@@ -967,8 +990,9 @@ Reference counted (`//fgo:nogc`) code lives in:
 - `src/cmd/compile/internal/fgorc/` — checks nogc code for the remaining
   error (writing elements of a pointer-slice field) and records which
   fields nogc code reassigns.
-- `src/cmd/compile/internal/ssa/forgo_rc.go` — the SSA pass (before call
-  expansion) that inserts increments, releases and reuse; runs only in
+- `src/cmd/compile/internal/ssacompile/forgo_rc.go` — the SSA pass (before call
+  expansion; Go 1.28 moved the passes from `ssa` to `ssacompile`, and
+  `ssa/forgo_rc.go` keeps what the pass shares with ssagen) that inserts increments, releases and reuse; runs only in
   nogc code (`fgoRCNeeded`). It never counts slice arrays of
   pointer-free structs (`fgoSliceArray`: slice data pointers, growslice
   results, phis of them), which nogc code never allocates. A loop phi
@@ -1043,7 +1067,7 @@ Reference counted (`//fgo:nogc`) code lives in:
 - Stores: `lowerStores` turns each store into a struct-pointer field into
   `runtime.fgoRCStore` (or `fgoRCStoreGC` for a field that can lead back
   to the type), except the stores filling in a new object, which stay
-  plain (no write barrier: `Func.fgoNoWB`) and get an inline check
+  plain (no write barrier: `Func.FgoNoWB`) and get an inline check
   (`vetIf`, applied after `materialize`) that every stored pointer is a
   nogc object, calling `runtime.fgoRCVet` otherwise. `inlineCounts`
   replaces the pass's `fgoRCInc`/`fgoRCDec` calls with inline code for
@@ -1171,11 +1195,13 @@ Several Go runtimes in one process (c-shared plugins loaded by one host):
 - `src/runtime/cgo/gcc_forgo_multiruntime.c` — tells another forgo runtime's
   signal handler from a C one with `dladdr`/`dlopen`/`dlsym` (weak outside
   macOS) and exports `_forgo_cgo_sighandler` for that check.
-- `src/runtime/forgo_stw.go` — a stop-the-world re-takes the Ps of
-  goroutines that entered a system call after it began, hooked into
-  `stopTheWorldWithSema`'s wait loop with one line. Otherwise a host thread
-  that returned from its last call into Go just then kept its P and the stop
-  never finished.
+- Since Go 1.28, upstream `stopTheWorldWithSema` re-takes the Ps of
+  goroutines that entered a system call on every round of its wait, which
+  fixes the unload hang `forgo_stw.go` used to patch;
+  `forgo_stw_cgo_test.go` keeps the regression test.
+- The C hooks above need the C implementation of runtime/cgo, so forgo
+  turns off Go 1.28's `GOEXPERIMENT=runtimecgopurego` by default
+  (`internal/buildcfg/exp.go`); its files are built only without it.
 - `src/runtime/forgo_multiruntime_windows.go` — a per-process registry of
   runtimes (named file mapping keyed by PID) through which the console
   control handler delivers events to every runtime; hooked into `ctrlHandler`

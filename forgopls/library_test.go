@@ -174,7 +174,7 @@ func Limits() (bool, bool) {
 // lib, which uses base.
 func libraryFiles() map[string]string {
 	return map[string]string{
-		"go.mod": "module example.com/p\n\ngo 1.27\n",
+		"go.mod": "module example.com/p\n\ngo 1.28\n",
 		"base/base.go": `package base
 
 //fgo:comptime

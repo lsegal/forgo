@@ -60,4 +60,4 @@ that depends on its own expansion, that is an error.
 Typed macros can be [exported](cross-package.html) like ordinary ones, and
 forgopls expands them the way the compiler does.
 
-Runnable: [examples/macrotyped](https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/macrotyped/main.fgo).
+Runnable: [examples/macrotyped](https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/macrotyped/main.fgo).

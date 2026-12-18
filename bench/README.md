@@ -187,8 +187,8 @@ dispatches it once a day. In one job on one runner it:
 Dispatch the workflow, optionally with another scale or number of runs:
 
 ```bash
-gh workflow run bench-vs-rust.yml --ref release-branch.go1.27
-gh workflow run bench-vs-rust.yml --ref release-branch.go1.27 -f scale=8 -f runs=9
+gh workflow run bench-vs-rust.yml --ref release-branch.go1.28
+gh workflow run bench-vs-rust.yml --ref release-branch.go1.28 -f scale=8 -f runs=9
 ```
 
 A dispatch on another branch runs everything and uploads the report, but

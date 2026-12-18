@@ -2,7 +2,7 @@ name: Deploy site to GitHub Pages
 
 on:
   push:
-    branches: [release-branch.go1.27]
+    branches: [release-branch.go1.28]
     paths:
       - 'site/**'
       # Docs pages imported from elsewhere in the repository (see the

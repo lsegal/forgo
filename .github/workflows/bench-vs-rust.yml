@@ -8,7 +8,7 @@
 # There is deliberately no schedule here: an Aviary scheduled task
 # dispatches this workflow daily. Dispatch it by hand with
 #
-#	gh workflow run bench-vs-rust.yml --ref release-branch.go1.27
+#	gh workflow run bench-vs-rust.yml --ref release-branch.go1.28
 #
 # See bench/README.md for running it locally and reading the report.
 name: Benchmark nogc vs Rust
@@ -51,7 +51,7 @@ jobs:
       - name: Set up bootstrap Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24.6"
+          go-version: "1.26.1"
 
       - name: Build forgo toolchain
         run: |

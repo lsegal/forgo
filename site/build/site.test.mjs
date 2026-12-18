@@ -244,7 +244,7 @@ test("linkGrammar gives EBNF productions ids and links their uses", () => {
 test("rebaseRelativeLinks points an included README's relative links at GitHub", () => {
 	assert.equal(
 		rebaseRelativeLinks('<a href="../mandelbrot">m</a><a href="#x">x</a><a href="bench.sh">b</a>', "examples/nogcbench"),
-		'<a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/mandelbrot">m</a><a href="#x">x</a><a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/examples/nogcbench/bench.sh">b</a>',
+		'<a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/mandelbrot">m</a><a href="#x">x</a><a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/nogcbench/bench.sh">b</a>',
 	);
 });
 

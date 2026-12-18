@@ -32,13 +32,13 @@ Without that, the library loaded last swallows the earlier library&#39;s
 preemption requests. The earlier runtime then can never stop a goroutine
 in a tight loop, and its next garbage collection hangs the process.</li>
 </ul>
-<p><code>TestMultiRuntime</code> in <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/src/cmd/cgo/internal/testcshared"><code>src/cmd/cgo/internal/testcshared</code></a> checks all of this.
+<p><code>TestMultiRuntime</code> in <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/src/cmd/cgo/internal/testcshared"><code>src/cmd/cgo/internal/testcshared</code></a> checks all of this.
 It runs two different libraries and two copies of one library from 8 host
 threads with forced GCs, many instances of one plugin, nested cross-library
 callbacks with recovered panics, recovered nil dereferences while the other
 runtime is busy, preemption of a spinning goroutine, a host <code>SIGSEGV</code>
 handler installed before the libraries, and the golang/go#65050 reproducer.
-<a href="https://github.com/lsegal/forgo/blob/release-branch.go1.27/pluginval/README.md"><code>pluginval/</code></a> repeats the multi-runtime cases in a
+<a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/pluginval/README.md"><code>pluginval/</code></a> repeats the multi-runtime cases in a
 real plugin host: it validates pure-Go VST3 plugins with Tracktion&#39;s pluginval
 at its highest strictness, with four Go runtimes in one process.</p>
 <h2 id="plugin-process-state">Process-wide state</h2>

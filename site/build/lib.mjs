@@ -9,7 +9,7 @@ import { Marked } from "marked";
 const posix = path.posix;
 
 export const GITHUB = "https://github.com/lsegal/forgo";
-export const GITHUB_TREE = `${GITHUB}/blob/release-branch.go1.27`;
+export const GITHUB_TREE = `${GITHUB}/blob/release-branch.go1.28`;
 
 // ---------- text helpers ----------
 
