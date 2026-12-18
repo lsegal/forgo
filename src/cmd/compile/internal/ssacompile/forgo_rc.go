@@ -2509,8 +2509,31 @@ func (p *fgoRCPass) refuse(root, u *ssa.Value) {
 	why := fgoEscapeReason(u)
 	if u.Op == ssaop.OpStore || u.Op == ssaop.OpMove {
 		why = p.storeReason(u.Args[0])
+		if u.Op == ssaop.OpStore && p.tempConvertedToInterface(u) {
+			why = "converted to an interface"
+		}
 	}
 	p.refuseAt(pos, root, why)
+}
+
+// tempConvertedToInterface reports whether store st saves a value in a
+// compiler temporary for an interface conversion on the same line. Since
+// Go 1.28, temporaries can share stack slots, so where the slot goes next
+// says nothing about this use.
+func (p *fgoRCPass) tempConvertedToInterface(st *ssa.Value) bool {
+	addr := st.Args[0]
+	if addr.Op != ssaop.OpLocalAddr {
+		return false
+	}
+	if n, ok := addr.Aux.(*ir.Name); !ok || !n.AutoTemp() {
+		return false
+	}
+	for _, w := range p.users[st.Args[1]] {
+		if w.Op == ssaop.OpIMake && w.Pos.SameFileAndLine(st.Pos) {
+			return true
+		}
+	}
+	return false
 }
 
 // refuseAt reports at pos, in strict nogc code, that root's object

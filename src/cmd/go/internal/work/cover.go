@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"internal/coverage"
+	"internal/goroot"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ import (
 func (b *Builder) CovData(a *Action, cmdargs ...any) ([]byte, error) {
 	cmdline := str.StringList(cmdargs...)
 	args := append([]string{}, cfg.BuildToolexec...)
-	args = append(args, filepath.Join(cfg.GOROOTbin, "go"), "tool", "covdata")
+	args = append(args, goroot.GoCommand(cfg.GOROOT), "tool", "covdata") // forgo: bin/forgo
 	args = append(args, cmdline...)
 	return b.Shell(a).runOut(a.Objdir, nil, args)
 }
