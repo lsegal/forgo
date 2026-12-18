@@ -71,6 +71,14 @@ const (
 	nTypeSwitchStmt
 	nUnaryExpr
 	nValueSpec
+
+	// forgo syntax nodes.
+	nPostfixIfStmt
+	nThrowStmt
+	nTryExpr
+	nWithStmt
+	nEnumType
+	nEnumVariant
 )
 
 // typeOf returns a distinct single-bit value that represents the type of n.
@@ -211,6 +219,20 @@ func typeOf(n ast.Node) uint64 {
 		return 1 << nUnaryExpr
 	case *ast.ValueSpec:
 		return 1 << nValueSpec
+
+	// forgo syntax nodes.
+	case *ast.PostfixIfStmt:
+		return 1 << nPostfixIfStmt
+	case *ast.ThrowStmt:
+		return 1 << nThrowStmt
+	case *ast.TryExpr:
+		return 1 << nTryExpr
+	case *ast.WithStmt:
+		return 1 << nWithStmt
+	case *ast.EnumType:
+		return 1 << nEnumType
+	case *ast.EnumVariant:
+		return 1 << nEnumVariant
 	}
 	return 0
 }

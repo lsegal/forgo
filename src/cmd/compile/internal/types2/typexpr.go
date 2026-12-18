@@ -10,6 +10,7 @@ import (
 	"cmd/compile/internal/syntax"
 	"fmt"
 	"go/constant"
+	"internal/fgoeval"
 	. "internal/types/errors"
 	"strings"
 )
@@ -26,7 +27,7 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 	case nil:
 		if e.Value == "_" {
 			check.error(e, InvalidBlank, "cannot use _ as value or type")
-		} else if isValidName(e.Value) {
+		} else if isValidName(fgoeval.Unqualified(e.Value)) { // forgo: qualified names
 			check.errorf(e, UndeclaredName, "undefined: %s", e.Value)
 		}
 		return
@@ -283,6 +284,16 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 		// Consequently, generic types cannot be parenthesized.
 		return check.declaredType(e.X, def)
 
+	case *syntax.CallExpr:
+		if expansion, ok := check.forgoTypedExpr(e); ok { // forgo
+			if expansion == nil {
+				return Typ[Invalid]
+			}
+			return check.typInternal(expansion, def)
+		}
+		check.errorf(e0, NotAType, "%s is not a type", e0)
+		check.use(e0)
+
 	case *syntax.ArrayType:
 		typ := new(Array)
 		if e.Len != nil {
@@ -311,6 +322,9 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 		typ := new(Struct)
 		check.structType(typ, e)
 		return typ
+
+	case *syntax.EnumType: // forgo
+		return check.forgoEnumType(e)
 
 	case *syntax.Operation:
 		if e.Op == syntax.Mul && e.Y == nil {

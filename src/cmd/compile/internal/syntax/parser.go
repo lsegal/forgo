@@ -33,6 +33,8 @@ type parser struct {
 	fnest  int    // function nesting level (for error handling)
 	xnest  int    // expression nesting level (for complit ambiguity resolution)
 	indent []byte // tracing support
+
+	forgoPos func(line, col uint) Pos // if set, returns all positions; see ForgoParseExpr
 }
 
 func (p *parser) init(file *PosBase, r io.Reader, errh ErrorHandler, pragh PragmaHandler, mode Mode) {
@@ -74,8 +76,8 @@ func (p *parser) init(file *PosBase, r io.Reader, errh ErrorHandler, pragh Pragm
 				return
 			}
 
-			// go: directive (but be conservative and test)
-			if strings.HasPrefix(text, "go:") {
+			// go: or fgo: directive (but be conservative and test)
+			if strings.HasPrefix(text, "go:") || strings.HasPrefix(text, "fgo:") {
 				if p.top && strings.HasPrefix(msg, "//go:build") {
 					if x, err := constraint.Parse(msg); err == nil {
 						p.goVersion = constraint.GoVersion(x)
@@ -232,6 +234,9 @@ func (p *parser) gotAssign() bool {
 
 // posAt returns the Pos value for (line, col) and the current position base.
 func (p *parser) posAt(line, col uint) Pos {
+	if p.forgoPos != nil {
+		return p.forgoPos(line, col)
+	}
 	return MakePos(p.base, line, col)
 }
 
@@ -660,7 +665,7 @@ func (p *parser) typeDecl(group *Group) Decl {
 				// d.Name "[" pname ptype "," ...
 				d.TParamList = p.paramList(pname, ptype, _Rbrack, true, false) // ptype may be nil
 				d.Alias = p.gotAssign()
-				d.Type = p.typeOrNil()
+				d.Type = p.typeDeclType() // forgo: enum types
 			} else {
 				// d.Name "[" pname "]" ...
 				// d.Name "[" x ...
@@ -676,7 +681,7 @@ func (p *parser) typeDecl(group *Group) Decl {
 		}
 	} else {
 		d.Alias = p.gotAssign()
-		d.Type = p.typeOrNil()
+		d.Type = p.typeDeclType() // forgo: enum types
 	}
 
 	if d.Type == nil {
@@ -1216,6 +1221,15 @@ loop:
 			p.next()
 			t.Fun = x
 			t.ArgList, t.HasDots = p.argList()
+			x = t
+
+		case _Question:
+			// forgo: x? propagates an error result of x from the
+			// enclosing function, like Rust's postfix ? operator.
+			p.next()
+			t := new(TryExpr)
+			t.pos = pos
+			t.X = x
 			x = t
 
 		case _Lbrace:
@@ -2602,9 +2616,74 @@ func (p *parser) stmtOrNil() Stmt {
 		defer p.trace("stmt " + p.tok.String())()
 	}
 
+	return p.maybePostfixIf(p.stmtOrNilBase())
+}
+
+// maybePostfixIf recognizes the forgo postfix-if statement modifier: a
+// subset of one-line statement kinds, immediately followed (with no
+// intervening ";") by "if" and a condition, on a single line:
+//
+//	PostfixIfStmt = SimpleStmtOneLiner "if" Expression .
+//
+// This can never be ambiguous with existing Go syntax: a statement must
+// always be followed by ";" (explicit, or automatically inserted at a
+// newline) before the next statement can begin, so "if" appearing right
+// after a just-completed statement, on the same line, was previously
+// always a syntax error -- there's no existing program this could
+// misparse.
+//
+// Only statement kinds that don't introduce new bindings into the
+// surrounding scope are eligible: wrapping `x := f()` as `if cond { x :=
+// f() }` would silently shrink x's scope to just that block, so a `:=`
+// AssignStmt is excluded (plain `=` is fine, since it doesn't declare
+// anything). `fallthrough` is excluded too, since it must remain the last
+// statement of its switch case, not the body of a synthesized `if`.
+func (p *parser) maybePostfixIf(s Stmt) Stmt {
+	if s == nil || p.tok != _If {
+		return s
+	}
+	switch x := s.(type) {
+	case *ExprStmt, *SendStmt, *ReturnStmt, *ThrowStmt:
+		// always eligible
+	case *AssignStmt:
+		if x.Op == Def {
+			return s
+		}
+	case *BranchStmt:
+		if x.Tok == _Fallthrough {
+			return s
+		}
+	default:
+		return s
+	}
+
+	if trace {
+		defer p.trace("postfixif")()
+	}
+
+	p.next() // consume "if"
+	cond := p.expr()
+
+	ps := new(PostfixIfStmt)
+	ps.pos = s.Pos()
+	ps.Stmt = s
+	ps.Cond = cond
+	return ps
+}
+
+// stmtOrNilBase parses a single statement, without checking for a
+// trailing forgo postfix-if modifier (see maybePostfixIf, applied by the
+// stmtOrNil wrapper above).
+func (p *parser) stmtOrNilBase() Stmt {
 	// Most statements (assignments) start with an identifier;
 	// look for it first before doing anything more expensive.
 	if p.tok == _Name {
+		if p.lit == "throw" {
+			return p.throwStmtOrSimpleStmt()
+		}
+		if p.lit == "with" {
+			return p.withStmtOrSimpleStmt()
+		}
 		p.clearPragma()
 		lhs := p.exprList()
 		if label, ok := lhs.(*Name); ok && p.tok == _Colon {
@@ -2697,6 +2776,80 @@ func (p *parser) stmtOrNil() Stmt {
 	}
 
 	return nil
+}
+
+// throwStmtOrSimpleStmt is called when a statement begins with the
+// identifier "throw". forgo treats "throw" as a contextual keyword rather
+// than a reserved word, since ordinary Go code (e.g. package runtime) uses
+// it as a plain identifier/function name. "throw EXPR" is only recognized
+// when EXPR begins with a new operand (a name or a literal) immediately
+// following "throw" with no intervening operator -- that token sequence
+// (two operands back to back) is never valid as a continuation of "throw"
+// used as an ordinary identifier, so there is no ambiguity with existing
+// Go syntax such as throw(msg), throw.field, or throw = msg.
+//
+//	ThrowStmt = "throw" Expression .
+func (p *parser) throwStmtOrSimpleStmt() Stmt {
+	p.clearPragma()
+	pos := p.pos()
+	p.next() // consume "throw"
+
+	if p.tok == _Name || p.tok == _Literal {
+		s := new(ThrowStmt)
+		s.pos = pos
+		s.X = p.expr()
+		return s
+	}
+
+	// Not a throw statement: "throw" was just an ordinary identifier.
+	return p.identStmt(pos, "throw")
+}
+
+// withStmtOrSimpleStmt is called when a statement begins with the
+// identifier "with", which, like "throw", is a contextual keyword: "with"
+// followed directly by a name is never valid Go.
+//
+//	WithStmt = "with" identifier ":=" Expression Block .
+func (p *parser) withStmtOrSimpleStmt() Stmt {
+	p.clearPragma()
+	pos := p.pos()
+	p.next() // consume "with"
+
+	if p.tok == _Name {
+		s := new(WithStmt)
+		s.pos = pos
+		s.Name = p.name()
+		p.want(_Define)
+		outer := p.xnest
+		p.xnest = -1 // as in an if header: { starts the body
+		s.Value = p.expr()
+		p.xnest = outer
+		s.Body = p.blockStmt("with clause")
+		return s
+	}
+	return p.identStmt(pos, "with")
+}
+
+// identStmt parses the rest of a statement that begins with the plain
+// identifier lit at pos, already consumed, the same way stmtOrNil would
+// have for any other identifier-led statement.
+func (p *parser) identStmt(pos Pos, lit string) Stmt {
+	name := NewName(pos, lit)
+	x := p.binaryExpr(p.pexpr(name, true), 0)
+	if p.got(_Comma) {
+		list := []Expr{x, p.expr()}
+		for p.got(_Comma) {
+			list = append(list, p.expr())
+		}
+		t := new(ListExpr)
+		t.pos = x.Pos()
+		t.ElemList = list
+		x = t
+	}
+	if label, ok := x.(*Name); ok && p.tok == _Colon {
+		return p.labeledStmtOrNil(label)
+	}
+	return p.simpleStmt(x, 0)
 }
 
 // StatementList = { Statement ";" } .

@@ -737,7 +737,9 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	// We'll have to update both of those to actionID/exportID/objectID.
 	objectBuildID := a.buildID
 	if a.Mode == "build" {
-		id := buildid.HashToString(a.actionID)
+		// forgo: the ID the compiler was given. Comptime inputs may have
+		// changed a.actionID since (see recordComptimeInputs).
+		id := buildActionID(a.buildID)
 		objectBuildID = id + buildIDSeparator + id + buildIDSeparator + id
 	}
 	matches, _, objectHash, err := b.findBuildIDs(a, target, objectBuildID)
@@ -748,7 +750,8 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	var newID string
 	if a.Mode == "build" {
 		exportID := buildExportID(a.Deps[0].buildID)
-		newID = buildActionID(a.buildID) + buildIDSeparator + exportID + buildIDSeparator + buildid.HashToString(objectHash)
+		// forgo: compiling may have changed the action ID (see recordComptimeInputs).
+		newID = buildid.HashToString(a.actionID) + buildIDSeparator + exportID + buildIDSeparator + buildid.HashToString(objectHash)
 	} else {
 		newID = a.buildID[:strings.LastIndex(a.buildID, buildIDSeparator)] + buildIDSeparator + buildid.HashToString(objectHash)
 	}

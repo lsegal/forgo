@@ -41,7 +41,7 @@ func (check *Checker) funcBody(decl *declInfo, name string, sig *Signature, body
 
 	check.stmtList(0, body.List)
 
-	if check.hasLabel {
+	if check.hasLabel && check.conf.forgoMacros == nil { // forgo: labels can be in expansions
 		check.labels(body)
 	}
 
@@ -445,6 +445,10 @@ func (check *Checker) stmt(ctxt stmtContext, s ast.Stmt) {
 		// spec: "With the exception of specific built-in functions,
 		// function and method calls and receive operations can appear
 		// in statement context. Such statements may be parenthesized."
+		if list, ok := check.forgoTypedStmt(s.X); ok { // forgo
+			check.stmtList(ctxt, list)
+			return
+		}
 		var x operand
 		kind := check.rawExpr(nil, &x, s.X, false)
 		var msg string
@@ -578,6 +582,62 @@ func (check *Checker) stmt(ctxt stmtContext, s ast.Stmt) {
 			check.initVars(lhs, s.Results, s)
 		}
 
+	case *ast.ThrowStmt:
+		// forgo: throw X is shorthand for returning zero values for every
+		// result except the last (an error), set to X — or, if X is a bare
+		// string literal, to errors.New(X). The actual zero-value/return
+		// rewrite is done later by the compiler, not here; this only
+		// checks that X itself is sane, for diagnostics.
+		res := check.sig.results
+		if res.Len() == 0 || !AssignableTo(res.vars[res.Len()-1].typ, universeError) {
+			check.error(s, InvalidSyntaxTree, "forgo: throw requires the enclosing function's last result to be error")
+			break
+		}
+		if lit, ok := s.X.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+			// sugar for errors.New(X); X itself needs no further check,
+			// but the lowered call uses the file's "errors" import.
+			forgoUseErrorsImport(check, s) // see forgo.go
+			break
+		}
+		var x operand
+		check.expr(nil, &x, s.X)
+		if x.mode() != invalid && !AssignableTo(x.typ(), universeError) {
+			check.errorf(s.X, InvalidSyntaxTree, "forgo: throw's operand must be a string literal or error, not %s", x.typ())
+		}
+
+	case *ast.WithStmt:
+		// forgo: with Name := Value { Body } declares Name, scoped to the
+		// statement, runs Body, then calls Name.Close(), or, for a pointer
+		// without a Close method (in nogc code), frees it (see the
+		// compiler's noder/forgo_with.go).
+		check.openScope(s, "with")
+		defer check.closeScope()
+		check.shortVarDecl(inNode(s, s.With), []ast.Expr{s.Name}, []ast.Expr{s.Value})
+		if v, _ := check.scope.Lookup(s.Name.Name).(*Var); v != nil {
+			check.usedVars[v] = true // by the implicit Close call
+			if v.typ != nil && isValid(v.typ) {
+				if m, _, _ := lookupFieldOrMethod(v.typ, true, check.pkg, "Close", false); m == nil {
+					// A pointer without a Close method is freed instead,
+					// in nogc code (which the compiler checks).
+					if _, ok := v.typ.Underlying().(*Pointer); !ok {
+						check.errorf(s.Name, MissingFieldOrMethod, "forgo: with: %s (type %s) has no Close method", s.Name.Name, v.typ)
+					}
+				} else if _, ok := m.(*Func); !ok {
+					check.errorf(s.Name, MissingFieldOrMethod, "forgo: with: %s.Close is not a method", s.Name.Name)
+				}
+			}
+		}
+		check.stmt(inner, s.Body)
+
+	case *ast.PostfixIfStmt:
+		// forgo: STMT if COND is shorthand for `if COND { STMT }`.
+		var x operand
+		check.expr(nil, &x, s.Cond)
+		if x.mode() != invalid && !allBoolean(x.typ()) {
+			check.error(s.Cond, InvalidCond, "non-boolean condition in if statement")
+		}
+		check.stmt(inner, s.Stmt)
+
 	case *ast.BranchStmt:
 		if s.Label != nil {
 			check.hasLabel = true
@@ -682,6 +742,7 @@ func (check *Checker) stmt(ctxt stmtContext, s ast.Stmt) {
 			check.stmtList(inner, clause.Body)
 			check.closeScope()
 		}
+		check.forgoEnumExprSwitch(s, &x) // forgo
 
 	case *ast.TypeSwitchStmt:
 		inner |= breakOk | inTypeSwitch
@@ -746,6 +807,9 @@ func (check *Checker) stmt(ctxt stmtContext, s ast.Stmt) {
 					check.errorf(&x, InvalidTypeSwitch, "cannot use type switch on type parameter value %s", &x)
 				} else if IsInterface(x.typ()) {
 					sx = &x
+				} else if forgoEnumOf(x.typ()) != nil { // forgo: switch over an enum's variants
+					check.forgoEnumTypeSwitch(inner, s, lhs, &x)
+					return
 				} else {
 					check.errorf(&x, InvalidTypeSwitch, "%s is not an interface", &x)
 				}

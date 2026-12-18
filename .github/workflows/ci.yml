@@ -1,0 +1,576 @@
+name: CI
+
+on:
+  push:
+    branches: [release-branch.go1.28]
+  pull_request:
+    branches: [release-branch.go1.28]
+  workflow_dispatch:
+
+jobs:
+  # Builds the website, including the generated docs pages, the way the
+  # Pages workflow deploys it, and runs the generator's tests (broken
+  # links, search index, old docs.html anchors).
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build and test the site
+        working-directory: site
+        run: |
+          set -euo pipefail
+          npm ci
+          npm test
+          npm run build
+
+  vscode-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Package VS Code extension
+        working-directory: editors/vscode
+        run: |
+          set -euo pipefail
+          npm install
+          npx @vscode/vsce package --out /tmp/forgo-ci.vsix
+
+  # Runs this branch's install/install.ps1 the way `forgo upgrade` does on
+  # Windows: over an existing install whose forgo.exe is still running (#93),
+  # plus the rollback and leftover-cleanup paths. Installs the latest published
+  # release, so it doesn't need to build the toolchain.
+  windows-installer-upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test install.ps1 upgrade over a running forgo.exe
+        shell: pwsh
+        run: ./scripts/test-install-ps1-upgrade.ps1 -WorkDir $env:RUNNER_TEMP
+
+  # The build-and-test matrix's macos-latest is Apple Silicon only, so this is
+  # the only job that runs forgo on darwin/amd64 (for example the per-runtime
+  # g TLS slot from #17, and hot reload). It is a separate job, not a matrix entry, so that it
+  # has its own time limit and can be left out of required checks: a stuck
+  # Intel queue must not block merges.
+  #
+  # macos-15-intel is GitHub's last Intel macOS image. GitHub stops supporting
+  # x86_64 on macOS when the macOS 15 image is retired in fall 2027
+  # (https://github.blog/changelog/2025-09-19-github-actions-macos-13-runner-image-is-closing-down/).
+  # Delete this job once the label is gone. The macos-13 queueing problem noted
+  # in release.yml does not apply to this label.
+  darwin-amd64-multiruntime:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up bootstrap Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.1"
+
+      - name: Build forgo toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT_BOOTSTRAP="$(go env GOROOT)"
+          cd src
+          ./make.bash
+
+      - name: Multi-runtime c-shared tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          cp bin/forgo bin/go
+          forgo test -count=1 -v -run TestMultiRuntime cmd/cgo/internal/testcshared
+
+      - name: Hot reload tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          forgo test -count=1 -v -run TestWatch cmd/go/internal/run
+
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Only used to bootstrap-build the forgo toolchain; forgo is
+      # self-hosting once built (src/go.mod requires Go 1.28, which per
+      # go.dev/doc/install/source needs a Go 1.26.0+ bootstrap compiler).
+      - name: Set up bootstrap Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.1"
+
+      - name: Build forgo toolchain (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT_BOOTSTRAP="$(go env GOROOT)"
+          cd src
+          ./make.bash
+
+      - name: Build forgo toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:GOROOT_BOOTSTRAP = (go env GOROOT)
+          Set-Location src
+          & .\make.bat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The matrix above only builds linux/amd64, darwin/arm64 and
+      # windows/amd64, so forgo-only runtime code that compiles there but not
+      # on the other first-class ports would otherwise go unnoticed.
+      - name: Cross-build std for other platforms
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          for target in linux/arm64 windows/arm64 darwin/amd64 linux/riscv64 linux/mips; do
+            echo "=== $target ==="
+            GOOS="${target%/*}" GOARCH="${target#*/}" forgo build std
+          done
+
+      # The GPU tests check the SPIR-V, GLSL and PTX the compiler generates
+      # with these validators when they are installed, and run kernels on
+      # Vulkan through Mesa's lavapipe, a software Vulkan driver (see
+      # cmd/compile/internal/fgogpu/gpu_test.go), and on WebGPU in Chrome.
+      - name: Install GPU code validators and lavapipe (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends spirv-tools glslang-tools || echo "GPU validators unavailable; their checks will be skipped"
+          if sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers; then
+            echo "FORGO_GPU_REQUIRE_VULKAN=1" >> "$GITHUB_ENV"
+          else
+            echo "lavapipe unavailable; the Vulkan checks will be skipped"
+          fi
+          # ptxas, which checks the PTX generated for CUDA, from NVIDIA's CUDA compiler wheel.
+          if python3 -m pip install --quiet --break-system-packages --target "$RUNNER_TEMP/cuda" nvidia-cuda-nvcc-cu12; then
+            chmod +x "$RUNNER_TEMP/cuda/nvidia/cuda_nvcc/bin/ptxas"
+            echo "$RUNNER_TEMP/cuda/nvidia/cuda_nvcc/bin" >> "$GITHUB_PATH"
+          else
+            echo "ptxas unavailable; its checks will be skipped"
+          fi
+          # TestGPURunWebGPU runs the kernels on WebGPU in the runner's
+          # headless Chrome (SwiftShader without a GPU).
+          if command -v google-chrome >/dev/null; then
+            echo "FORGO_GPU_REQUIRE_WEBGPU=1" >> "$GITHUB_ENV"
+          else
+            echo "Chrome unavailable; the WebGPU checks will be skipped"
+          fi
+
+      # Windows runners have no Vulkan loader or driver. Install the loader
+      # (vulkan-1.dll) from LunarG's Vulkan runtime components and Mesa's
+      # lavapipe from mesa-dist-win, both pinned by version and SHA-256.
+      # gpu.Vulkan() loads vulkan-1.dll from System32 only (see
+      # src/fgo/gpu/vulkan_windows.go), so the loader goes there. The job
+      # runs elevated, and an elevated loader ignores VK_DRIVER_FILES, so
+      # lavapipe's ICD manifest is registered under
+      # HKLM\SOFTWARE\Khronos\Vulkan\Drivers instead.
+      - name: Install Vulkan loader and lavapipe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VULKAN_RT_VERSION: "1.4.363.0"
+          VULKAN_RT_SHA256: "a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a"
+          MESA_VERSION: "26.3.1"
+          MESA_SHA256: "64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          try {
+            $dir = Join-Path $env:RUNNER_TEMP "vulkan"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+
+            $rt = "VulkanRT-X64-$env:VULKAN_RT_VERSION-Components"
+            $rtZip = Join-Path $dir "$rt.zip"
+            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$env:VULKAN_RT_VERSION/windows/$rt.zip" -OutFile $rtZip
+            if ((Get-FileHash $rtZip -Algorithm SHA256).Hash -ne $env:VULKAN_RT_SHA256) { throw "$rt.zip checksum mismatch" }
+            Expand-Archive $rtZip -DestinationPath $dir -Force
+            Copy-Item (Join-Path $dir "$rt\x64\vulkan-1.dll") "$env:SystemRoot\System32\vulkan-1.dll" -Force
+
+            $mesa = "mesa3d-$env:MESA_VERSION-release-msvc.7z"
+            $mesa7z = Join-Path $dir $mesa
+            Invoke-WebRequest "https://github.com/pal1000/mesa-dist-win/releases/download/$env:MESA_VERSION/$mesa" -OutFile $mesa7z
+            if ((Get-FileHash $mesa7z -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw "$mesa checksum mismatch" }
+            $mesaDir = Join-Path $dir "mesa"
+            & 7z x $mesa7z "-o$mesaDir" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+            $icd = Join-Path $mesaDir "x64\lvp_icd.x86_64.json"
+            foreach ($f in @($icd, (Join-Path $mesaDir "x64\vulkan_lvp.dll"))) {
+              if (-not (Test-Path $f)) { throw "$f is missing from $mesa" }
+            }
+
+            $drivers = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+            New-Item -Path $drivers -Force | Out-Null
+            New-ItemProperty -Path $drivers -Name $icd -PropertyType DWord -Value 0 -Force | Out-Null
+            & (Join-Path $dir "$rt\x64\vulkaninfo.exe") --summary
+            if ($LASTEXITCODE -ne 0) {
+              $env:VK_LOADER_DEBUG = "driver"
+              & (Join-Path $dir "$rt\x64\vulkaninfo.exe") --summary
+              throw "vulkaninfo failed with exit code $LASTEXITCODE"
+            }
+
+            "FORGO_GPU_REQUIRE_VULKAN=1" >> $env:GITHUB_ENV
+          } catch {
+            Write-Host "Vulkan loader or lavapipe unavailable; the Vulkan checks will be skipped: $_"
+          }
+          # The runner exits with the last native command's exit code, which
+          # is vulkaninfo's when the install is skipped.
+          exit 0
+
+      - name: Run examples (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          status=0
+          for dir in examples/*/; do
+            name="$(basename "$dir")"
+            # hotreload demonstrates `forgo run --watch`: its main() loops
+            # forever by design, so a plain `forgo run` would never return.
+            if [ "$name" = "hotreload" ]; then
+              echo "=== $name (skipped: runs forever by design, see examples/hotreload/main.fgo) ==="
+              continue
+            fi
+            echo "=== $name ==="
+            if ! (cd "$dir" && forgo run .); then
+              echo "!!! example $name failed"
+              status=1
+            fi
+          done
+          exit $status
+
+      - name: Run examples (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:GOROOT = "$env:GITHUB_WORKSPACE"
+          $env:GOTOOLCHAIN = "local"
+          $env:PATH = "$env:GITHUB_WORKSPACE\bin;$env:PATH"
+          $failed = $false
+          Get-ChildItem examples -Directory | ForEach-Object {
+            # hotreload demonstrates `forgo run --watch`: its main() loops
+            # forever by design, so a plain `forgo run` would never return.
+            if ($_.Name -eq "hotreload") {
+              Write-Host "=== $($_.Name) (skipped: runs forever by design, see examples/hotreload/main.fgo) ==="
+              return
+            }
+            Write-Host "=== $($_.Name) ==="
+            Push-Location $_.FullName
+            & forgo run . | Tee-Object -Variable out
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "!!! example $($_.Name) failed"
+              $failed = $true
+            } elseif ($_.Name -eq "gpu" -and $env:FORGO_GPU_REQUIRE_VULKAN -and -not ($out -match "^saxpy on Vulkan .*: ok$")) {
+              Write-Host "!!! example gpu did not run saxpy on Vulkan"
+              $failed = $true
+            }
+            Pop-Location
+          }
+          if ($failed) { exit 1 }
+
+      - name: Compiler unit tests (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          forgo test cmd/compile/internal/syntax/... cmd/compile/internal/forgo/... cmd/compile/internal/fgogpu/... fgo/gpu/... internal/forgo internal/fgoeval
+          # Macros that run comptime functions, and both exported to other modules.
+          forgo test -count=1 -run 'TestScript/build_fgo_(library|macro)' cmd/go
+          forgo test -count=1 -run 'TestForgo|TestGenerate' go/types
+          # Write barriers: bulk barriers for copies, and the fresh-object elision boundary.
+          forgo test -count=1 -run 'TestForgoWriteBarrier' cmd/compile/internal/test
+
+      - name: Compiler unit tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:GOROOT = "$env:GITHUB_WORKSPACE"
+          $env:GOTOOLCHAIN = "local"
+          $env:PATH = "$env:GITHUB_WORKSPACE\bin;$env:PATH"
+          forgo test cmd/compile/internal/syntax/... cmd/compile/internal/forgo/... cmd/compile/internal/fgogpu/... fgo/gpu/... internal/forgo internal/fgoeval
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Macros that run comptime functions, and both exported to other modules.
+          forgo test -count=1 -run 'TestScript/build_fgo_(library|macro)' cmd/go
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          forgo test -count=1 -run 'TestForgo' go/types
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Write barriers: bulk barriers for copies, and the fresh-object elision boundary.
+          forgo test -count=1 -run 'TestForgoWriteBarrier' cmd/compile/internal/test
+
+      # Files read through comptime/embed are tracked build inputs: changing
+      # one rebuilds the package, in the compiler and in vet.
+      - name: Comptime input tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          forgo test -count=1 -v -run 'TestScript/(build|vet)_fgo_comptime' cmd/go
+
+      # Languages that libraries check in strings at compile time, and the
+      # errors that the compiler and vet report in them.
+      - name: Embedded language tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          cd examples/embeddedlang
+          forgo vet ./...
+          forgo test -count=1 -v ./...
+
+      # The Rust side of the benchmarks (bench/rust) builds, passes fmt and
+      # clippy, and produces the same checksums as the forgo program in
+      # bench/forgo, nogc and garbage collected. rustup installs the
+      # toolchain pinned in bench/rust/rust-toolchain.toml. This is only a
+      # correctness check: it runs each workload once at scale 1, untimed.
+      - name: Rust benchmark checksums (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          cd bench/rust
+          cargo fmt --check
+          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo test --release --locked
+          cd ..
+          forgo vet ./...
+          forgo run ./harness -check
+
+      # The tool that turns the harness's results into the benchmark report
+      # and the docs site's charts (bench-vs-rust.yml).
+      - name: Benchmark report tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          cd bench
+          forgo test -count=1 -v ./report
+
+      # Types for source with macro calls, then forgopls itself: the built
+      # binary must understand macro calls. Linux only, since building
+      # and testing it takes a while and nothing in it is platform-specific.
+      - name: forgopls tests (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          forgo test internal/forgo/macrotypes
+          scripts/build-forgopls.sh v0.23.0 "$RUNNER_TEMP/forgopls"
+          # The analyzers' tests run "go" from PATH.
+          mkdir -p "$RUNNER_TEMP/forgopls-go"
+          ln -s "$GOROOT/bin/forgo" "$RUNNER_TEMP/forgopls-go/go"
+          export PATH="$RUNNER_TEMP/forgopls-go:$PATH"
+          cd forgopls
+          FORGOPLS="$RUNNER_TEMP/forgopls" forgo test -count=1 -v ./...
+
+      # cgo on files that use forgo syntax alongside import "C". teststdio
+      # builds its programs with `forgo run`, which doesn't vet them.
+      - name: cgo forgo-syntax tests (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          forgo test -count=1 -v cmd/cgo/internal/teststdio
+
+      - name: cgo forgo-syntax tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:GOROOT = "$env:GITHUB_WORKSPACE"
+          $env:GOTOOLCHAIN = "local"
+          $env:PATH = "$env:GITHUB_WORKSPACE\bin;$env:PATH"
+          forgo test -count=1 -v cmd/cgo/internal/teststdio
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Hot reload: `forgo run --watch` reloads code that uses types.
+      - name: Hot reload tests (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          forgo test -count=1 -v -run TestWatch cmd/go/internal/run
+
+      - name: Hot reload tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:GOROOT = "$env:GITHUB_WORKSPACE"
+          $env:GOTOOLCHAIN = "local"
+          $env:PATH = "$env:GITHUB_WORKSPACE\bin;$env:PATH"
+          forgo test -count=1 -v -run TestWatch cmd/go/internal/run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Several Go runtimes in one process (c-shared plugins). The cgo test
+      # harness runs `go` from GOROOT/bin, so give it the forgo binary under
+      # that name.
+      - name: Multi-runtime c-shared tests (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOROOT="$GITHUB_WORKSPACE"
+          export GOTOOLCHAIN=local
+          export PATH="$GITHUB_WORKSPACE/bin:$PATH"
+          cp bin/forgo bin/go
+          forgo test -count=1 -v -run TestMultiRuntime cmd/cgo/internal/testcshared
+
+      - name: Multi-runtime c-shared tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:GOROOT = "$env:GITHUB_WORKSPACE"
+          $env:GOTOOLCHAIN = "local"
+          $env:PATH = "$env:GITHUB_WORKSPACE\bin;$env:PATH"
+          Copy-Item bin\forgo.exe bin\go.exe
+          forgo test -count=1 -v -run TestMultiRuntime cmd/cgo/internal/testcshared
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Windows writes the exception frame on the faulting goroutine's stack,
+      # and its size depends on the runner's CPU. The log shows the sizes.
+      - name: Exception stack tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:GOROOT = "$env:GITHUB_WORKSPACE"
+          $env:GOTOOLCHAIN = "local"
+          $env:PATH = "$env:GITHUB_WORKSPACE\bin;$env:PATH"
+          (Get-CimInstance Win32_Processor).Name
+          forgo test -count=1 -v -run '^TestException' runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The same multi-runtime cases in a real plugin host: pluginval
+      # validates pure-Go VST3 modules, alone and with four Go runtimes in
+      # one process. See pluginval/README.md.
+      - name: pluginval multi-runtime VST3 validation
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          ./pluginval/run.sh
+
+      # Exercises the published install.{sh,ps1} release assets for real
+      # against the latest release, so broken bootstrap URLs and installer
+      # download/extract bugs fail CI instead of being discovered by a user.
+      # Requires at least one prior release to exist, same as any real user
+      # running these scripts would.
+      #
+      # Deliberately uses a trivial inline program, not examples/*, since
+      # the latest *published* release may predate toolchain-only changes
+      # on this branch (e.g. .fgo support) that the examples now rely on —
+      # this step tests the installer, not this branch's newest features.
+      - name: Test install script (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export FORGO_REPO=lsegal/forgo
+          export FORGO_INSTALL_DIR="$RUNNER_TEMP/forgo-install-test"
+          curl -fsSL "https://github.com/$FORGO_REPO/releases/latest/download/install.sh" -o "$RUNNER_TEMP/install.sh"
+          bash "$RUNNER_TEMP/install.sh"
+          "$FORGO_INSTALL_DIR/bin/forgo" version
+          smoke="$RUNNER_TEMP/forgo-install-smoke"
+          mkdir -p "$smoke"
+          cat > "$smoke/main.go" <<'EOF'
+          package main
+
+          import "fmt"
+
+          func main() { fmt.Println("ok") }
+          EOF
+          (cd "$smoke" && GOROOT="$FORGO_INSTALL_DIR" GOTOOLCHAIN=local GO111MODULE=off "$FORGO_INSTALL_DIR/bin/forgo" run .)
+
+      - name: Test install script (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:FORGO_REPO = "lsegal/forgo"
+          $env:FORGO_INSTALL_DIR = "$env:RUNNER_TEMP\forgo-install-test"
+          $installer = "$env:RUNNER_TEMP\install.ps1"
+          Invoke-WebRequest "https://github.com/$env:FORGO_REPO/releases/latest/download/install.ps1" -OutFile $installer
+          & $installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:FORGO_INSTALL_DIR\bin\forgo.exe" version
+          $smoke = "$env:RUNNER_TEMP\forgo-install-smoke"
+          New-Item -ItemType Directory -Force $smoke | Out-Null
+          @"
+          package main
+
+          import "fmt"
+
+          func main() { fmt.Println("ok") }
+          "@ | Set-Content -Path "$smoke\main.go"
+          Push-Location $smoke
+          $env:GOROOT = $env:FORGO_INSTALL_DIR
+          $env:GOTOOLCHAIN = "local"
+          $env:GO111MODULE = "off"
+          & "$env:FORGO_INSTALL_DIR\bin\forgo.exe" run .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Pop-Location

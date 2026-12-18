@@ -1,0 +1,191 @@
+package sql
+
+import (
+	"comptime/embed"
+	"fmt"
+)
+
+// A column is a column of a table.
+type column struct {
+	name     string
+	typ      string
+	nullable bool
+}
+
+type table struct {
+	name    string
+	columns []column
+}
+
+// A schema is what the migrations add up to, or what is wrong with them.
+type schema struct {
+	tables []table
+	err    string
+}
+
+// table returns the index of the table called name, or -1.
+//
+//fgo:comptime
+func (s schema) table(name string) int {
+	for i, t := range s.tables {
+		if t.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// column returns the index of the column called name, or -1.
+//
+//fgo:comptime
+func (t table) column(name string) int {
+	for i, c := range t.columns {
+		if c.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// readSchema reads the .sql files in dir in the order of their names. The
+// directory is relative to the package that is being compiled, which is the
+// caller of Query. The compiler tracks the files, so that a change to them
+// recompiles the package.
+//
+//fgo:comptime
+func readSchema(dir string) schema {
+	var s schema
+	if !embed.IsDir(dir) {
+		s.err = "there is no directory " + dir + " next to this file"
+		return s
+	}
+	names := embed.ReadDir(dir) + "\n"
+	start := 0
+	for i := 0; i < len(names); i++ {
+		if names[i] != '\n' {
+			continue
+		}
+		name := names[start:i]
+		start = i + 1
+		if len(name) < 4 || name[len(name)-4:] != ".sql" {
+			continue
+		}
+		path := dir + "/" + name
+		src := embed.ReadFile(path)
+		p := parser{toks: lex([]string{src})}
+		p.migration(&s)
+		if len(p.errs) > 0 {
+			line := 1
+			for j := 0; j < p.errs[0].tok.start; j++ {
+				if src[j] == '\n' {
+					line++
+				}
+			}
+			s.err = fmt.Sprintf("%s:%d: %s", path, line, p.errs[0].msg)
+			return s
+		}
+	}
+	return s
+}
+
+// migration applies the statements in a file to s.
+//
+//fgo:comptime
+func (p *parser) migration(s *schema) {
+	for p.peek().kind != endToken && len(p.errs) == 0 {
+		if p.word("create") {
+			p.createTable(s)
+		} else if p.word("alter") {
+			p.alterTable(s)
+		} else {
+			p.unexpected("CREATE TABLE or ALTER TABLE")
+		}
+		if p.peek().kind != endToken {
+			p.needSymbol(";")
+		}
+	}
+}
+
+//fgo:comptime
+func (p *parser) createTable(s *schema) {
+	p.needWord("table")
+	name := p.name("a table")
+	if s.table(name.text) >= 0 {
+		p.fail(name, "table "+name.text+" already exists")
+	}
+	t := table{name: name.text}
+	p.needSymbol("(")
+	for len(p.errs) == 0 {
+		t.columns = append(t.columns, p.columnDef(t))
+		if !p.symbol(",") {
+			break
+		}
+	}
+	p.needSymbol(")")
+	s.tables = append(s.tables, t)
+}
+
+//fgo:comptime
+func (p *parser) alterTable(s *schema) {
+	p.needWord("table")
+	name := p.name("a table")
+	i := s.table(name.text)
+	if i < 0 {
+		p.fail(name, "unknown table "+name.text)
+		return
+	}
+	if p.word("drop") {
+		p.needWord("column")
+		col := p.name("a column")
+		j := s.tables[i].column(col.text)
+		if j < 0 {
+			p.fail(col, "unknown column "+col.text)
+			return
+		}
+		var kept []column
+		for k, c := range s.tables[i].columns {
+			if k != j {
+				kept = append(kept, c)
+			}
+		}
+		s.tables[i].columns = kept
+		return
+	}
+	p.needWord("add")
+	p.needWord("column")
+	s.tables[i].columns = append(s.tables[i].columns, p.columnDef(s.tables[i]))
+}
+
+// columnDef parses the definition of a new column of t.
+//
+//fgo:comptime
+func (p *parser) columnDef(t table) column {
+	name := p.name("a column")
+	if t.column(name.text) >= 0 {
+		p.fail(name, "column "+name.text+" already exists")
+	}
+	typ := p.name("a type")
+	switch typ.text {
+	case "uuid", "text", "integer", "bigint", "boolean", "timestamptz":
+	default:
+		p.fail(typ, "unsupported type "+typ.text)
+	}
+	c := column{name: name.text, typ: typ.text, nullable: true}
+	for len(p.errs) == 0 {
+		if p.word("not") {
+			p.needWord("null")
+			c.nullable = false
+		} else if p.word("primary") {
+			p.needWord("key")
+			c.nullable = false
+		} else if p.word("default") {
+			p.next() // a literal, or a function without arguments
+			if p.symbol("(") {
+				p.needSymbol(")")
+			}
+		} else {
+			break
+		}
+	}
+	return c
+}

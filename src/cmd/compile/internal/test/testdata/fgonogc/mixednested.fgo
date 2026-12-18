@@ -1,0 +1,91 @@
+// Struct values holding nogc pointers (Quad) nested in nogc objects
+// (quads): the objects count them, so a tree dies with its last use, right
+// when the nogc root returns (#179). Handed off to the GC, the objects are
+// freed once nothing reaches them, and kept, intact, while something does
+// (#170).
+package main
+
+import (
+	"fmt"
+	"runtime"
+
+	"fgo/nogc"
+)
+
+type Quad struct {
+	Iter int32
+	Kids *quads
+}
+
+type quads struct{ A, B Quad }
+
+func build(d int) Quad {
+	return Quad{Iter: 1} if d == 0
+	return Quad{Iter: int32(d), Kids: &quads{A: build(d - 1), B: build(d - 1)}}
+}
+
+func leaves(q Quad) int {
+	return 1 if q.Kids == nil
+	return leaves(q.Kids.A) + leaves(q.Kids.B)
+}
+
+func sum(q Quad) int {
+	return int(q.Iter) if q.Kids == nil
+	return int(q.Iter) + sum(q.Kids.A) + sum(q.Kids.B)
+}
+
+//fgo:nogc
+func run(d int) int { return leaves(build(d)) }
+
+//fgo:nogc
+func keep(d int) Quad { return build(d) }
+
+var kept Quad
+
+// collect runs the GC until n nogc objects are live, or gives up.
+func collect(n int) int {
+	for range 10 {
+		runtime.GC()
+		if nogc.Live() == n {
+			break
+		}
+	}
+	return nogc.Live()
+}
+
+func check(what string, got, want int) {
+	if got != want {
+		panic(fmt.Sprintf("%s: got %d, want %d", what, got, want))
+	}
+}
+
+func main() {
+	base := nogc.Live()
+
+	// Dead after run returns: freed by then.
+	check("leaves", run(3), 8)
+	check("live after run", nogc.Live()-base, 0)
+	check("live after GC", collect(base)-base, 0)
+
+	// Kept by a global: the GC must not free them, nor what they point to.
+	kept = keep(6)
+	want := sum(kept)
+	for range 5 {
+		_ = make([]byte, 1<<20) // more GC cycles, under GOGC=10
+		check("kept live", collect(base+63)-base, 63)
+		check("kept sum", sum(kept), want)
+		check("kept leaves", leaves(kept), 64)
+	}
+	kept = Quad{}
+	check("live after drop", collect(base)-base, 0)
+
+	// Many trees, dying while the GC runs.
+	for i := range 200 {
+		check("leaves", run(5), 32)
+		check("live after run", nogc.Live()-base, 0)
+		if i%50 == 0 {
+			runtime.GC()
+		}
+	}
+	check("live after stress", collect(base)-base, 0)
+}

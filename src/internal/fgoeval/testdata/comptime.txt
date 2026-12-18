@@ -1,0 +1,1302 @@
+Comptime functions and the values their calls fold to, for the tests of
+both interpreters (cmd/compile/internal/forgo and internal/forgo). Every
+function and method is //fgo:comptime unless "//runtime" follows its
+signature's line. "want" is the value of const result; the compiler's test
+also checks that the same expression has that value at run time. "error" is
+the message for const result, reported on the line marked "// ERROR".
+
+-- value and pointer receivers --
+want 11
+type counter struct{ n int }
+func (c *counter) add(d int) { c.n += d }
+func (c counter) addCopy(d int) int { c.n += d; return c.n }
+func f() int {
+	var c counter
+	c.add(3)
+	p := &c
+	p.add(2)
+	p.addCopy(100)
+	return c.n + c.addCopy(1)
+}
+const result = f()
+
+-- method on a named basic type --
+want 44
+type small uint8
+func (s small) double() small { return s * 2 }
+func (s *small) inc() { *s++ }
+func f() small {
+	s := small(149)
+	s.inc()
+	return s.double()
+}
+const result = f()
+
+-- method call as the initializer --
+want 7
+type point struct{ x, y int }
+func (p point) sum() int { return p.x + p.y }
+const result = point{3, 4}.sum()
+
+-- chained method calls as the initializer --
+want "ab!"
+type builder struct{ s string }
+func start() *builder { return &builder{} }
+func (b *builder) add(s string) *builder { b.s += s; return b }
+func (b *builder) String() string { return b.s + "!" }
+const result = start().add("a").add("b").String()
+
+-- promotion through embedded fields --
+want "base:5 mid:6 5 9"
+type base struct{ id int }
+func (b base) name() string { return fmt.Sprintf("base:%d", b.id) }
+func (b *base) set(id int) { b.id = id }
+type middle struct {
+	*base
+	depth int
+}
+func (m middle) label() string { return fmt.Sprintf("mid:%d", m.depth) }
+type outer struct {
+	middle
+	depth int
+}
+func f() string {
+	o := outer{middle: middle{base: &base{}, depth: 6}, depth: 9}
+	o.set(5)
+	return fmt.Sprintf("%s %s %d %d", o.name(), o.label(), o.id, o.depth)
+}
+const result = f()
+
+-- pointer receiver of an embedded struct --
+want 4
+type lock struct{ held int }
+func (l *lock) hold() { l.held++ }
+type file struct{ lock }
+func f() int {
+	a := file{}
+	b := a
+	a.hold()
+	a.hold()
+	b.hold()
+	a.lock.hold()
+	return a.held*a.held - len("xxxx") - b.held
+}
+const result = f()
+
+-- method values and expressions --
+want 1236
+type acc struct{ n int }
+func (a *acc) add(d int) int { a.n += d; return a.n }
+func (a acc) get() int { return a.n }
+func f() int {
+	a := acc{1}
+	get := a.get
+	add := a.add
+	add(5)
+	n := (*acc).add(&a, 6)
+	return get()*1000 + acc.get(a)*10 + n + 104
+}
+const result = f()
+
+-- pointers alias --
+want "7 7 9 9 true false true"
+type pair struct{ a, b int }
+func set(p *int, v int) { *p = v }
+func f() string {
+	x := 1
+	p := &x
+	q := p
+	*q = 7
+	s := pair{1, 2}
+	pb := &s.b
+	s = pair{3, 4}
+	set(pb, 9)
+	var none *pair
+	return fmt.Sprintf("%d %d %d %d %t %t %t", x, *p, s.b, *pb, p == q, p == &s.a, none == nil)
+}
+const result = f()
+
+-- pointers to elements --
+want {1, 20, 30, 4}
+func f() []int {
+	s := []int{1, 2, 3, 4}
+	p := &s[1]
+	*p *= 10
+	a := [3]int{3, 3, 3}
+	q := &a[1]
+	b := a
+	*q = 30
+	s[2] = a[1]
+	if b[1] != 3 || a == b {
+		return nil
+	}
+	return s
+}
+const result = f()
+
+-- new --
+want 12
+type node struct{ v int; next *node }
+func f() int {
+	n := new(node)
+	n.v = 5
+	n.next = new(node)
+	n.next.v = 7
+	p := new(int)
+	for n != nil {
+		*p += n.v
+		n = n.next
+	}
+	return *p
+}
+const result = f()
+
+-- structs are copied --
+want "1 2 1 1 5"
+type inner struct{ n int }
+type rec struct {
+	in  inner
+	arr [2]int
+}
+func change(r rec) int { r.in.n = 2; r.arr[0] = 5; return r.in.n }
+func f() string {
+	a := rec{in: inner{1}, arr: [2]int{1, 1}}
+	n := change(a)
+	list := []rec{a}
+	for _, r := range list {
+		r.in.n = 9
+	}
+	b := list[0]
+	b.arr[0] = 5
+	return fmt.Sprintf("%d %d %d %d %d", a.in.n, n, list[0].in.n, list[0].arr[0], b.arr[0])
+}
+const result = f()
+
+-- swaps --
+want {3, 2, 1}
+func reverse(s []int) []int {
+	for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
+		s[i], s[j] = s[j], s[i]
+	}
+	return s
+}
+const result = reverse([]int{1, 2, 3})
+
+-- closures capture by reference --
+want 33
+func f() int {
+	n := 0
+	inc := func(d int) int { n += d; return n }
+	inc(1)
+	n += 10
+	inc(2)
+	m := n
+	return inc(7) + m
+}
+const result = f()
+
+-- returned closures --
+want "1 2 1"
+func counter() func() int {
+	n := 0
+	return func() int { n++; return n }
+}
+func f() string {
+	a, b := counter(), counter()
+	return fmt.Sprintf("%d %d %d", a(), a(), b())
+}
+const result = f()
+
+-- loop variables are per iteration --
+want {0, 1, 2, 0, 10}
+func f() []int {
+	var fs []func() int
+	for i := 0; i < 3; i++ {
+		fs = append(fs, func() int { return i })
+	}
+	for i := range 2 {
+		fs = append(fs, func() int { return i * 10 })
+	}
+	var out []int
+	for _, f := range fs {
+		out = append(out, f())
+	}
+	return out
+}
+const result = f()
+
+-- functions in fields and arguments --
+want 42
+type op struct {
+	name  string
+	apply func(a, b int) int
+}
+func add(a, b int) int { return a + b }
+func fold(xs []int, f func(a, b int) int) int {
+	r := xs[0]
+	for _, x := range xs[1:] {
+		r = f(r, x)
+	}
+	return r
+}
+func f() int {
+	ops := []op{{"add", add}, {name: "mul", apply: func(a, b int) int { return a * b }}, {name: "nil"}}
+	n := 0
+	for _, o := range ops {
+		if o.apply != nil {
+			n += fold([]int{2, 3, 3}, o.apply)
+		}
+	}
+	return n + 16
+}
+const result = f()
+
+-- recursive closure --
+want 120
+func f() int {
+	var fact func(n int) int
+	fact = func(n int) int {
+		if n == 0 {
+			return 1
+		}
+		return n * fact(n-1)
+	}
+	return fact(5)
+}
+const result = f()
+
+-- generic functions --
+want "3 b 44 2"
+func max2[T int | string](a, b T) T {
+	if a > b {
+		return a
+	}
+	return b
+}
+func sum[T ~uint8 | ~int](xs ...T) T {
+	var t T
+	for _, x := range xs {
+		t += x
+	}
+	return t
+}
+type Map[K comparable, V any] map[K]V
+func size[M ~map[K]V, K comparable, V any](m M) int { return len(m) }
+func f() string {
+	return fmt.Sprintf("%d %s %d %d", max2(1, 3), max2[string]("a", "b"), sum[uint8](200, 100), size(Map[string, int]{"a": 1, "b": 2}))
+}
+const result = f()
+
+-- inference --
+want {"1!", "2!", "3!"}
+func mapSlice[S ~[]E, E, R any](s S, f func(E) R) []R {
+	out := make([]R, 0, len(s))
+	for _, e := range s {
+		out = append(out, f(e))
+	}
+	return out
+}
+type ints []int
+func f() []string {
+	return mapSlice(ints{1, 2, 3}, func(i int) string { return strconv.Itoa(i) + "!" })
+}
+const result = f()
+
+-- inferred argument types wrap --
+want 44
+func twice[T any](x T, add func(T, T) T) T { return add(x, x) }
+func f() uint8 {
+	x := uint8(150)
+	return twice(x, func(a, b uint8) uint8 { return a + b })
+}
+const result = f()
+
+-- generic function values --
+want "5 x"
+func id[T any](x T) T { return x }
+func apply[T any](x T, f func(T) T) T { return f(x) }
+func f() string {
+	var g func(string) string = id
+	h := id[int]
+	return fmt.Sprintf("%d %s", apply(h(5), id), g("x"))
+}
+const result = f()
+
+-- generic types --
+want "c b 1 true"
+type stack[T any] struct{ items []T }
+func (s *stack[T]) push(x T) { s.items = append(s.items, x) }
+func (s *stack[E]) pop() (x E, ok bool) {
+	if len(s.items) == 0 {
+		return
+	}
+	x = s.items[len(s.items)-1]
+	s.items = s.items[:len(s.items)-1]
+	return x, true
+}
+func (s stack[T]) len() int { return len(s.items) }
+func fill[T any](xs ...T) *stack[T] {
+	s := &stack[T]{}
+	for _, x := range xs {
+		s.push(x)
+	}
+	return s
+}
+func f() string {
+	s := fill("a", "b", "c")
+	x, _ := s.pop()
+	y, ok := s.pop()
+	return fmt.Sprintf("%s %s %d %t", x, y, s.len(), ok)
+}
+const result = f()
+
+-- generic linked list --
+want {1, 2, 3}
+type list[T any] struct {
+	head T
+	tail *list[T]
+}
+func cons[T any](x T, l *list[T]) *list[T] { return &list[T]{x, l} }
+func (l *list[T]) each(f func(T)) {
+	for ; l != nil; l = l.tail {
+		f(l.head)
+	}
+}
+func f() []int {
+	var out []int
+	cons(1, cons(2, cons(3, nil))).each(func(x int) { out = append(out, x) })
+	return out
+}
+const result = f()
+
+-- methods of type arguments --
+want "a+b"
+type namer interface{ name() string }
+type a struct{}
+type b struct{ n string }
+func (a) name() string { return "a" }
+func (x *b) name() string { return x.n }
+func join[X, Y namer](x X, y Y) string { return x.name() + "+" + y.name() }
+const result = join(a{}, &b{"b"})
+
+-- interface values --
+want "2 12 true"
+type shape interface{ area() int }
+type square struct{ side int }
+type rect struct{ w, h int }
+func (s square) area() int { return s.side * s.side }
+func (r *rect) area() int { return r.w * r.h }
+func f() string {
+	var none shape
+	n := 0
+	shapes := []shape{square{2}, &rect{2, 4}, none}
+	for _, s := range shapes {
+		if s != nil {
+			n += s.area()
+		}
+	}
+	return fmt.Sprintf("%d %d %t", len(shapes)-1, n, shapes[0] == shape(square{2}))
+}
+const result = f()
+
+-- String method --
+want "<3> 3 [<3>]"
+type id int
+func (i id) String() string { return fmt.Sprintf("<%d>", int(i)) }
+type wrap struct{ id }
+func f() string { return fmt.Sprintf("%v %d [%s]", id(3), id(3), wrap{3}) }
+const result = f()
+
+-- maps are shared --
+want "5 2 0 0"
+func put(m map[string]int, k string) { m[k] += 5 }
+func f() string {
+	m := make(map[string]int)
+	put(m, "a")
+	n := map[string]*int{"x": new(int)}
+	*n["x"] = 2
+	var none map[string]int
+	return fmt.Sprintf("%d %d %d %d", m["a"], *n["x"], m["zz"], len(none))
+}
+const result = f()
+
+-- struct literals without a type --
+want 10
+type opts struct{ a, b int }
+func total(o opts, p *opts) int { return o.a + o.b + p.a + p.b }
+func f() int { return total({a: 1, b: 2}, &{3, 4}) }
+const result = f()
+
+-- struct result --
+want {"x", {1, 2}, 0}
+type conf struct {
+	name  string
+	sizes []int
+	n     int
+}
+func build(name string) conf {
+	c := conf{name, nil, 0}
+	for i := range 2 {
+		c.sizes = append(c.sizes, i+1)
+	}
+	return c
+}
+const result = build("x")
+
+-- runes and bytes --
+want "cba!"
+func f(s string) string {
+	b := []byte(s)
+	b[0], b[2] = b[2], b[0]
+	r := []rune(string(b))
+	r[1], r[2] = r[2], r[1]
+	return string(r) + "!"
+}
+const result = f("bac")
+
+-- recursive descent parser --
+want "(1 + ((2 * (3 - 4)) * x)) = -9, 4 numbers, max 4"
+type kind int
+type node struct {
+	op          byte
+	num         int
+	name        string
+	left, right *node
+}
+type parser struct {
+	src  string
+	pos  int
+	nums []int
+}
+func (p *parser) peek() byte {
+	for p.pos < len(p.src) && p.src[p.pos] == ' ' {
+		p.pos++
+	}
+	if p.pos == len(p.src) {
+		return 0
+	}
+	return p.src[p.pos]
+}
+func (p *parser) binary(ops string, operand func() *node) *node {
+	n := operand()
+	for {
+		c := p.peek()
+		if !contains([]byte(ops), c) {
+			return n
+		}
+		p.pos++
+		n = &node{op: c, left: n, right: operand()}
+	}
+}
+func (p *parser) expr() *node { return p.binary("+-", p.term) }
+func (p *parser) term() *node { return p.binary("*", func() *node { return p.factor() }) }
+func (p *parser) factor() *node {
+	c := p.peek()
+	if c == '(' {
+		p.pos++
+		n := p.expr()
+		p.peek()
+		p.pos++
+		return n
+	}
+	if c >= 'a' && c <= 'z' {
+		p.pos++
+		return &node{name: string(rune(c))}
+	}
+	n := &node{}
+	for c = p.peek(); c >= '0' && c <= '9'; c = p.peek() {
+		n.num = n.num*10 + int(c-'0')
+		p.pos++
+	}
+	p.nums = append(p.nums, n.num)
+	return n
+}
+func (n *node) String() string {
+	if n.op != 0 {
+		return "(" + n.left.String() + " " + string(rune(n.op)) + " " + n.right.String() + ")"
+	}
+	if n.name != "" {
+		return n.name
+	}
+	return strconv.Itoa(n.num)
+}
+func (n *node) eval(env func(name string) int) int {
+	if n.name != "" {
+		return env(n.name)
+	}
+	if n.op == 0 {
+		return n.num
+	}
+	l, r := n.left.eval(env), n.right.eval(env)
+	if n.op == '+' {
+		return l + r
+	}
+	if n.op == '-' {
+		return l - r
+	}
+	return l * r
+}
+func contains[T comparable](list []T, x T) bool {
+	for _, e := range list {
+		if e == x {
+			return true
+		}
+	}
+	return false
+}
+func reduce[T, R any](list []T, r R, f func(R, T) R) R {
+	for _, x := range list {
+		r = f(r, x)
+	}
+	return r
+}
+func describe(src string, x int) string {
+	p := &parser{src: src}
+	n := p.expr()
+	val := n.eval(func(string) int { return x })
+	max := reduce(p.nums, 0, func(m, n int) int {
+		if n > m {
+			return n
+		}
+		return m
+	})
+	return fmt.Sprintf("%v = %d, %d numbers, max %d", n, val, len(p.nums), max)
+}
+const result = describe("1 + 2*(3 - 4) * x", 5)
+
+-- switch --
+want "one few few many none 3"
+func name(n int) string {
+	switch n {
+	default:
+		return "many"
+	case 0:
+	case 1:
+		return "one"
+	case 2, 3:
+		return "few"
+	}
+	return "none"
+}
+func f() string {
+	calls := 0
+	next := func() int { calls++; return calls }
+	switch next() {
+	case 5, next(), 1, next():
+	}
+	calls++
+	return fmt.Sprintf("%s %s %s %s %s %d", name(1), name(2), name(3), name(4), name(0), calls)
+}
+const result = f()
+
+-- switch without a tag --
+want "digit letter space other"
+func class(c byte) string {
+	switch {
+	case c >= '0' && c <= '9':
+		return "digit"
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		return "letter"
+	case c == ' ':
+		return "space"
+	default:
+		return "other"
+	}
+}
+func f() string { return class('7') + " " + class('Q') + " " + class(' ') + " " + class('!') }
+const result = f()
+
+-- switch with an init statement --
+want "5 even 9 1"
+func f(n int) string {
+	x := 1
+	s := ""
+	switch x := n + 1; x % 2 {
+	case 0:
+		s = strconv.Itoa(x) + " even"
+	}
+	switch x := 8; {
+	case x > n:
+		x++
+		s = s[:0] + "5" + s[1:] + " " + strconv.Itoa(x)
+	}
+	switch x++; {
+	}
+	return s + " " + strconv.Itoa(x-1)
+}
+const result = f(5)
+
+-- fallthrough --
+want "abd cd d d abd"
+func f(n int) string {
+	s := ""
+	switch n {
+	case 1:
+		s += "a"
+		fallthrough
+	case 2, 100:
+		s += "b"
+		if n == 1 {
+			s += "d"
+			break
+		}
+	case 3:
+		s += "c"
+		fallthrough
+	default:
+		s += "d"
+	case 4:
+		s += "x"
+	}
+	return s
+}
+func g() string { return f(1) + " " + f(3) + " " + f(5) + " " + f(6) + " " + f(1) }
+const result = g()
+
+-- break and continue in a switch --
+want "0 a2 a4 end 5"
+func f() string {
+	s := "0"
+	i := 0
+	for ; i < 10; i++ {
+		switch {
+		case i%2 == 1:
+			if i == 5 {
+				break
+			}
+			continue
+		case i == 0:
+			break
+		default:
+			s += " a" + strconv.Itoa(i)
+		}
+		if i == 5 {
+			break
+		}
+	}
+	return s + " end " + strconv.Itoa(i)
+}
+const result = f()
+
+-- switch on other types --
+want "ptr nil square red small text"
+type color uint8
+type point struct{ x, y int }
+func f() string {
+	const red, green = color(1), color(2)
+	a, b := new(int), new(int)
+	s := ""
+	switch b {
+	case a, nil:
+	case b:
+		s += "ptr"
+	}
+	var none *int
+	switch none {
+	case a:
+	case nil:
+		s += " nil"
+	}
+	switch (point{1, 1}) {
+	case point{1, 2}:
+	case point{1, 1}:
+		s += " square"
+	}
+	switch c := green - 1; c {
+	case green:
+	case red:
+		s += " red"
+	}
+	switch x := uint8(250); x + 10 {
+	case 4:
+		s += " small"
+	}
+	var v any = "text"
+	switch v {
+	case 1, true:
+	case "text":
+		s += " text"
+	}
+	return s
+}
+const result = f()
+
+-- labeled break and continue --
+want "00 01 10 20 21 22 | 1 | 2 30"
+func f() string {
+	s := ""
+outer:
+	for i := range 4 {
+		for j := 0; j < 3; j++ {
+			switch {
+			case i == 3:
+				break outer
+			case i == 0 && j == 2, i == 1 && j == 1:
+				continue outer
+			}
+			s += strconv.Itoa(i) + strconv.Itoa(j) + " "
+		}
+	}
+	s += "| "
+pick:
+	switch n := 1; n {
+	case 1:
+		for {
+			s += strconv.Itoa(n)
+			break pick
+		}
+		s += "unreachable"
+	}
+	n := 0
+	total := 0
+loop:
+	for k := 0; ; k += 10 {
+		for _, c := range "abc" {
+			if c == 'b' && k < 20 {
+				n++
+				continue loop
+			}
+			if k == 20 {
+				total = k + 10
+				break loop
+			}
+		}
+	}
+	return fmt.Sprintf("%s | %d %d", s, n, total)
+}
+const result = f()
+
+-- labels in closures --
+want 12
+func f() int {
+	n := 0
+loop:
+	for i := range 3 {
+		g := func() int {
+		loop:
+			for j := range 10 {
+				switch j {
+				case 4:
+					break loop
+				}
+				n++
+			}
+			return i
+		}
+		if g() < 5 {
+			continue loop
+		}
+		n += 100
+	}
+	return n
+}
+const result = f()
+
+-- type assertions --
+want "5 0 false x true 0 false {1 2} 1"
+type point struct{ x, y int }
+func f() string {
+	var v any = 5
+	n := v.(int)
+	s, ok := v.(uint8)
+	v = "x"
+	str, ok2 := v.(string)
+	var none any
+	var i int
+	var ok3 bool
+	i, ok3 = none.(int)
+	p := point{1, 2}
+	v = p
+	q := v.(point)
+	q.x = 9
+	return fmt.Sprintf("%d %d %t %s %t %d %t {%d %d} %d", n, s, ok, str, ok2, i, ok3, v.(point).x, v.(point).y, p.x)
+}
+const result = f()
+
+-- dynamic types --
+want "int int32 uint8 float64 bool string id alias-int []int [2]int map *int func(int) struct list[string] error nil other"
+type id int
+type num = int
+type list[T any] struct{ items []T }
+type failure struct{}
+func (failure) Error() string { return "failure" }
+func name(x any) string {
+	switch x := x.(type) {
+	case nil:
+		return "nil"
+	case error:
+		return "error"
+	case int:
+		if x == 7 {
+			return "alias-int"
+		}
+		return "int"
+	case rune:
+		return "int32"
+	case byte:
+		return "uint8"
+	case float64:
+		return "float64"
+	case bool:
+		return "bool"
+	case string:
+		return "string"
+	case id:
+		return "id"
+	case []int:
+		return "[]int"
+	case [3]int:
+		return "[3]int"
+	case [2]int:
+		return "[2]int"
+	case map[string]int:
+		return "map"
+	case *string:
+		return "*string"
+	case *int:
+		return "*int"
+	case func(string):
+		return "func(string)"
+	case func(int):
+		return "func(int)"
+	case struct{ a int }:
+		return "struct"
+	case list[int]:
+		return "list[int]"
+	case list[string]:
+		return "list[string]"
+	}
+	return "other"
+}
+func f() string {
+	s := ""
+	for _, x := range []any{1, 'a', byte(1), 1.5, 1 < 2, "", id(1), num(7), []int(nil), [2]int{}, map[string]int{}, new(int),
+		func(int) {}, struct{ a int }{1}, list[string]{}, failure{}, nil, uint16(1)} {
+		if s != "" {
+			s += " "
+		}
+		s += name(x)
+	}
+	return s
+}
+const result = f()
+
+-- type switch variables --
+want "6 ab 2 many:5 nil:true 3 12"
+type shape interface{ area() int }
+type square struct{ side int }
+type rect struct{ w, h int }
+func (s square) area() int { return s.side * s.side }
+func (r *rect) area() int { return r.w * r.h }
+func show(x any) string {
+	switch v := x.(type) {
+	case int:
+		return strconv.Itoa(v + 1)
+	case string:
+		return v + "b"
+	case []int:
+		return strconv.Itoa(len(v))
+	case uint8, uint16:
+		n, _ := v.(uint8)
+		return fmt.Sprintf("many:%d", n)
+	case nil:
+		return fmt.Sprintf("nil:%t", v == nil)
+	}
+	return ""
+}
+func grow(s shape) int {
+	switch s := s.(type) {
+	case square:
+		s.side++
+	case *rect:
+		s.w++
+	}
+	return s.area()
+}
+func f() string {
+	return fmt.Sprintf("%s %s %s %s %s %d %d", show(5), show("a"), show([]int{1, 2}), show(uint8(5)), show(nil), grow(square{1})+2, grow(&rect{3, 3}))
+}
+const result = f()
+
+-- interfaces in type assertions --
+want "value pointer through value through pointer - - - - - both"
+type namer interface{ name() string }
+type numberer interface {
+	namer
+	number() int
+}
+type value struct{ s string }
+type pointer struct{ s string }
+type byValue struct{ pointer }
+type byPointer struct{ *pointer }
+type wrong struct{}
+type ambiguous struct {
+	value
+	named
+}
+type named struct{}
+type field struct{ name string }
+type both struct{ namer }
+func (v value) name() string { return v.s }
+func (p *pointer) name() string { return p.s }
+func (wrong) name() int { return 1 }
+func (named) name() string { return "named" }
+func (both) number() int { return 1 }
+func try(x any) string {
+	n, ok := x.(namer)
+	if !ok {
+		return " -"
+	}
+	if m, ok := n.(numberer); ok && m.number() == 1 {
+		return " " + m.name()
+	}
+	return " " + n.name()
+}
+func f() string {
+	s := value{"value"}.name()
+	s += try(&pointer{"pointer"}) + try(struct{ value }{value{"through value"}}) + try(byPointer{&pointer{"through pointer"}})
+	s += try(pointer{"x"}) + try(byValue{}) + try(wrong{}) + try(ambiguous{}) + try(field{"x"})
+	return s + try(both{value{"both"}})
+}
+const result = f()
+
+-- type assertions in generic functions --
+want "int:1 other T:x"
+func kind[T any](x T) string {
+	switch v := any(x).(type) {
+	case int:
+		return fmt.Sprintf("int:%d", v)
+	}
+	return "other"
+}
+func is[T any](x any) string {
+	if v, ok := x.(T); ok {
+		return fmt.Sprintf("T:%v", v)
+	}
+	return "not T"
+}
+func f() string { return kind(1) + " " + kind(int8(1)) + " " + is[string]("x") }
+const result = f()
+
+-- map lookups --
+want "1 true 0 false 0 true 0 false 5 false"
+func f() string {
+	m := map[string]int{"a": 1, "z": 0}
+	a, ok1 := m["a"]
+	b, ok2 := m["b"]
+	var z, ok3 = m["z"]
+	var none map[string]int
+	n, ok4 := none["a"]
+	p := map[string]*int{}
+	c := 5
+	if v, ok := p["x"]; ok || v != nil {
+		c = *v
+	}
+	_, ok5 := m["q"]
+	return fmt.Sprintf("%d %t %d %t %d %t %d %t %d %t", a, ok1, b, ok2, z, ok3, n, ok4, c, ok5)
+}
+const result = f()
+
+-- map lookups copy structs --
+want 3
+type pair struct{ a, b int }
+func f() int {
+	m := map[string]pair{"x": {1, 2}}
+	p, ok := m["x"]
+	if ok {
+		p.a = 10
+	}
+	return m["x"].a + m["x"].b
+}
+const result = f()
+
+-- constant groups --
+want "0 1 2 | 1024 1048576 | 0 10 2 12 | 3 3 4 | b 0.5 44 | 0 1"
+type kind uint8
+func f() string {
+	const (
+		a = iota
+		b
+		c
+	)
+	const (
+		_  = 1 << (10 * iota)
+		kb
+		mb
+	)
+	const (
+		p, q = iota, iota + 10
+		_, _
+		r, s
+	)
+	const (
+		x kind = 3
+		y
+		z = kind(iota + 2)
+	)
+	const (
+		first = 'a' + iota
+		second
+	)
+	const half = 1
+	var h float64 = half / 2.0
+	u := uint8(200)
+	const hundred = 100
+	u += hundred
+	iota := 0
+	const shadow = 1
+	return fmt.Sprintf("%d %d %d | %d %d | %d %d %d %d | %d %d %d | %s %v %d | %d %d",
+		a, b, c, kb, mb, p, q, r, s, x, y, z, string(second), h, u, iota, shadow)
+}
+const result = f()
+
+-- tokenizer --
+want "num(12) op(+) op(() name(ab) op(*) num(3) op()) | (12 + (ab * 3)) = 42"
+type token interface{ text() string }
+type number struct{ val int }
+type name struct{ id string }
+type op struct{ c byte }
+func (n number) text() string { return "num(" + strconv.Itoa(n.val) + ")" }
+func (n name) text() string { return "name(" + n.id + ")" }
+func (o op) text() string { return "op(" + string(rune(o.c)) + ")" }
+func scan(src string) []token {
+	var toks []token
+scan:
+	for i := 0; i < len(src); {
+		switch c := src[i]; {
+		case c == ' ':
+			i++
+			continue scan
+		case c == '#':
+			break scan
+		case '0' <= c && c <= '9':
+			n := 0
+			for ; i < len(src) && '0' <= src[i] && src[i] <= '9'; i++ {
+				n = n*10 + int(src[i]-'0')
+			}
+			toks = append(toks, number{n})
+		case 'a' <= c && c <= 'z':
+			start := i
+			for i < len(src) && 'a' <= src[i] && src[i] <= 'z' {
+				i++
+			}
+			toks = append(toks, name{src[start:i]})
+		default:
+			toks = append(toks, op{c})
+			i++
+		}
+	}
+	return toks
+}
+type parser struct {
+	toks []token
+	env  map[string]int
+}
+func (p *parser) next() token {
+	if len(p.toks) == 0 {
+		return nil
+	}
+	t := p.toks[0]
+	p.toks = p.toks[1:]
+	return t
+}
+func (p *parser) operand() (string, int) {
+	switch t := p.next().(type) {
+	case number:
+		return strconv.Itoa(t.val), t.val
+	case name:
+		v, ok := p.env[t.id]
+		if !ok {
+			v = -1
+		}
+		return t.id, v
+	case op:
+		if t.c == '(' {
+			s, v := p.expr()
+			p.next()
+			return s, v
+		}
+	}
+	return "?", 0
+}
+func (p *parser) expr() (string, int) {
+	s, v := p.operand()
+	for len(p.toks) > 0 {
+		o, ok := p.toks[0].(op)
+		if !ok || o.c == ')' {
+			break
+		}
+		p.next()
+		rs, r := p.operand()
+		switch o.c {
+		case '+':
+			v += r
+		case '*':
+			v *= r
+		}
+		s = "(" + s + " " + string(rune(o.c)) + " " + rs + ")"
+	}
+	return s, v
+}
+func describe(src string) string {
+	toks := scan(src)
+	out := ""
+	for _, t := range toks {
+		out += t.text() + " "
+	}
+	p := &parser{toks, map[string]int{"ab": 10}}
+	s, v := p.expr()
+	return fmt.Sprintf("%s| %s = %d", out, s, v)
+}
+const result = describe("12 + (ab*3) # sum")
+
+-- nil pointer --
+error nil pointer dereference
+type node struct{ v int; next *node }
+func f() int {
+	n := &node{v: 1}
+	return n.v +
+		n.next.v // ERROR
+}
+const result = f()
+
+-- goto --
+error goto statements are not supported
+func f(x int) int {
+again:
+	x++
+	if x < 5 {
+		goto again // ERROR
+	}
+	return x
+}
+const result = f(1)
+
+-- unsupported clause that is reached --
+error defer statements are not supported
+func f(x int) int {
+	switch x {
+	case 1:
+		go f(0)
+	case 2:
+		defer f(0) // ERROR
+	}
+	return x
+}
+const result = f(2)
+
+-- unsupported code that is not reached --
+want 1
+func f(x int) int {
+	if x > 5 {
+		defer f(0)
+	}
+	return x
+}
+const result = f(1)
+
+-- defer in a closure --
+error defer statements are not supported
+func f() int {
+	g := func() int {
+		defer f() // ERROR
+		return 1
+	}
+	return g()
+}
+const result = f()
+
+-- failed type assertion --
+error the value is int, not string
+func f() int {
+	var x any = 1
+	return 1 +
+		len(x.(string)) // ERROR
+}
+const result = f()
+
+-- type assertion of nil --
+error the value is nil, not int
+func f() int {
+	var x any
+	return x.(int) // ERROR
+}
+const result = f()
+
+-- failed type assertion to an interface --
+error t does not implement namer
+type namer interface{ name() string }
+type t struct{}
+func (*t) name() string { return "t" }
+func f() string {
+	var x any = t{}
+	return x.(namer).name() // ERROR
+}
+const result = f()
+
+-- type assertion to an unknown type --
+error type fmt.Stringer is not known
+func f() int {
+	var x any = 1
+	switch x.(type) {
+	case string:
+		return 1
+	case fmt.Stringer: // ERROR
+		return 2
+	}
+	return 3
+}
+const result = f()
+
+-- method that is not comptime --
+error t.m is not a //fgo:comptime method
+type t struct{}
+func (t) m() int { return 1 } //runtime
+func f() int {
+	var x t
+	return x.m() // ERROR
+}
+const result = f()
+
+-- pointer result --
+error a pointer cannot be part of a constant
+func f() *int { return new(int) }
+const result = f() // ERROR
+
+-- function result --
+error a function cannot be part of a constant
+type t struct{ f func() }
+func f() t { return t{func() {}} }
+const result = f() // ERROR
+
+-- unbounded recursion --
+error f recurses too deeply
+func f(n int) int {
+	return f(n+1) + 1 // ERROR
+}
+const result = f(0)
+
+-- write to a nil map --
+error assignment to entry in nil map
+func f() int {
+	var m map[string]int
+	m["a"] = 1 // ERROR
+	return 1
+}
+const result = f()
+
+-- changing a copy of a returned struct --
+want "1 9 1 5 0 5"
+type conf struct {
+	arr [2]int
+	m   map[string]int
+}
+func load() conf { return conf{arr: [2]int{1, 2}, m: map[string]int{"a": 5}} }
+func f() string {
+	a, b := load(), load()
+	a.arr[0] = 9
+	delta := a.arr[0]
+	a.m["b"]++
+	return fmt.Sprintf("%d %d %d %d %d %d", b.arr[0], delta, load().arr[0], b.m["a"], b.m["b"], load().m["a"])
+}
+const result = f()

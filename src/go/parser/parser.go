@@ -1740,6 +1740,12 @@ func (p *parser) parsePrimaryExpr(x ast.Expr) ast.Expr {
 			x = p.parseIndexOrSliceOrInstance(x)
 		case token.LPAREN:
 			x = p.parseCallOrConversion(x)
+		case token.QUESTION:
+			// forgo: x? propagates an error result of x from the
+			// enclosing function, like Rust's postfix ? operator.
+			pos := p.pos
+			p.next()
+			x = &ast.TryExpr{X: x, Question: pos}
 		case token.LBRACE:
 			// operand may have returned a parenthesized complit
 			// type; accept it but complain if we have a complit
@@ -1918,6 +1924,38 @@ func (p *parser) parseSimpleStmt(mode int) (ast.Stmt, bool) {
 
 	x := p.parseList(false)
 
+	// forgo: "throw" is a contextual keyword, not a reserved word (plain Go
+	// code, e.g. package runtime, uses it as an ordinary identifier). A
+	// statement of the form "throw EXPR" is only recognized when EXPR
+	// begins with a new operand (identifier or literal) immediately
+	// following "throw" with no intervening operator — two operands back
+	// to back is never a valid continuation of "throw" used as a plain
+	// identifier, so parseList above already stopped right after it with
+	// no ambiguity, leaving p.tok on the start of EXPR.
+	if len(x) == 1 {
+		if id, ok := x[0].(*ast.Ident); ok && id.Name == "throw" {
+			switch p.tok {
+			case token.IDENT, token.INT, token.FLOAT, token.IMAG, token.CHAR, token.STRING:
+				val := p.parseRhs()
+				return &ast.ThrowStmt{Throw: id.Pos(), X: val}, false
+			}
+		}
+		// forgo: "with" is a contextual keyword too: "with" followed
+		// directly by a name is never valid Go.
+		//
+		//	WithStmt = "with" identifier ":=" Expression Block .
+		if id, ok := x[0].(*ast.Ident); ok && id.Name == "with" && p.tok == token.IDENT && mode == labelOk {
+			name := p.parseIdent()
+			p.expect(token.DEFINE)
+			prevLev := p.exprLev
+			p.exprLev = -1 // as in an if header: { starts the body
+			val := p.parseRhs()
+			p.exprLev = prevLev
+			body := p.parseBlockStmt()
+			return &ast.WithStmt{With: id.Pos(), Name: name, Value: val, Body: body}, false
+		}
+	}
+
 	switch p.tok {
 	case
 		token.DEFINE, token.ASSIGN, token.ADD_ASSIGN,
@@ -2030,6 +2068,10 @@ func (p *parser) parseDeferStmt() ast.Stmt {
 	return &ast.DeferStmt{Defer: pos, Call: call}
 }
 
+// parseReturnStmt parses a "return" statement, up to but not including its
+// terminating ";" -- forgo: the caller must apply maybePostfixIf and then
+// call expectSemi itself, since a postfix "if" modifier (if present) has
+// to be consumed before the semicolon check.
 func (p *parser) parseReturnStmt() *ast.ReturnStmt {
 	if p.trace {
 		defer un(trace(p, "ReturnStmt"))
@@ -2041,11 +2083,13 @@ func (p *parser) parseReturnStmt() *ast.ReturnStmt {
 	if p.tok != token.SEMICOLON && p.tok != token.RBRACE {
 		x = p.parseList(true)
 	}
-	p.expectSemi()
 
 	return &ast.ReturnStmt{Return: pos, Results: x}
 }
 
+// parseBranchStmt parses a break/continue/goto/fallthrough statement, up
+// to but not including its terminating ";" -- see parseReturnStmt's forgo
+// comment above for why.
 func (p *parser) parseBranchStmt(tok token.Token) *ast.BranchStmt {
 	if p.trace {
 		defer un(trace(p, "BranchStmt"))
@@ -2056,9 +2100,54 @@ func (p *parser) parseBranchStmt(tok token.Token) *ast.BranchStmt {
 	if tok == token.GOTO || ((tok == token.CONTINUE || tok == token.BREAK) && p.tok == token.IDENT) {
 		label = p.parseIdent()
 	}
-	p.expectSemi()
 
 	return &ast.BranchStmt{TokPos: pos, Tok: tok, Label: label}
+}
+
+// maybePostfixIf recognizes the forgo postfix-if statement modifier: a
+// subset of one-line statement kinds, immediately followed (with no
+// intervening ";") by "if" and a condition, on a single line:
+//
+//	PostfixIfStmt = SimpleStmtOneLiner "if" Expression .
+//
+// This can never be ambiguous with existing Go syntax: a statement must
+// always be followed by ";" (explicit, or automatically inserted at a
+// newline) before the next statement can begin, so "if" appearing right
+// after a just-completed statement, on the same line, was previously
+// always a syntax error -- there's no existing program this could
+// misparse. Must stay in sync with the analogous check in
+// cmd/compile/internal/syntax/parser.go.
+//
+// Only statement kinds that don't introduce new bindings into the
+// surrounding scope are eligible: wrapping `x := f()` as `if cond { x :=
+// f() }` would silently shrink x's scope to just that block, so a `:=`
+// AssignStmt is excluded (plain `=`/compound assignment is fine, since it
+// doesn't declare anything). `fallthrough` is excluded too, since it must
+// remain the last statement of its switch case, not the body of a
+// synthesized `if`.
+func (p *parser) maybePostfixIf(s ast.Stmt) ast.Stmt {
+	if s == nil || p.tok != token.IF {
+		return s
+	}
+	switch x := s.(type) {
+	case *ast.ExprStmt, *ast.SendStmt, *ast.IncDecStmt, *ast.ReturnStmt, *ast.ThrowStmt:
+		// always eligible
+	case *ast.AssignStmt:
+		if x.Tok == token.DEFINE {
+			return s
+		}
+	case *ast.BranchStmt:
+		if x.Tok == token.FALLTHROUGH {
+			return s
+		}
+	default:
+		return s
+	}
+
+	pos := p.pos
+	p.next() // consume "if"
+	cond := p.parseRhs()
+	return &ast.PostfixIfStmt{Stmt: s, If: pos, Cond: cond}
 }
 
 func (p *parser) makeExpr(s ast.Stmt, want string) ast.Expr {
@@ -2443,6 +2532,7 @@ func (p *parser) parseStmt() (s ast.Stmt) {
 		// parsed by parseSimpleStmt - don't expect a semicolon after
 		// them
 		if _, isLabeledStmt := s.(*ast.LabeledStmt); !isLabeledStmt {
+			s = p.maybePostfixIf(s)
 			p.expectSemi()
 		}
 	case token.GO:
@@ -2450,9 +2540,11 @@ func (p *parser) parseStmt() (s ast.Stmt) {
 	case token.DEFER:
 		s = p.parseDeferStmt()
 	case token.RETURN:
-		s = p.parseReturnStmt()
+		s = p.maybePostfixIf(p.parseReturnStmt())
+		p.expectSemi()
 	case token.BREAK, token.CONTINUE, token.GOTO, token.FALLTHROUGH:
-		s = p.parseBranchStmt(p.tok)
+		s = p.maybePostfixIf(p.parseBranchStmt(p.tok))
+		p.expectSemi()
 	case token.LBRACE:
 		s = p.parseBlockStmt()
 		p.expectSemi()
@@ -2585,7 +2677,7 @@ func (p *parser) parseGenericType(spec *ast.TypeSpec, openPos token.Pos, name0 *
 		spec.Assign = p.pos
 		p.next()
 	}
-	spec.Type = p.parseType()
+	spec.Type = p.parseTypeSpecType() // forgo: enum types
 }
 
 func (p *parser) parseTypeSpec(doc *ast.CommentGroup, _ token.Token, _ int) ast.Spec {
@@ -2655,7 +2747,7 @@ func (p *parser) parseTypeSpec(doc *ast.CommentGroup, _ token.Token, _ int) ast.
 			spec.Assign = p.pos
 			p.next()
 		}
-		spec.Type = p.parseType()
+		spec.Type = p.parseTypeSpecType() // forgo: enum types
 	}
 
 	spec.Comment = p.expectSemi()

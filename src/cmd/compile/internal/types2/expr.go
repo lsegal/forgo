@@ -127,8 +127,8 @@ var op2str2 = [...]string{
 	syntax.Shl: "shift",
 }
 
-func (check *Checker) unary(x *operand, e *syntax.Operation) {
-	check.expr(nil, x, e.X)
+func (check *Checker) unary(T *target, x *operand, e *syntax.Operation) {
+	check.expr(forgoAddrLitTarget(e, T), x, e.X) // forgo: target for &{...}
 	if !x.isValid() {
 		return
 	}
@@ -1177,7 +1177,47 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr) exprKin
 		goto Error
 
 	case *syntax.CallExpr:
+		if expansion, ok := check.forgoTypedExpr(e); ok { // forgo
+			if expansion == nil {
+				goto Error
+			}
+			return check.rawExpr(T, x, expansion, true)
+		}
 		return check.callExpr(x, e)
+
+	case *syntax.TryExpr:
+		// forgo: X? only gets here if the package has typed macro calls
+		// (see forgo_typed.go); it is lowered before the package is
+		// checked otherwise. The operand is a bare error in a statement,
+		// and a (value, error) pair elsewhere.
+		list, _ := check.multiExpr(e.X, false)
+		switch len(list) {
+		case 1:
+			if list[0].isValid() && !AssignableTo(list[0].typ(), universeError) {
+				check.errorf(e, MismatchedTypes, "forgo: ?'s operand must return (value, error) or a bare error, not %s", list[0].typ())
+				goto Error
+			}
+			if !list[0].isValid() {
+				goto Error
+			}
+			x.mode_ = novalue
+			x.typ_ = Typ[Invalid]
+			x.expr = e
+			return statement
+		case 2:
+			if !list[0].isValid() || !list[1].isValid() {
+				goto Error
+			}
+			if !AssignableTo(list[1].typ(), universeError) {
+				check.errorf(e, MismatchedTypes, "forgo: ?'s operand's last result must be error, not %s", list[1].typ())
+				goto Error
+			}
+			x.mode_ = value
+			x.typ_ = list[0].typ()
+		default:
+			check.errorf(e, MismatchedTypes, "forgo: ?'s operand must return (value, error) or a bare error, not %d results", len(list))
+			goto Error
+		}
 
 	case *syntax.ListExpr:
 		// catch-all for unexpected expression lists
@@ -1243,7 +1283,7 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr) exprKin
 				break
 			}
 
-			check.unary(x, e)
+			check.unary(T, x, e) // forgo: target for &{...}
 			if !x.isValid() {
 				goto Error
 			}
@@ -1348,6 +1388,9 @@ func (check *Checker) multiExpr(e syntax.Expr, allowCommaOk bool) (list []*opera
 
 	// exactly one (possibly invalid or comma-ok) value
 	list = []*operand{&x}
+	if allowCommaOk {
+		check.forgoUnfoldMapIndex(&x, e) // forgo
+	}
 	if allowCommaOk && (x.mode() == mapindex || x.mode() == commaok || x.mode() == commaerr) {
 		var what string = "ok value of (comma, ok) expression"
 		var typ Type = Typ[UntypedBool]

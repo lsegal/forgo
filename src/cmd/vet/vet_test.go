@@ -68,13 +68,21 @@ func TestVet(t *testing.T) {
 	warm.Env = os.Environ()
 	warm.Run() // ignore error
 
+	names := make([]string, 0, len(vet.Suite)+2)
 	for _, a := range vet.Suite {
-		name := a.Name
+		names = append(names, a.Name)
+	}
+	// forgo: testdata/forgo and testdata/comptime are not analyzers.
+	// They check that the analyzers handle forgo syntax (postfix if,
+	// throw and ?) and //fgo:comptime and //fgo:macro declarations.
+	names = append(names, "forgo", "comptime")
+
+	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			switch name {
-			case "testtag", "stdversion":
+			case "testtag", "stdversion", "enumdefault":
 				t.Skipf("%s has its own test", name)
 
 			case "loopclosure", "stringintconv":
@@ -125,6 +133,29 @@ func TestVet(t *testing.T) {
 			}
 		})
 	}
+
+	// The enumdefault analyzer (forgo) is off unless enabled with
+	// -enumdefault, which adds it to the other checks.
+	t.Run("enumdefault", func(t *testing.T) {
+		t.Parallel()
+		files, err := filepath.Glob(filepath.Join("testdata", "enumdefault", "*.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		output, _ := vetCmd(t, "-enumdefault", "enumdefault").CombinedOutput()
+		fullshort := make([]string, 0, len(files)*2)
+		for _, f := range files {
+			fullshort = append(fullshort, f, filepath.Base(f))
+		}
+		if err := errorCheck(string(output), false, fullshort...); err != nil {
+			t.Errorf("error check failed: %s", err)
+		}
+
+		out, err := vetCmd(t, "-printf", "enumdefault").CombinedOutput()
+		if err != nil || bytes.Contains(out, []byte("default clause")) {
+			t.Errorf("enumdefault ran without -enumdefault: err=%v, output=<<%s>>", err, out)
+		}
+	})
 }
 
 func cgoEnabled(t *testing.T) bool {

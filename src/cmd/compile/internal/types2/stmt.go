@@ -444,6 +444,10 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		// spec: "With the exception of specific built-in functions,
 		// function and method calls and receive operations can appear
 		// in statement context. Such statements may be parenthesized."
+		if list, ok := check.forgoTypedStmt(s.X); ok { // forgo
+			check.stmtList(ctxt, list)
+			return
+		}
 		var x operand
 		kind := check.rawExpr(nil, &x, s.X, false)
 		var msg string
@@ -595,6 +599,48 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		defer check.closeScope()
 
 		check.stmtList(inner, s.List)
+
+	case *syntax.ThrowStmt:
+		// forgo: throw and postfix if only get here if the package has
+		// typed macro calls (see forgo_typed.go). They are lowered, and
+		// what they need is checked, before the package is checked
+		// otherwise.
+		if _, ok := s.X.(*syntax.BasicLit); !ok {
+			var x operand
+			check.expr(nil, &x, s.X)
+		}
+
+	case *syntax.PostfixIfStmt:
+		var x operand
+		check.expr(nil, &x, s.Cond)
+		if x.isValid() && !allBoolean(x.typ()) {
+			check.error(s.Cond, InvalidCond, "non-boolean condition in if statement")
+		}
+		check.openScope(s, "if")
+		defer check.closeScope()
+		check.stmt(inner, s.Stmt)
+
+	case *syntax.WithStmt:
+		// forgo: with Name := Value { Body } declares Name, scoped to the
+		// statement, runs Body, then calls Name.Close(), or, for a pointer
+		// without a Close method (in nogc code), frees it (see the
+		// compiler's noder/forgo_with.go, which lowers it after checking).
+		check.openScope(s, "with")
+		defer check.closeScope()
+		check.shortVarDecl(s.Name, []syntax.Expr{s.Name}, []syntax.Expr{s.Value})
+		if v, _ := check.scope.Lookup(s.Name.Value).(*Var); v != nil {
+			check.usedVars[v] = true // by the implicit Close call
+			if v.typ != nil && isValid(v.typ) {
+				if m, _, _ := lookupFieldOrMethod(v.typ, true, check.pkg, "Close", false); m == nil {
+					if _, ok := v.typ.Underlying().(*Pointer); !ok {
+						check.errorf(s.Name, MissingFieldOrMethod, "forgo: with: %s (type %s) has no Close method", s.Name.Value, v.typ)
+					}
+				} else if _, ok := m.(*Func); !ok {
+					check.errorf(s.Name, MissingFieldOrMethod, "forgo: with: %s.Close is not a method", s.Name.Value)
+				}
+			}
+		}
+		check.stmt(inner, s.Body)
 
 	case *syntax.IfStmt:
 		check.openScope(s, "if")
@@ -769,6 +815,7 @@ func (check *Checker) switchStmt(inner stmtContext, s *syntax.SwitchStmt) {
 		check.stmtList(inner, clause.Body)
 		check.closeScope()
 	}
+	check.forgoEnumExprSwitch(s, &x) // forgo
 }
 
 func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, guard *syntax.TypeSwitchGuard) {
@@ -801,6 +848,9 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 				check.errorf(&x, InvalidTypeSwitch, "cannot use type switch on type parameter value %s", &x)
 			} else if IsInterface(x.typ()) {
 				sx = &x
+			} else if forgoEnumOf(x.typ()) != nil { // forgo: switch over an enum's variants
+				check.forgoEnumTypeSwitch(inner, s, lhs, &x)
+				return
 			} else {
 				check.errorf(&x, InvalidTypeSwitch, "%s is not an interface", &x)
 			}

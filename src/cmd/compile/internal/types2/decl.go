@@ -345,6 +345,9 @@ func (check *Checker) constDecl(obj *Const, typ, init syntax.Expr, inherited boo
 			check.errpos = obj.pos
 		}
 		check.expr(nil, &x, init)
+		if x.mode() != constant_ {
+			forgoEvalConstCall(check, &x, init) // see forgo.go
+		}
 	}
 	check.initConst(obj, &x)
 }
@@ -435,6 +438,9 @@ func (check *Checker) typeDecl(obj *TypeName, tdecl *syntax.TypeDecl) {
 
 	// alias declaration
 	if tdecl.Alias {
+		if _, ok := tdecl.Type.(*syntax.EnumType); ok { // forgo
+			check.error(tdecl.Type, InvalidSyntaxTree, "enum type cannot be declared by an alias")
+		}
 		// Report highest version requirement first so that fixing a version issue
 		// avoids possibly two -lang changes (first to Go 1.9 and then to Go 1.24).
 		if !versionErr && tparam0 != nil && !check.verifyVersionf(tparam0, go1_24, "generic type alias") {

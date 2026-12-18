@@ -1,0 +1,26 @@
+---
+title: `comptime/json` — compile-time JSON marshal/unmarshal
+nav: `comptime/json`
+description: Decode and encode JSON at compile time into typed Go values.
+legacy: json
+---
+<p>Marshals and unmarshals JSON at compile time, so a value built from a struct/slice/map composite literal can be folded into a <code>const</code> string, and (combined with <code>comptime/embed</code>) a JSON file's fields can be folded into <code>const</code>s of their own.</p>
+  <pre>import (
+	<span style="color:var(--color-accent-700)">"comptime/embed"</span>
+	<span style="color:var(--color-accent-700)">"comptime/json"</span>
+)
+
+type Schema struct {
+	Name string
+	Port int
+}
+
+const cfgJSON&#32;= json.Marshal(Schema{Name: <span style="color:var(--color-accent-700)">"svc"</span>, Port: 8080})
+const schema = json.Unmarshal[Schema](embed.ReadFile(<span style="color:var(--color-accent-700)">"schema.json"</span>))
+
+<span style="color:var(--color-neutral-600)">// schema is a real compile-time constant of type Schema (see non-scalar
+// consts), so schema.Name,
+// schema.Port, etc. are themselves constants, usable anywhere Go requires one.</span>
+const port = schema.Port</pre>
+  <p><code>Unmarshal</code> is generic (<code>Unmarshal[T any](s string) T</code>) purely so real Go type-checking accepts <code>.Field</code> on its result with a concrete field to point at; matching against a struct's fields ignores Go's export-name capitalization or <code>json:"..."</code> struct tags — keep a struct's field names identical to the JSON keys you read them by (as <code>Schema</code> above already does, since it’s also what the real <code>encoding/json</code> used at runtime expects for unadorned exported fields). Inside a <code>//fgo:comptime</code> function body, the result is an ordinary value of type <code>T</code>; using a field that the JSON doesn’t have is an error.</p>
+  <p>Runnable: <code>examples/schemajson/main.fgo</code>, loading and unmarshalling a <code>schema.json</code> file entirely at compile time.</p>

@@ -285,7 +285,7 @@ func check() {
 
 	testAtomic64()
 
-	if fixedStack != round2(fixedStack) {
+	if fixedStack != uint32(round2(int32(fixedStack))) {
 		throw("FixedStack is not power-of-2")
 	}
 }
@@ -310,6 +310,8 @@ var debug struct {
 	dontfreezetheworld       int32
 	efence                   int32
 	gccheckmark              int32
+	fgoesc                   int32 // forgo: trace the GC's nogc references
+	fgorcpoison              int32 // forgo: poison freed nogc objects and never reuse them
 	gcpacertrace             int32
 	gcshrinkstackoff         int32
 	gcstoptheworld           int32
@@ -369,6 +371,8 @@ var dbgvars = []*dbgVar{
 	{name: "checkfinalizers", value: &debug.checkfinalizers},
 	{name: "efence", value: &debug.efence},
 	{name: "gccheckmark", value: &debug.gccheckmark},
+	{name: "fgoesc", value: &debug.fgoesc},
+	{name: "fgorcpoison", value: &debug.fgorcpoison},
 	{name: "gcpacertrace", value: &debug.gcpacertrace},
 	{name: "gcshrinkstackoff", value: &debug.gcshrinkstackoff},
 	{name: "gcstoptheworld", value: &debug.gcstoptheworld},

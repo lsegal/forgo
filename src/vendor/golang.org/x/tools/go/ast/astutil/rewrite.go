@@ -286,6 +286,9 @@ func (a *application) apply(parent ast.Node, name string, iter *iterator, n ast.
 		a.apply(n, "Key", nil, n.Key)
 		a.apply(n, "Value", nil, n.Value)
 
+	case *ast.TryExpr: // forgo
+		a.apply(n, "X", nil, n.X)
+
 	// Types
 	case *ast.ArrayType:
 		a.apply(n, "Len", nil, n.Len)
@@ -293,6 +296,15 @@ func (a *application) apply(parent ast.Node, name string, iter *iterator, n ast.
 
 	case *ast.StructType:
 		a.apply(n, "Fields", nil, n.Fields)
+
+	case *ast.EnumType: // forgo
+		a.applyList(n, "Variants")
+
+	case *ast.EnumVariant: // forgo
+		a.apply(n, "Name", nil, n.Name)
+		if n.Params != nil {
+			a.apply(n, "Params", nil, n.Params)
+		}
 
 	case *ast.FuncType:
 		if tparams := n.TypeParams; tparams != nil {
@@ -347,6 +359,18 @@ func (a *application) apply(parent ast.Node, name string, iter *iterator, n ast.
 
 	case *ast.ReturnStmt:
 		a.applyList(n, "Results")
+
+	case *ast.ThrowStmt: // forgo
+		a.apply(n, "X", nil, n.X)
+
+	case *ast.WithStmt: // forgo
+		a.apply(n, "Name", nil, n.Name)
+		a.apply(n, "Value", nil, n.Value)
+		a.apply(n, "Body", nil, n.Body)
+
+	case *ast.PostfixIfStmt: // forgo
+		a.apply(n, "Stmt", nil, n.Stmt)
+		a.apply(n, "Cond", nil, n.Cond)
 
 	case *ast.BranchStmt:
 		a.apply(n, "Label", nil, n.Label)

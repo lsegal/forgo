@@ -1,0 +1,429 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Run is one benchmark job: its host, toolchains and, per benchmark, the
+// statistics of every side. It is the file stored under site/bench/runs,
+// keyed by date and commit SHA.
+type Run struct {
+	Date string `json:"date"`
+	// Time is when the report was written, RFC 3339 in UTC. It orders
+	// runs that share a date; runs stored before it was recorded lack it.
+	Time        string      `json:"time,omitempty"`
+	SHA         string      `json:"sha"`
+	Ref         string      `json:"ref,omitempty"`
+	RunURL      string      `json:"run_url,omitempty"`
+	Host        Host        `json:"host"`
+	Toolchains  Toolchains  `json:"toolchains"`
+	Scale       int         `json:"scale,omitempty"`
+	Warmups     int         `json:"warmups"`
+	Repetitions int         `json:"repetitions"`
+	Benchmarks  []Benchmark `json:"benchmarks"`
+}
+
+type Host struct {
+	OS     string `json:"os"`
+	Arch   string `json:"arch,omitempty"`
+	CPU    string `json:"cpu"`
+	Runner string `json:"runner,omitempty"`
+}
+
+type Toolchains struct {
+	Forgo string `json:"forgo"`
+	Rustc string `json:"rustc"`
+	Cargo string `json:"cargo,omitempty"`
+}
+
+// Benchmark compares the three sides of one workload: bench/forgo's
+// nogc build (Forgo), the same code garbage collected (GC), and Rust.
+// Each Ratio is that build's median over the Rust median, so above 1
+// means Rust was faster. GC is nil in runs that did not time it.
+type Benchmark struct {
+	Name     string  `json:"name"`
+	Forgo    Stats   `json:"forgo"`
+	GC       *Stats  `json:"forgo_gc,omitempty"`
+	Rust     Stats   `json:"rust"`
+	Ratio    float64 `json:"ratio"`
+	Winner   string  `json:"winner"`
+	RatioGC  float64 `json:"ratio_gc,omitempty"`
+	WinnerGC string  `json:"winner_gc,omitempty"`
+}
+
+// Build is one forgo implementation the harness can time: Impl is its
+// harness name, Name what the report calls it.
+type Build struct {
+	Impl, Name string
+}
+
+// builds are the forgo builds in report order. The first, bench/forgo's
+// nogc build, is in every run.
+var builds = []Build{
+	{"forgo-nogc", "nogc"},
+	{"forgo-gc", "gc"},
+}
+
+// side is a build's statistics, ratio and winner in x, as pointers into
+// x; st is nil when the run did not time the build.
+func (x *Benchmark) side(impl string) (st *Stats, ratio *float64, winner *string) {
+	switch impl {
+	case "forgo-nogc":
+		return &x.Forgo, &x.Ratio, &x.Winner
+	case "forgo-gc":
+		return x.GC, &x.RatioGC, &x.WinnerGC
+	}
+	panic("unknown build " + impl)
+}
+
+func (x *Benchmark) setStats(impl string, st *Stats) {
+	switch impl {
+	case "forgo-nogc":
+		x.Forgo = *st
+	case "forgo-gc":
+		x.GC = st
+	}
+}
+
+// Stats summarizes the timed repetitions of one side, in nanoseconds.
+// P99 is the 99th percentile of Samples (see p99Of), present only when
+// there are at least p99MinSamples of them: runs stored before #213 have
+// seven, and their p99 would just be their slowest run.
+type Stats struct {
+	Samples []float64 `json:"samples_ns"`
+	Median  float64   `json:"median_ns"`
+	P99     float64   `json:"p99_ns,omitempty"`
+	Min     float64   `json:"min_ns"`
+	Max     float64   `json:"max_ns"`
+	Stddev  float64   `json:"stddev_ns"`
+}
+
+// p99MinSamples is the fewest timed runs a p99 is computed from. With
+// fewer, the nearest-rank 99th percentile is the slowest run; with 100 it
+// is the second slowest, so one outlier no longer sets it.
+const p99MinSamples = 100
+
+// p99Of is the nearest-rank 99th percentile of the sorted samples s: the
+// smallest sample at least 99% of the samples are no larger than, which is
+// s[ceil(0.99·n)−1]. It is always one of the measured times.
+func p99Of(s []float64) float64 {
+	return s[(99*len(s)+99)/100-1]
+}
+
+// Winner is who was faster on one workload. Medians within tieBand of
+// each other are a tie: run-to-run noise on a shared runner is about that
+// large.
+type Winner enum {
+	Tie
+	Forgo
+	Rust
+}
+
+const tieBand = 0.02
+
+func (w Winner) String() string {
+	switch w {
+	case Winner.Tie:
+		return "tie"
+	case Winner.Forgo:
+		return "forgo"
+	case Winner.Rust:
+		return "rust"
+	}
+}
+
+func winnerOf(ratio float64) Winner {
+	return Winner.Forgo if ratio < 1-tieBand
+	return Winner.Rust if ratio > 1+tieBand
+	return Winner.Tie
+}
+
+func newStats(samples []float64) Stats {
+	s := append([]float64(nil), samples...)
+	sort.Float64s(s)
+	st := Stats{Samples: samples, Min: s[0], Max: s[len(s)-1]}
+	n := len(s)
+	st.Median = s[n/2]
+	if n%2 == 0 {
+		st.Median = (s[n/2-1] + s[n/2]) / 2
+	}
+	mean := 0.0
+	for _, v := range s {
+		mean += v
+	}
+	mean /= float64(n)
+	ss := 0.0
+	for _, v := range s {
+		ss += (v - mean) * (v - mean)
+	}
+	if n > 1 {
+		st.Stddev = math.Sqrt(ss / float64(n-1))
+	}
+	st.P99 = p99Of(s) if n >= p99MinSamples
+	return st
+}
+
+// p99Ratio is the build impl's p99 over Rust's, like the median ratio;
+// ok is false when either side has no p99.
+func (x *Benchmark) p99Ratio(impl string) (ratio float64, ok bool) {
+	st, _, _ := x.side(impl)
+	return 0, false if st == nil || st.P99 <= 0 || x.Rust.P99 <= 0
+	return st.P99 / x.Rust.P99, true
+}
+
+// hasP99 reports whether every side of every benchmark in the run has a
+// p99, which only runs with at least p99MinSamples repetitions do.
+func (r *Run) hasP99() bool {
+	for i := range r.Benchmarks {
+		for _, b := range r.builds() {
+			_, ok := r.Benchmarks[i].p99Ratio(b.Impl)
+			return false if !ok
+		}
+	}
+	return len(r.Benchmarks) > 0
+}
+
+// compare builds the per-benchmark comparison from the samples of each
+// side, in the order the benchmarks were first seen. Every benchmark needs
+// at least minReps samples of forgo's nogc build and of Rust, and of every
+// other build the harness timed for any benchmark.
+func compare(samples *Samples, minReps int) (bs []Benchmark, err error) {
+	throw "no benchmark results" if len(samples.order) == 0
+	for _, name := range samples.order {
+		r := samples.by["rust"][name]
+		throw fmt.Errorf("%s: %d forgo samples, want at least %d", name, len(samples.by["forgo-nogc"][name]), minReps) if len(samples.by["forgo-nogc"][name]) < minReps
+		throw fmt.Errorf("%s: %d rust samples, want at least %d", name, len(r), minReps) if len(r) < minReps
+		b := Benchmark{Name: name, Rust: newStats(r)}
+		for _, bd := range builds {
+			m := samples.by[bd.Impl]
+			continue if len(m) == 0
+			f := m[name]
+			throw fmt.Errorf("%s: %d %s samples, want at least %d", name, len(f), bd.Impl, minReps) if len(f) < minReps
+			st := newStats(f)
+			b.setStats(bd.Impl, &st)
+			_, ratio, winner := b.side(bd.Impl)
+			*ratio = st.Median / b.Rust.Median
+			*winner = winnerOf(*ratio).String()
+		}
+		bs = append(bs, b)
+	}
+	return
+}
+
+// geomean is the geometric mean of the nogc build's ratios, the headline
+// number: a ratio and its inverse average out to 1.
+func geomean(bs []Benchmark) float64 {
+	g, _ := geomeanOf(bs, "forgo-nogc")
+	return g
+}
+
+// geomeanOf is geomean for one build; ok is false when the run did not
+// time it for every benchmark.
+func geomeanOf(bs []Benchmark, impl string) (g float64, ok bool) {
+	sum := 0.0
+	for i := range bs {
+		st, ratio, _ := bs[i].side(impl)
+		return 0, false if st == nil
+		sum += math.Log(*ratio)
+	}
+	return math.Exp(sum / float64(len(bs))), len(bs) > 0
+}
+
+// has reports whether the run timed the build for every benchmark.
+func (r *Run) has(impl string) bool {
+	_, ok := geomeanOf(r.Benchmarks, impl)
+	return ok
+}
+
+// builds are the forgo builds the run timed, in report order.
+func (r *Run) builds() (bs []Build) {
+	for _, b := range builds {
+		bs = append(bs, b) if r.has(b.Impl)
+	}
+	return
+}
+
+func (r *Run) key() string {
+	sha := r.SHA
+	sha = sha[:12] if len(sha) > 12
+	return r.Date + "-" + sha
+}
+
+// wins counts who was faster on each benchmark: the forgo build impl
+// against Rust.
+func (r *Run) wins(impl string) (forgo, rust, ties int) {
+	for i := range r.Benchmarks {
+		_, _, w := r.Benchmarks[i].side(impl)
+		switch *w {
+		case "forgo":
+			forgo++
+		case "rust":
+			rust++
+		default:
+			ties++
+		}
+	}
+	return
+}
+
+// loadRuns reads every stored run, oldest first. A field the report does
+// not know is an error: a run with sides other than nogc, gc and Rust
+// would otherwise be charted as if it had only those.
+func loadRuns(dir string) (runs []*Run, err error) {
+	names := filepath.Glob(filepath.Join(dir, "*.json"))?
+	sort.Strings(names)
+	for _, name := range names {
+		data := os.ReadFile(name)?
+		r := new(Run)
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(r); err != nil {
+			throw fmt.Errorf("%s: %w", name, err)
+		}
+		runs = append(runs, r)
+	}
+	sort.SliceStable(runs, func(i, j int) bool { return runs[i].before(runs[j]) })
+	return
+}
+
+// before reports whether r ran before s. Runs are ordered by date, then,
+// within a date, by the time the report was written or, for runs stored
+// without one, by workflow run ID, which GitHub hands out in increasing
+// order. Runs with neither keep their file name order.
+func (r *Run) before(s *Run) bool {
+	return r.Date < s.Date if r.Date != s.Date
+	return r.Time < s.Time if r.Time != "" && s.Time != "" && r.Time != s.Time
+	a, b := r.runID(), s.runID()
+	return a < b if a > 0 && b > 0
+	return false
+}
+
+// runID is the workflow run ID at the end of RunURL, or 0 without one.
+func (r *Run) runID() int64 {
+	_, id, ok := strings.Cut(r.RunURL, "/actions/runs/")
+	return 0 if !ok
+	n, err := strconv.ParseInt(strings.TrimSuffix(id, "/"), 10, 64)
+	return 0 if err != nil
+	return n
+}
+
+func writeJSON(name string, v any) (err error) {
+	data := json.MarshalIndent(v, "", "  ")?
+	return os.WriteFile(name, append(data, '\n'), 0o644)
+}
+
+// table renders the comparison as a Markdown table. Runs with a p99 get
+// a p99 column after each side's median and a p99 ratio after each
+// median ratio.
+func (r *Run) table() string {
+	var b strings.Builder
+	bds := r.builds()
+	p99 := r.hasP99()
+	type col struct {
+		head, rule string
+		at         func(x *Benchmark) string
+	}
+	num := func(head string, at func(x *Benchmark) string) col { return col{head, "---:", at} }
+	var cols []col
+	stats := func(name string, st func(x *Benchmark) *Stats) {
+		cols = append(cols, num(name+" median", func(x *Benchmark) string { return ms(st(x).Median) }))
+		cols = append(cols, num(name+" p99", func(x *Benchmark) string { return ms(st(x).P99) })) if p99
+		cols = append(cols, num(name+" min–max", func(x *Benchmark) string { return ms(st(x).Min) + "–" + ms(st(x).Max) }))
+	}
+	single := len(bds) == 1
+	for _, bd := range bds {
+		name := bd.Name
+		name = "forgo" if single
+		stats(name, func(x *Benchmark) *Stats { st, _, _ := x.side(bd.Impl); return st })
+	}
+	stats("Rust", func(x *Benchmark) *Stats { return &x.Rust })
+	for _, bd := range bds {
+		head := bd.Name + "/Rust"
+		head = "ratio (forgo/Rust)" if single
+		cols = append(cols, num(head, func(x *Benchmark) string { _, ratio, _ := x.side(bd.Impl); return fmt.Sprintf("%.2f×", *ratio) }))
+		continue if !p99
+		head = bd.Name + "/Rust p99"
+		head = "p99 ratio" if single
+		cols = append(cols, num(head, func(x *Benchmark) string { q, _ := x.p99Ratio(bd.Impl); return fmt.Sprintf("%.2f×", q) }))
+	}
+	for _, bd := range bds {
+		head := bd.Name + " vs Rust"
+		head = "winner" if single
+		cols = append(cols, col{head, "---", func(x *Benchmark) string { _, _, w := x.side(bd.Impl); return *w }})
+	}
+	b.WriteString("| benchmark |")
+	for _, c := range cols {
+		b.WriteString(" " + c.head + " |")
+	}
+	b.WriteString("\n|---|")
+	for _, c := range cols {
+		b.WriteString(c.rule + "|")
+	}
+	b.WriteString("\n")
+	for i := range r.Benchmarks {
+		x := &r.Benchmarks[i]
+		b.WriteString("| " + x.Name + " |")
+		for _, c := range cols {
+			b.WriteString(" " + c.at(x) + " |")
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func (r *Run) markdown() string {
+	var b strings.Builder
+	bds := r.builds()
+	title := "forgo nogc vs Rust"
+	if len(bds) > 1 {
+		var names []string
+		for _, bd := range bds {
+			names = append(names, bd.Name)
+		}
+		title = "forgo (" + strings.Join(names, ", ") + ") vs Rust"
+	}
+	fmt.Fprintf(&b, "# %s, %s\n\n", title, r.Date)
+	fmt.Fprintf(&b, "- Commit: `%s`\n", r.SHA)
+	fmt.Fprintf(&b, "- Host: %s, %s\n", r.Host.CPU, r.Host.OS)
+	fmt.Fprintf(&b, "- Toolchains: %s; %s; %s\n", r.Toolchains.Forgo, r.Toolchains.Rustc, r.Toolchains.Cargo)
+	fmt.Fprintf(&b, "- %d discarded warm-up run(s), then %d timed repetitions per benchmark per side, interleaved\n", r.Warmups, r.Repetitions)
+	for _, bd := range bds {
+		g, _ := geomeanOf(r.Benchmarks, bd.Impl)
+		fw, rw, ties := r.wins(bd.Impl)
+		fmt.Fprintf(&b, "- Geometric mean ratio (forgo %s/Rust): %.2f×; %s faster on %d, Rust faster on %d, tie on %d\n", bd.Name, g, bd.Name, fw, rw, ties)
+	}
+	b.WriteString("\n" + r.table())
+	b.WriteString("\nTimes are the median wall time of the timed repetitions; min–max is their spread.")
+	if r.hasP99() {
+		fmt.Fprintf(&b, " p99 is the nearest-rank 99th percentile of the %d timed repetitions per side (each its own process, sides interleaved), the same method for every side; the p99 ratio compares the tails the way the ratio compares the medians.", r.Repetitions)
+	} else {
+		fmt.Fprintf(&b, " No p99 is shown: it needs at least %d timed repetitions per side, and this run has %d.", p99MinSamples, r.Repetitions)
+	}
+	if len(bds) > 1 {
+		b.WriteString(" nogc is forgo's reference counted build of bench/forgo, gc the same code garbage collected.")
+	}
+	b.WriteString(" A ratio above 1 means Rust was faster. Medians within 2% are a tie.\n")
+	return b.String()
+}
+
+// ms formats nanoseconds as milliseconds with about three significant
+// digits.
+func ms(ns float64) string {
+	v := ns / 1e6
+	switch {
+	case v >= 100:
+		return fmt.Sprintf("%.0f ms", v)
+	case v >= 10:
+		return fmt.Sprintf("%.1f ms", v)
+	}
+	return fmt.Sprintf("%.2f ms", v)
+}

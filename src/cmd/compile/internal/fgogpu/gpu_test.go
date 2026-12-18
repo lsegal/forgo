@@ -1,0 +1,1427 @@
+// Copyright 2026 The Forgo Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package fgogpu_test
+
+import (
+	"bytes"
+	"encoding/binary"
+	"internal/testenv"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+
+	"cmd/compile/internal/fgogpu"
+)
+
+func TestParseDirective(t *testing.T) {
+	for _, tt := range []struct {
+		text string
+		wg   [3]int
+		err  string
+	}{
+		{"fgo:kernel", [3]int{64, 1, 1}, ""},
+		{"fgo:kernel workgroup(256)", [3]int{256, 1, 1}, ""},
+		{"fgo:kernel workgroup(8, 8)", [3]int{8, 8, 1}, ""},
+		{"fgo:kernel workgroup(4,4,4)", [3]int{4, 4, 4}, ""},
+		{"fgo:kernel workgroup(0)", [3]int{}, "workgroup size x = 0 must be at least 1"},
+		{"fgo:kernel workgroup(2048)", [3]int{}, "workgroup size x = 2048 exceeds the limit of 1024"},
+		{"fgo:kernel workgroup(1, 1, 65)", [3]int{}, "workgroup size z = 65 exceeds the limit of 64"},
+		{"fgo:kernel workgroup(64, 32)", [3]int{}, "workgroup has 2048 invocations, more than the limit of 1024"},
+		{"fgo:kernel workgroup(1, 2, 3, 4)", [3]int{}, "at most 3 allowed"},
+		{"fgo:kernel workgroup(n)", [3]int{}, `workgroup size "n" is not an integer`},
+		{"fgo:kernel threads(4)", [3]int{}, "malformed //fgo:kernel directive"},
+		{"fgo:vertex workgroup(4)", [3]int{}, "//fgo:vertex takes no arguments"},
+	} {
+		d, ok, err := fgogpu.ParseDirective(tt.text)
+		if !ok {
+			t.Errorf("%q: not recognized", tt.text)
+			continue
+		}
+		if tt.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.err) {
+				t.Errorf("%q: error %v, want %q", tt.text, err, tt.err)
+			}
+			continue
+		}
+		if err != nil || d.Workgroup != tt.wg {
+			t.Errorf("%q: got %v, %v; want %v", tt.text, d.Workgroup, err, tt.wg)
+		}
+	}
+	if _, ok, _ := fgogpu.ParseDirective("fgo:nogc"); ok {
+		t.Errorf("fgo:nogc recognized as a GPU directive")
+	}
+}
+
+// TestGPUErrors checks that GPU code using what a GPU cannot run, host
+// code passing host values to GPU functions or using them as values, and
+// mismatched shader stages are compile errors at the right lines.
+func TestGPUErrors(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+
+	t.Run("subset", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `package main
+
+import (
+	"fgo/gpu"
+	"math"
+)
+
+type Node struct{ Next *Node }
+
+var counter float32
+
+type Shape interface{ Area() float32 }
+
+func fact(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	return n * fact(n-1) // ERROR "recursive call to fact: recursion is not supported in GPU code"
+}
+
+//fgo:kernel workgroup(64)
+func bad(out gpu.Buffer[float32], ch chan int, s Shape) { // ERROR "parameter ch of GPU kernel bad: channels are not supported in GPU code"
+	_ = s
+}
+
+//fgo:kernel
+func body(out gpu.Buffer[float32], n int32) {
+	i := gpu.GlobalInvocationID.X
+	p := new(Node) // ERROR "allocation (new) is not supported in GPU code"
+	_ = p
+	xs := make([]float32, 4) // ERROR "allocation (make) is not supported in GPU code"
+	_ = xs
+	go func() {}() // ERROR "goroutines are not supported in GPU code"
+	c := make(chan int) // ERROR "allocation (make) is not supported in GPU code"
+	_ = c
+	var sh Shape // ERROR "interfaces are not supported in GPU code"
+	_ = sh
+	_ = fact(int(n))
+	f := fact // ERROR "func values are not supported in GPU code"
+	_ = f
+	out[i] = counter // ERROR "package variable counter cannot be used in GPU code"
+	out[i] = float32(math.Pi) // ok: a constant
+	v := float64(out[i]) // ERROR "float64 is not supported in GPU code (use float32)"
+	_ = v
+	s := "x" // ERROR "strings are not supported in GPU code"
+	_ = s
+	q := &Node{} // ERROR "allocation is not supported in GPU code"
+	_ = q
+	defer fact(1) // ERROR "defer is not supported in GPU code"
+	m := map[int]int{} // ERROR "maps are not supported in GPU code"
+	_ = m
+	switch n { // ERROR "switch is not supported in GPU code (use if)"
+	}
+	gpu.GlobalInvocationID.X = 1 // ERROR "gpu.GlobalInvocationID is read-only"
+	out[i] = gpu.FragCoord.X // ERROR "gpu.FragCoord is only available in a fragment"
+	panic("no") // ERROR "panic is not supported in GPU code"
+}
+
+type Vec3s struct{ V gpu.Vec3[float32] }
+
+//fgo:kernel
+func layouts(a gpu.Buffer[gpu.Vec3[float32]]) { // ERROR "a Vec3 takes 16 bytes in a GPU array but 12 in Go"
+}
+
+type Mixed struct {
+	A float32
+	B gpu.Vec2[float32]
+}
+
+//fgo:kernel
+func layouts2(b gpu.Buffer[Mixed]) { // ERROR "field B is at offset 8 on the GPU but 4 in Go"
+}
+
+//fgo:kernel
+func results() int { // ERROR "a GPU kernel cannot return results"
+	return 0
+}
+
+//fgo:kernel workgroup(2048)
+func toobig() {} // ERROR "workgroup size x = 2048 exceeds the limit of 1024"
+
+func main() {}
+`)
+	})
+
+	t.Run("uniformity", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `package main
+
+import "fgo/gpu"
+
+func sync() {
+	gpu.Barrier() // ERROR "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow (in sync, called at line 113): the if at line 112 depends on gpu.LocalInvocationID"
+}
+
+func syncIf(n uint32) {
+	if n > 2 {
+		gpu.Barrier() // ERROR "(in syncIf, called at line 115): the if at line 10 depends on gpu.GlobalInvocationID"
+	}
+}
+
+func syncReady() bool {
+	gpu.Barrier() // ERROR "(in syncReady, called at line 116): the right operand of && at line 116 depends on gpu.LocalInvocationID"
+	return true
+}
+
+func outer(n uint32) {
+	inner(n)
+}
+
+func inner(n uint32) {
+	for k := uint32(0); k < n; k++ {
+		gpu.Barrier() // ERROR "(in inner, called at line 21) (in outer, called at line 119): the for loop at line 25 depends on data read from a gpu.Buffer"
+	}
+}
+
+func first(b gpu.Buffer[float32]) float32 { return b[0] }
+
+// twice returns a uniform value from a non-uniform argument.
+func twice(x uint32) uint32 { return 2 }
+
+//fgo:kernel workgroup(64)
+func early(out gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out)) {
+		return
+	}
+	gpu.Barrier() // ERROR "non-uniform control flow: the if at line 38 depends on gpu.GlobalInvocationID"
+}
+
+//fgo:kernel workgroup(64)
+func loopCond(out gpu.Buffer[float32]) {
+	for j := gpu.LocalInvocationID.X; j < 64; j++ {
+		gpu.Barrier() // ERROR "non-uniform control flow: the for loop at line 46 depends on gpu.LocalInvocationID"
+	}
+}
+
+//fgo:kernel workgroup(64)
+func loopRange(out gpu.Buffer[float32]) {
+	for range gpu.LocalInvocationID.X {
+		gpu.Barrier() // ERROR "non-uniform control flow: the for loop at line 53 depends on gpu.LocalInvocationID"
+	}
+}
+
+//fgo:kernel workgroup(64)
+func loopBreak(out gpu.Buffer[float32], n uint32) {
+	for k := uint32(0); k < n; k++ {
+		if k == gpu.LocalInvocationID.X {
+			break
+		}
+		gpu.Barrier() // ERROR "non-uniform control flow: the if at line 61 depends on gpu.LocalInvocationID"
+	}
+}
+
+//fgo:kernel workgroup(64)
+func loopContinue(out gpu.Buffer[float32], n uint32) {
+	for k := uint32(0); k < n; k++ {
+		gpu.Barrier() // ERROR "non-uniform control flow: the if at line 72 depends on data read from a gpu.Buffer"
+		if out[k] == 0 {
+			continue
+		}
+		out[k] = 1
+	}
+}
+
+//fgo:kernel workgroup(64)
+func loopReturn(out gpu.Buffer[float32], n uint32) {
+	for k := uint32(0); k < n; k++ {
+		if out[k] == 0 {
+			return
+		}
+	}
+	gpu.Barrier() // ERROR "non-uniform control flow: the if at line 82 depends on data read from a gpu.Buffer"
+}
+
+//fgo:kernel workgroup(64)
+func derived(out gpu.Buffer[float32], flags gpu.Buffer[uint32], n uint32) {
+	lid := gpu.LocalInvocationID.X
+	half := lid / 2
+	if half+n > 3 {
+		gpu.Barrier() // ERROR "the if at line 93 depends on gpu.LocalInvocationID"
+	}
+	if out[lid] > 0 {
+		gpu.Barrier() // ERROR "the if at line 96 depends on data read from a gpu.Buffer"
+	}
+	m := uint32(0)
+	if lid > 0 {
+		m = 1
+	}
+	if m == 1 {
+		gpu.Barrier() // ERROR "the if at line 103 depends on a value assigned where the if at line 100 depends on gpu.LocalInvocationID"
+	}
+	if first(out) > 0 {
+		gpu.Barrier() // ERROR "the if at line 106 depends on data read from a gpu.Buffer"
+	}
+	if gpu.AtomicAdd(flags, 0, 1) == 0 {
+		gpu.Barrier() // ERROR "the if at line 109 depends on gpu.AtomicAdd's result"
+	}
+	if lid < 2 {
+		sync()
+	}
+	syncIf(gpu.GlobalInvocationID.X)
+	if lid > 1 && syncReady() {
+		out[0] = 1
+	}
+	outer(flags[0])
+}
+
+//fgo:kernel workgroup(64)
+func uniform(out gpu.Buffer[float32], n uint32) {
+	lid := gpu.LocalInvocationID.X
+	wid := gpu.WorkgroupID.X
+	if n > 4 || uint32(len(out)) < 64 || wid == 3 {
+		gpu.Barrier() // ok: kernel parameters, lengths and the workgroup ID are uniform
+	}
+	if n == 0 {
+		return // ok: a uniform early return
+	}
+	v := float32(0)
+	if lid < uint32(len(out)) {
+		v = out[lid]
+	}
+	gpu.Barrier() // ok: control flow reconverges after the if
+	for k := uint32(0); k < n; k++ {
+		if lid == k {
+			v += 1
+		}
+		gpu.Barrier() // ok: the loop condition is uniform
+	}
+	for range 4 {
+		gpu.Barrier()
+	}
+	for j := lid; j < uint32(len(out)); j += 64 {
+		if out[j] < 0 {
+			break
+		}
+		out[j] = 0
+	}
+	gpu.Barrier() // ok: control flow reconverges after a loop that cannot return
+	if n > 1 {
+		for range lid {
+			v += 1
+		}
+	}
+	gpu.Barrier()
+	sync()
+	syncIf(n)
+	if twice(lid) > 2 {
+		gpu.Barrier() // ok: twice's result does not depend on its argument
+	}
+	if wid == 0 && syncReady() {
+		out[lid] = v
+	}
+}
+
+func main() {}
+`)
+	})
+
+	t.Run("host", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `package main
+
+import "fgo/gpu"
+
+//fgo:kernel
+func saxpy(out gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	if i < uint32(len(out)) {
+		out[i] = a*x[i] + y[i]
+	}
+}
+
+func notKernel(out gpu.Buffer[float32]) {}
+
+func main() {
+	host := make([]float32, 4)
+	buf := gpu.NewBuffer[float32](4)
+	dev := gpu.CPU()
+	_ = gpu.Launch4(dev, gpu.Threads(4), saxpy, buf, 2, buf, buf) // ok
+	_ = gpu.Launch4(dev, gpu.Threads(4), saxpy, host, 2, buf, buf) // ERROR "cannot pass a value of type []float32 as parameter out (gpu.Buffer[float32]) of GPU kernel saxpy; convert it with gpu.Buffer[float32](...)"
+	_ = gpu.Launch1(dev, gpu.Threads(4), notKernel, buf) // ERROR "the kernel argument of gpu.Launch1 must be a //fgo:kernel function of this package"
+	saxpy(buf, 1, buf, buf) // ERROR "GPU kernel saxpy can only be launched with gpu.LaunchN"
+	f := saxpy // ERROR "GPU kernel saxpy can only be launched with gpu.LaunchN"
+	_ = f
+}
+`)
+	})
+
+	t.Run("stages", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `package main
+
+import "fgo/gpu"
+
+type VaryingA struct{ Color gpu.Vec4[float32] }
+
+type VaryingB struct{ UV gpu.Vec2[float32] }
+
+type Bad struct{ N uint32 }
+
+//fgo:vertex
+func vertA(pos gpu.Vec3[float32]) (gpu.Vec4[float32], VaryingA) {
+	return gpu.Vec4[float32]{pos.X, pos.Y, pos.Z, 1}, VaryingA{}
+}
+
+//fgo:vertex
+func vertNone(pos gpu.Vec3[float32]) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{pos.X, pos.Y, pos.Z, 1}
+}
+
+//fgo:vertex
+func vertBad(pos gpu.Vec3[float32]) (gpu.Vec4[float32], Bad) { // ERROR "varying N must be a float32 or float32 vector"
+	return gpu.Vec4[float32]{}, Bad{}
+}
+
+//fgo:fragment
+func fragB(v VaryingB) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{v.UV.X, v.UV.Y, 0, 1}
+}
+
+//fgo:fragment
+func fragA(v VaryingA) gpu.Vec4[float32] {
+	return v.Color
+}
+
+//fgo:fragment
+func fragNoReturn(v VaryingA) float32 { // ERROR "a fragment shader returns its color, a gpu.Vec4[float32]"
+	return 0
+}
+
+//fgo:fragment
+func fragBarrier(v VaryingA) gpu.Vec4[float32] {
+	gpu.Barrier() // ERROR "gpu.Barrier is only available in a kernel"
+	return v.Color
+}
+
+type Uni struct{ Scale float32 }
+
+//fgo:fragment
+func fragU(v VaryingA, u Uni, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, gpu.Vec2[float32]{u.Scale, 0}).Mul(v.Color)
+}
+
+//fgo:vertex
+func vertInt(n gpu.Vec2[int]) gpu.Vec4[float32] { // ERROR "vertex attribute n takes 16 bytes in Go but 8 on the GPU"
+	return gpu.Vec4[float32]{}
+}
+
+func main() {
+	_, _ = gpu.NewPipeline(vertA, fragA) // ok
+	_, _ = gpu.NewPipeline(vertA, fragB) // ERROR "vertex shader vertA writes varyings VaryingA, but fragment shader fragB reads VaryingB"
+	_, _ = gpu.NewPipeline(vertNone, fragA) // ERROR "fragment shader fragA reads varyings VaryingA, but vertex shader vertNone writes none"
+	_, _ = gpu.NewPipeline(fragA, vertA) // ERROR "the first argument of gpu.NewPipeline must be a //fgo:vertex function of this package"
+
+	pos := gpu.NewBuffer[gpu.Vec3[float32]](3)
+	host := make([]gpu.Vec3[float32], 3)
+	var tex gpu.Texture2D
+	_ = gpu.VertexArgs(vertA, pos) // ok
+	_ = gpu.FragmentArgs(fragA) // ok
+	_ = gpu.FragmentArgs(fragU, Uni{2}, tex, gpu.Sampler{Filter: gpu.Linear}) // ok
+	_ = gpu.VertexArgs(vertA, host) // ERROR "vertex attribute pos (gpu.Vec3[float32]) of vertex shader vertA is bound to a gpu.Buffer[gpu.Vec3[float32]], not a value of type []gpu.Vec3[float32]"
+	_ = gpu.VertexArgs(vertA, gpu.NewBuffer[gpu.Vec4[float32]](3)) // ERROR "not a value of type gpu.Buffer[gpu.Vec4[float32]]"
+	_ = gpu.VertexArgs(vertA) // ERROR "gpu.VertexArgs(vertA, ...) needs 1 arguments after the shader, one for each of its parameters (pos), but has 0"
+	_ = gpu.FragmentArgs(fragA, pos) // ERROR "needs 0 arguments after the shader"
+	_ = gpu.FragmentArgs(fragU, tex, tex, gpu.Sampler{}) // ERROR "cannot bind a value of type gpu.Texture2D to parameter u (Uni) of GPU fragment shader fragU"
+	_ = gpu.VertexArgs(fragA) // ERROR "the first argument of gpu.VertexArgs must be a //fgo:vertex function of this package"
+	args := []any{pos}
+	_ = gpu.VertexArgs(vertA, args...) // ERROR "gpu.VertexArgs needs the arguments of vertex shader vertA listed one by one"
+	f := fragA // ERROR "GPU fragment shader fragA can only be passed to gpu.NewPipeline, gpu.VertexArgs, gpu.FragmentArgs"
+	_ = f
+}
+`)
+	})
+}
+
+// TestGPUSharedErrors checks that gpu.Shared is a compile error outside
+// the top-level block of a kernel, and that its variables can only be
+// used through V.
+func TestGPUSharedErrors(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+	expectErrors(t, `package main
+
+import "fgo/gpu"
+
+type Holder struct {
+	S gpu.Shared[float32] // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+}
+
+func helper() float32 {
+	var h gpu.Shared[float32] // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+	return h.V
+}
+
+func sum(xs [4]float32) float32 { return xs[0] + xs[1] + xs[2] + xs[3] }
+
+func take(s gpu.Shared[[4]float32]) {} // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+
+//fgo:kernel workgroup(4)
+func shared(out gpu.Buffer[float32], bad gpu.Buffer[gpu.Shared[float32]]) { // ERROR "parameter bad of GPU kernel shared: gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+}
+
+//fgo:kernel workgroup(4)
+func uses(out gpu.Buffer[float32]) {
+	var tile gpu.Shared[[4]float32]
+	lid := gpu.LocalInvocationID.X
+	tile.V[lid] = out[lid]
+	gpu.Barrier()
+	out[lid] = sum(tile.V) // ok: a copy of the shared value
+	copied := tile // ERROR "gpu.Shared variable tile can only be used through its V field"
+	_ = copied
+	if lid == 0 {
+		var inner gpu.Shared[float32] // ERROR "gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+		inner.V = 1
+	}
+	var init gpu.Shared[float32] = gpu.Shared[float32]{} // ERROR "gpu.Shared variable init cannot have an initializer; its invocations write it"
+	_ = init
+	var slice gpu.Shared[[]float32] // ERROR "gpu.Shared variable slice: slices are not supported in GPU code"
+	_ = slice
+	_ = helper()
+}
+
+//fgo:kernel workgroup(4)
+func sharedCond(out gpu.Buffer[float32]) {
+	var flag gpu.Shared[uint32]
+	if gpu.LocalInvocationID.X == 0 {
+		flag.V = 1
+	}
+	gpu.Barrier()
+	if flag.V == 1 {
+		gpu.Barrier() // ERROR "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow: the if at line 49 depends on data read from gpu.Shared memory"
+	}
+}
+
+//fgo:kernel workgroup(4)
+func huge(out gpu.Buffer[float32]) {
+	var a gpu.Shared[[4000]float32]
+	var b gpu.Shared[[100]float32] // ERROR "gpu.Shared variable b makes kernel huge use 16400 bytes of workgroup memory; the limit is 16384"
+	a.V[0] = b.V[0]
+	out[0] = a.V[0]
+}
+
+//fgo:vertex
+func vert(pos gpu.Vec3[float32]) gpu.Vec4[float32] {
+	var v gpu.Shared[float32] // ERROR "gpu.Shared can only be the type of a variable declared with var in the top-level block of a //fgo:kernel function"
+	_ = v.V
+	return gpu.Vec4[float32]{pos.X, pos.Y, pos.Z, 1}
+}
+
+func main() {
+	var s gpu.Shared[int32] // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+	_ = s
+	_ = Holder{}
+	take(gpu.Shared[[4]float32]{}) // ERROR "gpu.Shared can only be used in a //fgo:kernel function"
+}
+`)
+}
+
+// expectErrors builds src, the main package, and checks that it fails
+// with an error starting with "gpu: " and containing msg on each line
+// marked // ERROR "msg", and with no errors on other lines.
+func expectErrors(t *testing.T, src string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module errs\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(src), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "build", "-gcflags=-e", "-o", os.DevNull, ".")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("build succeeded, want errors:\n%s", out)
+	}
+	want := map[int]string{}
+	for i, line := range strings.Split(src, "\n") {
+		if _, msg, ok := strings.Cut(line, `// ERROR "`); ok {
+			want[i+1] = strings.TrimSuffix(msg, `"`)
+		}
+	}
+	got := map[int][]string{}
+	re := regexp.MustCompile(`(?m)^\.[/\\]main\.fgo:(\d+):\d+: (.*?)\r?$`)
+	for _, m := range re.FindAllStringSubmatch(string(out), -1) {
+		line, _ := strconv.Atoi(m[1])
+		got[line] = append(got[line], m[2])
+	}
+	for line, msg := range want {
+		found := false
+		for _, g := range got[line] {
+			if strings.HasPrefix(g, "gpu: ") && strings.Contains(g, msg) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("line %d: missing error %q; got %q", line, msg, got[line])
+		}
+	}
+	for line, msgs := range got {
+		if _, ok := want[line]; !ok {
+			t.Errorf("line %d: unexpected errors %q", line, msgs)
+		}
+	}
+	if t.Failed() {
+		t.Logf("output:\n%s", out)
+	}
+}
+
+// runProgram is a program with GPU functions that runs its kernels on the
+// CPU device and on each GPU device there is (Metal, Vulkan, WebGPU,
+// CUDA), checks the results, and, except on js/wasm, writes every GPU
+// function's generated code to the current directory as NAME.spv,
+// NAME.metal, NAME.EXT.glsl, NAME.wgsl and, for kernels, NAME.cl.
+const runProgram = `package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+
+	"fgo/gpu"
+)
+
+const scale = 2
+
+//fgo:kernel workgroup(64)
+func saxpy(out gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	if i < uint32(len(out)) {
+		out[i] = a*x[i] + y[i]
+	}
+}
+
+type Params struct {
+	Offset gpu.Vec3[float32]
+	Count  int32
+	M      gpu.Mat4
+}
+
+type Item struct {
+	V     gpu.Vec4[float32]
+	A     [3]int32
+	Flags uint32
+}
+
+func clampAdd(a, b int32) (r int32) {
+	r = a + b
+	if r > 100 {
+		r = 100
+	}
+	return
+}
+
+func (it Item) sum() float32 { return it.V.X + it.V.Y + it.V.Z + it.V.W }
+
+// mix exercises the rest of the subset: structs, arrays, loops, break,
+// continue, short-circuit operators, integer ops, conversions, helpers
+// with named results, methods, matrices, atomics and min/max.
+//
+//fgo:kernel workgroup(8, 2)
+func mix(items gpu.Buffer[Item], counts gpu.Buffer[uint32], p Params, k uint32) {
+	id := gpu.GlobalInvocationID
+	i := id.Y*8 + id.X
+	if i >= uint32(len(items)) || id.X >= 8 {
+		return
+	}
+	it := items[i]
+	acc := int32(0)
+	for j := 0; j < 3; j++ {
+		if it.A[j] < 0 {
+			continue
+		}
+		if acc > 50 && j == 2 {
+			break
+		}
+		acc = clampAdd(acc, it.A[j]*scale)
+	}
+	for n := range p.Count {
+		acc += n % 3
+	}
+	acc = acc<<1>>1 ^ 0 &^ 0
+	it.A[0] = acc
+	it.A[1] = -it.A[1]
+	it.A[2] = max(it.A[2], int32(k), 7)
+	w := p.M.MulVec(it.V)
+	it.V = w.Add(gpu.Vec4[float32]{p.Offset.X, p.Offset.Y, p.Offset.Z, 0}).Scale(0.5)
+	it.V.W = it.sum() + float32(int32(gpu.Floor(1.75)))
+	it.Flags = it.Flags | uint32(gpu.Min(acc, 3))
+	items[i] = it
+	gpu.AtomicAdd(counts, 0, 1)
+	_ = gpu.AtomicAdd(counts, 1, it.Flags)
+}
+
+// misc covers the intrinsics and operators the other kernels don't. It
+// calls Barrier, so the CPU device refuses it.
+//
+//fgo:kernel workgroup(4, 4, 1)
+func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
+	lid := gpu.LocalInvocationID
+	wid := gpu.WorkgroupID
+	i := gpu.GlobalInvocationID.Y*4 + gpu.GlobalInvocationID.X + wid.X*0
+	// Barrier must be reached by every invocation (WGSL rejects it
+	// after the early return below).
+	gpu.Barrier()
+	if i >= uint32(len(out)) {
+		return
+	}
+	v := ints[i]
+	d := v.Dot(gpu.Vec4[int32]{1, 2, 3, 4})
+	w := v.Scale(2).Sub(gpu.Vec4[int32]{1, 1, 1, 1}).Div(gpu.Vec4[int32]{1, 1, 1, 1}).Mul(v)
+	u := uint32(gpu.Abs(d)) >> 1 << 2
+	n := gpu.Normalize(gpu.Cross(gpu.Vec3[float32]{1, 0, 0}, gpu.Vec3[float32]{0, 1, 0}))
+	f := gpu.Sqrt(float32(u)) + gpu.Ceil(0.5) + gpu.Sin(0) + gpu.Cos(0) + gpu.Exp(0) + gpu.Log(1) + gpu.Pow(2, 3) + gpu.Mix(0, 1, 0.5)
+	if !(f > 0) || lid.Z != 0 {
+		f = -f
+	}
+	ints[i] = w
+	out[i] = gpu.Vec4[float32]{n.X, n.Y, n.Z + float32(d%5), f + float32(^u&7)}
+}
+
+type pair struct {
+	A, B gpu.Vec2[float32]
+}
+
+func swapped(p pair) pair {
+	p.A, p.B = p.B, p.A
+	return p
+}
+
+func noop(x int32) {
+	if x < 0 {
+		return
+	}
+}
+
+func dbl(x int32) int32 { return 2 * x }
+
+// regs covers the rest of the code generation paths: run-time indexes
+// into local arrays, matrices and composite values, swaps between
+// variables held in registers, comparisons of booleans, a helper
+// returning a struct, one returning nothing, and nested calls.
+//
+//fgo:kernel workgroup(16)
+func regs(out gpu.Buffer[float32], flags gpu.Buffer[uint32]) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out)) {
+		return
+	}
+	var a [4]float32
+	for j := range 4 {
+		a[j] = float32(j) * 2
+	}
+	k := i % 4
+	a[k] = a[k] + 1
+	var m gpu.Mat4
+	m.Cols[k] = gpu.Vec4[float32]{1, 2, 3, 4}
+	m = m.Mul(m)
+	v := gpu.Vec2[float32]{float32(i), 1}
+	v.X, v.Y = v.Y, v.X
+	p := swapped(pair{A: v, B: gpu.Vec2[float32]{3, 4}})
+	odd := i%2 == 1
+	big := i > 7
+	noop(dbl(dbl(int32(i))))
+	f := a[k] + [3]float32{5, 6, 7}[k%3] + m.Cols[k].Y + p.A.X + p.B.X
+	if odd == big || !(f != f) && (odd || big) {
+		flags[i] = 1
+	} else {
+		flags[i] = 0
+	}
+	out[i] = f
+}
+
+// fill writes each element's index plus one, over a 3D grid.
+//
+//fgo:kernel workgroup(16, 4, 2)
+func fill(grid gpu.Buffer[uint32]) {
+	id := gpu.GlobalInvocationID
+	if id.X < 40 && id.Y < 6 && id.Z < 3 {
+		i := (id.Z*6+id.Y)*40 + id.X
+		grid[i] = i + 1
+	}
+}
+
+// load, store, axpy and tally take gpu.Buffer parameters. axpy passes
+// its buffers on to other helpers, and bufhelp calls load with different
+// buffers, so each backend gets one specialization per binding.
+func load(b gpu.Buffer[float32], i uint32) float32 {
+	if i >= uint32(len(b)) {
+		return 0
+	}
+	return b[i]
+}
+
+func store(b gpu.Buffer[float32], i uint32, v float32) { b[i] = v }
+
+func axpy(dst gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32], i uint32) {
+	store(dst, i, a*load(x, i)+load(y, i))
+}
+
+func tally(c gpu.Buffer[uint32], v float32) {
+	if v > 10 {
+		gpu.AtomicAdd(c, 0, 1)
+	}
+}
+
+//fgo:kernel workgroup(64)
+func bufhelp(out gpu.Buffer[float32], x, y gpu.Buffer[float32], counts gpu.Buffer[uint32], a float32) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out)) {
+		return
+	}
+	axpy(out, a, x, y, i)
+	out[i] += load(y, i+1) - load(x, i+1)
+	tally(counts, out[i])
+}
+
+func runBufhelp(dev *gpu.Device) (gpu.Buffer[float32], gpu.Buffer[uint32]) {
+	const n = 100
+	x, y, out := gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n)
+	for i := range n {
+		x[i], y[i] = float32(i), float32(3*i)
+	}
+	counts := gpu.NewBuffer[uint32](1)
+	err := gpu.Launch5(dev, gpu.Threads(n), bufhelp, out, x, y, counts, 2)
+	check(err == nil, "%s: bufhelp: %v", dev, err)
+	return out, counts
+}
+
+type Stat struct {
+	Sum, Max float32
+}
+
+// reduce sums and takes the maximum of each workgroup's 64 elements of in
+// with tree reductions in workgroup-shared memory, and writes them to
+// out[2*w] and out[2*w+1] for workgroup w.
+//
+//fgo:kernel workgroup(64)
+func reduce(out, in gpu.Buffer[float32]) {
+	var sums gpu.Shared[[64]float32]
+	var maxes gpu.Shared[[64]float32]
+	var stat gpu.Shared[Stat]
+	lid := gpu.LocalInvocationID.X
+	i := gpu.GlobalInvocationID.X
+	v := float32(0)
+	if i < uint32(len(in)) {
+		v = in[i]
+	}
+	sums.V[lid] = v
+	maxes.V[lid] = v
+	gpu.Barrier()
+	for s := uint32(32); s > 0; s >>= 1 {
+		if lid < s {
+			sums.V[lid] += sums.V[lid+s]
+			maxes.V[lid] = gpu.Max(maxes.V[lid], maxes.V[lid+s])
+		}
+		gpu.Barrier()
+	}
+	if lid == 0 {
+		stat.V = Stat{Sum: sums.V[0]}
+		stat.V.Max = maxes.V[0]
+	}
+	gpu.Barrier()
+	if lid == 1 {
+		// Another invocation reads what invocation 0 wrote.
+		st := stat.V
+		all := maxes.V
+		w := gpu.WorkgroupID.X
+		out[2*w] = st.Sum
+		out[2*w+1] = gpu.Min(st.Max, all[0])
+	}
+}
+
+// scratch uses a shared scalar without Barrier, so only the shared
+// memory makes the CPU device refuse it.
+//
+//fgo:kernel workgroup(1)
+func scratch(out gpu.Buffer[uint32]) {
+	var n gpu.Shared[uint32]
+	n.V = 7
+	out[gpu.GlobalInvocationID.X] = n.V
+}
+
+type Uniforms struct {
+	MVP  gpu.Mat4
+	Tint gpu.Vec4[float32]
+}
+
+type Varying struct {
+	Color gpu.Vec4[float32]
+	UV    gpu.Vec2[float32]
+	Depth float32
+}
+
+//fgo:vertex
+func vert(pos gpu.Vec3[float32], color gpu.Vec4[float32], uv gpu.Vec2[float32], u Uniforms) (gpu.Vec4[float32], Varying) {
+	p := u.MVP.MulVec(gpu.Vec4[float32]{pos.X, pos.Y, pos.Z, 1})
+	return p, Varying{Color: color.Mul(u.Tint), UV: uv, Depth: p.Z + float32(gpu.VertexIndex)*0}
+}
+
+//fgo:fragment
+func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	c := gpu.Sample(tex, samp, v.UV).Mul(v.Color)
+	if v.Depth > 1 || gpu.FragCoord.X < 0 {
+		c.W = gpu.Clamp(c.W*gpu.Length(gpu.Vec3[float32]{1, 2, 2}), 0, 1)
+	}
+	return c
+}
+
+func check(cond bool, format string, args ...any) {
+	if !cond {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		os.Exit(1)
+	}
+}
+
+func dump(name, ext string, source func(gpu.Backend) (string, error)) {
+	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
+	if ext == "comp" {
+		files[gpu.OpenCL] = name + ".cl"
+	} else {
+		_, err := source(gpu.OpenCL)
+		check(err != nil && strings.Contains(err.Error(), "OpenCL runs only kernels"), "%s: OpenCL source of a shader: %v", name, err)
+	}
+	for b, file := range files {
+		src, err := source(b)
+		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
+		check(os.WriteFile(file, []byte(src), 0o666) == nil, "write %s", file)
+	}
+	src, err := source(gpu.PTX)
+	if ext != "comp" {
+		check(err != nil && src == "", "%s: PTX for a shader: %q, %v", name, src, err)
+		return
+	}
+	check(err == nil && strings.Contains(src, ".entry fgo_"+name+"("), "%s: no PTX source: %v", name, err)
+	check(os.WriteFile(name+".ptx", []byte(src), 0o666) == nil, "write %s.ptx", name)
+}
+
+func runAll(dev *gpu.Device) (gpu.Buffer[float32], gpu.Buffer[Item], gpu.Buffer[uint32]) {
+	const n = 1000
+	x, y, out := gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n)
+	for i := range n {
+		x[i], y[i] = float32(i), float32(3*i)
+	}
+	err := gpu.Launch4(dev, gpu.Threads(n), saxpy, out, 2, x, y)
+	check(err == nil, "%s: saxpy: %v", dev, err)
+
+	items := gpu.NewBuffer[Item](13)
+	for i := range items {
+		items[i] = Item{V: gpu.Vec4[float32]{float32(i), 1, 2, 3}, A: [3]int32{int32(i), int32(-i), int32(i % 5)}, Flags: uint32(i) << 4}
+	}
+	counts := gpu.NewBuffer[uint32](2)
+	var id gpu.Mat4
+	for c := range 4 {
+		var col gpu.Vec4[float32]
+		switch c {
+		case 0:
+			col.X = 1
+		case 1:
+			col.Y = 2
+		case 2:
+			col.Z = 1
+		case 3:
+			col.W = 1
+		}
+		id.Cols[c] = col
+	}
+	p := Params{Offset: gpu.Vec3[float32]{1, 2, 3}, Count: 5, M: id}
+	err = gpu.Launch4(dev, gpu.Size{8, 2, 1}, mix, items, counts, p, 9)
+	check(err == nil, "%s: mix: %v", dev, err)
+	return out, items, counts
+}
+
+// gpuDevices returns the GPU devices this machine has, by name.
+func gpuDevices() (names []string, devs []*gpu.Device) {
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}, {"cuda", gpu.CUDA}} {
+		dev, err := d.open()
+		if err != nil {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		names, devs = append(names, d.name), append(devs, dev)
+	}
+	return
+}
+
+func main() {
+	out, items, counts := runAll(gpu.CPU())
+	for i := range out {
+		check(out[i] == float32(5*i), "cpu: out[%d] = %v", i, out[i])
+	}
+	check(counts[0] == 13, "cpu: counts[0] = %d", counts[0])
+	bout, bcounts := runBufhelp(gpu.CPU())
+	over := uint32(0)
+	for i := range bout {
+		want := float32(5 * i)
+		if i+1 < len(bout) {
+			want += float32(2 * (i + 1))
+		}
+		check(bout[i] == want, "cpu: bufhelp out[%d] = %v, want %v", i, bout[i], want)
+		if want > 10 {
+			over++
+		}
+	}
+	check(bcounts[0] == over, "cpu: bufhelp counts[0] = %d, want %d", bcounts[0], over)
+	_, err := gpu.NewPipeline(vert, frag)
+	check(err == nil, "NewPipeline: %v", err)
+	mout, mints := gpu.NewBuffer[gpu.Vec4[float32]](16), gpu.NewBuffer[gpu.Vec4[int32]](16)
+	err = gpu.Launch2(gpu.CPU(), gpu.Size{4, 4, 1}, misc, mout, mints)
+	check(err != nil && err.Error() == "gpu: the CPU device cannot run misc, which calls Barrier", "CPU misc: %v", err)
+
+	rout, rflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
+	check(gpu.Launch2(gpu.CPU(), gpu.Threads(16), regs, rout, rflags) == nil, "cpu: regs")
+
+	names, devs := gpuDevices()
+	for d, dev := range devs {
+		name := names[d]
+		gout2, gflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
+		check(gpu.Launch2(dev, gpu.Threads(16), regs, gout2, gflags) == nil, "%s: regs", name)
+		for i := range rout {
+			check(gout2[i] == rout[i] && gflags[i] == rflags[i], "%s: regs[%d] = %v, %v; cpu %v, %v", name, i, gout2[i], gflags[i], rout[i], rflags[i])
+		}
+		// Concurrent launches. On Metal each one pushes and pops an
+		// autorelease pool, which must happen on the same thread.
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				x, y, out := gpu.NewBuffer[float32](256), gpu.NewBuffer[float32](256), gpu.NewBuffer[float32](256)
+				for range 50 {
+					err := gpu.Launch4(dev, gpu.Threads(256), saxpy, out, float32(g), x, y)
+					check(err == nil, "%s: concurrent saxpy: %v", name, err)
+				}
+			}()
+		}
+		wg.Wait()
+		gout, gitems, gcounts := runAll(dev)
+		for i := range out {
+			check(gout[i] == out[i], "%s: out[%d] = %v, cpu %v", name, i, gout[i], out[i])
+		}
+		for i := range items {
+			check(gitems[i] == items[i], "%s: items[%d] = %+v, cpu %+v", name, i, gitems[i], items[i])
+		}
+		check(gcounts[0] == counts[0] && gcounts[1] == counts[1], "%s: counts = %v, cpu %v", name, gcounts, counts)
+		gbout, gbcounts := runBufhelp(dev)
+		for i := range bout {
+			check(gbout[i] == bout[i], "%s: bufhelp out[%d] = %v, cpu %v", name, i, gbout[i], bout[i])
+		}
+		check(gbcounts[0] == bcounts[0], "%s: bufhelp counts = %v, cpu %v", name, gbcounts, bcounts)
+		pl, err := gpu.NewPipeline(vert, frag)
+		check(err == nil, "NewPipeline: %v", err)
+		check(pl.Compile(dev) == nil, "%s: compiling the pipeline: %v", name, pl.Compile(dev))
+
+		for i := range mints {
+			mints[i] = gpu.Vec4[int32]{int32(i), -1, 2, 3}
+		}
+		err = gpu.Launch2(dev, gpu.Size{4, 4, 1}, misc, mout, mints)
+		check(err == nil, "%s: misc: %v", name, err)
+		// n = (0, 0, 1), d = i - 2 + 6 + 12 = i + 16.
+		for i := range mout {
+			d := int32(i) + 16
+			check(mout[i].X == 0 && mout[i].Z == 1+float32(d%5) && mints[i] == gpu.Vec4[int32]{int32(i) * (2*int32(i) - 1), 3, 6, 15}, "%s: misc[%d] = %v, %v", name, i, mout[i], mints[i])
+		}
+
+		// Empty buffers, and a launch larger than one workgroup in every
+		// dimension.
+		empty := gpu.NewBuffer[float32](0)
+		err = gpu.Launch4(dev, gpu.Threads(64), saxpy, empty, 2, empty, empty)
+		check(err == nil, "%s: empty launch: %v", name, err)
+		grid := gpu.NewBuffer[uint32](40 * 6 * 3)
+		err = gpu.Launch1(dev, gpu.Size{40, 6, 3}, fill, grid)
+		check(err == nil, "%s: fill: %v", name, err)
+		for i, v := range grid {
+			check(v == uint32(i)+1, "%s: grid[%d] = %d", name, i, v)
+		}
+		fmt.Printf("%s: ok\n", name)
+	}
+
+	const nin = 1000
+	in, sums := gpu.NewBuffer[float32](nin), gpu.NewBuffer[float32](2*((nin+63)/64))
+	for i := range in {
+		in[i] = float32(i%37) - 5
+	}
+	err = gpu.Launch2(gpu.CPU(), gpu.Threads(nin), reduce, sums, in)
+	check(err != nil && err.Error() == "gpu: the CPU device cannot run reduce, which calls Barrier", "CPU reduce: %v", err)
+	err = gpu.Launch1(gpu.CPU(), gpu.Threads(1), scratch, gpu.NewBuffer[uint32](1))
+	check(err != nil && err.Error() == "gpu: the CPU device cannot run scratch, which uses workgroup shared memory", "CPU scratch: %v", err)
+	for d, dev := range devs {
+		name := names[d]
+		err = gpu.Launch2(dev, gpu.Threads(nin), reduce, sums, in)
+		check(err == nil, "%s: reduce: %v", name, err)
+		for w := range len(sums) / 2 {
+			sum, mx := float32(0), float32(-5)
+			for i := w * 64; i < min(nin, (w+1)*64); i++ {
+				sum += in[i]
+				mx = max(mx, in[i])
+			}
+			check(sums[2*w] == sum && sums[2*w+1] == mx, "%s: reduce group %d = %v, %v; want %v, %v", name, w, sums[2*w], sums[2*w+1], sum, mx)
+		}
+		sc := gpu.NewBuffer[uint32](3)
+		err = gpu.Launch1(dev, gpu.Threads(3), scratch, sc)
+		check(err == nil && sc[0] == 7 && sc[1] == 7 && sc[2] == 7, "%s: scratch = %v, %v", name, sc, err)
+		fmt.Printf("%s: shared ok\n", name)
+	}
+
+	if runtime.GOOS == "js" {
+		// A browser has no file system to write the code to.
+		fmt.Println("ok")
+		return
+	}
+	dump("saxpy", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(saxpy, b) })
+	dump("reduce", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(reduce, b) })
+	dump("scratch", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(scratch, b) })
+	dump("mix", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(mix, b) })
+	dump("misc", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(misc, b) })
+	dump("regs", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(regs, b) })
+	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
+	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
+	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
+	entry, _ := gpu.EntryPoint(mix)
+	check(entry == "fgo_mix", "entry point %q", entry)
+	wx, wy, wz, _ := gpu.WorkgroupSize(mix)
+	check(wx == 8 && wy == 2 && wz == 1, "workgroup size %d %d %d", wx, wy, wz)
+	fmt.Println("ok")
+}
+`
+
+// TestGPURun builds and runs runProgram, then checks the code it writes
+// out with whichever of the backends' own validators are installed:
+// spirv-val, glslangValidator, the Metal compiler, naga, clang for
+// OpenCL C and ptxas for PTX.
+func TestGPURun(t *testing.T) {
+	testenv.MustHaveGoRun(t)
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gpurun\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(runProgram), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "run", ".")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
+		if !bytes.Contains(out, []byte("metal: ok")) || !bytes.Contains(out, []byte("metal: shared ok")) {
+			t.Errorf("Metal did not run")
+		}
+	}
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: ok")) || !bytes.Contains(out, []byte("vulkan: shared ok"))) {
+		t.Errorf("Vulkan did not run")
+	}
+	if os.Getenv("FORGO_GPU_REQUIRE_CUDA") != "" && (!bytes.Contains(out, []byte("cuda: ok")) || !bytes.Contains(out, []byte("cuda: shared ok"))) {
+		t.Errorf("CUDA did not run")
+	}
+
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	for _, n := range names {
+		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(spv) < 20 || binary.LittleEndian.Uint32(spv) != 0x07230203 {
+			t.Errorf("%s.spv is not a SPIR-V module", n.name)
+		}
+		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
+		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
+		validate(t, dir, "naga", n.name+".wgsl")
+		if n.stage == "comp" {
+			validateOpenCL(t, dir, n.name+".cl")
+			validate(t, dir, "ptxas", "-arch=sm_75", "-o", os.DevNull, n.name+".ptx")
+		}
+		if runtime.GOOS == "darwin" {
+			if _, err := exec.LookPath("xcrun"); err == nil {
+				validate(t, dir, "xcrun", "-sdk", "macosx", "metal", "-c", n.name+".metal", "-o", os.DevNull)
+			}
+		}
+	}
+}
+
+// validateOpenCL checks the OpenCL C file with clang for OpenCL C 1.2 and
+// 3.0 and, when the SPIR-V translator is installed, compiles it to an
+// OpenCL SPIR-V module and checks that with spirv-val.
+func validateOpenCL(t *testing.T, dir, file string) {
+	t.Helper()
+	for _, std := range []string{"CL1.2", "CL3.0"} {
+		validate(t, dir, "clang", "-x", "cl", "-cl-std="+std, "-Xclang", "-finclude-default-header", "-fsyntax-only", "-Werror", file)
+	}
+	if _, err := exec.LookPath("llvm-spirv"); err != nil {
+		return
+	}
+	if _, err := exec.LookPath("spirv-val"); err != nil {
+		return
+	}
+	validate(t, dir, "clang", "-x", "cl", "-cl-std=CL2.0", "-Xclang", "-finclude-default-header", "--target=spirv64", "-c", "-o", file+".spv", file)
+	validate(t, dir, "spirv-val", "--target-env", "opencl2.2", file+".spv")
+}
+
+// validate runs a validator when it is installed.
+func validate(t *testing.T, dir, tool string, args ...string) {
+	t.Helper()
+	if _, err := exec.LookPath(tool); err != nil {
+		t.Logf("%s not installed; skipping %v", tool, args)
+		return
+	}
+	cmd := exec.Command(tool, args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if bytes.Contains(out, []byte("missing Metal Toolchain")) {
+			t.Logf("%s: the Metal toolchain is not installed; skipping %v", tool, args)
+			return
+		}
+		src, _ := os.ReadFile(filepath.Join(dir, args[len(args)-1]))
+		if strings.HasSuffix(args[len(args)-1], ".spv") || args[len(args)-1] == os.DevNull {
+			src = nil
+		}
+		t.Errorf("%s %v: %v\n%s\n%s", tool, args, err, out, src)
+	}
+}
+
+// renderProgram draws two quads into a 32×32 target on the Metal device,
+// each from the same unit-square vertex buffer moved by a vertex shader
+// uniform: on the left, vertex colors interpolated across the quad and
+// tinted by a fragment shader uniform; on the right, a 4×4 texture
+// sampled with a repeating, nearest-texel sampler. It compares every
+// pixel against a reference image computed on the host from the same
+// scene. It then draws the same scene from several goroutines at once,
+// which moves the drawing goroutines between OS threads.
+const renderProgram = `package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"sync"
+
+	"fgo/gpu"
+)
+
+type Transform struct {
+	Scale  gpu.Vec2[float32]
+	Offset gpu.Vec2[float32]
+}
+
+type Tint struct{ Color gpu.Vec4[float32] }
+
+type Shaded struct{ Color gpu.Vec3[float32] }
+
+type Textured struct{ UV gpu.Vec2[float32] }
+
+func place(pos gpu.Vec2[float32], xf Transform) gpu.Vec4[float32] {
+	p := pos.Mul(xf.Scale).Add(xf.Offset)
+	return gpu.Vec4[float32]{p.X, p.Y, 0, 1}
+}
+
+//fgo:vertex
+func shadedVert(pos gpu.Vec2[float32], color gpu.Vec3[float32], xf Transform) (gpu.Vec4[float32], Shaded) {
+	return place(pos, xf), Shaded{color}
+}
+
+//fgo:fragment
+func shadedFrag(v Shaded, t Tint) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{v.Color.X, v.Color.Y, v.Color.Z, 1}.Mul(t.Color)
+}
+
+//fgo:vertex
+func texVert(pos gpu.Vec2[float32], uv gpu.Vec2[float32], xf Transform) (gpu.Vec4[float32], Textured) {
+	return place(pos, xf), Textured{uv}
+}
+
+//fgo:fragment
+func texFrag(v Textured, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, v.UV)
+}
+
+const size = 32
+
+func check(cond bool, format string, args ...any) {
+	if !cond {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		os.Exit(1)
+	}
+}
+
+func texel(tx, ty int) [4]byte {
+	return [4]byte{byte(60 * tx), byte(60 * ty), byte(255 * ((tx + ty) % 2)), 255}
+}
+
+func unorm(v float64) byte { return byte(v*255 + 0.5) }
+
+// reference returns the expected color of pixel (x, y).
+func reference(x, y int) [4]byte {
+	if x < size/2 {
+		// The left quad spans 16 pixels from red to green, tinted by
+		// (1, 0.5, 1, 1).
+		u := (float64(x) + 0.5) / (size / 2)
+		return [4]byte{unorm(1 - u), unorm(0.5 * u), 0, 255}
+	}
+	// The right quad's u runs from 0 to 2 across it and its v from 0 at
+	// the top to 1, over a 4×4 texture that repeats.
+	u := 2 * (float64(x-size/2) + 0.5) / (size / 2)
+	v := (float64(y) + 0.5) / size
+	return texel(int(u*4)%4, int(v*4))
+}
+
+func main() {
+	dev, err := gpu.Metal()
+	if err != nil {
+		fmt.Println("metal:", err)
+		return
+	}
+	shaded, err := gpu.NewPipeline(shadedVert, shadedFrag)
+	check(err == nil, "NewPipeline: %v", err)
+	textured, err := gpu.NewPipeline(texVert, texFrag)
+	check(err == nil, "NewPipeline: %v", err)
+
+	// Two triangles covering the unit square, with y up.
+	square := gpu.Buffer[gpu.Vec2[float32]]{{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}}
+	colors := gpu.NewBuffer[gpu.Vec3[float32]](len(square))
+	uvs := gpu.NewBuffer[gpu.Vec2[float32]](len(square))
+	for i, p := range square {
+		colors[i] = gpu.Vec3[float32]{1 - p.X, p.X, 0}
+		uvs[i] = gpu.Vec2[float32]{2 * p.X, 1 - p.Y}
+	}
+	var pix []byte
+	for ty := range 4 {
+		for tx := range 4 {
+			c := texel(tx, ty)
+			pix = append(pix, c[:]...)
+		}
+	}
+	tex, err := gpu.NewTexture2D(4, 4, pix)
+	check(err == nil, "NewTexture2D: %v", err)
+
+	left := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{-1, -1}}
+	right := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{0, -1}}
+	// scene draws both quads into a new target.
+	scene := func() (*gpu.Target, error) {
+		target := gpu.NewTarget(size, size)
+		target.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
+		err := shaded.Draw(dev, target, len(square),
+			gpu.VertexArgs(shadedVert, square, colors, left),
+			gpu.FragmentArgs(shadedFrag, Tint{gpu.Vec4[float32]{1, 0.5, 1, 1}}))
+		if err != nil {
+			return nil, fmt.Errorf("drawing the shaded quad: %v", err)
+		}
+		err = textured.Draw(dev, target, len(square),
+			gpu.VertexArgs(texVert, square, uvs, right),
+			gpu.FragmentArgs(texFrag, tex, gpu.Sampler{Filter: gpu.Nearest, Address: gpu.Repeat}))
+		if err != nil {
+			return nil, fmt.Errorf("drawing the textured quad: %v", err)
+		}
+		return target, nil
+	}
+	// differing returns how many pixels of target differ from the
+	// reference, printing the first few if verbose.
+	differing := func(target *gpu.Target, verbose bool) int {
+		bad := 0
+		for y := range size {
+			for x := range size {
+				want := reference(x, y)
+				got := target.Pix[4*(y*size+x):][:4]
+				for c := range 4 {
+					if d := int(got[c]) - int(want[c]); d < -2 || d > 2 {
+						if verbose && bad < 10 {
+							fmt.Fprintf(os.Stderr, "pixel (%d, %d) = %v, want %v\n", x, y, got, want)
+						}
+						bad++
+						break
+					}
+				}
+			}
+		}
+		return bad
+	}
+	target, err := scene()
+	check(err == nil, "metal: %v", err)
+	bad := differing(target, true)
+	check(bad == 0, "metal: %d of %d pixels differ from the reference", bad, size*size)
+
+	// Each draw holds an Objective-C autorelease pool, which belongs to
+	// an OS thread. Draw from several goroutines at once, yielding
+	// between draws, so drawing goroutines move between threads.
+	var wg sync.WaitGroup
+	failures := make(chan string, 8)
+	for range 8 {
+		wg.Go(func() {
+			for range 25 {
+				target, err := scene()
+				if err != nil {
+					failures <- err.Error()
+					return
+				}
+				if bad := differing(target, false); bad != 0 {
+					failures <- fmt.Sprintf("%d of %d pixels differ from the reference", bad, size*size)
+					return
+				}
+				runtime.Gosched()
+			}
+		})
+	}
+	wg.Wait()
+	close(failures)
+	for f := range failures {
+		check(false, "metal: concurrent draw: %s", f)
+	}
+
+	err = shaded.Draw(gpu.CPU(), target, 3, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
+	check(err != nil && err.Error() == "gpu: cpu cannot run shaders", "CPU draw: %v", err)
+	err = shaded.Draw(dev, target, 3, gpu.VertexArgs(texVert, square, uvs, left), gpu.FragmentArgs(shadedFrag, Tint{}))
+	check(err != nil && err.Error() == "gpu: arguments for texVert passed to a pipeline whose vertex shader is shadedVert", "mismatched draw: %v", err)
+	err = shaded.Draw(dev, target, 9, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
+	check(err != nil && err.Error() == "gpu: vertex attribute buffer 0 of shadedVert holds 6 elements, fewer than the 9 vertices drawn", "short draw: %v", err)
+	err = textured.Draw(dev, target, 6, gpu.VertexArgs(texVert, square, uvs, right), gpu.FragmentArgs(texFrag, gpu.Texture2D{}, gpu.Sampler{}))
+	check(err != nil && err.Error() == "gpu: parameter 1 of texFrag needs a texture made by NewTexture2D", "draw without a texture: %v", err)
+	fmt.Println("render: ok")
+}
+`
+
+// TestGPURender builds and runs renderProgram, which draws with two
+// vertex/fragment pipelines on the Metal device and compares the image
+// against a reference.
+func TestGPURender(t *testing.T) {
+	testenv.MustHaveGoRun(t)
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gpurender\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(renderProgram), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "run", ".")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(out, []byte("render: ok")) {
+		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
+			t.Errorf("Metal did not render")
+		}
+		t.Skipf("no Metal device: %s", out)
+	}
+}

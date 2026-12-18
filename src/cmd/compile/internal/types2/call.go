@@ -8,6 +8,8 @@ package types2
 
 import (
 	"cmd/compile/internal/syntax"
+	"go/constant"
+	"internal/fgoeval"
 	. "internal/types/errors"
 	"strings"
 )
@@ -172,7 +174,10 @@ func (check *Checker) instantiateSignature(pos syntax.Pos, expr syntax.Expr, typ
 func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 	var inst *syntax.IndexExpr // function instantiation, if any
 	if iexpr, _ := call.Fun.(*syntax.IndexExpr); iexpr != nil {
-		if check.indexExpr(x, iexpr) {
+		check.forgoEnumCall = syntax.Unparen(iexpr.X) // forgo: variant constructors must be called
+		ok := check.indexExpr(x, iexpr)
+		check.forgoEnumCall = nil
+		if ok {
 			// Delay function instantiation to argument checking,
 			// where we combine type and value arguments for type
 			// inference.
@@ -182,7 +187,9 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		x.expr = iexpr
 		check.record(x)
 	} else {
+		check.forgoEnumCall = syntax.Unparen(call.Fun) // forgo: variant constructors must be called
 		check.exprOrType(x, call.Fun, true)
+		check.forgoEnumCall = nil
 	}
 	// x.typ may be generic
 
@@ -711,7 +718,7 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		indirect bool
 	)
 
-	sel := e.Sel.Value
+	sel := fgoeval.Unqualified(e.Sel.Value) // forgo: qualified names
 	// If the identifier refers to a package, handle everything here
 	// so we don't need a "package" mode for operands: package names
 	// can only appear in qualified identifiers which are mapped to
@@ -809,7 +816,9 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		}
 	}
 
-	check.exprOrType(x, e.X, false)
+	if check.forgoEnumSelector(x, e) { // forgo: enum variants; otherwise check.exprOrType(x, e.X, false)
+		return
+	}
 	switch x.mode() {
 	case builtin:
 		check.errorf(e.Pos(), UncalledBuiltin, "invalid use of %s in selector expression", x)
@@ -844,7 +853,7 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		goto Error
 	}
 
-	obj, index, indirect = lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, sel, false)
+	obj, index, indirect = lookupFieldOrMethod(x.typ(), x.mode() == variable, check.forgoLookupPkg(x.typ(), e.Sel.Value), sel, false) // forgo: enum positional fields
 	if obj == nil {
 		// Don't report another error if the underlying type was invalid (go.dev/issue/49541).
 		if !isValid(x.typ().Underlying()) {
@@ -877,6 +886,32 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		goto Error
 	}
 	// obj != nil
+
+	if check.forgoEnumFieldSelect(x, e, obj, index) { // forgo: enum representations are closed
+		goto Error
+	}
+
+	// forgo: x.Field on a composite constant (a struct value folded by the
+	// comptime interpreter, see go/constant's Composite kind) is itself a
+	// constant -- fold it now instead of falling through to the ordinary
+	// (runtime-value) field-selection logic below, so it can be used
+	// anywhere Go requires a constant expression (another const, an array
+	// length, a case label, ...), not just inside the const declaration
+	// that produced it. Only a direct (non-embedded, non-pointer) field of
+	// a struct-shaped composite folds this way; anything else (a promoted
+	// field via embedding) falls through to ordinary selection.
+	if _, isVar := obj.(*Var); isVar && len(index) == 1 && !indirect &&
+		x.mode() == constant_ && x.val != nil && x.val.Kind() == constant.Composite && !constant.CompositeIsArray(x.val) {
+		if fv, ok := constant.CompositeField(x.val, sel); ok {
+			check.recordSelection(e, FieldVal, x.typ(), obj, index, indirect)
+			fieldType := obj.(*Var).typ
+			x.mode_ = constant_
+			x.typ_ = fieldType
+			x.val = fv
+			x.expr = e
+			return
+		}
+	}
 
 	switch obj := obj.(type) {
 	case *Var:

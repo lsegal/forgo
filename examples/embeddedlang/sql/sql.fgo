@@ -1,0 +1,140 @@
+// Package sql checks SQL queries when the package that has them is compiled.
+// It is an ordinary library: forgo knows nothing about SQL.
+//
+//	users := sql.Query(ctx, db, `
+//		SELECT id, email FROM users WHERE id = ${userID}
+//	`)?
+//
+// The tables are those that the .sql files in the directory migrations next to
+// the calling package create. Migrations can have CREATE TABLE and ALTER TABLE
+// with ADD COLUMN or DROP COLUMN. Queries are SELECT statements on one table,
+// with WHERE, ORDER BY and LIMIT; see parseQuery for the grammar.
+//
+// The types of columns are
+//
+//	uuid         uuid.UUID
+//	text         string
+//	integer      int32
+//	bigint       int64
+//	boolean      bool
+//	timestamptz  time.Time
+//
+// and pointers to those in the result if the column can be NULL.
+package sql
+
+import (
+	"comptime/ast"
+	"context"
+	"strconv"
+	"time"
+
+	"example.com/sql/uuid"
+)
+
+// A DB runs queries. Parameters are $1, $2 and so on.
+type DB interface {
+	Query(ctx context.Context, query string, args ...any) (Rows, error)
+}
+
+// Rows is the result of a query. Scan is as in database/sql.
+type Rows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+	Close() error
+}
+
+// Query runs the query in text, a string literal, and returns its rows and an
+// error. The rows are a slice of structs with a field for each column. The
+// holes in text are parameters, which have to be assignable to the type of the
+// column that they are compared with.
+//
+//fgo:macro typed
+func Query(ctx, db, text ast.Node) ast.Node {
+	parts := text.Parts()
+	var texts []string
+	for i := 0; i < len(parts); i += 2 {
+		texts = append(texts, parts[i].StringValue())
+	}
+	s := readSchema("migrations")
+	if s.err != "" {
+		text.Error(s.err)
+		return ast.None()
+	}
+	q, errs := parseQuery(s, texts)
+	for _, e := range errs {
+		if e.tok.kind == holeToken {
+			parts[2*e.tok.part+1].Error(e.msg)
+		} else {
+			parts[2*e.tok.part].ErrorRange(e.tok.start, e.tok.end, e.msg)
+		}
+	}
+
+	// Names in a template mean what they do here, not where Query is called.
+	types := map[string]ast.Node{
+		"uuid":        Quote(func() { uuid.UUID }),
+		"text":        Quote(func() { string }),
+		"integer":     Quote(func() { int32 }),
+		"bigint":      Quote(func() { int64 }),
+		"boolean":     Quote(func() { bool }),
+		"timestamptz": Quote(func() { time.Time }),
+	}
+
+	// Check the holes, and make them the parameters of a function.
+	params := []ast.Node{
+		ast.Field(ast.Ident("ctx"), Quote(func() { context.Context })),
+		ast.Field(ast.Ident("db"), Quote(func() { DB })),
+	}
+	args := []ast.Node{ctx, db}
+	values := []ast.Node{ast.Ident("ctx"), ast.Lit(q.text)}
+	for i, c := range q.holes {
+		if c.typ == "" {
+			continue // there is an error before it
+		}
+		hole := parts[2*i+1]
+		want := types[c.typ].Type()
+		if !hole.AssignableTo(want) {
+			hole.Error("cannot use " + hole.Type().String() + " for " + c.name + " (" + c.typ + "), which needs " + want.String())
+		}
+		name := ast.Ident("arg" + strconv.Itoa(i+1))
+		params = append(params, ast.Field(name, types[c.typ]))
+		args = append(args, hole)
+		values = append(values, name)
+	}
+
+	// The row, and where to scan each of its columns to.
+	row := ast.Ident("row")
+	var fields []ast.Node
+	var dests []ast.Node
+	for _, c := range q.columns {
+		typ := types[c.typ]
+		if c.nullable {
+			typ = ast.PointerType(typ)
+		}
+		name := ast.Ident(fieldName(c.name))
+		fields = append(fields, ast.Field(name, typ))
+		dests = append(dests, ast.Unary("&", ast.Selector(row, name)))
+	}
+	rowType := ast.StructType(fields...)
+
+	query := ast.Ident("query")
+	rows := ast.Ident("rows")
+	call := ast.Call(ast.Selector(ast.Ident("db"), ast.Ident("Query")), values...)
+	scan := ast.Call(ast.Selector(rows, ast.Ident("Scan")), dests...)
+	ast.Declare(ast.FuncDecl(query,
+		ast.FuncType(params, []ast.Node{
+			ast.Field(ast.Ident("list"), ast.SliceType(rowType)),
+			ast.Field(ast.Ident("err"), Quote(func() { error })),
+		}),
+		Quote(func() {
+			rows := Splice(call)?
+			defer rows.Close()
+			for rows.Next() {
+				row := Splice(ast.Composite(rowType))
+				Splice(scan)?
+				list = append(list, row)
+			}
+			return list, rows.Err()
+		})))
+	return ast.Call(query, args...)
+}

@@ -31,8 +31,17 @@ func (check *Checker) isTerminating(s syntax.Stmt, label string) bool {
 			return true
 		}
 
+		if list, ok := check.forgoTypedStmt(s.X); ok { // forgo
+			return check.isTerminatingList(list, "")
+		}
+
 	case *syntax.ReturnStmt:
 		return true
+
+	case *syntax.ThrowStmt: // forgo: lowers to a return
+		return true
+
+	case *syntax.PostfixIfStmt: // forgo: has no else branch
 
 	case *syntax.BranchStmt:
 		if s.Tok == syntax.Goto || s.Tok == syntax.Fallthrough {
@@ -42,6 +51,11 @@ func (check *Checker) isTerminating(s syntax.Stmt, label string) bool {
 	case *syntax.BlockStmt:
 		return check.isTerminatingList(s.List, "")
 
+	case *syntax.WithStmt:
+		// forgo: with lowers to a block ending in its body, when the body
+		// is terminating.
+		return check.isTerminating(s.Body, "")
+
 	case *syntax.IfStmt:
 		if s.Else != nil &&
 			check.isTerminating(s.Then, "") &&
@@ -50,7 +64,7 @@ func (check *Checker) isTerminating(s syntax.Stmt, label string) bool {
 		}
 
 	case *syntax.SwitchStmt:
-		return check.isTerminatingSwitch(s.Body, label)
+		return check.isTerminatingSwitch(s.Body, label) || check.forgoEnumTerminating(s, label) // forgo
 
 	case *syntax.SelectStmt:
 		for _, cc := range s.Body {
@@ -112,8 +126,11 @@ func hasBreak(s syntax.Stmt, label string, implicit bool) bool {
 
 	case *syntax.DeclStmt, *syntax.EmptyStmt, *syntax.ExprStmt,
 		*syntax.SendStmt, *syntax.AssignStmt, *syntax.CallStmt,
-		*syntax.ReturnStmt:
+		*syntax.ReturnStmt, *syntax.ThrowStmt: // forgo: ThrowStmt
 		// no chance
+
+	case *syntax.PostfixIfStmt: // forgo
+		return hasBreak(s.Stmt, label, implicit)
 
 	case *syntax.LabeledStmt:
 		return hasBreak(s.Stmt, label, implicit)
@@ -130,6 +147,9 @@ func hasBreak(s syntax.Stmt, label string, implicit bool) bool {
 
 	case *syntax.BlockStmt:
 		return hasBreakList(s.List, label, implicit)
+
+	case *syntax.WithStmt: // forgo
+		return hasBreak(s.Body, label, implicit)
 
 	case *syntax.IfStmt:
 		if hasBreak(s.Then, label, implicit) ||

@@ -1,0 +1,104 @@
+// A persistent insert whose nil test reads a field above the branch that
+// passes it on (#202): the reused node takes its fields instead of
+// counting them, and a node with a slice field it leaves empty is
+// rebuilt without clearing its memory first. Old versions of the tree
+// are kept alive now and then, so the drops also see shared nodes, whose
+// fields must be counted for the new node, and nothing may leak once
+// every version is gone.
+package main
+
+import (
+	"fmt"
+
+	"fgo/nogc"
+)
+
+type Chunk struct {
+	Max         int32
+	Keys        []int32
+	Left, Right *Chunk
+}
+
+func insertKey(t *Chunk, k int32) *Chunk {
+	if t == nil {
+		return &Chunk{Max: k, Keys: []int32{k}}
+	}
+	if t.Left != nil {
+		if k <= t.Left.Max {
+			return &Chunk{Max: max(t.Max, k), Left: insertKey(t.Left, k), Right: t.Right}
+		}
+		return &Chunk{Max: max(t.Max, k), Left: t.Left, Right: insertKey(t.Right, k)}
+	}
+	keys := t.Keys
+	i := 0
+	for i < len(keys) && keys[i] < k {
+		i++
+	}
+	var buf [9]int32
+	all := buf[:len(keys)+1]
+	copy(all, keys[:i])
+	all[i] = k
+	copy(all[i+1:], keys[i:])
+	if len(all) <= 8 {
+		return &Chunk{Max: all[len(all)-1], Keys: all}
+	}
+	h := len(all) / 2
+	left := &Chunk{Max: all[h-1], Keys: all[:h]}
+	right := &Chunk{Max: all[len(all)-1], Keys: all[h:]}
+	return &Chunk{Max: right.Max, Left: left, Right: right}
+}
+
+func sum(t *Chunk) (s uint64) {
+	for t != nil {
+		if t.Left == nil {
+			for _, k := range t.Keys {
+				s = s*31 + uint64(uint32(k))
+			}
+			return s
+		}
+		s += sum(t.Left)
+		t = t.Right
+	}
+	return s
+}
+
+// Version keeps an old tree alive, counted (a slice would hand its
+// trees to the GC).
+type Version struct {
+	T    *Chunk
+	Next *Version
+}
+
+func work() uint64 {
+	var t *Chunk
+	var old *Version
+	var s uint64
+	r := uint32(7)
+	for i := range 3000 {
+		r = r*1664525 + 1013904223
+		t = insertKey(t, int32(r>>8))
+		if i%97 == 0 {
+			old = &Version{T: t, Next: old} // shared from here on: the next insert must not reuse it
+		}
+	}
+	for v := old; v != nil; v = v.Next {
+		s += sum(v.T)
+	}
+	return s + sum(t)
+}
+
+//fgo:nogc
+func runNogc() uint64 { return work() }
+
+func expect[T comparable](what string, got, want T) {
+	if got != want {
+		panic(fmt.Sprintf("%s: got %v, want %v", what, got, want))
+	}
+}
+
+func main() {
+	want := work()
+	base := nogc.Live()
+	expect("run", runNogc(), want)
+	expect("live after run", nogc.Live(), base)
+}

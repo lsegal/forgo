@@ -156,10 +156,22 @@ func (check *Checker) _CapLen(z *operand, call *ast.CallExpr, isLen bool, name s
 
 	case *Slice, *Chan:
 		z.mode_ = value
+		// forgo: the length of a slice-shaped composite constant
+		// (folded by the comptime interpreter, see forgo.go) is a
+		// constant.
+		if x.mode() == constant_ && x.val != nil && x.val.Kind() == constant.Composite && constant.CompositeIsArray(x.val) {
+			z.mode_ = constant_
+			z.val = constant.MakeInt64(int64(len(constant.CompositeElems(x.val))))
+		}
 
 	case *Map:
 		if isLen {
 			z.mode_ = value
+			// forgo: so is the number of keys of a constant map.
+			if x.mode() == constant_ {
+				z.mode_ = constant_
+				z.val = constant.MakeInt64(int64(len(constant.CompositeKeys(x.val))))
+			}
 		}
 
 	case *Interface:
@@ -225,6 +237,9 @@ func (check *Checker) _Clear(z *operand, call *ast.CallExpr) {
 		check.errorf(x, InvalidClear, invalidArg+"cannot clear %s: argument must be (or constrained by) map or slice", x)
 		return false
 	}) {
+		return
+	}
+	if check.forgoModifiesConst(x, "clear", InvalidClear) { // forgo
 		return
 	}
 
@@ -457,6 +472,10 @@ func (check *Checker) _Delete(z *operand, call *ast.CallExpr) {
 		key = map_.key
 		return true
 	}) {
+		check.use(call.Args[1:]...)
+		return
+	}
+	if check.forgoModifiesConst(x, "delete", InvalidDelete) { // forgo
 		check.use(call.Args[1:]...)
 		return
 	}

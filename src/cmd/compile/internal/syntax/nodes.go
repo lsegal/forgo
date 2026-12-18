@@ -66,6 +66,7 @@ type (
 		Pragma       Pragma
 		LocalPkgName *Name     // including "."; nil means no rename present
 		Path         *BasicLit // Path.Bad || Path.Kind == StringLit; nil means no path
+		ForgoUsed    bool      // forgo: used by a macro, so never reported as unused
 		decl
 	}
 
@@ -173,6 +174,7 @@ type (
 	BasicLit struct {
 		Value string
 		Kind  LitKind
+		Made  bool // forgo: a macro made the literal; its text is not in the source
 		Bad   bool // true means the literal Value has syntax errors
 		expr
 	}
@@ -201,6 +203,12 @@ type (
 
 	// (X)
 	ParenExpr struct {
+		X Expr
+		expr
+	}
+
+	// X?
+	TryExpr struct {
 		X Expr
 		expr
 	}
@@ -292,6 +300,21 @@ type (
 		FieldList []*Field
 		TagList   []*BasicLit // i >= len(TagList) || TagList[i] == nil means no tag for field i
 		expr
+	}
+
+	// forgo: enum { VariantList[0]; VariantList[1]; ... }
+	// See types2/forgo_enum.go.
+	EnumType struct {
+		VariantList []*EnumVariant
+		expr
+	}
+
+	// forgo: Name
+	//        Name(ParamList)
+	EnumVariant struct {
+		Name      *Name
+		ParamList []*Field // nil or empty for a unit variant
+		node
 	}
 
 	// Name Type
@@ -420,11 +443,39 @@ type (
 		stmt
 	}
 
+	// forgo: throw X
+	// Shorthand for returning zero values for every result except the
+	// last (an error), which is set to X.
+	ThrowStmt struct {
+		X Expr
+		stmt
+	}
+
+	// forgo: with Name := Value { Body }
+	// Runs Body, then closes Name (calls its Close method) however Body
+	// is left. See cmd/compile/internal/noder/forgo_with.go.
+	WithStmt struct {
+		Name  *Name
+		Value Expr
+		Body  *BlockStmt
+		stmt
+	}
+
 	IfStmt struct {
 		Init SimpleStmt
 		Cond Expr
 		Then *BlockStmt
 		Else Stmt // either nil, *IfStmt, or *BlockStmt
+		stmt
+	}
+
+	// forgo: STMT if COND
+	// Postfix shorthand for `if COND { STMT }`. Stmt is one of the
+	// one-line statement kinds that don't introduce new bindings into the
+	// surrounding scope (see the parser's maybePostfixIf).
+	PostfixIfStmt struct {
+		Stmt Stmt
+		Cond Expr
 		stmt
 	}
 

@@ -1,0 +1,64 @@
+package main
+
+import "strconv"
+
+// wordfreq: count the words of a generated text with a skewed word
+// distribution, then list the ten most frequent.
+//
+// The original counts in a persistent binary search tree keyed by string
+// fields and builds the words with fmt. This version counts in a
+// map[string]int sized for the vocabulary up front, so counting allocates
+// nothing and costs one hash and probe per word, as the Rust version's
+// FxHashMap does. The words are built by appending to one reused byte
+// buffer (strconv.AppendInt, no fmt), and the top ten come from one pass
+// over the map that keeps the best ten in order: a partial selection,
+// ordered by count and then by word, as the other versions are.
+
+type wordCount struct {
+	text  string
+	count int
+}
+
+// before reports whether a ranks above b: more frequent, then by word.
+func before(a, b wordCount) bool {
+	return a.count > b.count || a.count == b.count && a.text < b.text
+}
+
+func wordFreq(scale int) uint64 {
+	r := rng{7}
+	syllables := [...]string{"ka", "lo", "mi", "ne", "ru", "sa", "ti", "vo", "ze", "pa", "qu", "do"}
+	vocab := make([]string, 20_000)
+	buf := make([]byte, 0, 16)
+	for i := range vocab {
+		buf = buf[:0]
+		for n := 2 + int(r.next()%3); n > 0; n-- {
+			buf = append(buf, syllables[r.next()%uint64(len(syllables))]...)
+		}
+		vocab[i] = string(strconv.AppendInt(buf, int64(i%97), 10))
+	}
+	counts := make(map[string]int, len(vocab))
+	for range 300_000 * scale {
+		x := r.next() % 1_000_000
+		counts[vocab[x*x/1_000_000*uint64(len(vocab))/1_000_000]]++ // skewed toward the front
+	}
+	var best [10]wordCount
+	n := 0
+	for w, c := range counts {
+		wc := wordCount{w, c}
+		if n == len(best) && !before(wc, best[n-1]) {
+			continue
+		}
+		i := min(n, len(best)-1)
+		n = min(n+1, len(best))
+		for i > 0 && before(wc, best[i-1]) {
+			best[i] = best[i-1]
+			i--
+		}
+		best[i] = wc
+	}
+	var sum uint64
+	for i, wc := range best[:n] {
+		sum += uint64(i+1)*uint64(wc.count) + uint64(len(wc.text))
+	}
+	return sum
+}

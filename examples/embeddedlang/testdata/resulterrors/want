@@ -1,0 +1,5 @@
+13:15: users[0].Email undefined (type struct{ID uuid.UUID; DeletedAt *time.Time} has no field or method Email)
+14:6: declared and not used: id
+14:18: cannot use users[0].ID (variable of array type uuid.UUID) as string value in variable declaration
+15:9: cannot use users[0].DeletedAt (variable of type *time.Time) as string value in assignment
+16:21: cannot use text (variable of type string) as sql.DB value in argument to _query_2: string does not implement sql.DB (missing method Query)

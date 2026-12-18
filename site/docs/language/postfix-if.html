@@ -1,0 +1,22 @@
+---
+title: Postfix `if` — one-line guard clauses
+nav: Postfix `if`
+description: Write one-line guard clauses as `statement if condition`.
+legacy: postfix
+---
+<p><code>STMT if COND</code> is shorthand for <code>if COND { STMT }</code>, Ruby/Perl-style — useful for the kind of one-line guard clause <code>throw</code> is often used in. It isn’t limited to <code>throw</code>: it works as a modifier on any statement kind that doesn’t introduce a new binding into the surrounding scope.</p>
+  <pre>func check(s string) (n int, err error) {
+	<span style="color:var(--color-accent-2-700);font-weight:600">throw</span> <span style="color:var(--color-accent-700)">"empty"</span> <span style="color:var(--color-accent-2-700);font-weight:600">if</span> s == ""     <span style="color:var(--color-neutral-600)">// same as: if s == "" { throw "empty" }</span>
+	return len(s), nil
+}
+
+continue <span style="color:var(--color-accent-2-700);font-weight:600">if</span> i%2 == 0
+total += i <span style="color:var(--color-accent-2-700);font-weight:600">if</span> want(i)
+return errors.New(<span style="color:var(--color-accent-700)">"bad"</span>) <span style="color:var(--color-accent-2-700);font-weight:600">if</span> x &lt; 0</pre>
+  <ul>
+    <li>Eligible statement kinds: an expression statement, a channel send, a plain (non-<code>:=</code>) assignment (including <code>++</code>/<code>--</code>), <code>return</code>, <code>throw</code>, and <code>break</code>/<code>continue</code>/<code>goto</code>.</li>
+    <li><code>x := f() if cond</code> is <strong>not</strong> allowed — wrapping a short variable declaration in an implicit block would silently shrink its scope to just that block, exactly the kind of subtle bug postfix <code>if</code> should never introduce. Use the ordinary block form (<code>if cond { x := f() }</code>) when you need to declare inside the guard.</li>
+    <li><code>fallthrough if cond</code> is not allowed either, since <code>fallthrough</code> must remain the last statement of its <code>switch</code> case, not the body of a synthesized <code>if</code>.</li>
+    <li>Unambiguous by construction: a statement must always be followed by <code>;</code> (explicit, or automatically inserted at a newline) before the next statement can begin, so <code>if</code> appearing immediately after a just-completed statement on the same line was always a syntax error before — there's no existing program this could misparse.</li>
+  </ul>
+  <p>Runnable: <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/tryop/postfixif.fgo"><code>examples/tryop/postfixif.fgo</code></a>.</p>

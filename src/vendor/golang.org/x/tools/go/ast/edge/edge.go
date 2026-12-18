@@ -166,12 +166,24 @@ const (
 	ValueSpec_Type
 	ValueSpec_Values
 
+	// forgo syntax nodes.
+	PostfixIfStmt_Cond
+	PostfixIfStmt_Stmt
+	ThrowStmt_X
+	TryExpr_X
+	WithStmt_Body
+	WithStmt_Name
+	WithStmt_Value
+	EnumType_Variants
+	EnumVariant_Name
+	EnumVariant_Params
+
 	maxKind
 )
 
 // Assert that the encoding fits in 7 bits,
 // as the inspector relies on this.
-// (We are currently at 104.)
+// (We are currently at 108.)
 var _ = [1 << 7]struct{}{}[maxKind]
 
 type fieldInfo struct {
@@ -296,4 +308,16 @@ var fieldInfos = [...]fieldInfo{
 	ValueSpec_Names:       info[*ast.ValueSpec]("Names"),
 	ValueSpec_Type:        info[*ast.ValueSpec]("Type"),
 	ValueSpec_Values:      info[*ast.ValueSpec]("Values"),
+
+	// forgo syntax nodes.
+	PostfixIfStmt_Cond: info[*ast.PostfixIfStmt]("Cond"),
+	PostfixIfStmt_Stmt: info[*ast.PostfixIfStmt]("Stmt"),
+	ThrowStmt_X:        info[*ast.ThrowStmt]("X"),
+	TryExpr_X:          info[*ast.TryExpr]("X"),
+	WithStmt_Body:      info[*ast.WithStmt]("Body"),
+	WithStmt_Name:      info[*ast.WithStmt]("Name"),
+	WithStmt_Value:     info[*ast.WithStmt]("Value"),
+	EnumType_Variants:  info[*ast.EnumType]("Variants"),
+	EnumVariant_Name:   info[*ast.EnumVariant]("Name"),
+	EnumVariant_Params: info[*ast.EnumVariant]("Params"),
 }

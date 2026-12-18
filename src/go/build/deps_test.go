@@ -42,6 +42,7 @@ var depsRules = `
 	< cmp,
 	  container/list,
 	  container/ring,
+	  fgo/nogc,
 	  internal/byteorder,
 	  internal/cfg,
 	  internal/coverage,
@@ -203,6 +204,9 @@ var depsRules = `
 	< os
 	< os/signal;
 
+	io/fs, os, strings, time
+	< comptime/embed;
+
 	io/fs
 	< embed;
 
@@ -299,6 +303,9 @@ var depsRules = `
 	< encoding/json/v2
 	< encoding/json;
 
+	encoding/json
+	< comptime/json;
+
 	# hashes
 	io
 	< hash
@@ -347,6 +354,13 @@ var depsRules = `
 	< debug/elf, debug/gosym, debug/macho, debug/pe, debug/plan9obj, internal/xcoff
 	< debug/buildinfo
 	< DEBUG;
+
+	# runtime/fgohot is the in-process half of forgo hot reload. It is linked
+	# in only by forgo run --watch and talks to the watcher through plain
+	# files, but it parses its own executable's Mach-O or PE image to find
+	# the symbols it patches, so it needs the executable parsers.
+	OS, time, reflect, encoding/binary, debug/macho, debug/pe
+	< runtime/fgohot;
 
 	# go parser and friends.
 	FMT, sort
@@ -642,8 +656,28 @@ var depsRules = `
 	FMT, hash/maphash
 	< container/hash;
 
-	hash/maphash, container/heap, go/constant, go/parser, internal/buildcfg, internal/goversion, internal/types/errors
+	# forgo: GPU kernels and shaders written as Go (//fgo:kernel). The
+	# Vulkan and CUDA devices use cgo on Linux and syscall on Windows.
+	STR, errors, SYSCALL, CGO
+	< fgo/gpu;
+
+	# forgo: the syntax trees of macros, evaluated by the compiler.
+	NONE
+	< comptime/ast;
+
+	# forgo: what the //fgo:comptime interpreters share.
+	encoding/json, go/constant, go/scanner, FMT
+	< internal/fgoeval;
+
+	FMT, encoding/json, go/ast, go/constant, go/parser, internal/fgoeval
+	< internal/forgo;
+
+	hash/maphash, container/heap, go/constant, go/parser, internal/buildcfg, internal/forgo, internal/goversion, internal/types/errors
 	< go/types;
+
+	# forgo: go/types for source with //fgo:macro calls, for forgopls.
+	go/types
+	< internal/forgo/macrotypes;
 
 	encoding/binary, go/types
 	< go/types/exportdata;
@@ -666,12 +700,14 @@ var depsRules = `
 
 	# The vendored golang.org/x/tools analysis framework (passes and
 	# unitchecker), for cmd/vet and cmd/fix (via internal/analysis/...).
+	# (forgo: unitchecker expands macros with internal/forgo/macrotypes.)
 	# Its packages that have no rule of their own form a single node,
 	# golang.org/x/tools/... (see TestDependencies): imports among them
 	# are x/tools' business; only their imports of other packages, and
 	# their importers, are policy.
 	FMT, archive/zip, crypto/sha256, encoding/gob, flag, go/format, log,
-	golang.org/x/tools/internal/exportdata
+	golang.org/x/tools/internal/exportdata,
+	internal/forgo/macrotypes
 	< golang.org/x/tools/...
 	< internal/analysis/fipsdit, internal/analysis/suite/fix, internal/analysis/suite/vet, internal/analysis/unitchecker;
 
@@ -882,6 +918,7 @@ var depsRules = `
 	internal/profile,
 	internal/trace,
 	internal/trace/traceviewer/format,
+	internal/goroot,
 	net/http
 	< internal/trace/traceviewer;
 

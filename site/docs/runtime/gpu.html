@@ -1,0 +1,237 @@
+---
+title: `//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment` — GPU shaders and compute
+nav: GPU shaders & compute
+description: Write GPU compute kernels and render shaders in Go; the compiler emits SPIR-V, MSL, GLSL, WGSL, OpenCL C and PTX.
+legacy: gpu, gpu-kernel, gpu-helpers, gpu-shared, gpu-pipeline, gpu-backends, gpu-subset
+---
+<p>GPU kernels and shaders are ordinary forgo functions. A directive marks a function as a GPU entry point; the function is type checked as Go, then checked against the subset of Go a GPU can run, and the compiler lowers it, with every function of its package it calls, to one GPU IR. From that IR it generates <strong>SPIR-V</strong> (Vulkan), <strong>MSL</strong> (Metal), <strong>GLSL</strong> (OpenGL), <strong>WGSL</strong> (WebGPU) and, for kernels, <strong>OpenCL C</strong> and <strong>PTX</strong> (CUDA), and embeds them in the binary. Nobody writes or checks in shader source. The host-side API lives in the <code>fgo/gpu</code> package.</p>
+  <ul>
+    <li><code>//fgo:kernel</code> marks a <strong>compute kernel</strong>: a function run once per invocation over a grid, reading and writing buffers. An optional <code>workgroup(x[, y[, z]])</code> sets its workgroup size (default 64).</li>
+    <li><code>//fgo:vertex</code> marks a <strong>vertex shader</strong> and <code>//fgo:fragment</code> a <strong>fragment shader</strong>. Paired with <code>gpu.NewPipeline</code>, they form a render pipeline that draws triangles.</li>
+    <li>Directives belong in <code>.fgo</code> files, which import <code>"fgo/gpu"</code>.</li>
+  </ul>
+
+  <h2 id="gpu-kernel">A compute kernel, start to finish</h2>
+  <p>From <code>examples/gpu/main.fgo</code>: <code>saxpy</code> computes <code>out = a*x + y</code>, one element per invocation, and is launched on the CPU device and on each GPU device there is, whose results must agree.</p>
+  <pre>package main
+
+import (
+	"fmt"
+	"os"
+
+	"fgo/gpu"
+)
+
+<span style="color:var(--color-neutral-600)">// saxpy computes out = a*x + y, one element per invocation.</span>
+<span style="color:var(--color-neutral-600)">//</span>
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:kernel workgroup(64)</span>
+func saxpy(out gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	if i &lt; uint32(len(out)) {
+		out[i] = a*x[i] + y[i]
+	}
+}
+
+func main() {
+	const n = 1000
+	x, y := gpu.NewBuffer[float32](n), gpu.NewBuffer[float32](n)
+	for i := range n {
+		x[i], y[i] = float32(i), float32(2*i)
+	}
+	run := func(dev *gpu.Device) gpu.Buffer[float32] {
+		out := gpu.NewBuffer[float32](n)
+		if err := gpu.Launch4(dev, gpu.Threads(n), saxpy, out, 3, x, y); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return out
+	}
+	cpu := run(gpu.CPU())
+	fmt.Println("saxpy on the CPU device: ok")
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"Metal", gpu.Metal}, {"Vulkan", gpu.Vulkan}} {
+		dev, err := d.open()
+		if err != nil {
+			continue <span style="color:var(--color-neutral-600)">// no such device on this machine</span>
+		}
+		got := run(dev)
+		for i := range n {
+			if got[i] != cpu[i] {
+				fmt.Fprintf(os.Stderr, "%s: out[%d] = %v, want %v\n", d.name, i, got[i], cpu[i])
+				os.Exit(1)
+			}
+		}
+		fmt.Printf("saxpy on %s (%s): ok\n", d.name, dev)
+	}
+}</pre>
+  <ul>
+    <li><code>gpu.Buffer[T]</code> is a slice type whose elements live in Go memory on the host; <code>gpu.NewBuffer[T](n)</code> makes a zeroed one. Launching copies each buffer to the device and the results back. Structs whose fields are GPU types (see <a href="#gpu-subset">the GPU subset</a>) can be buffer elements and are copied byte for byte.</li>
+    <li><strong>Checked layouts.</strong> Because buffers are copied byte for byte, a buffer’s elements must be laid out the same way in Go and on the GPU, and the compiler reports element types that differ. A <code>Vec3</code> takes 16 bytes in a GPU array, for example, and a <code>float32</code> followed by a <code>Vec2</code> is padded on the GPU but not in Go. Value parameters are packed into the kernel’s parameter block field by field, so any layout works for them.</li>
+    <li><code>gpu.Launch0</code> … <code>gpu.Launch8</code> launch a kernel with 0 to 8 arguments. Their type parameters come from the kernel’s own signature, so a missing, extra or mistyped argument is a compile error rather than a runtime binding failure. There’s no reflection and no kernel name strings. The kernel argument must be a <code>//fgo:kernel</code> function of the same package, and each argument must have exactly its parameter’s type: <code>gpu.Buffer[T]</code> is its own type, so a host <code>[]float32</code> must be converted (<code>gpu.Buffer[float32](s)</code>) rather than passed silently. A kernel can only be launched this way (or passed to <code>gpu.Source</code>, <code>gpu.EntryPoint</code> or <code>gpu.WorkgroupSize</code>); calling it directly or using it as a func value is a compile error.</li>
+    <li><code>gpu.Threads(n)</code> asks for <code>n</code> invocations along x; <code>gpu.Size{X, Y, Z}</code> asks for a 2-D or 3-D grid. The launch rounds up to whole workgroups, so a kernel guards its index against <code>len(out)</code>, as <code>saxpy</code> does.</li>
+    <li>Inside a kernel, the built-in inputs <code>gpu.GlobalInvocationID</code>, <code>gpu.LocalInvocationID</code> and <code>gpu.WorkgroupID</code> say which invocation is running.</li>
+    <li>A kernel’s <code>Buffer</code> parameters are bound in order; its value parameters (scalars, vectors, matrices and structs) are passed together in one read-only block with the buffers’ lengths. A kernel returns nothing.</li>
+  </ul>
+
+  <h2 id="gpu-helpers">Structs, helpers and buffers in helpers</h2>
+  <p>GPU code can call plain functions of its own package, and those functions are checked against the same subset. Helpers can take <code>gpu.Buffer</code> parameters, but each Buffer argument must be one of the entry point’s Buffer parameters (or a Buffer parameter of the calling helper), passed through unchanged, so buffer reads, writes, <code>len</code> and atomics can live in a helper; the compiler specializes such a helper for each set of buffers it is called with. Value-receiver methods of the package’s types work the same way. Also from <code>examples/gpu</code>:</p>
+  <pre><span style="color:var(--color-neutral-600)">// Particle is laid out the same way in Go and on the GPU, so a buffer of</span>
+<span style="color:var(--color-neutral-600)">// them is copied byte for byte.</span>
+type Particle struct {
+	Pos  gpu.Vec2[float32]
+	Vel  gpu.Vec2[float32]
+	Life float32
+	Hits uint32
+	_    [2]float32
+}
+
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:kernel workgroup(32)</span>
+func step(ps gpu.Buffer[Particle], dt float32, substeps int) {
+	i := gpu.GlobalInvocationID.X
+	if i &gt;= uint32(len(ps)) {
+		return
+	}
+	p := ps[i]
+	for range substeps {
+		p.Pos = p.Pos.Add(p.Vel.Scale(dt / float32(substeps)))
+		if v := bounce(p.Pos.X, p.Vel.X); v != p.Vel.X {
+			p.Vel.X = v
+			p.Hits++
+		}
+		if v := bounce(p.Pos.Y, p.Vel.Y); v != p.Vel.Y {
+			p.Vel.Y = v
+			p.Hits++
+		}
+	}
+	p.Life = gpu.Max(p.Life-dt, 0)
+	ps[i] = p
+}
+
+<span style="color:var(--color-neutral-600)">// bounce is a plain function; GPU code can call it.</span>
+func bounce(x, v float32) float32 {
+	if x &lt; 0 &amp;&amp; v &lt; 0 || x &gt; 1 &amp;&amp; v &gt; 0 {
+		return -v
+	}
+	return v
+}
+
+<span style="color:var(--color-neutral-600)">// On the host:</span>
+err := gpu.Launch3(gpu.Default(), gpu.Threads(len(ps)), step, ps, 0.25, 4)</pre>
+
+  <h2 id="gpu-shared">Workgroup shared memory — <code>gpu.Shared</code></h2>
+  <p>A kernel can declare variables of type <code>gpu.Shared[T]</code>: every invocation of a workgroup sees the same <code>.V</code>, which makes it the place to exchange data between invocations around <code>gpu.Barrier()</code> — reductions, tiling, and so on. <code>Barrier</code> waits until every invocation of the workgroup reaches it and makes their earlier writes, to buffers and to Shared variables, visible to each other.</p>
+  <pre><span style="color:var(--color-neutral-600)">// partialSums writes the sum of each block of 256 elements of in to</span>
+<span style="color:var(--color-neutral-600)">// out[block], with len(in) a multiple of 256.</span>
+<span style="color:var(--color-neutral-600)">//</span>
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:kernel workgroup(256)</span>
+func partialSums(out, in gpu.Buffer[float32]) {
+	var tile gpu.Shared[[256]float32]
+	lid := gpu.LocalInvocationID.X
+	tile.V[lid] = in[gpu.GlobalInvocationID.X]
+	gpu.Barrier()
+	for stride := uint32(128); stride &gt; 0; stride /= 2 {
+		if lid &lt; stride {
+			tile.V[lid] += tile.V[lid+stride]
+		}
+		gpu.Barrier()
+	}
+	if lid == 0 {
+		out[gpu.WorkgroupID.X] = tile.V[0]
+	}
+}</pre>
+  <ul>
+    <li>A Shared variable can only be declared with <code>var</code>, with no initializer, in the top-level block of a <code>//fgo:kernel</code> function, and can only be used through its <code>V</code> field. It cannot be a parameter, a struct field, or appear in a shader or helper.</li>
+    <li><code>V</code> starts out undefined on most devices: write it before reading it.</li>
+    <li>A kernel’s Shared variables are limited to 16384 bytes in total, the smallest limit every backend guarantees; going over is a compile error.</li>
+    <li>A Shared variable becomes Workgroup storage in SPIR-V, <code>threadgroup</code> memory in MSL, a <code>shared</code> variable in GLSL, <code>var&lt;workgroup&gt;</code> in WGSL and a <code>.shared</code> array in PTX.</li>
+    <li>Every invocation of a workgroup must reach the same <code>Barrier</code>, so it must be in uniform control flow: not inside an <code>if</code> or <code>for</code>, or after a <code>return</code>, <code>break</code> or <code>continue</code>, whose condition depends on <code>GlobalInvocationID</code>, <code>LocalInvocationID</code>, data read from a Buffer or Shared variable, or anything computed from them. Conditions on kernel parameters, <code>len</code>, <code>WorkgroupID</code> and constants are fine. The compiler checks this, also through helper functions, with WGSL’s uniformity rules, which WebGPU enforces and which on other backends avoid hangs and wrong results.</li>
+    <li>The CPU device refuses kernels that call <code>Barrier</code> or use Shared memory; run them on a GPU device.</li>
+  </ul>
+
+  <h2 id="gpu-pipeline">A render pipeline — vertex and fragment shaders</h2>
+  <p>A vertex shader’s scalar and vector parameters are its vertex attributes (locations 0, 1, … in order); its struct parameters are uniform blocks; <code>Buffer</code>, <code>Texture2D</code> and <code>Sampler</code> parameters are resources. It returns the clip-space position, a <code>Vec4[float32]</code>, and optionally a struct of float32 and float32-vector fields: the varyings handed to the fragment shader. A fragment shader whose first parameter is a struct receives the varyings in it; it returns the color, a <code>Vec4[float32]</code>. From <code>examples/gpu</code>:</p>
+  <pre><span style="color:var(--color-neutral-600)">// Uniforms is a uniform block of the vertex shader.</span>
+type Uniforms struct {
+	MVP  gpu.Mat4
+	Tint gpu.Vec4[float32]
+}
+
+<span style="color:var(--color-neutral-600)">// Varying is what the vertex shader hands the fragment shader.</span>
+type Varying struct {
+	Color gpu.Vec4[float32]
+	UV    gpu.Vec2[float32]
+}
+
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:vertex</span>
+func vert(pos gpu.Vec3[float32], color gpu.Vec4[float32], uv gpu.Vec2[float32], u Uniforms) (gpu.Vec4[float32], Varying) {
+	p := u.MVP.MulVec(gpu.Vec4[float32]{X: pos.X, Y: pos.Y, Z: pos.Z, W: 1})
+	return p, Varying{Color: color.Mul(u.Tint), UV: uv}
+}
+
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:fragment</span>
+func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, v.UV).Mul(v.Color)
+}
+
+func draw(dev *gpu.Device) error {
+	p, err := gpu.NewPipeline(vert, frag)
+	if err != nil {
+		return err
+	}
+	<span style="color:var(--color-neutral-600)">// One triangle covering an 8×8 target.</span>
+	positions := gpu.Buffer[gpu.Vec3[float32]]{{X: -1, Y: -1}, {X: 3, Y: -1}, {X: -1, Y: 3}}
+	white := gpu.Vec4[float32]{X: 1, Y: 1, Z: 1, W: 1}
+	colors := gpu.Buffer[gpu.Vec4[float32]]{white, white, white}
+	uvs := gpu.Buffer[gpu.Vec2[float32]]{{X: 0, Y: 1}, {X: 2, Y: 1}, {X: 0, Y: -1}}
+	var u Uniforms
+	u.MVP.Cols = [4]gpu.Vec4[float32]{{X: 1}, {Y: 1}, {Z: 1}, {W: 1}}
+	u.Tint = white
+	<span style="color:var(--color-neutral-600)">// A 2×1 texture: left half red, right half blue.</span>
+	tex, err := gpu.NewTexture2D(2, 1, []byte{255, 0, 0, 255, 0, 0, 255, 255})
+	if err != nil {
+		return err
+	}
+	target := gpu.NewTarget(8, 8)
+	return p.Draw(dev, target, len(positions),
+		gpu.VertexArgs(vert, positions, colors, uvs, u),
+		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Nearest}))
+}</pre>
+  <ul>
+    <li><code>gpu.NewPipeline(vert, frag)</code> pairs the shaders, and the compiler checks the pair: the fragment shader’s varyings must be exactly the vertex shader’s, so a mismatch is a compile error rather than a pipeline-creation failure at run time. <code>Pipeline.Compile(dev)</code> reports anything a device’s own shader compiler rejects.</li>
+    <li><code>Pipeline.Draw</code> draws triangles into a <code>gpu.Target</code>, an offscreen RGBA8 image in Go memory made by <code>gpu.NewTarget(w, h)</code> and laid out like <code>image.RGBA</code> (<code>target.Pix</code>, <code>target.W</code>, <code>target.H</code>): <code>p.Draw(dev, target, n, gpu.VertexArgs(vert, ...), gpu.FragmentArgs(frag, ...))</code> draws <code>n</code> vertices. Successive draws into one target accumulate.</li>
+    <li><code>gpu.VertexArgs</code> and <code>gpu.FragmentArgs</code> bind a shader’s parameters in order, and the compiler checks every argument: a vertex attribute of type <code>T</code> takes a <code>Buffer[T]</code> with one <code>T</code> per vertex; a uniform struct, <code>Buffer</code>, <code>Texture2D</code> (made by <code>gpu.NewTexture2D</code>) or <code>Sampler</code> parameter takes a value of exactly its type. Varyings take no argument.</li>
+    <li>Drawing runs on the Metal device only, today.</li>
+  </ul>
+
+  <h2 id="gpu-backends">Devices and backends</h2>
+  <p>Two separate things: the <strong>backends</strong> the compiler generates code in, and the <strong>devices</strong> that can run it from a forgo program.</p>
+  <ul>
+    <li><strong>Generated code.</strong> Every GPU function is compiled to SPIR-V (Vulkan), MSL (Metal), GLSL 4.50 (OpenGL) and WGSL (WebGPU); kernels are also compiled to OpenCL C 1.2 and PTX (CUDA). <code>gpu.Source(fn, gpu.WGSL)</code> returns the code for one backend (<code>gpu.SPIRV</code>, <code>gpu.MSL</code>, <code>gpu.GLSL</code>, <code>gpu.WGSL</code>, <code>gpu.OpenCL</code>, <code>gpu.PTX</code>), and <code>Pipeline.VertexSource</code> / <code>FragmentSource</code> do the same for a pipeline, so the code can be handed to another runtime; <code>gpu.EntryPoint(fn)</code> gives the entry point name for loading it into your own Vulkan, OpenGL or WebGPU code. Resources are bound in parameter order. A kernel’s value parameters and its buffers’ lengths come last, in one read-only storage block. Fragment shaders use descriptor set (or bind group) 1; in GLSL their bindings start at 8.</li>
+    <li><strong>OpenCL.</strong> <code>gpu.Source(kernel, gpu.OpenCL)</code> returns OpenCL C 1.2 for <code>clCreateProgramWithSource</code>: the kernel takes each buffer as a <code>__global</code> pointer, then the parameter block as a <code>__global const</code> pointer, in that same order, with the same layout.</li>
+    <li><strong>PTX (CUDA).</strong> <code>gpu.Source(kernel, gpu.PTX)</code> returns a kernel’s PTX (ISA 7.0, <code>sm_52</code> and later), ready for <code>cuModuleLoadData</code>. The entry point takes a <code>.u64</code> device pointer for each buffer, in parameter order, then the parameter block by value, with the same layout as in the other backends. Its <code>.reqntid</code> is the workgroup size, so launch it with that block size and a grid counted in workgroups. Shaders have no PTX.</li>
+    <li><code>gpu.Metal()</code> runs kernels and draws render pipelines on Metal, on darwin/arm64, without cgo.</li>
+    <li><code>gpu.Vulkan()</code> runs kernels on a Vulkan 1.1 device on Linux and Windows, loading the Vulkan loader (<code>libvulkan.so.1</code>, <code>vulkan-1.dll</code>) the first time it is called. On Windows it needs no cgo. On Linux it needs cgo, because the Vulkan driver is C code that needs the C library set up the way only a cgo program does. It does not draw yet.</li>
+    <li><code>gpu.WebGPU()</code> runs kernels in the browser on js/wasm, through <code>navigator.gpu</code>. WebGPU is asynchronous, so a launch waits for the browser while the JavaScript event loop keeps running. Don’t launch from inside a <code>js.FuncOf</code> callback, which holds up the event loop until it returns: that deadlocks. Launch from <code>main</code> or from a goroutine the callback starts.</li>
+    <li><code>gpu.CUDA()</code> loads and launches kernels’ PTX on an NVIDIA GPU through the CUDA driver API on Linux and Windows, loading the driver (<code>libcuda.so.1</code>, <code>nvcuda.dll</code>) when it’s first called, with cgo on Linux, as for Vulkan. It needs a CUDA 11 driver and a device of compute capability 5.2 or later.</li>
+    <li><code>gpu.CPU()</code> runs kernels on the host by calling them as plain Go, one invocation at a time. It needs no GPU, which makes it useful in tests, but it cannot run kernels that use <code>Barrier</code> or Shared memory, and it cannot run shaders.</li>
+    <li><code>gpu.Default()</code> picks Metal when it’s there, then Vulkan, then WebGPU, then the CPU device. Buffers are copied to the device and back around each launch. <code>gpu.Metal</code> and <code>gpu.Vulkan</code> return an error where the device is not available.</li>
+  </ul>
+  <p>OpenCL and OpenGL are code-generation targets only: forgo has no device that runs OpenCL C or GLSL itself yet.</p>
+
+  <h2 id="gpu-subset">The GPU subset — what a kernel or shader may use</h2>
+  <p>Entry points, and the functions of their package they call, may use:</p>
+  <ul>
+    <li><code>bool</code>, <code>int32</code>, <code>uint32</code> and <code>float32</code> (<code>int</code> and <code>uint</code> are 32 bits wide in GPU code); <code>gpu.Vec2</code>, <code>Vec3</code>, <code>Vec4</code> and <code>gpu.Mat4</code>; arrays, and structs of those.</li>
+    <li>Local variables, <code>if</code>, <code>for</code> (including <code>range</code> over an int), <code>break</code>, <code>continue</code> and <code>return</code>; arithmetic, comparison and logical operators, conversions between numeric types, field selection and indexing. Package constants are folded in.</li>
+    <li>Plain functions and value-receiver methods of the package, Vec and Mat methods (<code>Add</code>, <code>Scale</code>, <code>Dot</code>, <code>MulVec</code>, …) and the functions of <code>fgo/gpu</code>: <code>Sqrt</code>, <code>Abs</code>, <code>Min</code>, <code>Max</code>, <code>Clamp</code>, <code>Floor</code>, <code>Sin</code>, <code>Pow</code>, <code>Mix</code>, <code>Length</code>, <code>Normalize</code>, <code>Cross</code>, <code>AtomicAdd</code>, <code>Barrier</code>, <code>Sample</code>, ….</li>
+    <li>The built-in inputs <code>GlobalInvocationID</code>, <code>LocalInvocationID</code>, <code>WorkgroupID</code>, <code>VertexIndex</code> and <code>FragCoord</code>.</li>
+  </ul>
+  <p>Anything that needs the Go runtime is a <strong>compile error at the line that uses it</strong>:</p>
+  <ul>
+    <li>allocation (<code>make</code>, <code>new</code>, <code>append</code>, <code>&amp;x</code>, slices other than <code>Buffer</code>), goroutines, channels, <code>select</code>, <code>defer</code>, maps, strings, interfaces, func values and closures, pointers, recursion, panics, package variables, <code>switch</code>, 64-bit and narrow numeric types, and calls to other packages;</li>
+    <li>textures or samplers anywhere but an entry point’s own parameters, and Buffer arguments to helpers that are not passed straight through from a Buffer parameter;</li>
+    <li>a <code>workgroup(...)</code> size outside the limits every backend supports: each dimension at least 1, x and y at most 1024, z at most 64, and at most 1024 invocations in total.</li>
+  </ul>
+  <p>Runnable: <code>forgo run ./examples/gpu</code> runs <code>saxpy</code> on the CPU and every GPU device present, steps the particles, builds the pipeline, draws it on Metal, and prints <code>saxpy</code> in WGSL. See <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/gpu/main.fgo"><code>examples/gpu</code></a>, and the <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/src/fgo/gpu/gpu.go"><code>fgo/gpu</code> package documentation</a> (<code>go doc fgo/gpu</code>) for the full rules.</p>

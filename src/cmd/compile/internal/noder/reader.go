@@ -2104,6 +2104,9 @@ func (r *reader) selectStmt(label *types.Sym) ir.Node {
 
 func (r *reader) switchStmt(label *types.Sym) ir.Node {
 	r.Sync(pkgbits.SyncSwitchStmt)
+	if r.Bool() { // forgo: type switch over an enum
+		return r.forgoEnumSwitch(label)
+	}
 
 	r.openScope()
 	pos := r.pos()
@@ -2198,6 +2201,9 @@ func (r *reader) switchStmt(label *types.Sym) ir.Node {
 		r.closeScope()
 	}
 	r.closeScope()
+	if r.Bool() { // forgo: exhaustive expression switch over an enum
+		clauses = append(clauses, forgoEnumDefault(r.curfn, pos))
+	}
 
 	n := ir.NewSwitchStmt(pos, tag, clauses)
 	n.Label = label
@@ -2645,7 +2651,8 @@ func (r *reader) expr() (res ir.Node) {
 
 		// spec: "If the type is a type parameter, the constant is converted
 		// into a non-constant value of the type parameter."
-		if dstTypeParam && ir.IsConstNode(x) {
+		// forgo: composite constants are converted like other values below.
+		if dstTypeParam && ir.IsConstNode(x) && x.Val().Kind() != constant.Composite {
 			// ConvertVal only handles conversions to constant types.
 			if v := typecheck.ConvertVal(x.Val(), typ, false); v.Kind() != constant.Unknown {
 				x = ir.NewBasicLit(x.Pos(), typ, v)
@@ -3388,6 +3395,13 @@ func (r *reader) funcLit() ir.Node {
 	}
 
 	fn := r.inlClosureFunc(origPos, sig, why)
+	// forgo: closures in nogc code are nogc code too (with Go's calling
+	// convention, as they are called through func values).
+	if outer := r.curfn; r.inlCaller != nil {
+		fn.Pragma |= r.inlCaller.Pragma & ir.FgoNogc
+	} else if outer != nil {
+		fn.Pragma |= outer.Pragma & ir.FgoNogc
+	}
 
 	fn.ClosureVars = make([]*ir.Name, 0, r.Len())
 	for len(fn.ClosureVars) < cap(fn.ClosureVars) {

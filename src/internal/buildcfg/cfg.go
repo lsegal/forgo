@@ -45,6 +45,10 @@ var (
 	// Note that this string doesn't include "X:<GOEXPERIMENT>" when any
 	// non-default GOEXPERIMENT values are set while [runtime.Version] does.
 	Version = version
+
+	// ForgoVersion is forgo's own version (FORGO_VERSION at build time),
+	// or "" for a toolchain built from a GOROOT without that file.
+	ForgoVersion = forgoVersion
 )
 
 // Error is one of the errors found (if any) in the build configuration.

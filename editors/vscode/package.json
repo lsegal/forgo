@@ -1,0 +1,69 @@
+{
+	"name": "forgo",
+	"displayName": "Forgo",
+	"description": "Language support for forgo (.fgo): syntax highlighting for ?, //fgo:comptime, and //fgo:macro, plus forgopls-backed language features.",
+	"version": "0.1.0",
+	"publisher": "lsegal",
+	"license": "BSD-3-Clause",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/lsegal/forgo"
+	},
+	"engines": {
+		"vscode": "^1.85.0"
+	},
+	"categories": ["Programming Languages"],
+	"activationEvents": ["onLanguage:forgo"],
+	"main": "./extension.js",
+	"contributes": {
+		"commands": [
+			{
+				"command": "forgo.restartLanguageServer",
+				"title": "Forgo: Restart Language Server"
+			}
+		],
+		"languages": [
+			{
+				"id": "forgo",
+				"aliases": ["Forgo", "forgo"],
+				"extensions": [".fgo"],
+				"configuration": "./language-configuration.json"
+			}
+		],
+		"grammars": [
+			{
+				"language": "forgo",
+				"scopeName": "source.forgo",
+				"path": "./syntaxes/forgo.tmLanguage.json"
+			}
+		],
+		"configuration": {
+			"title": "Forgo",
+			"properties": {
+				"forgo.languageServerPath": {
+					"type": "string",
+					"default": "forgopls",
+					"description": "Path to the forgopls binary used for forgo language features. forgopls is gopls built with the forgo toolchain, so it understands ? (type-checks it like Rust's postfix ? operator), folds //fgo:comptime constants and expands //fgo:macro calls. Falls back to a plain 'gopls' on PATH if forgopls isn't found, which misreports all of these."
+				},
+				"forgo.enableLanguageServer": {
+					"type": "boolean",
+					"default": true,
+					"description": "Start a language server for .fgo files. Disable to use syntax highlighting only."
+				},
+				"forgo.buildOnSave": {
+					"type": "boolean",
+					"default": true,
+					"description": "Build a .fgo file's package with forgo when it is saved or opened, and show the errors only the compiler finds (//fgo:nogc, with, comptime evaluation), which forgopls doesn't report because it only type-checks. Uses GOROOT and PATH from forgo.languageServerEnv like the language server."
+				},
+				"forgo.languageServerEnv": {
+					"type": "object",
+					"default": {},
+					"description": "Extra environment variables for the forgopls/gopls process, merged over VS Code's own environment. forgopls resolves packages by shelling out to \"go list\"/\"go build\" using its process environment, so if GOROOT/PATH there don't already point at a forgo toolchain (e.g. VS Code wasn't launched from a shell with them exported), set them here, e.g. {\"GOROOT\": \"/path/to/forgo\", \"GOTOOLCHAIN\": \"local\", \"PATH\": \"/path/to/forgo/bin:${env:PATH}\"}."
+				}
+			}
+		}
+	},
+	"dependencies": {
+		"vscode-languageclient": "^9.0.1"
+	}
+}

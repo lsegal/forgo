@@ -133,6 +133,7 @@ func initsig(preinit bool) {
 		// We don't need to use atomic operations here because
 		// there shouldn't be any other goroutines running yet.
 		fwdSig[i] = getsig(i)
+		forgoSaveSig(i)
 
 		if !sigInstallGoHandler(i) {
 			// Even if we are not installing a signal handler,
@@ -202,9 +203,11 @@ func sigenable(sig uint32) {
 		ensureSigM()
 		enableSigChan <- sig
 		<-maskUpdatedChan
-		if atomic.Cas(&handlingSig[sig], 0, 1) {
+		if atomic.Cas(&handlingSig[sig], 0, 1) && !forgoSigStillChained(sig) {
 			atomic.Storeuintptr(&fwdSig[sig], getsig(sig))
+			forgoSaveSig(sig)
 			setsig(sig, abi.FuncPCABIInternal(sighandler))
+			forgoSigInstalled(sig)
 		}
 	}
 }
@@ -233,6 +236,9 @@ func sigdisable(sig uint32) {
 		// we should remove the one we installed.
 		if !sigInstallGoHandler(sig) {
 			atomic.Store(&handlingSig[sig], 0)
+			if forgoSigKeepChained(sig) {
+				return
+			}
 			setsig(sig, atomic.Loaduintptr(&fwdSig[sig]))
 		}
 	}
@@ -255,6 +261,7 @@ func sigignore(sig uint32) {
 	if t.flags&_SigNotify != 0 {
 		atomic.Store(&handlingSig[sig], 0)
 		setsig(sig, _SIG_IGN)
+		forgoSigUnchained(sig)
 	}
 }
 
@@ -299,6 +306,7 @@ func setProcessCPUProfilerTimer(hz int32) {
 				h = _SIG_IGN
 			}
 			atomic.Storeuintptr(&fwdSig[_SIGPROF], h)
+			forgoSaveSig(_SIGPROF)
 			setsig(_SIGPROF, abi.FuncPCABIInternal(sighandler))
 		}
 
@@ -439,9 +447,10 @@ func sigFetchG(c *sigctxt) *g {
 //go:nosplit
 //go:nowritebarrierrec
 func sigtrampgo(sig uint32, info *siginfo, ctx unsafe.Pointer) {
-	if sigfwdgo(sig, info, ctx) {
+	if forgoSigNotifyFwd(sig, info, ctx) || sigfwdgo(sig, info, ctx) {
 		return
 	}
+	forgoSigfwdForeign(sig, info, ctx)
 	c := &sigctxt{info, ctx}
 	gp := sigFetchG(c)
 	setg(gp)
@@ -1380,6 +1389,9 @@ func unminitSignals() {
 	if getg().m.newSigstack {
 		st := stackt{ss_flags: _SS_DISABLE}
 		sigaltstack(&st, nil)
+		// The thread no longer uses gsignal; forgoUnload relies on
+		// this to tell which signal stacks other threads still use.
+		getg().m.newSigstack = false
 	} else {
 		// We got the signal stack from someone else. Restore
 		// the Go-allocated stack in case this M gets reused

@@ -456,6 +456,12 @@ func childrenOf(n ast.Node) []ast.Node {
 	case *ast.StructType:
 		children = append(children, tok(n.Struct, len("struct")))
 
+	case *ast.EnumType: // forgo
+		children = append(children,
+			tok(n.Enum, len("enum")),
+			tok(n.Lbrace, len("{")),
+			tok(n.Rbrace, len("}")))
+
 	case *ast.SwitchStmt:
 		children = append(children, tok(n.Switch, len("switch")))
 
@@ -464,6 +470,19 @@ func childrenOf(n ast.Node) []ast.Node {
 			tok(n.Lparen-1, len(".")),
 			tok(n.Lparen, len("(")),
 			tok(n.Rparen, len(")")))
+
+	// forgo syntax nodes.
+	case *ast.PostfixIfStmt:
+		children = append(children, tok(n.If, len("if")))
+
+	case *ast.ThrowStmt:
+		children = append(children, tok(n.Throw, len("throw")))
+
+	case *ast.WithStmt:
+		children = append(children, tok(n.With, len("with")))
+
+	case *ast.TryExpr:
+		children = append(children, tok(n.Question, len("?")))
 
 	case *ast.TypeSpec:
 		// TODO(adonovan): TypeSpec.{Doc,Comment}?
@@ -640,6 +659,10 @@ func NodeDescription(n ast.Node) string {
 		return "*-operation" // load/store expr or pointer type
 	case *ast.StructType:
 		return "struct type"
+	case *ast.EnumType:
+		return "enum type"
+	case *ast.EnumVariant:
+		return "enum variant"
 	case *ast.SwitchStmt:
 		return "switch statement"
 	case *ast.TypeAssertExpr:
@@ -652,6 +675,16 @@ func NodeDescription(n ast.Node) string {
 		return fmt.Sprintf("unary %s operation", n.Op)
 	case *ast.ValueSpec:
 		return "value specification"
+
+	// forgo syntax nodes.
+	case *ast.PostfixIfStmt:
+		return "postfix if statement"
+	case *ast.ThrowStmt:
+		return "throw statement"
+	case *ast.WithStmt:
+		return "with statement"
+	case *ast.TryExpr:
+		return "error propagation (?) expression"
 
 	}
 	panic(fmt.Sprintf("unexpected node type: %T", n))

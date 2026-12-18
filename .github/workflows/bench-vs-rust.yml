@@ -1,0 +1,154 @@
+# Runs the forgo benchmark program (bench/forgo), reference counted (nogc)
+# and garbage collected (gc), against its Rust counterpart (bench/rust) in
+# one job on one runner, writes a report, and, on the default branch,
+# publishes it to the docs site (site/benchmarks.html, the front page's
+# Performance section, and docs/runtime/benchmarks.html, which the site
+# build takes from benchmarks.html).
+#
+# There is deliberately no schedule here: an Aviary scheduled task
+# dispatches this workflow daily. Dispatch it by hand with
+#
+#	gh workflow run bench-vs-rust.yml --ref release-branch.go1.28
+#
+# See bench/README.md for running it locally and reading the report.
+name: Benchmark nogc vs Rust
+
+on:
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: Workload scale (the harness's -scale)
+        default: "4"
+      runs:
+        description: Timed runs per benchmark per side (at least 5; p99 needs 100)
+        default: "100"
+
+permissions:
+  contents: read
+
+# One run at a time, so two dispatches never race to commit results.
+concurrency:
+  group: bench-vs-rust
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write # commit the results
+      actions: write # dispatch pages.yml
+    env:
+      SCALE: ${{ inputs.scale || '4' }}
+      RUNS: ${{ inputs.runs || '100' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up the output directory
+        run: echo "OUT=$RUNNER_TEMP/bench" >> "$GITHUB_ENV"
+
+      - name: Set up bootstrap Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.1"
+
+      - name: Build forgo toolchain
+        run: |
+          set -euo pipefail
+          export GOROOT_BOOTSTRAP="$(go env GOROOT)"
+          cd src
+          ./make.bash
+          echo "GOROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+
+      # rust-toolchain.toml makes rustup install the pinned toolchain.
+      - name: Build the Rust side
+        working-directory: bench/rust
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --release --locked
+
+      - name: Build the report tool
+        working-directory: bench
+        run: |
+          set -euo pipefail
+          forgo test -count=1 ./report
+          forgo build -o "$OUT/bin/report" ./report
+
+      - name: Check the inputs
+        run: |
+          set -euo pipefail
+          case "$SCALE$RUNS" in *[!0-9]*) echo "scale and runs must be whole numbers" >&2; exit 1 ;; esac
+          [ "$RUNS" -ge 5 ] || { echo "runs must be at least 5" >&2; exit 1; }
+
+      # One full pass, scale and all, whose results are thrown away: it
+      # warms the page cache, the CPU and both build caches.
+      - name: Warm up
+        working-directory: bench
+        run: forgo run ./harness -impl forgo-nogc,forgo-gc,rust -scale "$SCALE" -runs 1 -out ""
+
+      # The harness alternates forgo nogc, forgo gc and Rust run by run, so
+      # drift on the runner falls on every side. 100 runs per side (about
+      # 55 minutes) are what the report needs for a p99 (bench/README.md).
+      - name: Run the benchmarks
+        working-directory: bench
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT/report"
+          forgo run ./harness -impl forgo-nogc,forgo-gc,rust -scale "$SCALE" -runs "$RUNS" -out "$OUT/report/results.json" | tee "$OUT/report/harness.md"
+
+      - name: Write the report
+        run: |
+          set -euo pipefail
+          "$OUT/bin/report" -in "$OUT/report/results.json" -out "$OUT/report" \
+            -date "$(date -u +%F)" -sha "$GITHUB_SHA" -ref "$GITHUB_REF_NAME" -warmups 1 \
+            -run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            -os "$(. /etc/os-release && echo "$PRETTY_NAME"), Linux $(uname -r)" \
+            -runner "${ImageOS:-} ${ImageVersion:-}"
+          cat "$OUT/report/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # Uploaded whether or not the run succeeded, so a failed run can be
+      # looked at. It holds report.md, report.json and the harness's raw
+      # results.json.
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-vs-rust-report
+          path: ${{ env.OUT }}/report
+          if-no-files-found: warn
+
+      # Only a successful run of the default branch publishes, and only
+      # after every step above passed. The results are rendered on top of
+      # the branch's latest commit, so a push that landed during the run
+      # does not conflict; the run's own data is kept in report.json.
+      - name: Publish the results
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3; do
+            git fetch origin "$BRANCH"
+            git checkout -q -B "$BRANCH" "origin/$BRANCH"
+            "$OUT/bin/report" -publish "$OUT/report/report.json" -site site
+            git add site/bench/runs site/benchmarks.html site/index.html
+            if git diff --cached --quiet; then
+              echo "results already published"
+              exit 0
+            fi
+            git commit -q -m "Update nogc vs Rust benchmark results ($(date -u +%F), ${GITHUB_SHA::7})"
+            if git push origin "$BRANCH"; then
+              gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+              exit 0
+            fi
+            echo "push failed (attempt $attempt), retrying on the latest $BRANCH"
+            sleep 10
+          done
+          exit 1

@@ -1,0 +1,203 @@
+# Type switches, labels and constant groups in comptime functions of other
+# packages, and on values decoded from JSON. Each constant is compared with
+# the same call at run time.
+
+env GO111MODULE=on
+
+go run .
+cmp stdout want.txt
+go vet . ./lib
+
+! go build ./unknown
+stderr 'unknown.go:13:7: .*whether (example.com/app/lib.)?T implements stringer is not known'
+
+-- want.txt --
+name:ab num:12 op:+ mul:24
+number 8080 string x null object a:number 1,b:list[true false], list[number 1.5 list[]]
+int:data uint8:data string:data
+-- go.mod --
+module example.com/app
+go 1.27
+-- data.txt --
+data
+-- main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/app/lib"
+)
+
+const tokens = lib.Describe("ab 12 +; ignored")
+const decoded = lib.Decode(`{"port": 8080, "name": "x", "none": null, "obj": {"a": 1, "b": [true, false]}, "list": [1.5, []]}`)
+const kinds = all()
+
+//fgo:comptime
+func all() string {
+	return lib.Read(1) + " " + lib.Read(uint8(1)) + " " + lib.Read("1")
+}
+
+func main() {
+	fmt.Println(tokens)
+	fmt.Println(decoded)
+	fmt.Println(kinds)
+	if s := lib.Describe("ab 12 +; ignored"); s != tokens {
+		fmt.Println("run time:", s)
+	}
+	if s := lib.Decode(`{"port": 8080, "name": "x", "none": null, "obj": {"a": 1, "b": [true, false]}, "list": [1.5, []]}`); s != decoded {
+		fmt.Println("run time:", s)
+	}
+	if s := all(); s != kinds {
+		fmt.Println("run time:", s)
+	}
+}
+-- lib/lib.go --
+package lib
+
+import (
+	"comptime/embed"
+	"comptime/json"
+	"fmt"
+	"strconv"
+)
+
+type named interface{ name() string }
+
+type word string
+type number int
+type op byte
+
+//fgo:comptime
+func (w word) name() string { return "name:" + string(w) }
+
+//fgo:comptime
+func (n number) name() string { return "num:" + strconv.Itoa(int(n)) }
+
+//fgo:comptime
+func Describe(src string) string {
+	const (
+		unit = iota + 1
+		double
+	)
+	s := ""
+	last := 0
+scan:
+	for i := 0; i < len(src); i++ {
+		var tok any
+		switch c := src[i]; {
+		case c == ' ':
+			continue scan
+		case c == ';':
+			break scan
+		case c >= '0' && c <= '9':
+			n := 0
+			for ; i < len(src) && src[i] >= '0' && src[i] <= '9'; i++ {
+				n = n*10 + int(src[i]-'0')
+			}
+			i--
+			tok = number(n)
+		case c >= 'a' && c <= 'z':
+			start := i
+			for i+1 < len(src) && src[i+1] >= 'a' && src[i+1] <= 'z' {
+				i++
+			}
+			tok = word(src[start : i+1])
+		default:
+			tok = op(c)
+		}
+		switch t := tok.(type) {
+		case named:
+			s += t.name() + " "
+			if n, ok := t.(number); ok {
+				last = int(n)
+			}
+		case op:
+			s += "op:" + string(rune(t)) + " "
+		}
+	}
+	return s + "mul:" + strconv.Itoa(last*double*unit)
+}
+
+
+//fgo:comptime
+func Decode(s string) string {
+	m := json.Unmarshal[map[string]any](s)
+	if _, ok := m["absent"]; ok {
+		return "absent"
+	}
+	return show(m["port"]) + " " + show(m["name"]) + " " + show(m["none"]) + " " + show(m["obj"]) + " " + show(m["list"])
+}
+
+//fgo:comptime
+func show(x any) string {
+	switch x := x.(type) {
+	case nil:
+		return "null"
+	case float64:
+		return fmt.Sprintf("number %v", x)
+	case string:
+		return "string " + x
+	case bool:
+		return fmt.Sprintf("%t", x)
+	case []any:
+		s := "list["
+		for i, e := range x {
+			if i > 0 {
+				s += " "
+			}
+			s += show(e)
+		}
+		return s + "]"
+	case map[string]any:
+		return "object a:" + show(x["a"]) + ",b:" + show(x["b"]) + ","
+	}
+	return "other"
+}
+
+// Read reads a file, so its results are kept and used for other calls with
+// the same argument.
+//
+//fgo:comptime
+func Read(x any) string {
+	data := embed.ReadFile("data.txt")[:4]
+	switch x.(type) {
+	case int:
+		return "int:" + data
+	case uint8:
+		return "uint8:" + data
+	case string:
+		return "string:" + data
+	}
+	return "other"
+}
+
+type T struct{}
+
+func (T) String() string { return "T" }
+
+//fgo:comptime
+func (T) Comptime() int { return 1 }
+
+//fgo:comptime
+func New() T { return T{} }
+-- unknown/unknown.go --
+package unknown
+
+import "example.com/app/lib"
+
+type stringer interface{ String() string }
+
+// T's String method is not a comptime one, so only its name is known here.
+//
+//fgo:comptime
+func f() int {
+	var x any = lib.New()
+	switch x.(type) {
+	case stringer:
+		return 1
+	}
+	return 2
+}
+
+const n = f()

@@ -57,6 +57,23 @@ const DefaultCFlags = "-O2 -g"
 
 // actionList returns the list of actions in the dag rooted at root
 // as visited in a depth-first post-order traversal.
+// trimGoExt strips a Go source extension — ".go", or forgo's ".fgo" for
+// files using forgo-specific syntax (see go/build's goExts) — from name, so
+// cgo-generated filenames derived from it (.cgo1.go, .cgo2.c, .cover.go)
+// come out the same regardless of which one the source file used.
+func trimGoExt(name string) string {
+	if trimmed := strings.TrimSuffix(name, ".fgo"); trimmed != name {
+		return trimmed
+	}
+	return strings.TrimSuffix(name, ".go")
+}
+
+// hasGoExt reports whether name has a Go source extension: ".go", or
+// forgo's ".fgo".
+func hasGoExt(name string) bool {
+	return strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".fgo")
+}
+
 func actionList(root *Action) []*Action {
 	seen := map[*Action]bool{}
 	all := []*Action{}
@@ -288,6 +305,10 @@ func (b *Builder) buildActionID(a *Action) cache.ActionID {
 	// same compiler settings and can reuse each other's results.
 	// If not, the reason is already recorded in buildGcflags.
 	fmt.Fprintf(h, "compile\n")
+	if tracksComptimeInputs(p) {
+		// Don't use packages cached before comptime inputs were tracked.
+		fmt.Fprintf(h, "comptime inputs\n")
+	}
 
 	b.addPackageOrigin(h, p)
 
@@ -565,7 +586,7 @@ func (b *Builder) runCover(ctx context.Context, a *Action) error {
 			sourceFile = filepath.Join(p.Dir, file)
 			coverFile = a.Objdir + file
 		}
-		coverFile = strings.TrimSuffix(coverFile, ".go") + ".cover.go"
+		coverFile = trimGoExt(coverFile) + ".cover.go"
 		infiles = append(infiles, sourceFile)
 		outfiles = append(outfiles, coverFile)
 		if i < len(gofiles) {
@@ -635,7 +656,10 @@ func (b *Builder) buildExport(ctx context.Context, a *Action) (err error) {
 	need := bit(needBuild, !b.IsCmdList || b.NeedExport) |
 		bit(needCompiledGoFiles, b.NeedCompiledGoFiles)
 
-	actionID := b.buildActionID(a)
+	// forgo: the action ID adds the comptime inputs to the source ID; see
+	// forgo_comptime.go.
+	a.sourceID = b.buildActionID(a)
+	actionID := b.addComptimeInputs(a.sourceID, p, base.Cwd())
 	if b.useCache(a, actionID, p.Target, need&needBuild != 0) {
 		// We found the main output in the cache.
 		// If we don't need any other outputs, we can stop.
@@ -878,6 +902,7 @@ func (b *Builder) buildObject(ctx context.Context, a *Action) error {
 
 	exportAction := a.Deps[0]
 	a.actionID = exportAction.actionID
+	a.sourceID = exportAction.sourceID // forgo
 	a.buildID = exportAction.buildID
 
 	ep, _ := exportAction.Provider.(*exportProvider)
@@ -1033,6 +1058,16 @@ func (b *Builder) buildObject(ctx context.Context, a *Action) error {
 		}
 	}
 
+	// The compiler has now found out what the package's comptime evaluation
+	// depends on, which is part of its action ID.
+	// The compile ran in the export action's object directory.
+	if id := b.recordComptimeInputs(a.sourceID, exportAction.Objdir+comptimeInputsFile); id != a.sourceID {
+		a.actionID = id
+		if a.json != nil {
+			a.json.ActionID = buildid.HashToString(id)
+		}
+	}
+
 	if err := b.updateBuildID(a, objpkg); err != nil {
 		return err
 	}
@@ -1085,18 +1120,23 @@ func (b *Builder) checkDirectives(a *Action) error {
 	return nil
 }
 
+// The files cached by the functions below are derived from the package's
+// source files before comptime evaluation, so they are stored under the
+// source ID, which is known before compiling and does not change with
+// comptime inputs.
+
 func (b *Builder) cacheObjdirFile(a *Action, c cache.Cache, name string) error {
 	f, err := os.Open(a.Objdir + name)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, _, err = c.Put(cache.Subkey(a.actionID, name), f)
+	_, _, err = c.Put(cache.Subkey(a.objdirCacheID(), name), f)
 	return err
 }
 
 func (b *Builder) findCachedObjdirFile(a *Action, c cache.Cache, name string) (string, error) {
-	file, _, err := cache.GetFile(c, cache.Subkey(a.actionID, name))
+	file, _, err := cache.GetFile(c, cache.Subkey(a.objdirCacheID(), name))
 	if err != nil {
 		return "", fmt.Errorf("loading cached file %s: %w", name, err)
 	}
@@ -1136,7 +1176,7 @@ func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) {
 			return
 		}
 	}
-	cache.PutBytes(c, cache.Subkey(a.actionID, "srcfiles"), buf.Bytes())
+	cache.PutBytes(c, cache.Subkey(a.objdirCacheID(), "srcfiles"), buf.Bytes())
 }
 
 // coverProviderCached is the structure we'll use to represent a coverProvider
@@ -1495,7 +1535,7 @@ func (b *Builder) loadCachedRunCgoOutputs(a *Action) (*runCgoProvider, error) {
 
 func (b *Builder) loadCachedSrcFiles(a *Action) ([]string, error) {
 	c := cache.Default()
-	list, _, err := cache.GetBytes(c, cache.Subkey(a.actionID, "srcfiles"))
+	list, _, err := cache.GetBytes(c, cache.Subkey(a.objdirCacheID(), "srcfiles"))
 	if err != nil {
 		return nil, fmt.Errorf("reading srcfiles list: %w", err)
 	}
@@ -1518,7 +1558,7 @@ func (b *Builder) loadCachedSrcFiles(a *Action) ([]string, error) {
 
 func (b *Builder) loadCachedCompiledGoFiles(a *Action) error {
 	c := cache.Default()
-	list, _, err := cache.GetBytes(c, cache.Subkey(a.actionID, "srcfiles"))
+	list, _, err := cache.GetBytes(c, cache.Subkey(a.objdirCacheID(), "srcfiles"))
 	if err != nil {
 		return fmt.Errorf("reading srcfiles list: %w", err)
 	}
@@ -1526,7 +1566,7 @@ func (b *Builder) loadCachedCompiledGoFiles(a *Action) error {
 	for name := range strings.SplitSeq(string(list), "\n") {
 		if name == "" { // end of list
 			continue
-		} else if !strings.HasSuffix(name, ".go") {
+		} else if !hasGoExt(name) {
 			continue
 		}
 		if strings.HasPrefix(name, "./") {
@@ -1562,6 +1602,8 @@ type vetConfig struct {
 	Stdout      string            // write stdout (JSON, unified diff) to this output file
 	GoVersion   string            // Go version for package
 	FixArchive  string            // write fixed files to this zip archive, if non-empty
+
+	ComptimeInputs string // forgo: write the list of files read by comptime evaluation to this file
 }
 
 // exportConfig is the configuration passed to the export tool describing a single package.
@@ -1777,6 +1819,9 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 	}
 
 	vcfg, vetDir := buildVetConfig(a)
+	if tracksComptimeInputs(a.Package) {
+		vcfg.ComptimeInputs = a.Objdir + "vet." + comptimeInputsFile // forgo
+	}
 	if len(vcfg.GoFiles) == 0 {
 		return deferErr(&load.NoGoError{Package: p})
 	}
@@ -1894,10 +1939,41 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 			}
 		}
 	}
+	// forgo: the macros and comptime functions of imported packages may
+	// refer to packages this one doesn't import, which the compiler finds
+	// through its import config. Give vet the vetx files of every package
+	// this one depends on.
+	if !a.Package.Standard {
+		var walk func(deps []*Action)
+		seen := map[*Action]bool{}
+		walk = func(deps []*Action) {
+			for _, a1 := range deps {
+				if a1.Mode != "vet" || seen[a1] {
+					continue
+				}
+				seen[a1] = true
+				walk(a1.Deps)
+				path := a1.Package.ImportPath
+				if _, ok := vcfg.PackageVetx[path]; ok || a1.built == "" {
+					continue
+				}
+				fmt.Fprintf(h, "vetout %q %s\n", path, b.fileHash(a1.built))
+				vcfg.PackageVetx[path] = a1.built
+			}
+		}
+		for _, a1 := range a.Deps {
+			if a1.Mode == "vet" {
+				walk(a1.Deps)
+			}
+		}
+	}
+	// The package may be vetted without being compiled, so vet reports the
+	// comptime inputs it used itself. It runs in the package directory.
+	sourceID := cache.ActionID(h.Sum())
 	var (
-		id            = cache.ActionID(h.Sum())     // for .vetx file
-		stdoutKey     = cache.Subkey(id, "stdout")  // for .stdout file
-		fixArchiveKey = cache.Subkey(id, "fix.zip") // for .fix.zip file
+		id            = b.addComptimeInputs(sourceID, a.Package, a.Package.Dir) // for .vetx file
+		stdoutKey     = cache.Subkey(id, "stdout")                              // for .stdout file
+		fixArchiveKey = cache.Subkey(id, "fix.zip")                             // for .fix.zip file
 	)
 
 	// Check the cache; -a forces a rebuild.
@@ -2024,6 +2100,11 @@ cachemiss:
 	if err := sh.reportCmd(p.ImportPath, p.Dir, out, nil); err != nil {
 		return err
 	}
+
+	// forgo: vet has now reported the comptime inputs it used.
+	id = b.recordComptimeInputs(sourceID, vcfg.ComptimeInputs)
+	stdoutKey = cache.Subkey(id, "stdout")
+	fixArchiveKey = cache.Subkey(id, "fix.zip")
 
 	// Save fix archive (if any).
 	if a.needFix {
@@ -3783,7 +3864,7 @@ func (b *Builder) runCgo(_ context.Context, a *Action, cover bool) error {
 	// TODO: CGO_FLAGS?
 	gofiles := []string{objdir + "_cgo_gotypes.go"}
 	for _, fn := range cgofiles {
-		f := strings.TrimSuffix(filepath.Base(fn), ".go")
+		f := trimGoExt(filepath.Base(fn))
 		gofiles = append(gofiles, objdir+f+".cgo1.go")
 	}
 

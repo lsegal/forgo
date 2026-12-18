@@ -9,6 +9,7 @@ package types2
 import (
 	"cmd/compile/internal/syntax"
 	"go/constant"
+	"internal/fgoeval"
 	. "internal/types/errors"
 	"strings"
 )
@@ -83,7 +84,7 @@ func (check *Checker) funcLit(x *operand, e *syntax.FuncLit) {
 		// so that Scope.Innermost works correctly.
 		sig.scope.pos = e.Pos()
 		sig.scope.end = endPos(e)
-		if !check.conf.IgnoreFuncBodies && e.Body != nil {
+		if !check.conf.IgnoreFuncBodies && e.Body != nil && !check.forgoQuery {
 			// Anonymous functions are considered part of the
 			// init expression/func declaration which contains
 			// them: use existing package-level declaration info.
@@ -128,7 +129,9 @@ func (check *Checker) compositeLit(T *target, x *operand, e *syntax.CompositeLit
 		// no composite literal type present - use assignment context
 		assert(T.typ != nil)
 		// report a version error only if we have an inferred type that is not a hint
-		_ = T.hint || check.verifyVersionf(e, go1_28, "missing type in composite literal")
+		// forgo: call arguments have taken untyped struct literals since
+		// before Go 1.28, whatever the go.mod version (see forgo_argcomplit.go).
+		_ = T.hint || forgoArgLit(T) || check.verifyVersionf(e, go1_28, "missing type in composite literal")
 		typ = T.typ
 		base = typ
 		// *T implies &T{}
@@ -153,6 +156,11 @@ func (check *Checker) compositeLit(T *target, x *operand, e *syntax.CompositeLit
 		return
 	}
 
+	if check.forgoEnumCompositeLit(e, base) { // forgo: enums are built by variant constructors
+		x.invalidate()
+		return
+	}
+
 	switch utyp := CommonUnderlying(base).(type) {
 	case *Struct:
 		if len(e.ElemList) == 0 {
@@ -162,6 +170,7 @@ func (check *Checker) compositeLit(T *target, x *operand, e *syntax.CompositeLit
 		// we mention the struct type only if it clarifies the error
 		// (e.g., a duplicate field error doesn't need the struct type).
 		fields := utyp.fields
+		litType := e.Type // forgo
 		if _, ok := e.ElemList[0].(*syntax.KeyValueExpr); ok {
 			// all elements must have keys
 			visited := make(trie[*Var])
@@ -180,11 +189,12 @@ func (check *Checker) compositeLit(T *target, x *operand, e *syntax.CompositeLit
 					check.errorf(kv, InvalidLitField, "invalid field name %s in struct literal", kv.Key)
 					continue
 				}
-				obj, index, indirect := lookupFieldOrMethod(utyp, false, check.pkg, key.Value, false)
+				name := fgoeval.Unqualified(key.Value) // forgo: qualified names
+				obj, index, indirect := lookupFieldOrMethod(utyp, false, check.forgoMemberPkg(utyp, key.Value), name, false)
 				if obj == nil {
 					check.genericExpr(nil, x, kv.Value)
-					alt, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, key.Value, true)
-					msg := check.lookupError(base, key.Value, alt, true)
+					alt, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, name, true)
+					msg := check.lookupError(base, name, alt, true)
 					check.error(kv.Key, MissingLitField, msg)
 					continue
 				}
@@ -233,7 +243,7 @@ func (check *Checker) compositeLit(T *target, x *operand, e *syntax.CompositeLit
 				fld := fields[i]
 				etyp := fld.typ
 				check.genericExpr(newTarget(etyp, "struct field"), x, e)
-				if !fld.Exported() && fld.pkg != check.pkg {
+				if !check.forgoFieldAccess(fld, litType) { // forgo: was !fld.Exported() && fld.pkg != check.pkg
 					check.errorf(x, UnexportedLitField, "implicit assignment to unexported field %s in struct literal of type %s", fld.name, base)
 					continue
 				}

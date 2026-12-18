@@ -126,8 +126,8 @@ var op2str2 = [...]string{
 }
 
 // The unary expression e may be nil. It's passed in for better error messages only.
-func (check *Checker) unary(x *operand, e *ast.UnaryExpr) {
-	check.expr(nil, x, e.X)
+func (check *Checker) unary(T *target, x *operand, e *ast.UnaryExpr) {
+	check.expr(forgoAddrLitTarget(e, T), x, e.X) // forgo: target for &{...}
 	if !x.isValid() {
 		return
 	}
@@ -1143,6 +1143,12 @@ func (check *Checker) exprInternal(T *target, x *operand, e ast.Expr) exprKind {
 		x.typ_ = T
 
 	case *ast.CallExpr:
+		if expansion, ok := check.forgoTypedExpr(e); ok { // forgo
+			if expansion == nil {
+				goto Error
+			}
+			return check.rawExpr(T, x, expansion, true)
+		}
 		return check.callExpr(x, e)
 
 	case *ast.StarExpr:
@@ -1179,7 +1185,7 @@ func (check *Checker) exprInternal(T *target, x *operand, e ast.Expr) exprKind {
 		}
 
 	case *ast.UnaryExpr:
-		check.unary(x, e)
+		check.unary(T, x, e) // forgo: target for &{...}
 		if !x.isValid() {
 			goto Error
 		}
@@ -1198,6 +1204,39 @@ func (check *Checker) exprInternal(T *target, x *operand, e ast.Expr) exprKind {
 		// key:value expressions are handled in composite literals
 		check.error(e, InvalidSyntaxTree, "no key:value expected")
 		goto Error
+
+	case *ast.TryExpr:
+		// forgo: X? propagates an error result of X from the enclosing
+		// function. X must evaluate to either a bare error (used as a
+		// whole statement, e.g. f()?) or a (value, error) pair (used
+		// where a value is expected, e.g. x := f()?); the actual control
+		// flow is synthesized later by the compiler, not here, so this
+		// only needs to compute X?'s type (or novalue) for diagnostics.
+		list, _ := check.multiExpr(e.X, false)
+		switch len(list) {
+		case 1:
+			if list[0].mode() == invalid {
+				goto Error
+			}
+			if !AssignableTo(list[0].typ(), universeError) {
+				check.errorf(e, InvalidSyntaxTree, "forgo: ?'s operand must return (value, error) or a bare error, not %s", list[0].typ())
+				goto Error
+			}
+			x.mode_ = novalue
+			x.typ_ = Typ[Invalid]
+			x.expr = e
+			return statement
+		case 2:
+			if list[1].mode() != invalid && !AssignableTo(list[1].typ(), universeError) {
+				check.errorf(e, InvalidSyntaxTree, "forgo: ?'s operand's last result must be error, not %s", list[1].typ())
+				goto Error
+			}
+			x.mode_ = value
+			x.typ_ = list[0].typ()
+		default:
+			check.errorf(e, InvalidSyntaxTree, "forgo: ?'s operand must return (value, error) or a bare error, not %d results", len(list))
+			goto Error
+		}
 
 	case *ast.ArrayType, *ast.StructType, *ast.FuncType,
 		*ast.InterfaceType, *ast.MapType, *ast.ChanType:
@@ -1282,6 +1321,9 @@ func (check *Checker) multiExpr(e ast.Expr, allowCommaOk bool) (list []*operand,
 
 	// exactly one (possibly invalid or comma-ok) value
 	list = []*operand{&x}
+	if allowCommaOk {
+		check.forgoUnfoldMapIndex(&x, e) // forgo
+	}
 	if allowCommaOk && (x.mode() == mapindex || x.mode() == commaok || x.mode() == commaerr) {
 		var what string = "ok value of (comma, ok) expression"
 		var typ Type = Typ[UntypedBool]

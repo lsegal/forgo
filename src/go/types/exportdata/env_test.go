@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	"internal/goexperiment"
 	"internal/testenv"
 	"internal/txtar"
 	"os"
@@ -98,6 +99,11 @@ func stdTestPatterns() ([]string, int) {
 // which is decoded by the package under test.
 func readExportFile(t *testing.T, fset *token.FileSet, imports map[string]*types.Package, path, filename string) *types.Package {
 	t.Helper()
+	if !goexperiment.GoListExportNewFormat {
+		// forgo turns the experiment off: go list -export gives the
+		// compiler's export data, which this package doesn't decode.
+		t.Skip("go list -export gives compiler export data (GOEXPERIMENT=golistexportnewformat is off)")
+	}
 	if filename == "" {
 		t.Fatalf("no export data for %s", path)
 	}

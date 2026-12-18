@@ -27,6 +27,7 @@ const (
 //go:cgo_import_dynamic runtime._CreateWaitableTimerExW CreateWaitableTimerExW%4 "kernel32.dll"
 //go:cgo_import_dynamic runtime._DuplicateHandle DuplicateHandle%7 "kernel32.dll"
 //go:cgo_import_dynamic runtime._ExitProcess ExitProcess%1 "kernel32.dll"
+//go:cgo_import_dynamic runtime._ExitThread ExitThread%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._FreeEnvironmentStringsW FreeEnvironmentStringsW%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetConsoleMode GetConsoleMode%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetCurrentThreadId GetCurrentThreadId%0 "kernel32.dll"
@@ -39,6 +40,7 @@ const (
 //go:cgo_import_dynamic runtime._GetSystemDirectoryA GetSystemDirectoryA%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetSystemInfo GetSystemInfo%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetThreadContext GetThreadContext%2 "kernel32.dll"
+//go:cgo_import_dynamic runtime._InitializeContext InitializeContext%4 "kernel32.dll"
 //go:cgo_import_dynamic runtime._IsProcessorFeaturePresent IsProcessorFeaturePresent%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetThreadContext SetThreadContext%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._LoadLibraryExW LoadLibraryExW%3 "kernel32.dll"
@@ -46,6 +48,8 @@ const (
 //go:cgo_import_dynamic runtime._QueryPerformanceCounter QueryPerformanceCounter%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._QueryPerformanceFrequency QueryPerformanceFrequency%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._RaiseFailFastException RaiseFailFastException%3 "kernel32.dll"
+//go:cgo_import_dynamic runtime._RemoveVectoredContinueHandler RemoveVectoredContinueHandler%1 "kernel32.dll"
+//go:cgo_import_dynamic runtime._RemoveVectoredExceptionHandler RemoveVectoredExceptionHandler%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._ResumeThread ResumeThread%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._RtlLookupFunctionEntry RtlLookupFunctionEntry%3 "kernel32.dll"
 //go:cgo_import_dynamic runtime._RtlVirtualUnwind  RtlVirtualUnwind%8 "kernel32.dll"
@@ -84,6 +88,7 @@ var (
 	_CreateWaitableTimerExW,
 	_DuplicateHandle,
 	_ExitProcess,
+	_ExitThread,
 	_FreeEnvironmentStringsW,
 	_GetConsoleMode,
 	_GetCurrentThreadId,
@@ -96,6 +101,7 @@ var (
 	_GetSystemDirectoryA,
 	_GetSystemInfo,
 	_GetThreadContext,
+	_InitializeContext,
 	_IsProcessorFeaturePresent,
 	_SetThreadContext,
 	_LoadLibraryExW,
@@ -103,6 +109,8 @@ var (
 	_QueryPerformanceCounter,
 	_QueryPerformanceFrequency,
 	_RaiseFailFastException,
+	_RemoveVectoredContinueHandler,
+	_RemoveVectoredExceptionHandler,
 	_ResumeThread,
 	_RtlLookupFunctionEntry,
 	_RtlVirtualUnwind,
@@ -338,6 +346,8 @@ func monitorSuspendResume() {
 	handle := uintptr(0)
 	stdcall(powerRegisterSuspendResumeNotification, _DEVICE_NOTIFY_CALLBACK,
 		uintptr(unsafe.Pointer(&params)), uintptr(unsafe.Pointer(&handle)))
+	forgoPowerHandle = handle
+	forgoPowerUnregister = windowsFindfunc(powrprof, []byte("PowerUnregisterSuspendResumeNotification\000"))
 }
 
 func getCPUCount() int32 {
@@ -485,6 +495,8 @@ func osinit() {
 	preventErrorDialogs()
 
 	initExceptionHandler()
+	// Never below the static reserve, so hosts that need less are unchanged.
+	setStackSystem(max(exceptionStackReserve(), stackSystemStatic))
 
 	initHighResTimer()
 	timeBeginPeriodRetValue = osRelax(false)
@@ -501,6 +513,46 @@ func osinit() {
 	// equivalent threads that all do a mix of GUI, IO, computations, etc.
 	// In such context dynamic priority boosting does nothing but harm, so we turn it off.
 	stdcall(_SetProcessPriorityBoost, windows.CurrentProcess, 1)
+}
+
+// exceptionStackReserve returns how many bytes Windows may write below a
+// goroutine's stack pointer when it dispatches an exception on that stack.
+// Windows has no alternate signal stack, and the CONTEXT it pushes grows
+// with the extended CPU state the OS enabled: under 2 KiB on most CPUs,
+// over 11 KiB with AMX. See issue 81238.
+func exceptionStackReserve() uintptr {
+	// The EXCEPTION_RECORD, the kernel's alignment, and the frames below
+	// the CONTEXT until sigtrampgo switches to g0. Before sigtramp these
+	// measure up to 913 bytes on amd64, 1087 on arm64 and 309 on 386.
+	const dispatchOverhead = 2048
+
+	n, errno := initializeContextSize(windows.CONTEXT_ALL | windows.CONTEXT_XSTATE)
+	switch {
+	case errno == windows.ERROR_INVALID_PARAMETER && GOARCH == "arm64":
+		// CONTEXT_XSTATE is not defined on this Windows version. All
+		// supported versions of Windows for 386 and amd64 define it, but
+		// arm64 doesn't until Windows 11 24H2.
+		fallthrough
+	case errno == windows.ERROR_NOT_SUPPORTED:
+		// No extended state.
+		n, errno = initializeContextSize(windows.CONTEXT_ALL)
+	}
+	if errno != 0 {
+		print("runtime: InitializeContext failed; errno=", errno, "\n")
+		throw("InitializeContext failed")
+	}
+	return uintptr(n) + dispatchOverhead
+}
+
+// initializeContextSize returns the size of a CONTEXT with the given flags.
+func initializeContextSize(contextFlags uint32) (n uint32, errno uint32) {
+	// With a nil buffer, InitializeContext fails with
+	// ERROR_INSUFFICIENT_BUFFER and returns the size of the CONTEXT.
+	stdcall(_InitializeContext, 0, uintptr(contextFlags), 0, uintptr(unsafe.Pointer(&n)))
+	if errno = getlasterror(); errno != windows.ERROR_INSUFFICIENT_BUFFER {
+		return 0, errno
+	}
+	return n, 0
 }
 
 //go:nosplit
@@ -547,6 +599,8 @@ func goenvs() {
 	var fn any = ctrlHandler
 	ctrlHandlerPC := compileCallback(*efaceOf(&fn), true)
 	stdcall(_SetConsoleCtrlHandler, ctrlHandlerPC, 1)
+	forgoCtrlHandlerPC = ctrlHandlerPC
+	forgoCtrlRegister()
 
 	monitorSuspendResume()
 }
@@ -1131,7 +1185,7 @@ func ctrlHandler(_type uint32) uintptr {
 		return 0
 	}
 
-	if sigsend(s) {
+	if forgoCtrlSend(s) {
 		if s == windows.SIGTERM {
 			// Windows terminates the process after this handler returns.
 			// Block indefinitely to give signal handlers a chance to clean up,

@@ -131,6 +131,9 @@ func (w walker) node(n Node) {
 	case *ParenExpr:
 		w.node(n.X)
 
+	case *TryExpr:
+		w.node(n.X)
+
 	case *SelectorExpr:
 		w.node(n.X)
 		w.node(n.Sel)
@@ -191,6 +194,15 @@ func (w walker) node(n Node) {
 			}
 		}
 
+	case *EnumType:
+		for _, v := range n.VariantList {
+			w.node(v)
+		}
+
+	case *EnumVariant:
+		w.node(n.Name)
+		w.fieldList(n.ParamList)
+
 	case *Field:
 		if n.Name != nil {
 			w.node(n.Name)
@@ -250,6 +262,18 @@ func (w walker) node(n Node) {
 		if n.Results != nil {
 			w.node(n.Results)
 		}
+
+	case *ThrowStmt:
+		w.node(n.X)
+
+	case *WithStmt:
+		w.node(n.Name)
+		w.node(n.Value)
+		w.node(n.Body)
+
+	case *PostfixIfStmt:
+		w.node(n.Stmt)
+		w.node(n.Cond)
 
 	case *IfStmt:
 		if n.Init != nil {

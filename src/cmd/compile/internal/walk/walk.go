@@ -59,6 +59,7 @@ func Walk(fn *ir.Func) {
 	walkstate.analyzePreWalk(fn)
 
 	errorsBefore := base.Errors()
+	fgoBuildPtrSlices(fn)
 	walkstate.order(fn)
 	if base.Errors() > errorsBefore {
 		return

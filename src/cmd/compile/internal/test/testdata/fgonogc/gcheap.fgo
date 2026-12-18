@@ -1,0 +1,204 @@
+// Nogc code allocates node on the GC heap, as assigning its recursive
+// fields would hand it off anyway, and leaves the pointers to it
+// uncounted (types.FgoUncounted). The boundary is the node, not what it
+// points to: kid stays counted (a with statement frees one), so a kid
+// stored into a node is handed to the GC and freed by it exactly once,
+// and box, a counted object, is handed off when it takes a node. Cycles
+// through both kinds are the GC's to collect.
+package main
+
+import (
+	"fmt"
+	"runtime"
+
+	"fgo/nogc"
+)
+
+type node struct {
+	key         int
+	kid         *kid
+	left, right *node
+}
+
+// kid stays counted: a with statement frees one.
+type kid struct {
+	v    int
+	back *node
+}
+
+// box is counted: nogc code assigns its field, but box cannot reach
+// itself through it.
+type box struct{ n *node }
+
+func insert(t *node, k int) *node {
+	if t == nil {
+		return &node{key: k, kid: &kid{v: k}}
+	}
+	if k < t.key {
+		t.left = insert(t.left, k)
+	} else {
+		t.right = insert(t.right, k)
+	}
+	if l := t.left; l != nil && l.left != nil && l.right == nil {
+		// Rotate right, moving the existing nodes.
+		t.left = nil
+		l.right = t
+		return l
+	}
+	return t
+}
+
+// sum adds the kids' values.
+func sum(t *node) int {
+	if t == nil {
+		return 0
+	}
+	return t.kid.v + sum(t.left) + sum(t.right)
+}
+
+// rekid gives every node a new kid, dropping the old ones.
+func rekid(t *node, d int) {
+	if t == nil {
+		return
+	}
+	t.kid = &kid{v: t.key + d}
+	rekid(t.left, d)
+	rekid(t.right, d)
+}
+
+//fgo:nogc
+func freedWith() int {
+	with k := (&kid{v: 5}) {
+		return k.v
+	}
+}
+
+// collect runs the GC until n nogc objects are live, or gives up.
+func collect(n int) int {
+	for range 10 {
+		runtime.GC()
+		if nogc.Live() == n {
+			break
+		}
+	}
+	return nogc.Live()
+}
+
+func expect(what string, got, want any) {
+	if got != want {
+		panic(fmt.Sprintf("%s: got %v, want %v", what, got, want))
+	}
+}
+
+const n = 500
+
+// tree builds a tree whose kids are counted objects stored into GC heap
+// nodes.
+//
+//fgo:nogc
+func tree() int {
+	var t *node
+	for i := range n {
+		t = insert(t, i*7919%n)
+		if i%100 == 0 {
+			runtime.GC()
+		}
+	}
+	expect("node counted", nogc.Count(t), 0)
+	expect("node handed off", nogc.HandedOff(t), false)
+	expect("kid handed off", nogc.HandedOff(t.kid), true)
+	s := sum(t)
+	runtime.GC()
+	runtime.GC()
+	expect("sum after GC", sum(t), s)
+
+	// Replacing the kids drops the old ones, which the GC frees.
+	rekid(t, 1)
+	runtime.GC()
+	runtime.GC()
+	expect("sum after rekid", sum(t), s+n)
+	return sum(t)
+}
+
+// boxed stores nodes into counted objects, which hands them off, both
+// while building one and into one built already.
+//
+//fgo:nogc
+func boxed() (bool, bool, int) {
+	var t *node
+	for i := range n {
+		t = insert(t, i)
+	}
+	a := &box{n: t}
+	b := &box{}
+	b.n = t
+	t = nil
+	runtime.GC()
+	runtime.GC()
+	return nogc.HandedOff(a), nogc.HandedOff(b), sum(a.n) + sum(b.n)
+}
+
+// cycles links nodes and kids into cycles that cross the boundary: node
+// to kid and back, and a node to itself.
+//
+//fgo:nogc
+func cycles() int {
+	t := &node{key: 1}
+	k := &kid{v: 2}
+	t.kid = k
+	k.back = t
+	u := &node{key: 3, kid: &kid{v: 4}}
+	u.left = u
+	u.kid.back = u
+	return t.kid.back.key + u.left.kid.back.key
+}
+
+// strictSum reads a GC heap tree from strict code, which counts what it
+// allocates, and so would count node pointers too.
+//
+//fgo:nogc strict
+func strictSum(t *node) int {
+	return sum(t)
+}
+
+//fgo:nogc
+func viaStrict() int {
+	var t *node
+	for i := range 10 {
+		t = insert(t, i)
+	}
+	return strictSum(t)
+}
+
+func main() {
+	base := nogc.Live()
+
+	s := tree()
+	expect("tree sum", s, n*(n-1)/2+n)
+	expect("live after tree", collect(base)-base, 0)
+
+	ha, hb, bs := boxed()
+	expect("box built with a node handed off", ha, true)
+	expect("box given a node handed off", hb, true)
+	expect("sum through boxes", bs, n*(n-1))
+	expect("live after boxed", collect(base)-base, 0)
+
+	expect("cycles", cycles(), 4)
+	expect("live after cycles", collect(base)-base, 0)
+
+	expect("with", freedWith(), 5)
+	expect("live after with", nogc.Live()-base, 0)
+
+	expect("strict sum", viaStrict(), 45)
+	expect("live after strict", collect(base)-base, 0)
+
+	for i := range 200 {
+		tree()
+		boxed()
+		cycles()
+		if i%20 == 0 {
+			_ = make([]byte, 1<<20) // more GC cycles, under GOGC=10
+		}
+	}
+	expect("live after stress", collect(base)-base, 0)
+}

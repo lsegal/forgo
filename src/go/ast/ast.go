@@ -318,6 +318,11 @@ type (
 		ValueEnd token.Pos   // position immediately after the literal
 		Kind     token.Token // token.INT, token.FLOAT, token.IMAG, token.CHAR, or token.STRING
 		Value    string      // literal string; e.g. 42, 0x7f, 3.14, 1e-9, 2.4i, 'a', '\x7f', "foo" or `\m\n\o`
+
+		// Holes are the expressions in the ${expr} holes of a string that a
+		// forgo macro takes apart, in order. The parser does not know about
+		// holes. Only the trees that forgopls works on have them.
+		Holes []Expr
 	}
 
 	// A FuncLit node represents a function literal.
@@ -428,6 +433,13 @@ type (
 		Colon token.Pos // position of ":"
 		Value Expr
 	}
+
+	// A TryExpr node represents a forgo postfix "?" error-propagation
+	// expression: X?.
+	TryExpr struct {
+		X        Expr
+		Question token.Pos // position of "?"
+	}
 )
 
 // The direction of a channel type is indicated by a bit
@@ -455,6 +467,16 @@ type (
 		Struct     token.Pos  // position of "struct" keyword
 		Fields     *FieldList // list of field declarations
 		Incomplete bool       // true if (source) fields are missing in the Fields list
+	}
+
+	// An EnumType node represents a forgo enum type:
+	// enum { Variant(fields); ... }. It only appears as the type of a
+	// TypeSpec.
+	EnumType struct {
+		Enum     token.Pos      // position of "enum" keyword
+		Lbrace   token.Pos      // position of "{"
+		Variants []*EnumVariant // list of variants
+		Rbrace   token.Pos      // position of "}"
 	}
 
 	// Pointer types are represented via StarExpr nodes.
@@ -514,8 +536,10 @@ func (x *StarExpr) Pos() token.Pos       { return x.Star }
 func (x *UnaryExpr) Pos() token.Pos      { return x.OpPos }
 func (x *BinaryExpr) Pos() token.Pos     { return x.X.Pos() }
 func (x *KeyValueExpr) Pos() token.Pos   { return x.Key.Pos() }
+func (x *TryExpr) Pos() token.Pos        { return x.X.Pos() }
 func (x *ArrayType) Pos() token.Pos      { return x.Lbrack }
 func (x *StructType) Pos() token.Pos     { return x.Struct }
+func (x *EnumType) Pos() token.Pos       { return x.Enum }
 func (x *FuncType) Pos() token.Pos {
 	if x.Func.IsValid() || x.Params == nil { // see issue 3870
 		return x.Func
@@ -556,8 +580,10 @@ func (x *StarExpr) End() token.Pos       { return x.X.End() }
 func (x *UnaryExpr) End() token.Pos      { return x.X.End() }
 func (x *BinaryExpr) End() token.Pos     { return x.Y.End() }
 func (x *KeyValueExpr) End() token.Pos   { return x.Value.End() }
+func (x *TryExpr) End() token.Pos        { return x.Question + 1 }
 func (x *ArrayType) End() token.Pos      { return x.Elt.End() }
 func (x *StructType) End() token.Pos     { return x.Fields.End() }
+func (x *EnumType) End() token.Pos       { return x.Rbrace + 1 }
 func (x *FuncType) End() token.Pos {
 	if x.Results != nil {
 		return x.Results.End()
@@ -587,9 +613,11 @@ func (*StarExpr) exprNode()       {}
 func (*UnaryExpr) exprNode()      {}
 func (*BinaryExpr) exprNode()     {}
 func (*KeyValueExpr) exprNode()   {}
+func (*TryExpr) exprNode()        {}
 
 func (*ArrayType) exprNode()     {}
 func (*StructType) exprNode()    {}
+func (*EnumType) exprNode()      {}
 func (*FuncType) exprNode()      {}
 func (*InterfaceType) exprNode() {}
 func (*MapType) exprNode()       {}
@@ -699,6 +727,24 @@ type (
 		Results []Expr    // result expressions; or nil
 	}
 
+	// A ThrowStmt node represents a forgo "throw X" statement: shorthand
+	// for returning zero values for every result except the last (an
+	// error), which is set to X.
+	ThrowStmt struct {
+		Throw token.Pos // position of "throw"
+		X     Expr
+	}
+
+	// A WithStmt node represents a forgo "with Name := Value { Body }"
+	// statement, which runs Body and then calls Name's Close method,
+	// however Body is left.
+	WithStmt struct {
+		With  token.Pos // position of "with"
+		Name  *Ident
+		Value Expr
+		Body  *BlockStmt
+	}
+
 	// A BranchStmt node represents a break, continue, goto,
 	// or fallthrough statement.
 	//
@@ -722,6 +768,16 @@ type (
 		Cond Expr      // condition
 		Body *BlockStmt
 		Else Stmt // else branch; or nil
+	}
+
+	// A PostfixIfStmt node represents a forgo "STMT if COND" statement:
+	// postfix shorthand for `if COND { STMT }`. Stmt is one of the
+	// one-line statement kinds that don't introduce new bindings into the
+	// surrounding scope (see the parser's maybePostfixIf).
+	PostfixIfStmt struct {
+		Stmt Stmt
+		If   token.Pos // position of "if" keyword
+		Cond Expr
 	}
 
 	// A CaseClause represents a case of an expression or type switch statement.
@@ -830,6 +886,12 @@ func (s *ReturnStmt) End() token.Pos {
 	}
 	return s.Return + 6 // len("return")
 }
+func (s *ThrowStmt) Pos() token.Pos     { return s.Throw }
+func (s *ThrowStmt) End() token.Pos     { return s.X.End() }
+func (s *WithStmt) Pos() token.Pos      { return s.With }
+func (s *WithStmt) End() token.Pos      { return s.Body.End() }
+func (s *PostfixIfStmt) Pos() token.Pos { return s.Stmt.Pos() }
+func (s *PostfixIfStmt) End() token.Pos { return s.Cond.End() }
 func (s *BranchStmt) End() token.Pos {
 	if s.Label != nil {
 		return s.Label.End()
@@ -882,6 +944,9 @@ func (*AssignStmt) stmtNode()     {}
 func (*GoStmt) stmtNode()         {}
 func (*DeferStmt) stmtNode()      {}
 func (*ReturnStmt) stmtNode()     {}
+func (*ThrowStmt) stmtNode()      {}
+func (*WithStmt) stmtNode()       {}
+func (*PostfixIfStmt) stmtNode()  {}
 func (*BranchStmt) stmtNode()     {}
 func (*BlockStmt) stmtNode()      {}
 func (*IfStmt) stmtNode()         {}
@@ -1152,4 +1217,19 @@ func Unparen(e Expr) Expr {
 		}
 		e = paren.X
 	}
+}
+
+// An EnumVariant node represents one variant of a forgo enum type: a name,
+// optionally followed by a parenthesized list of fields.
+type EnumVariant struct {
+	Name   *Ident     // variant name
+	Params *FieldList // variant fields; nil for a unit variant
+}
+
+func (v *EnumVariant) Pos() token.Pos { return v.Name.Pos() }
+func (v *EnumVariant) End() token.Pos {
+	if v.Params != nil {
+		return v.Params.End()
+	}
+	return v.Name.End()
 }

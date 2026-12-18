@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"go/build"
 	"internal/exportdata"
+	"internal/goroot"
 	"internal/pkgbits"
 	"os"
 	"os/exec"
@@ -117,7 +118,7 @@ func (imp *Importer) compile(path, dir string) (string, error) {
 	once.Do(func() {
 		// We're first, do the build.
 		out := filepath.Join(imp.dir, strings.ReplaceAll(path, "/", "_")+".a")
-		cmd := exec.Command(filepath.Join(build.Default.GOROOT, "bin", "go"), "build", "-o", out, dir)
+		cmd := exec.Command(goroot.GoCommand(build.Default.GOROOT), "build", "-o", out, dir) // forgo: bin/forgo
 		var res *bldResult
 		if bytes, err := cmd.CombinedOutput(); err != nil {
 			res = &bldResult{err: fmt.Errorf("building %s failed: %s", path, bytes)}

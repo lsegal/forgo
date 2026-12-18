@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/constant"
+	"internal/fgoeval"
 	. "internal/types/errors"
 	"strings"
 )
@@ -26,7 +27,7 @@ func (check *Checker) ident(x *operand, e *ast.Ident, wantType bool) {
 	case nil:
 		if e.Name == "_" {
 			check.error(e, InvalidBlank, "cannot use _ as value or type")
-		} else if isValidName(e.Name) {
+		} else if isValidName(fgoeval.Unqualified(e.Name)) { // forgo: qualified names
 			check.errorf(e, UndeclaredName, "undefined: %s", e.Name)
 		}
 		return
@@ -282,6 +283,16 @@ func (check *Checker) typInternal(e0 ast.Expr, def *TypeName) (T Type) {
 		// Consequently, generic types cannot be parenthesized.
 		return check.declaredType(e.X, def)
 
+	case *ast.CallExpr:
+		if expansion, ok := check.forgoTypedExpr(e); ok { // forgo
+			if expansion == nil {
+				return Typ[Invalid]
+			}
+			return check.typInternal(expansion, def)
+		}
+		check.errorf(e0, NotAType, "%s is not a type", e0)
+		check.use(e0)
+
 	case *ast.ArrayType:
 		if e.Len == nil {
 			typ := new(Slice)
@@ -312,6 +323,9 @@ func (check *Checker) typInternal(e0 ast.Expr, def *TypeName) (T Type) {
 		typ := new(Struct)
 		check.structType(typ, e)
 		return typ
+
+	case *ast.EnumType: // forgo
+		return check.forgoEnumType(e)
 
 	case *ast.StarExpr:
 		typ := new(Pointer)

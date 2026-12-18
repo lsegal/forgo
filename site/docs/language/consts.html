@@ -1,0 +1,29 @@
+---
+title: Non-scalar (struct/slice/map) consts
+nav: Non-scalar consts
+description: Declare struct, slice and map values as constants.
+legacy: consts
+---
+<p>Ordinary Go restricts <code>const</code> to bool/numeric/string values — a struct, slice, or map can never be a constant, in any Go compiler. forgo changes that: a struct/map (an ordered field name → value mapping) or a slice/array (an ordered element list) can be a real constant, alongside the ordinary scalar kinds. In practice, this is what lets <code>comptime/json</code>'s <code>Unmarshal[T]</code> fold into a real, named constant instead of only a one-shot expression.</p>
+  <pre>type Schema struct {
+	Name string
+	Port int
+	Tags []string
+}
+
+const schema = json.Unmarshal[Schema](embed.ReadFile(<span style="color:var(--color-accent-700)">"schema.json"</span>))
+
+<span style="color:var(--color-neutral-600)">// schema is a genuine compile-time constant, referenceable anywhere in the
+// package, not just inside the expression that produced it.</span>
+const name = schema.Name
+var proof [schema.Port % 16]byte <span style="color:var(--color-neutral-600)">// usable as an array length, like any const</span></pre>
+  <p><code>schema.Field</code> and <code>schema.Tags[0]</code> are themselves constants — so they compose with everything an ordinary scalar <code>const</code> already does: sizing an array, seeding another <code>const</code>, a <code>case</code> label, and so on.</p>
+  <h2 id="consts-limits">Current limits</h2>
+  <p>All of these are bounded and enforced with a real compiler diagnostic rather than a crash.</p>
+  <ul>
+    <li>A struct-, array-, or slice-shaped composite const (including nested combinations, like <code>embed.FS</code>'s struct-holding-a-slice-of-structs) can be used directly as an ordinary runtime value (<code>fmt.Println(schema)</code>, <code>content.ReadFile(...)</code>, passed to a function, etc.). Every reference to the same <code>const</code> reads from the same underlying data.</li>
+    <li>Converting a composite const works as for a variable of its type (<code>string(b)</code> for a <code>[]byte</code>, <code>[2]byte(b)</code>), but the result is a run-time value, not a constant.</li>
+    <li>A const that is or contains a <em>map</em> can be used as a value too, but Go can't lay out map data statically, so each use builds the map at run time, like a map literal written there. <code>m["key"]</code> with a constant key and <code>len(m)</code> are constants and build nothing (a missing key gives the zero value, as at run time). <code>m[k]</code> with a variable <code>k</code> builds the whole map for one lookup, so for those, copy the const to a variable once (<code>var table = m</code>). Assigning to an element of a const map, or calling <code>delete</code> or <code>clear</code> on it, is an error. The keys must be strings.</li>
+    <li>A constant can't hold a value in an interface, at any depth, since Go has no constants of interface type. Use a concrete type: <code>json.Unmarshal[map[string]int](s)["port"]</code>, not <code>json.Unmarshal[map[string]any](s)["port"]</code>. An interface field that is nil, or that the JSON doesn't have, is fine.</li>
+    <li>JSON that doesn't fit the type given to <code>json.Unmarshal</code> is an error that names the part: a string for an <code>int</code> field, an object for a slice, <code>300</code> for an <code>int8</code>. The whole value is checked, also in a comptime function, as at run time. Types with their own <code>UnmarshalJSON</code> or <code>UnmarshalText</code> method can't be decoded at compile time, though other fields can be selected.</li>
+  </ul>

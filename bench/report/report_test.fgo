@@ -1,0 +1,582 @@
+package main
+
+import (
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+func TestStats(t *testing.T) {
+	s := newStats([]float64{5, 1, 3})
+	if s.Median != 3 || s.Min != 1 || s.Max != 5 || s.Stddev != 2 {
+		t.Errorf("odd: got %+v", s)
+	}
+	s = newStats([]float64{4, 1, 3, 2})
+	if s.Median != 2.5 {
+		t.Errorf("even median = %v, want 2.5", s.Median)
+	}
+	if got := s.Samples; got[0] != 4 {
+		t.Errorf("samples reordered: %v", got)
+	}
+}
+
+func TestWinner(t *testing.T) {
+	for ratio, want := range map[float64]string{0.5: "forgo", 0.99: "tie", 1.0: "tie", 1.019: "tie", 1.03: "rust", 3: "rust"} {
+		if got := winnerOf(ratio).String(); got != want {
+			t.Errorf("winnerOf(%v) = %s, want %s", ratio, got, want)
+		}
+	}
+}
+
+func TestGeomean(t *testing.T) {
+	g := geomean([]Benchmark{{Ratio: 2}, {Ratio: 0.5}})
+	if math.Abs(g-1) > 1e-12 {
+		t.Errorf("geomean(2, 0.5) = %v, want 1", g)
+	}
+}
+
+// harness is a harness results file with reps runs per side, forgo
+// taking forgoMs + i, forgo's garbage collected build 1.5×forgoMs + i,
+// and Rust rustMs + i on run i.
+func harness(reps int, forgoMs, rustMs map[string]float64) map[string]any {
+	var results []map[string]any
+	for _, name := range []string{"binarytrees", "trie"} {
+		for impl, base := range map[string]float64{"forgo-nogc": forgoMs[name], "forgo-gc": 1.5 * forgoMs[name], "rust": rustMs[name]} {
+			var samples []map[string]any
+			for i := range reps {
+				samples = append(samples, map[string]any{"wall_ns": (base + float64(i)) * 1e6, "checksum": "42"})
+			}
+			results = append(results, map[string]any{"benchmark": name, "implementation": impl, "iterations": reps, "checksum_ok": true, "samples": samples})
+		}
+	}
+	return map[string]any{
+		"schema":          1,
+		"commit":          map[string]any{"sha": "0123456789abcdef0123", "dirty": false},
+		"host":            map[string]any{"os": "linux", "arch": "amd64", "kernel": "6.8.0", "cpu": "AMD EPYC 7763 64-Core Processor", "num_cpu": 4},
+		"toolchains":      map[string]any{"forgo": "forgo version 0.7.6", "rustc": "rustc 1.92.0", "cargo": "cargo 1.92.0"},
+		"scale":           4,
+		"runs":            reps,
+		"results":         results,
+		"checksums_match": true,
+	}
+}
+
+// without drops an implementation's results from a harness file.
+func without(h map[string]any, impl string) map[string]any {
+	var keep []map[string]any
+	for _, r := range h["results"].([]map[string]any) {
+		keep = append(keep, r) if r["implementation"] != impl
+	}
+	h["results"] = keep
+	return h
+}
+
+func writeHarness(t *testing.T, name string, h map[string]any) {
+	t.Helper()
+	data, _ := json.Marshal(h)
+	if err := os.WriteFile(name, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func meta(date string) []string {
+	return []string{"-date", date, "-warmups", "1", "-os", "Ubuntu 24.04"}
+}
+
+func newSite(t *testing.T) string {
+	t.Helper()
+	site := t.TempDir()
+	os.WriteFile(filepath.Join(site, "benchmarks.html"), []byte("<main>\n<!-- bench:results -->\nold\n<!-- /bench:results -->\n<section id=\"methodology\"></section></main>\n"), 0o644)
+	os.WriteFile(filepath.Join(site, "index.html"), []byte("<p>nogc</p>\n<section id=\"performance\">\n<!-- bench:results -->\n<!-- /bench:results -->\n</section>\n<footer></footer>\n"), 0o644)
+	return site
+}
+
+// sameResults checks that the front page's Performance section shows
+// exactly what benchmarks.html shows, so the two cannot drift.
+func sameResults(t *testing.T, site string) {
+	t.Helper()
+	region := func(file string) string {
+		page := read(t, filepath.Join(site, file))
+		open, close := "<!-- bench:results -->", "<!-- /bench:results -->"
+		i, j := strings.Index(page, open), strings.Index(page, close)
+		if i < 0 || j < i {
+			t.Fatalf("%s has no results region", file)
+		}
+		return page[i+len(open) : j]
+	}
+	want := region("benchmarks.html")
+	if strings.TrimSpace(want) == "" {
+		t.Fatal("benchmarks.html results region is empty")
+	}
+	if got := region("index.html"); got != want {
+		t.Errorf("index.html results differ from benchmarks.html:\n%s\nwant:\n%s", got, want)
+	}
+	if front := read(t, filepath.Join(site, "index.html")); !strings.Contains(front, `<section id="performance">`) || !strings.Contains(front, "<footer>") {
+		t.Error("index.html lost the text around its results region")
+	}
+}
+
+func read(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestReportAndPublish(t *testing.T) {
+	tmp := t.TempDir()
+	in, out, site := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out"), newSite(t)
+	writeHarness(t, in, harness(5, map[string]float64{"binarytrees": 100, "trie": 10}, map[string]float64{"binarytrees": 50, "trie": 20}))
+	if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-14")...)); err != nil {
+		t.Fatal(err)
+	}
+
+	var r Run
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(out, "report.json"))), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Repetitions != 5 || len(r.Benchmarks) != 2 || r.Host.CPU != "AMD EPYC 7763 64-Core Processor" || r.Host.OS != "Ubuntu 24.04" || r.Toolchains.Rustc != "rustc 1.92.0" || r.SHA != "0123456789abcdef0123" || r.Scale != 4 {
+		t.Fatalf("report.json = %+v", r)
+	}
+	bt := r.Benchmarks[0]
+	if bt.Name != "binarytrees" || bt.Forgo.Median != 102e6 || bt.Rust.Median != 52e6 || bt.Forgo.Min != 100e6 || bt.Forgo.Max != 104e6 || bt.Winner != "rust" {
+		t.Errorf("binarytrees = %+v", bt)
+	}
+	if bt.GC == nil || bt.GC.Median != 152e6 || bt.WinnerGC != "rust" || math.Abs(bt.RatioGC-152.0/52) > 1e-9 {
+		t.Errorf("binarytrees gc = %+v, ratio %v, winner %s", bt.GC, bt.RatioGC, bt.WinnerGC)
+	}
+	if r.Benchmarks[1].Winner != "forgo" || r.Benchmarks[1].WinnerGC != "forgo" {
+		t.Errorf("trie winners = %s, %s, want forgo", r.Benchmarks[1].Winner, r.Benchmarks[1].WinnerGC)
+	}
+	md := read(t, filepath.Join(out, "report.md"))
+	for _, want := range []string{"| binarytrees | 102 ms | 100 ms–104 ms | 152 ms | 150 ms–154 ms | 52.0 ms | 50.0 ms–54.0 ms | 1.96× | 2.92× | rust | rust |", "Geometric mean ratio (forgo gc/Rust)", "AMD EPYC 7763", "`0123456789abcdef0123`"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report.md lacks %q:\n%s", want, md)
+		}
+	}
+
+	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(site, "bench", "runs", "2026-12-14-0123456789ab.json")); err != nil {
+		t.Fatal(err)
+	}
+	page := read(t, filepath.Join(site, "benchmarks.html"))
+	for _, want := range []string{"<svg", "bench-bars-title", "bench-history-title", "<table", "1.96×", "2.92×", "gc median", "geometric mean, gc", "than forgo’s gc build. The gc build is faster on", "AMD EPYC 7763", `<section id="methodology">`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("benchmarks.html lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "\nold\n") {
+		t.Error("benchmarks.html kept the old region")
+	}
+	sameResults(t, site)
+
+	// A later run adds to the history; rerunning the same day and commit
+	// replaces it.
+	writeHarness(t, in, harness(5, map[string]float64{"binarytrees": 60, "trie": 10}, map[string]float64{"binarytrees": 50, "trie": 20}))
+	for _, date := range []string{"2026-12-15", "2026-12-15"} {
+		if err := run(append([]string{"-in", in, "-out", out, "-sha", "fedcba9876543210"}, meta(date)...)); err != nil {
+			t.Fatal(err)
+		}
+		if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := loadRuns(filepath.Join(site, "bench", "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 || runs[0].Date != "2026-12-14" || runs[1].Date != "2026-12-15" {
+		t.Fatalf("history = %d runs", len(runs))
+	}
+	if page := read(t, filepath.Join(site, "benchmarks.html")); !strings.Contains(page, "2 run(s) so far") || !strings.Contains(page, "2026-12-14 · geometric mean") {
+		t.Error("history chart lacks the earlier run")
+	}
+}
+
+func TestFailedRunWritesNothing(t *testing.T) {
+	ms := map[string]float64{"binarytrees": 1, "trie": 1}
+	for name, h := range map[string]map[string]any{
+		"too few repetitions": harness(4, ms, ms),
+		"checksums differ": func() map[string]any {
+			h := harness(5, ms, ms)
+			h["checksums_match"] = false
+			return h
+		}(),
+		"no results": func() map[string]any {
+			h := harness(5, ms, ms)
+			h["results"] = []any{}
+			return h
+		}(),
+		"rust side missing": without(harness(5, ms, ms), "rust"),
+		"too few gc repetitions": func() map[string]any {
+			h := harness(5, ms, ms)
+			for _, r := range h["results"].([]map[string]any) {
+				r["samples"] = r["samples"].([]map[string]any)[:4] if r["implementation"] == "forgo-gc"
+			}
+			return h
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			in, out := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out")
+			writeHarness(t, in, h)
+			if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-14")...)); err == nil {
+				t.Fatal("no error")
+			}
+			if _, err := os.Stat(out); !os.IsNotExist(err) {
+				t.Errorf("wrote %s after a failed run", out)
+			}
+		})
+	}
+	t.Run("bad JSON", func(t *testing.T) {
+		tmp := t.TempDir()
+		in := filepath.Join(tmp, "results.json")
+		os.WriteFile(in, []byte(`{"results":[`), 0o644)
+		if err := run([]string{"-in", in, "-out", filepath.Join(tmp, "out")}); err == nil {
+			t.Fatal("no error")
+		}
+	})
+}
+
+// A harness run without the garbage collected build still reports nogc
+// against Rust, and the history mixes runs with and without it.
+func TestReportWithoutGC(t *testing.T) {
+	tmp := t.TempDir()
+	in, out, site := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out"), newSite(t)
+	ms := map[string]float64{"binarytrees": 100, "trie": 10}
+	writeHarness(t, in, without(harness(5, ms, ms), "forgo-gc"))
+	if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-13")...)); err != nil {
+		t.Fatal(err)
+	}
+	md := read(t, filepath.Join(out, "report.md"))
+	if !strings.Contains(md, "| ratio (forgo/Rust) | winner |") || strings.Contains(md, "| gc/Rust |") {
+		t.Errorf("report.md without gc:\n%s", md)
+	}
+	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	if page := read(t, filepath.Join(site, "benchmarks.html")); strings.Contains(page, "geometric mean, gc") || strings.Contains(page, "gc median") {
+		t.Error("benchmarks.html shows a gc side the run did not time")
+	}
+
+	writeHarness(t, in, harness(5, ms, ms))
+	if err := run(append([]string{"-in", in, "-out", out, "-sha", "fedcba9876543210"}, meta("2026-12-14")...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	page := read(t, filepath.Join(site, "benchmarks.html"))
+	for _, want := range []string{"2 run(s) so far", "geometric mean, gc", "2026-12-14 · gc geometric mean", "2026-12-13 · geometric mean"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("benchmarks.html lacks %q", want)
+		}
+	}
+	if strings.Contains(page, "2026-12-13 · gc geometric mean") {
+		t.Error("history has a gc point for a run that did not time gc")
+	}
+}
+
+func TestPublishRejectsIncompleteReport(t *testing.T) {
+	site := newSite(t)
+	name := filepath.Join(t.TempDir(), "report.json")
+	os.WriteFile(name, []byte(`{"date":"2026-12-14","sha":"abc"}`), 0o644)
+	if err := run([]string{"-publish", name, "-site", site}); err == nil {
+		t.Fatal("no error")
+	}
+	if _, err := os.Stat(filepath.Join(site, "bench", "runs")); !os.IsNotExist(err) {
+		t.Error("stored an incomplete report")
+	}
+}
+
+func TestRenderWithoutRuns(t *testing.T) {
+	site := newSite(t)
+	if err := run([]string{"-site", site}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(read(t, filepath.Join(site, "benchmarks.html")), "No benchmark runs yet") {
+		t.Error("benchmarks.html lacks the empty state")
+	}
+	sameResults(t, site)
+}
+
+func TestReplaceRegionNeedsMarkers(t *testing.T) {
+	if _, err := replaceRegion("<p>no markers</p>", "results", "x"); err == nil {
+		t.Error("no error without markers")
+	}
+}
+
+// The checked-in pages must have the markers the report fills in.
+func TestSitePagesHaveRegions(t *testing.T) {
+	for _, file := range sitePages {
+		page := read(t, filepath.Join("..", "..", "site", file))
+		if _, err := replaceRegion(page, "results", ""); err != nil {
+			t.Errorf("%s: %v", file, err)
+		}
+	}
+}
+
+// A stored run with a side the report does not know, such as the
+// five-side runs stored before the comparison had three sides, is an
+// error rather than a run charted as if it had only nogc, gc and Rust.
+func TestLoadRunsRejectsUnknownSides(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "2026-12-15-abc.json"), []byte(`{"date":"2026-12-15","sha":"abc","benchmarks":[{"name":"trie","forgo":{},"rust":{},"forgo_extra":{}}]}`), 0o644)
+	if _, err := loadRuns(dir); err == nil || !strings.Contains(err.Error(), "forgo_extra") {
+		t.Errorf("loadRuns = %v, want an unknown field error", err)
+	}
+}
+
+// Every stored run on the site loads and times exactly nogc, gc and Rust,
+// so the history charts one series per side.
+func TestSiteRunsHaveThreeSides(t *testing.T) {
+	runs, err := loadRuns(filepath.Join("..", "..", "site", "bench", "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range runs {
+		var names []string
+		for _, b := range r.builds() {
+			names = append(names, b.Name)
+		}
+		if strings.Join(names, ",") != "nogc,gc" {
+			t.Errorf("%s: forgo builds %v, want nogc and gc", r.key(), names)
+		}
+	}
+}
+
+// Two runs on one date publish in the order they ran, the later with the
+// SHA that sorts first. The later run is the latest everywhere.
+func TestSameDateRunsInRunOrder(t *testing.T) {
+	tmp := t.TempDir()
+	in, out, site := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out"), newSite(t)
+	for _, x := range []struct {
+		sha, time, cpu string
+		forgo          float64
+	}{
+		{"c4a238827401aaaa", "2026-12-15T04:35:00Z", "Early CPU", 345},
+		{"3da6274f5c5cbbbb", "2026-12-15T14:00:00Z", "Late CPU", 268},
+	} {
+		writeHarness(t, in, harness(5, map[string]float64{"binarytrees": x.forgo, "trie": 10}, map[string]float64{"binarytrees": 100, "trie": 20}))
+		if err := run(append([]string{"-in", in, "-out", out, "-sha", x.sha, "-time", x.time, "-cpu", x.cpu}, meta("2026-12-15")...)); err != nil {
+			t.Fatal(err)
+		}
+		if err := run([]string{"-publish", filepath.Join(out, "report.json"), "-site", site}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := loadRuns(filepath.Join(site, "bench", "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 || runs[0].Host.CPU != "Early CPU" || runs[1].Host.CPU != "Late CPU" {
+		t.Fatalf("runs = %s, %s; want Early CPU, then Late CPU", runs[0].Host.CPU, runs[len(runs)-1].Host.CPU)
+	}
+	for _, file := range []string{"benchmarks.html", "index.html"} {
+		page := read(t, filepath.Join(site, file))
+		if !strings.Contains(page, "Late CPU") || strings.Contains(page, "Early CPU") {
+			t.Errorf("%s does not headline the later run", file)
+		}
+	}
+	if page := read(t, filepath.Join(site, "benchmarks.html")); strings.Index(page, "× (3da6274)</title>") < strings.Index(page, "× (c4a2388)</title>") {
+		t.Error("history chart puts the later run first")
+	}
+}
+
+// Runs stored without a time fall back to their workflow run IDs.
+func TestRunOrderWithoutTime(t *testing.T) {
+	early := &Run{Date: "2026-12-15", SHA: "c4a2388", RunURL: "https://github.com/lsegal/forgo/actions/runs/49464288695"}
+	late := &Run{Date: "2026-12-15", SHA: "3da6274", RunURL: "https://github.com/lsegal/forgo/actions/runs/49557429233"}
+	if !early.before(late) || late.before(early) {
+		t.Error("run IDs do not order runs of the same date")
+	}
+	if !(&Run{Date: "2026-12-14", RunURL: late.RunURL}).before(early) {
+		t.Error("date does not come first")
+	}
+	timed := &Run{Date: "2026-12-15", Time: "2026-12-15T04:00:00Z", RunURL: late.RunURL}
+	if !timed.before(&Run{Date: "2026-12-15", Time: "2026-12-15T05:00:00Z", RunURL: early.RunURL}) {
+		t.Error("time does not come before run ID")
+	}
+}
+
+// reportRun runs the report on h and returns the run it wrote.
+func reportRun(t *testing.T, h map[string]any) *Run {
+	t.Helper()
+	tmp := t.TempDir()
+	in, out := filepath.Join(tmp, "results.json"), filepath.Join(tmp, "out")
+	writeHarness(t, in, h)
+	if err := run(append([]string{"-in", in, "-out", out}, meta("2026-12-15")...)); err != nil {
+		t.Fatal(err)
+	}
+	var r Run
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(out, "report.json"))), &r); err != nil {
+		t.Fatal(err)
+	}
+	return &r
+}
+
+// The page's table must fit the page (#209): ratios and winners first,
+// the spread a compact ±% beside each median with min–max on hover, and
+// the benchmark name pinned when it has to scroll anyway.
+func TestTableLeadsWithRatios(t *testing.T) {
+	ms := map[string]float64{"binarytrees": 100, "trie": 10}
+	table := htmlTable(reportRun(t, harness(5, ms, map[string]float64{"binarytrees": 50, "trie": 20})))
+	order := []string{">Benchmark</th>", ">nogc/Rust</th>", ">gc/Rust</th>", ">nogc vs Rust</th>", ">gc vs Rust</th>", ">nogc median</th>", ">gc median</th>", ">Rust median</th>"}
+	last := -1
+	for _, h := range order {
+		i := strings.Index(table, h)
+		if i <= last {
+			t.Fatalf("header %q missing or out of order in %s", h, table)
+		}
+		last = i
+	}
+	// binarytrees nogc took 100–104 ms, median 102 ms: 2 ms is 1.96%.
+	for _, want := range []string{`title="nogc: min 100 ms, max 104 ms, 5 runs"`, `102 ms<span class="bench-spread"`, ">±2.0%</span>", "position:sticky;left:0", "width:100%"} {
+		if !strings.Contains(table, want) {
+			t.Errorf("table lacks %q", want)
+		}
+	}
+	if strings.Contains(table, "min–max") || strings.Contains(table, "min-width") {
+		t.Errorf("table still has min–max columns or a forced width: %s", table)
+	}
+
+	single := htmlTable(reportRun(t, without(harness(5, ms, ms), "forgo-gc")))
+	last = -1
+	for _, h := range []string{">forgo/Rust</th>", ">Winner</th>", ">forgo median</th>", ">Rust median</th>"} {
+		i := strings.Index(single, h)
+		if i <= last {
+			t.Fatalf("header %q missing or out of order without gc: %s", h, single)
+		}
+		last = i
+	}
+}
+
+func TestSpread(t *testing.T) {
+	for _, c := range []struct {
+		st   Stats
+		want string
+	}{
+		{Stats{Median: 100, Min: 99, Max: 103}, "±3.0%"},
+		{Stats{Median: 100, Min: 80, Max: 101}, "±20%"},
+		{Stats{Median: 100, Min: 100, Max: 100}, "±0.0%"},
+		{Stats{}, ""},
+	} {
+		if got := spread(c.st); got != c.want {
+			t.Errorf("spread(%+v) = %q, want %q", c.st, got, c.want)
+		}
+	}
+}
+
+// p99 is the nearest-rank 99th percentile, only from enough samples
+// (#213): from 7 it would just be the slowest run.
+func TestP99(t *testing.T) {
+	seq := func(n int) []float64 {
+		s := make([]float64, n)
+		for i := range s {
+			s[i] = float64(n - i) // descending, so newStats has to sort
+		}
+		return s
+	}
+	for n, want := range map[int]float64{100: 99, 101: 100, 150: 149, 200: 198, 1000: 990} {
+		if got := newStats(seq(n)).P99; got != want {
+			t.Errorf("p99 of 1..%d = %v, want %v", n, got, want)
+		}
+	}
+	for _, n := range []int{1, 7, 99} {
+		if got := newStats(seq(n)).P99; got != 0 {
+			t.Errorf("p99 of %d samples = %v, want none", n, got)
+		}
+	}
+	// One outlier in 100 runs does not set the p99.
+	s := seq(100)
+	s[0] = 1e9
+	if got := newStats(s).P99; got != 99 {
+		t.Errorf("p99 with one outlier = %v, want 99", got)
+	}
+}
+
+// A run with enough repetitions stores and shows p99 for every side, and
+// the stored samples reproduce it.
+func TestReportP99(t *testing.T) {
+	r := reportRun(t, harness(100, map[string]float64{"binarytrees": 100, "trie": 10}, map[string]float64{"binarytrees": 50, "trie": 20}))
+	if !r.hasP99() || r.Repetitions != 100 {
+		t.Fatalf("hasP99 = %v, repetitions %d", r.hasP99(), r.Repetitions)
+	}
+	bt := &r.Benchmarks[0]
+	// binarytrees nogc took 100–199 ms: p99 is the 99th, 198 ms; Rust 50–149.
+	if bt.Forgo.P99 != 198e6 || bt.GC.P99 != 248e6 || bt.Rust.P99 != 148e6 {
+		t.Errorf("p99 = %v, %v, %v", bt.Forgo.P99, bt.GC.P99, bt.Rust.P99)
+	}
+	for _, st := range []*Stats{&bt.Forgo, bt.GC, &bt.Rust} {
+		s := append([]float64(nil), st.Samples...)
+		sort.Float64s(s)
+		if len(s) != 100 || p99Of(s) != st.P99 {
+			t.Errorf("stored samples do not reproduce p99 %v", st.P99)
+		}
+	}
+	if q, ok := bt.p99Ratio("forgo-nogc"); !ok || math.Abs(q-198.0/148) > 1e-9 {
+		t.Errorf("p99 ratio = %v, %v", q, ok)
+	}
+
+	md := r.markdown()
+	for _, want := range []string{"| nogc median | nogc p99 | nogc min–max |", "| nogc/Rust | nogc/Rust p99 |", "| binarytrees | 150 ms | 198 ms | 100 ms–199 ms |", "| 1.50× | 1.34× |", "nearest-rank 99th percentile of the 100 timed repetitions"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report.md lacks %q:\n%s", want, md)
+		}
+	}
+
+	table := htmlTable(r)
+	for _, want := range []string{`150 ms<span class="bench-p99" style="display:block`, ">p99 198 ms</span>", "1.50×<span", ">p99 1.34×</span>", `title="nogc: median 150 ms, p99 198 ms, ±33%; min 100 ms, max 199 ms, 100 runs"`} {
+		if !strings.Contains(table, want) {
+			t.Errorf("table lacks %q", want)
+		}
+	}
+	if strings.Contains(table, "bench-spread") {
+		t.Error("table shows the ±% spread beside the median as well as the p99")
+	}
+	page := resultsHTML([]*Run{r})
+	for _, want := range []string{"nearest-rank 99th percentile of those 100 runs", "the small figure under each median is that side’s p99"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("results lack %q", want)
+		}
+	}
+}
+
+// Runs with too few repetitions, like every run stored before #213, get
+// no p99 anywhere: not in report.json, the table or the text.
+func TestNoP99FromFewRuns(t *testing.T) {
+	r := reportRun(t, harness(7, map[string]float64{"binarytrees": 100, "trie": 10}, map[string]float64{"binarytrees": 50, "trie": 20}))
+	if r.hasP99() || r.Benchmarks[0].Forgo.P99 != 0 || r.Benchmarks[0].Rust.P99 != 0 {
+		t.Fatalf("p99 from 7 runs: %+v", r.Benchmarks[0])
+	}
+	if md := r.markdown(); strings.Contains(md, " p99 |") || !strings.Contains(md, "No p99 is shown: it needs at least 100 timed repetitions per side, and this run has 7.") {
+		t.Errorf("report.md:\n%s", md)
+	}
+	if table := htmlTable(r); strings.Contains(table, "p99") {
+		t.Errorf("table shows a p99: %s", table)
+	}
+	if page := resultsHTML([]*Run{r}); !strings.Contains(page, "too few repetitions for a meaningful p99") {
+		t.Error("results do not say why there is no p99")
+	}
+	runs, err := loadRuns(filepath.Join("..", "..", "site", "bench", "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range runs {
+		for _, b := range run.Benchmarks {
+			for _, st := range []*Stats{&b.Forgo, b.GC, &b.Rust} {
+				if st != nil && st.P99 != 0 && len(st.Samples) < p99MinSamples {
+					t.Errorf("%s %s: p99 %v from %d samples", run.key(), b.Name, st.P99, len(st.Samples))
+				}
+			}
+		}
+	}
+}

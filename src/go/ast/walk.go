@@ -65,8 +65,11 @@ func Walk(v Visitor, node Node) {
 		walkList(v, n.List)
 
 	// Expressions
-	case *BadExpr, *Ident, *BasicLit:
+	case *BadExpr, *Ident:
 		// nothing to do
+
+	case *BasicLit:
+		walkList(v, n.Holes)
 
 	case *Ellipsis:
 		if n.Elt != nil {
@@ -134,12 +137,26 @@ func Walk(v Visitor, node Node) {
 		Walk(v, n.Key)
 		Walk(v, n.Value)
 
+	case *TryExpr:
+		Walk(v, n.X)
+
 	// Types
 	case *ArrayType:
 		if n.Len != nil {
 			Walk(v, n.Len)
 		}
 		Walk(v, n.Elt)
+
+	case *EnumType:
+		for _, x := range n.Variants {
+			Walk(v, x)
+		}
+
+	case *EnumVariant:
+		Walk(v, n.Name)
+		if n.Params != nil {
+			Walk(v, n.Params)
+		}
 
 	case *StructType:
 		Walk(v, n.Fields)
@@ -201,6 +218,18 @@ func Walk(v Visitor, node Node) {
 
 	case *ReturnStmt:
 		walkList(v, n.Results)
+
+	case *ThrowStmt:
+		Walk(v, n.X)
+
+	case *WithStmt:
+		Walk(v, n.Name)
+		Walk(v, n.Value)
+		Walk(v, n.Body)
+
+	case *PostfixIfStmt:
+		Walk(v, n.Stmt)
+		Walk(v, n.Cond)
 
 	case *BranchStmt:
 		if n.Label != nil {

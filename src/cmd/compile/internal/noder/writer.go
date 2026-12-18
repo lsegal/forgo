@@ -393,7 +393,7 @@ func (pw *pkgWriter) newWriter(k pkgbits.SectionKind, marker pkgbits.SyncMarker)
 // pos writes the position of p into the element bitstream.
 func (w *writer) pos(p poser) {
 	w.Sync(pkgbits.SyncPos)
-	pos := p.Pos()
+	pos := forgoCallPos(p.Pos()) // forgo: expansions are where the macro call is
 
 	// TODO(mdempsky): Track down the remaining cases here and fix them.
 	if !w.Bool(pos.IsKnown()) {
@@ -1723,6 +1723,9 @@ func (w *writer) selectStmt(stmt *syntax.SelectStmt) {
 
 func (w *writer) switchStmt(stmt *syntax.SwitchStmt) {
 	w.Sync(pkgbits.SyncSwitchStmt)
+	if w.forgoEnumSwitch(stmt) { // forgo: type switch over an enum
+		return
+	}
 
 	w.openScope(stmt.Pos())
 	w.pos(stmt)
@@ -1883,6 +1886,7 @@ func (w *writer) switchStmt(stmt *syntax.SwitchStmt) {
 	}
 
 	w.closeScope(stmt.Rbrace)
+	w.Bool(w.forgoEnumExprSwitchComplete(stmt)) // forgo: implicit default
 }
 
 func (w *writer) label(label *syntax.Name) {
@@ -1907,6 +1911,10 @@ func (w *writer) expr(expr syntax.Expr) {
 
 	expr = syntax.Unparen(expr) // skip parens; unneeded after typecheck
 
+	if w.forgoEnumExpr(expr) { // forgo: enum variant constructors
+		return
+	}
+
 	obj, inst := lookupObj(w.p, expr)
 	targs := asTypeSlice(inst.TypeArgs)
 
@@ -1922,6 +1930,10 @@ func (w *writer) expr(expr syntax.Expr) {
 
 		if tv.IsType() {
 			w.p.fatalf(expr, "unexpected type expression %v", syntax.String(expr))
+		}
+
+		if tv.Value != nil && w.forgoMapConst(expr, tv.Type, tv.Value) { // forgo
+			return
 		}
 
 		if tv.Value != nil {
@@ -2616,7 +2628,9 @@ func (w *writer) structElems(typ *types2.Struct, valuesOnly bool, elems []syntax
 		kv := elem.(*syntax.KeyValueExpr)
 		w.pos(kv.Key) // use position of Key rather than of elem (which has position of ':')
 		// TODO(gri): rather than doing this lookup again, perhaps the index should be recorded by types2
-		fld, index, _ := types2.LookupFieldOrMethod(typ, false, w.p.curpkg, kv.Key.(*syntax.Name).Value)
+		// (forgo: the field may be an unexported one of the package a macro is from.)
+		key := w.p.info.Uses[kv.Key.(*syntax.Name)]
+		fld, index, _ := types2.LookupFieldOrMethod(typ, false, key.Pkg(), key.Name())
 		if n := len(index); n > 1 {
 			// embedded field
 			w.Int(-n)
@@ -3243,7 +3257,7 @@ func isNil(p *pkgWriter, expr syntax.Expr) bool {
 // isBuiltin reports whether expr is a (possibly parenthesized)
 // referenced to the specified built-in function.
 func (pw *pkgWriter) isBuiltin(expr syntax.Expr, builtin string) bool {
-	if name, ok := syntax.Unparen(expr).(*syntax.Name); ok && name.Value == builtin {
+	if name, ok := syntax.Unparen(expr).(*syntax.Name); ok && strings.TrimPrefix(name.Value, ".") == builtin { // forgo: "." for a qualified name
 		return pw.typeAndValue(name).IsBuiltin()
 	}
 	return false

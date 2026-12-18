@@ -96,6 +96,8 @@ type Func struct {
 
 	Auxmap    AuxMap             // map from aux values to opaque ids used by CSE
 	constants map[int64][]*Value // constants cache, keyed by constant value; users must check value's Op and Type
+
+	FgoNoWB map[ID]bool // forgo: stores that initialize new nogc objects, which need no write barrier
 }
 
 // FuncNameABI returns n followed by a comma and the value of a.

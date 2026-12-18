@@ -44,6 +44,7 @@ type environment struct {
 	isPanic       map[*syntax.CallExpr]bool // set of panic call expressions (used for termination check)
 	hasLabel      bool                      // set if a function makes use of labels (only ~1% of functions); unused outside functions
 	hasCallOrRecv bool                      // set if an expression contains a function call or channel receive operation
+	forgoQuery    bool                      // forgo: set if a typed macro only asks about an expression
 }
 
 // lookupScope looks up name in the current environment and if an object
@@ -111,6 +112,12 @@ type actionDesc struct {
 // A Checker maintains the state of the type checker.
 // It must be created with NewChecker.
 type Checker struct {
+	// forgo: enum support (see forgo_enum.go)
+	forgoEnumCall     syntax.Expr                   // function of the call being checked
+	forgoEnumUnitCase map[*syntax.SelectorExpr]bool // unit variant selectors
+	forgoVariantObjs  map[*Var]Object               // see forgoVariantObj
+	forgoEnumComplete map[*syntax.SwitchStmt]bool   // see forgoEnumTerminating
+
 	// package information
 	// (initialized by NewChecker, valid for the life-time of checker)
 	conf *Config

@@ -1,0 +1,21 @@
+---
+title: `?` — Rust-style error propagation
+nav: `?` error propagation
+description: Propagate errors with a postfix `?` instead of `if err != nil` chains.
+legacy: try
+---
+<p><code>expr?</code> evaluates <code>expr</code>, and if it produced a non-nil error, returns immediately from the enclosing function with that error; otherwise it evaluates to the non-error value, so it chains.</p>
+  <pre>func loadConfig(path string) (name string, err error) {
+	f := open(path)<span style="color:var(--color-accent-2-700);font-weight:600">?</span>      <span style="color:var(--color-neutral-600)">// returns early if open fails</span>
+	cfg := parse(f)<span style="color:var(--color-accent-2-700);font-weight:600">?</span>.normalize()<span style="color:var(--color-accent-2-700);font-weight:600">?</span>
+	name = cfg.Name
+	return
+}</pre>
+  <ul>
+    <li><code>?</code> only works inside a function (or func literal) whose <strong>last result is a named <code>error</code></strong>, e.g. <code>func f() (T, err error)</code> or <code>func g() (err error)</code>. On error it assigns to that named result and does a naked return, relying on Go’s zero-initialization of the other named results.</li>
+    <li>Used where a value is expected (<code>x := f()?</code>, <code>f()?.g()</code>, <code>if f()? { ... }</code>, …), it assumes <code>expr</code> returns exactly <code>(value, error)</code>. Used as a whole statement (<code>f()?</code> alone on a line), it assumes <code>expr</code> returns only <code>error</code>; to discard a value explicitly, write <code>_ = f()?</code>.</li>
+    <li>Chaining works because <code>?</code> is parsed as a postfix operator at the same precedence as <code>.</code> and <code>(...)</code>: <code>foo()?.bar()?</code> parses as <code>(foo()?).bar()?</code>: the first <code>?</code> unwraps to <code>foo</code>'s value, <code>.bar()</code> is then called on it, and the second <code>?</code> unwraps that call's result.</li>
+    <li>It works in an <code>if</code>/<code>for</code> init clause (including a bare, value-discarding <code>if f()?; cond { ... }</code>), in an <code>if</code> condition or <code>switch</code> tag (the init statement still runs first), in <code>switch</code>/<code>select</code> clause bodies, and in a <code>for</code> loop’s <code>Cond</code>/<code>Post</code> clauses. It is an error in a <code>switch</code> case expression, whose cases are evaluated one at a time, and in a <code>select</code> case’s send or receive. A loop using <code>?</code> in <code>Cond</code>/<code>Post</code> is rewritten to an equivalent form with the condition checked (and <code>break</code> on failure) at the top of the body and the post statement moved to the bottom; <code>continue</code> targeting that loop (bare or labeled) is redirected to run the post statement first, so nested loops are unaffected.</li>
+    <li><code>?</code> is lowered before type-checking, so it can’t verify its assumption that <code>expr</code> returns <code>(value, error)</code> or bare <code>error</code> — a mismatched call surfaces as an ordinary type-checking error rather than a <code>?</code>-specific one. It also can’t be used directly inside a labeled statement (<code>L: for f()? { }</code>) if that would require hoisting code before the label; move the fallible call above the label instead.</li>
+  </ul>
+  <p>Runnable: <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/tryop/main.fgo"><code>examples/tryop/main.fgo</code></a>, including the literal <code>foo()?.bar()?</code> chained form, and <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/tryop/loops.fgo"><code>examples/tryop/loops.fgo</code></a> for <code>?</code> in loop headers, <code>continue</code>/<code>break</code>, and labeled loops.</p>

@@ -1,0 +1,119 @@
+// Storing an append of a recursive []*T field back into that field
+// changes it in place, so a later read must not reuse a read from
+// before the store. Reads of the field after the store once saw the old,
+// empty slice.
+package main
+
+import (
+	"fmt"
+
+	"fgo/nogc"
+)
+
+type T struct {
+	N    int
+	Kids []*T
+}
+
+func add(t *T, n int) { t.Kids = append(t.Kids, &T{N: n}) }
+
+func sum(t *T) int {
+	n := t.N
+	for _, k := range t.Kids {
+		n += sum(k)
+	}
+	return n
+}
+
+func expect(what string, got, want int) {
+	if got != want {
+		panic(fmt.Sprintf("%s: got %d, want %d", what, got, want))
+	}
+}
+
+//fgo:nogc
+func local() int {
+	t := &T{}
+	t.Kids = append(t.Kids, &T{N: 1})
+	expect("local len", len(t.Kids), 1)
+	t.Kids = append(t.Kids, &T{N: 2}, &T{N: 3})
+	expect("local len 2", len(t.Kids), 3)
+	return sum(t)
+}
+
+//fgo:nogc
+func viaParam() int {
+	t := &T{}
+	add(t, 1)
+	add(t, 2)
+	expect("param len", len(t.Kids), 2)
+	return sum(t)
+}
+
+// Trie keeps each node's children sorted by byte and inserts in place.
+type Trie struct {
+	B    byte
+	End  bool
+	Kids []*Trie
+}
+
+func (t *Trie) insert(w string) {
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		j := 0
+		for j < len(t.Kids) && t.Kids[j].B < c {
+			j++
+		}
+		if j == len(t.Kids) || t.Kids[j].B != c {
+			kid := &Trie{B: c}
+			t.Kids = append(append(t.Kids[:j:j], kid), t.Kids[j:]...)
+		}
+		t = t.Kids[j]
+	}
+	t.End = true
+}
+
+func (t *Trie) count() int {
+	n := 0
+	if t.End {
+		n = 1
+	}
+	for _, k := range t.Kids {
+		n += k.count()
+	}
+	return n
+}
+
+func (t *Trie) nodes() int {
+	n := 1
+	for _, k := range t.Kids {
+		n += k.nodes()
+	}
+	return n
+}
+
+//fgo:nogc
+func trie() int {
+	t := &Trie{}
+	for _, w := range []string{"tea", "ten", "to", "a", "inn", "in", "i", "tea", "b"} {
+		t.insert(w)
+	}
+	expect("trie roots", len(t.Kids), 4)
+	expect("trie first", int(t.Kids[0].B), 'a')
+	expect("trie last", int(t.Kids[3].B), 't')
+	if nogc.HandedOff(t) {
+		panic("trie handed off") // no insert can form a cycle
+	}
+	return t.count()*100 + t.nodes()
+}
+
+func main() {
+	base := nogc.Live()
+	expect("local", local(), 6)
+	expect("via param", viaParam(), 3)
+	// Words: tea ten to a inn in i b (8); nodes: root, t, e, a, n, o, a, i, n, n, b (11).
+	expect("trie", trie(), 811)
+	if live := nogc.Live() - base; live != 0 {
+		panic(fmt.Sprintf("live after nogc roots: %d", live))
+	}
+}

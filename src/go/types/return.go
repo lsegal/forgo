@@ -33,8 +33,25 @@ func (check *Checker) isTerminating(s ast.Stmt, label string) bool {
 			return true
 		}
 
+		if list, ok := check.forgoTypedStmt(s.X); ok { // forgo
+			return check.isTerminatingList(list, "")
+		}
+
 	case *ast.ReturnStmt:
 		return true
+
+	case *ast.ThrowStmt:
+		// forgo: throw lowers to a return.
+		return true
+
+	case *ast.WithStmt:
+		// forgo: with lowers to a block ending in its body, when the body
+		// is terminating.
+		return check.isTerminating(s.Body, "")
+
+	case *ast.PostfixIfStmt:
+		// forgo: STMT if COND lowers to `if COND { STMT }`, which has no
+		// else branch, so it is never terminating.
 
 	case *ast.BranchStmt:
 		if s.Tok == token.GOTO || s.Tok == token.FALLTHROUGH {
@@ -52,10 +69,10 @@ func (check *Checker) isTerminating(s ast.Stmt, label string) bool {
 		}
 
 	case *ast.SwitchStmt:
-		return check.isTerminatingSwitch(s.Body, label)
+		return check.isTerminatingSwitch(s.Body, label) || check.forgoEnumTerminating(s, s.Body, label) // forgo
 
 	case *ast.TypeSwitchStmt:
-		return check.isTerminatingSwitch(s.Body, label)
+		return check.isTerminatingSwitch(s.Body, label) || check.forgoEnumTerminating(s, s.Body, label) // forgo
 
 	case *ast.SelectStmt:
 		for _, s := range s.Body.List {
@@ -114,8 +131,15 @@ func hasBreak(s ast.Stmt, label string, implicit bool) bool {
 
 	case *ast.BadStmt, *ast.DeclStmt, *ast.EmptyStmt, *ast.ExprStmt,
 		*ast.SendStmt, *ast.IncDecStmt, *ast.AssignStmt, *ast.GoStmt,
-		*ast.DeferStmt, *ast.ReturnStmt:
+		*ast.DeferStmt, *ast.ReturnStmt, *ast.ThrowStmt:
 		// no chance
+
+	case *ast.PostfixIfStmt:
+		// forgo: STMT if COND
+		return hasBreak(s.Stmt, label, implicit)
+
+	case *ast.WithStmt:
+		return hasBreak(s.Body, label, implicit)
 
 	case *ast.LabeledStmt:
 		return hasBreak(s.Stmt, label, implicit)

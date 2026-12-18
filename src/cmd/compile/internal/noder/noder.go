@@ -22,6 +22,7 @@ import (
 	"cmd/compile/internal/typecheck"
 	"cmd/compile/internal/types"
 	"cmd/internal/objabi"
+	"cmd/internal/src"
 )
 
 func LoadPackage(filenames []string) {
@@ -61,7 +62,8 @@ func LoadPackage(filenames []string) {
 	}()
 
 	var lines uint
-	var m posMap
+	// forgo: copies of m share bases, so that all errors in a file are sorted.
+	m := posMap{bases: make(map[*syntax.PosBase]*src.PosBase)}
 	for _, p := range noders {
 		for e := range p.err {
 			base.ErrorfAt(m.makeXPos(e.Pos), 0, "%s", e.Msg)
@@ -72,6 +74,8 @@ func LoadPackage(filenames []string) {
 		lines += p.file.EOF.Line()
 	}
 	base.Timer.AddEvent(int64(lines), "lines")
+
+	forgoTransform(m, noders)
 
 	unified(m, noders)
 }
@@ -173,6 +177,16 @@ type pragmas struct {
 	Embeds     []pragmaEmbed
 	WasmImport *WasmImport
 	WasmExport *WasmExport
+
+	// forgo extensions: compile-time execution and AST macros. See
+	// forgo_pragma.go for the ForgoPragma interface implementation and
+	// forgo.go's pragma-text handling.
+	IsComptime bool
+	IsMacro    bool
+	IsTyped    bool   // //fgo:macro typed
+	IsNogc     bool   // //fgo:nogc, see forgo_nogc.go
+	IsStrict   bool   // //fgo:nogc strict
+	GPU        string // //fgo:kernel, //fgo:vertex, //fgo:fragment directive text, see forgo_gpu.go
 }
 
 func (p *pragmas) Nointerface() bool {
@@ -242,6 +256,10 @@ func (p *noder) pragma(pos syntax.Pos, blankLine bool, text string, old syntax.P
 	if !blankLine {
 		// directive must be on line by itself
 		p.error(syntax.Error{Pos: pos, Msg: "misplaced compiler directive"})
+		return pragma
+	}
+
+	if forgoPragma(pragma, text) {
 		return pragma
 	}
 

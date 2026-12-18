@@ -686,9 +686,12 @@ func (r *importReader) value() (typ types.Type, val constant.Value) {
 	typ = r.typ()
 	if r.p.version >= iexportVersionGo1_18 {
 		// TODO: add support for using the kind.
-		if constant.Kind(r.int64()) == constant.Unknown {
+		switch constant.Kind(r.int64()) {
+		case constant.Unknown:
 			// The exporter writes no value for unknown constants (go.dev/issue/60605).
 			return typ, constant.MakeUnknown()
+		case constant.Composite:
+			return typ, r.forgoComposite() // forgo
 		}
 	}
 
@@ -1145,3 +1148,53 @@ type byPath []*types.Package
 func (a byPath) Len() int           { return len(a) }
 func (a byPath) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
 func (a byPath) Less(i, j int) bool { return a[i].Path() < a[j].Path() }
+
+// forgoComposite reads a forgo composite constant written by
+// exportWriter.forgoComposite.
+func (r *importReader) forgoComposite() constant.Value {
+	if r.bool() {
+		elems := make([]constant.Value, r.uint64())
+		for i := range elems {
+			elems[i] = r.forgoValue()
+		}
+		return constant.MakeCompositeArray(elems)
+	}
+	n := r.uint64()
+	keys := make([]string, n)
+	fields := make(map[string]constant.Value, n)
+	for i := range keys {
+		keys[i] = r.string()
+		fields[keys[i]] = r.forgoValue()
+	}
+	return constant.MakeCompositeStruct(keys, fields)
+}
+
+// forgoValue reads a field or element written by exportWriter.forgoValue.
+func (r *importReader) forgoValue() constant.Value {
+	switch kind := constant.Kind(r.int64()); kind {
+	case constant.Bool:
+		return constant.MakeBool(r.bool())
+	case constant.String:
+		return constant.MakeString(r.string())
+	case constant.Int:
+		x, ok := new(big.Int).SetString(r.string(), 10)
+		if !ok {
+			return constant.MakeUnknown()
+		}
+		return constant.Make(x)
+	case constant.Float:
+		x, ok := new(big.Rat).SetString(r.string())
+		if !ok {
+			return constant.MakeUnknown()
+		}
+		return constant.Make(x)
+	case constant.Complex:
+		re := r.forgoValue()
+		im := r.forgoValue()
+		return constant.BinaryOp(re, token.ADD, constant.MakeImag(im))
+	case constant.Composite:
+		return r.forgoComposite()
+	default:
+		return constant.MakeUnknown()
+	}
+}

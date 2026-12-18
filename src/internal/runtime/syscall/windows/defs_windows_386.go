@@ -9,7 +9,11 @@ import (
 	"unsafe"
 )
 
-const CONTEXT_CONTROL = 0x10001
+const (
+	CONTEXT_CONTROL = 0x10001
+	CONTEXT_ALL     = 0x1003f // CONTROL | INTEGER | SEGMENTS | FLOATING_POINT | DEBUG_REGISTERS | EXTENDED_REGISTERS
+	CONTEXT_XSTATE  = 0x10040
+)
 
 type FloatingSaveArea struct {
 	ControlWord   uint32

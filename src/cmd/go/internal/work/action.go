@@ -109,6 +109,7 @@ type Action struct {
 	built            string         // the actual created package or executable
 	cachedExecutable string         // the cached executable, if CacheExecutable was set
 	actionID         cache.ActionID // cache ID of action input
+	sourceID         cache.ActionID // Mode=="build": actionID before adding comptime inputs (forgo)
 	buildID          string         // build ID of action output
 
 	VetxOnly   bool   // Mode=="vet": only being called to supply info about dependencies
@@ -129,6 +130,17 @@ type Action struct {
 
 // BuildActionID returns the action ID section of a's build ID.
 func (a *Action) BuildActionID() string { return buildActionID(a.buildID) }
+
+// objdirCacheID returns the ID under which files derived from a's sources
+// before compiling are cached: the source ID of a build (forgo; see
+// forgo_comptime.go), which does not change with comptime inputs, and the
+// action ID of any other action.
+func (a *Action) objdirCacheID() cache.ActionID {
+	if a.sourceID != (cache.ActionID{}) {
+		return a.sourceID
+	}
+	return a.actionID
+}
 
 // BuildContentID returns the content ID section of a's build ID.
 func (a *Action) BuildContentID() string { return buildObjectID(a.buildID) }
@@ -771,12 +783,12 @@ func (b *Builder) cgoAction(p *load.Package, objdir string) *Action {
 		if p.Internal.Cover.Mode != "" {
 			cgoFiles = slices.Clone(cgoFiles)
 			for i := range cgoFiles {
-				cgoFiles[i] = strings.TrimSuffix(cgoFiles[i], ".go") + ".cover.go"
+				cgoFiles[i] = trimGoExt(cgoFiles[i]) + ".cover.go"
 			}
 		}
 		cfiles := []string{"_cgo_export.c"}
 		for _, fn := range slices.Concat(cgoFiles, swigGo) {
-			cfiles = append(cfiles, strings.TrimSuffix(filepath.Base(fn), ".go")+".cgo2.c")
+			cfiles = append(cfiles, trimGoExt(filepath.Base(fn))+".cgo2.c")
 		}
 		for _, f := range cfiles {
 			collectDeps = append(collectDeps, compileAction(runCgo.Objdir+f, (*runCgoProvider).cflags, b.gcc))

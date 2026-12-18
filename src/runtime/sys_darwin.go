@@ -52,6 +52,16 @@ func syscall_rawsyscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
 
 func syscallN_trampoline()
 
+// fgo_gpu_syscalln is used in fgo/gpu to call into Metal and the
+// Objective-C runtime.
+//
+//go:linkname fgo_gpu_syscalln fgo/gpu.syscalln
+//go:nosplit
+//go:uintptrkeepalive
+func fgo_gpu_syscalln(fn uintptr, args ...uintptr) (r1, r2, err uintptr) {
+	return syscall_syscalln(fn, args...)
+}
+
 // crypto_x509_syscall is used in crypto/x509/internal/macos to call into Security.framework and CF.
 
 //go:linkname crypto_x509_syscall crypto/x509/internal/macos.syscall
@@ -200,6 +210,24 @@ func munmap(addr unsafe.Pointer, n uintptr) {
 	KeepAlive(addr) // Just for consistency. Hopefully addr is not a Go address.
 }
 func munmap_trampoline()
+
+// mprotect changes the protection of the n bytes at addr. It returns 0 on
+// success or the errno on failure. Used by forgo hot reload (runtime/fgohot,
+// linknamed in forgo_hot_darwin.go) to make freshly mapped code executable
+// and to make an already-running function's entry point briefly writable.
+//
+//go:nosplit
+func mprotect(addr unsafe.Pointer, n uintptr, prot int32) int32 {
+	args := struct {
+		addr unsafe.Pointer
+		n    uintptr
+		prot int32
+		ret  int32
+	}{addr, n, prot, 0}
+	libcCall(unsafe.Pointer(abi.FuncPCABI0(mprotect_trampoline)), unsafe.Pointer(&args))
+	return args.ret
+}
+func mprotect_trampoline()
 
 //go:nosplit
 //go:cgo_unsafe_args
@@ -596,6 +624,8 @@ func proc_regionfilename_trampoline()
 //go:cgo_import_dynamic libc_pthread_create pthread_create "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_pthread_self pthread_self "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_pthread_kill pthread_kill "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic libc_pthread_key_create pthread_key_create "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic libc_pthread_setspecific pthread_setspecific "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_exit _exit "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_raise raise "/usr/lib/libSystem.B.dylib"
 
@@ -607,6 +637,7 @@ func proc_regionfilename_trampoline()
 
 //go:cgo_import_dynamic libc_mmap mmap "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_munmap munmap "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic libc_mprotect mprotect "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_madvise madvise "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_mlock mlock "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_error __error "/usr/lib/libSystem.B.dylib"

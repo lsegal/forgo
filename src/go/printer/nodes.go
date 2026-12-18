@@ -1036,6 +1036,11 @@ func (p *printer) expr1(pos token.Pos, expr ast.Expr, prec1, depth int) {
 			p.print(unindent)
 		}
 
+	case *ast.TryExpr:
+		p.expr1(pos, x.X, token.HighestPrec, depth)
+		p.setPos(x.Question)
+		p.print(token.QUESTION)
+
 	case *ast.CompositeLit:
 		// untyped composite literals have no type
 		if x.Type != nil {
@@ -1082,6 +1087,9 @@ func (p *printer) expr1(pos token.Pos, expr ast.Expr, prec1, depth int) {
 	case *ast.StructType:
 		p.print(token.STRUCT)
 		p.fieldList(x.Fields, true, x.Incomplete)
+
+	case *ast.EnumType: // forgo
+		p.enumType(x)
 
 	case *ast.FuncType:
 		p.print(token.FUNC)
@@ -1644,6 +1652,28 @@ func (p *printer) stmt(stmt ast.Stmt, nextIsRBrace bool) {
 				p.exprList(token.NoPos, s.Results, 1, 0, token.NoPos, false)
 			}
 		}
+
+	case *ast.ThrowStmt:
+		p.print(&ast.Ident{NamePos: s.Throw, Name: "throw"}, blank)
+		p.expr(s.X)
+
+	case *ast.WithStmt:
+		p.print(&ast.Ident{NamePos: s.With, Name: "with"}, blank)
+		p.expr(s.Name)
+		p.print(blank, token.DEFINE, blank)
+		// As in an if header: a { starts the body, so composite
+		// literals in the value keep (or get) their parentheses.
+		lev := p.exprLev
+		p.exprLev = -1
+		p.expr0cc(s.Value, 1, true)
+		p.exprLev = lev
+		p.print(blank)
+		p.block(s.Body, 1)
+
+	case *ast.PostfixIfStmt:
+		p.stmt(s.Stmt, false)
+		p.print(blank, token.IF, blank)
+		p.expr(s.Cond)
 
 	case *ast.BranchStmt:
 		p.print(s.Tok)

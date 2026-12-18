@@ -1,0 +1,12 @@
+// Package badschema has calls that do not compile. The errors are in want.
+package badschema
+
+import (
+	"context"
+
+	"example.com/sql"
+)
+
+func queries(ctx context.Context, db sql.DB) {
+	sql.Query(ctx, db, `SELECT id FROM users`)
+}

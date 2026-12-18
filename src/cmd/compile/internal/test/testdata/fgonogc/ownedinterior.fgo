@@ -1,0 +1,107 @@
+// Passes addresses inside a counted object (&p.A, &p.B) to a function
+// whose parameter is owned (insertWord's t is consumed: it walks down
+// with t = &t.Kids[j]). The callee releases what it gets, and &p.A, at
+// offset 0, is p's own address, so the caller must give it a reference
+// of its own: before #215 the call freed p while run still used it.
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"slices"
+
+	"fgo/nogc"
+)
+
+type Trie struct {
+	Ch    byte
+	Count int
+	Kids  []Trie
+}
+
+type Pair struct{ A, B Trie }
+
+func (t *Trie) child(c byte) (int, bool) {
+	for i := range t.Kids {
+		if t.Kids[i].Ch == c {
+			return i, true
+		}
+	}
+	return len(t.Kids), false
+}
+
+func insertWord(t *Trie, w string) {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			t.Kids = slices.Insert(t.Kids, j, Trie{Ch: w[i]})
+		}
+		t = &t.Kids[j]
+	}
+	t.Count++
+}
+
+// count is inlined: its walk starts at &p.A inside body, and borrows p
+// rather than handing it to the GC and releasing &p.A, p's own address,
+// which it never counted (#219).
+func count(t *Trie, w string) int {
+	for i := 0; i < len(w); i++ {
+		j, ok := t.child(w[i])
+		if !ok {
+			return 0
+		}
+		t = &t.Kids[j]
+	}
+	return t.Count
+}
+
+// last passes &p.A as p's last use.
+func last() int {
+	p := &Pair{}
+	insertWord(&p.A, "x")
+	return 1
+}
+
+func body(counted bool) string {
+	p := &Pair{}
+	p.B.Count = 5
+	if n := nogc.Count(p); counted && n != 1 {
+		panic(fmt.Sprint("before: count ", n))
+	}
+	insertWord(&p.A, "abc")
+	if n := nogc.Count(p); counted && n != 1 {
+		panic(fmt.Sprint("after &p.A: count ", n))
+	}
+	insertWord(&p.A, "abd")
+	insertWord(&p.B, "ab")
+	if n := nogc.Count(p); counted && n != 1 {
+		panic(fmt.Sprint("after &p.B: count ", n))
+	}
+	q := p
+	insertWord(&q.A, "abc")
+	if n := nogc.Count(p); counted && n != 1 {
+		panic(fmt.Sprint("after alias: count ", n))
+	}
+	return fmt.Sprint(p.B.Count, " ", count(&p.A, "abc"), " ", count(&p.A, "abd"), " ",
+		count(&p.B, "ab"), " ", len(p.A.Kids[0].Kids[0].Kids), " ", last())
+}
+
+//fgo:nogc
+func run() string {
+	return body(true)
+}
+
+func main() {
+	runtime.GC()
+	base := nogc.Live()
+	want := body(false)
+	got := run()
+	if got != want {
+		panic(fmt.Sprintf("nogc: %s\ngc:   %s", got, want))
+	}
+	runtime.GC()
+	if n := nogc.Live() - base; n != 0 {
+		panic(fmt.Sprint("leaked ", n))
+	}
+	fmt.Println(got)
+}

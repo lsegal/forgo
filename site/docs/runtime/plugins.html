@@ -1,0 +1,179 @@
+---
+title: Several Go runtimes in one process — c-shared plugins
+nav: c-shared plugins
+description: Load several independent Go runtimes into one process as c-shared plugins.
+legacy: plugins, plugin-rules, plugin-process-state, plugin-limits
+---
+<p>Plugin hosts load every plugin into one process: a DAW loading VST3/CLAP
+plugins, Python loading extension modules. A <code>-buildmode=c-shared</code> library
+carries its own Go runtime, so two Go plugins mean two Go runtimes side by
+side, and upstream Go does not support that (<a href="https://github.com/golang/go/issues/65050">golang/go#65050</a>). forgo
+libraries can share a process with each other, with several instances of
+the same plugin, and with copies of one plugin loaded from two paths (a
+VST2 and a VST3 build of the same effect).</p>
+<h2 id="plugin-isolation">How the runtimes stay apart</h2>
+<p>Each library keeps a fully separate runtime: its own heap, garbage
+collector, scheduler, and goroutines. The libraries only meet through the
+C ABI, the same way the host talks to them:</p>
+<ul>
+<li>The <code>g</code> register of each runtime lives in its own thread-local slot
+(per-module ELF TLS on Linux, a <code>pthread_key</code> on macOS, <code>TlsAlloc</code> on
+Windows), so on any thread each runtime only sees its own goroutine,
+and callbacks can nest host → A → C → B → C → A on one thread.</li>
+<li>No Go symbol is exported from the library. ELF output is linked with
+<code>-Bsymbolic</code>, Mach-O uses two-level namespaces, and PE exports only the
+<code>//export</code> set, so neither runtime&#39;s references can bind to the other&#39;s
+copy, even when the host loads with <code>RTLD_GLOBAL</code>.</li>
+<li>Signal handlers chain: the library loaded last handles a signal first and
+passes it on when the thread is not running its own Go code. Upstream Go
+only does that for faults. forgo also forwards the preemption (<code>SIGURG</code>)
+and profiling (<code>SIGPROF</code>) signals each runtime sends to its own threads.
+Without that, the library loaded last swallows the earlier library&#39;s
+preemption requests. The earlier runtime then can never stop a goroutine
+in a tight loop, and its next garbage collection hangs the process.</li>
+</ul>
+<p><code>TestMultiRuntime</code> in <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/src/cmd/cgo/internal/testcshared"><code>src/cmd/cgo/internal/testcshared</code></a> checks all of this.
+It runs two different libraries and two copies of one library from 8 host
+threads with forced GCs, many instances of one plugin, nested cross-library
+callbacks with recovered panics, recovered nil dereferences while the other
+runtime is busy, preemption of a spinning goroutine, a host <code>SIGSEGV</code>
+handler installed before the libraries, and the golang/go#65050 reproducer.
+<a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/pluginval/README.md"><code>pluginval/</code></a> repeats the multi-runtime cases in a
+real plugin host: it validates pure-Go VST3 plugins with Tracktion&#39;s pluginval
+at its highest strictness, with four Go runtimes in one process.</p>
+<h2 id="plugin-process-state">Process-wide state</h2>
+<p>Some things a Go runtime sets belong to the whole
+process, so several runtimes share them:</p>
+<ul>
+<li><code>os/signal.Notify</code>: every forgo runtime that calls <code>Notify</code> for a signal
+gets it. A runtime whose handler sits on top of another forgo runtime&#39;s
+handles the signal and also hands it down, and a runtime that has called
+<code>Reset</code> or <code>Stop</code> passes what it is handed on to the next forgo runtime
+only. A C handler installed before the libraries loses the signal while
+any runtime is listening, as upstream documents for <code>Notify</code> in a library,
+and gets it back once they have all called <code>Reset</code>. On Linux, macOS, and
+FreeBSD the runtimes tell each other&#39;s handlers from C ones through the
+dynamic loader (<code>dladdr</code>, <code>dlopen</code>, <code>dlsym</code>), so this works between forgo
+c-shared libraries, but a c-archive runtime, an upstream Go library, and a
+statically linked program fall back to upstream&#39;s rule: the runtime that
+asked last gets the signal. Upstream Go also restored the handler it had
+found on <code>Reset</code> even when another runtime had installed one on top since,
+which took the signal away from that runtime. A forgo runtime leaves its
+handler in place and passes signals through instead. <code>signal.Ignore</code> still
+ignores the signal for the whole process.</li>
+<li><code>SIGPIPE</code>: a Go write to a closed pipe or socket fails with <code>EPIPE</code> in
+whichever runtime made it. The handler chain passes the signal down to
+the runtime running on that thread.</li>
+<li>Open-file limit: a Go program raises its soft <code>RLIMIT_NOFILE</code> at startup
+and puts the original back in the processes it starts. A forgo c-shared or
+c-archive library leaves the limit to the host. A runtime loaded after
+another one could not tell the raised limit from the host&#39;s own, and
+would hand the raised limit to its child processes. A library that needs
+many open files should raise the limit itself with <code>syscall.Setrlimit</code>.</li>
+<li>Environment: each runtime copies the environment when it loads.
+<code>os.Setenv</code> updates the C environment and the calling runtime&#39;s copy, but
+not the copies of runtimes that are already loaded, just as when a C host
+calls <code>setenv</code>. A <code>GODEBUG</code> change applies only to the runtime that made
+it.</li>
+<li>Exit: <code>os.Exit</code> in any runtime ends the process at once, running only that
+runtime&#39;s exit hooks. The Go runtime registers no C <code>atexit</code> handlers.</li>
+<li>Crash reports: an unrecovered panic or fault in one library prints that
+library&#39;s goroutines only, whatever <code>GOTRACEBACK</code> says, while the other
+runtimes keep running until the process exits.</li>
+<li>Windows timer resolution: the runtime sleeps on high-resolution waitable
+timers and leaves the system timer alone. On Windows versions without
+them it falls back to <code>timeBeginPeriod</code>/<code>timeEndPeriod</code>, which Windows
+counts per call, so one runtime cannot cancel another&#39;s request.</li>
+<li>Windows console control events: every runtime registers a handler when it
+loads, and Windows calls the newest first. The runtimes also register in a
+per-process list (a named file mapping keyed by the process ID), and the
+first handler Windows calls delivers <code>os.Interrupt</code> or <code>SIGTERM</code> to every
+runtime that called <code>Notify</code> for it. If any of them did, the event stops
+there, so C handlers below lose it, as with one runtime. For a close,
+logoff, or shutdown event that handler then blocks until Windows ends the
+process, while every runtime that asked cleans up.</li>
+</ul>
+<p><code>TestMultiRuntime</code> covers <code>Notify</code> delivery to both runtimes and the
+hand-back on <code>Reset</code>, Ctrl+Break on Windows, <code>SIGPIPE</code>, the open-file limit,
+and the crash reports.</p>
+<h2 id="plugin-rules">Rules for plugin authors</h2>
+<ul>
+<li>Pass only C data between libraries. Never hand a Go pointer, func value,
+channel, or interface to another library. The other runtime cannot scan
+or unwind it.</li>
+<li>All instances of a plugin loaded from one file share one library image and
+one runtime, however many times the host opens it. Package-level
+variables are therefore shared by every instance. Keep per-instance state
+in an object the host holds a handle to, such as a <code>runtime/cgo.Handle</code>
+or an index into a table guarded by a mutex.</li>
+<li>Expect several host threads to call into the library at once, and expect
+an instance to move between threads.</li>
+<li>A library can be unloaded and loaded again; see <a href="#plugin-unloading">Unloading and
+reloading</a> below for the goroutine rules.</li>
+</ul>
+<h2 id="plugin-limits">Limits</h2>
+<ul>
+<li>On darwin/amd64 (Intel Macs and Rosetta), upstream Go keeps <code>g</code> in the
+Apple-reserved TLS slot <code>%gs:0x30</code> that every runtime shares. forgo uses a
+per-runtime <code>pthread_key</code> instead, whose offset from <code>%gs</code> is in
+<code>runtime.tls_g</code>. Debuggers that read <code>g</code> from <code>%gs:0x30</code> won&#39;t find it.</li>
+<li>Unloading is supported on linux/amd64, linux/arm64, darwin/amd64,
+darwin/arm64, windows/amd64 and windows/arm64. On other platforms a
+library stays loaded after <code>dlclose</code>, as with upstream Go.</li>
+<li>A library built by upstream Go does not forward preemption signals. If
+one is loaded after a forgo library, it can still swallow the forgo
+library&#39;s preemption requests. Load upstream-built libraries first when
+you control the order.</li>
+</ul>
+<h2 id="plugin-unloading">Unloading and reloading</h2>
+<p>Hosts unload a plugin (<code>dlclose</code>, <code>FreeLibrary</code>) when its last instance is
+removed, and may load it again later. Upstream Go libraries cannot be
+unloaded (<a href="https://github.com/golang/go/issues/11100">golang/go#11100</a>): on Linux they are linked with <code>-z nodelete</code>, and
+elsewhere the runtime&#39;s threads keep running code that has just been
+unmapped. forgo libraries shut their runtime down when they are unloaded,
+and the next load starts a fresh runtime with fresh package variables.</p>
+<p>When the host drops the last reference to the library, its destructor
+stops the world, ends every thread the runtime created and waits until they
+are gone, restores the signal handlers it installed (Unix) or removes its
+exception, console and power-event handlers (Windows), closes the network
+poller, and unmaps all the memory the runtime mapped. When the process
+exits instead, nothing changes: the runtime is left running, as before.</p>
+<h3 id="plugin-goroutines">Goroutine lifetime rules</h3>
+<ul>
+<li>Goroutines still alive at unload are discarded where they stand. A
+goroutine blocked on a channel, a lock, a timer, <code>time.Sleep</code>, or network
+I/O is simply never resumed; its deferred calls do not run. Do any cleanup
+(flushing files, closing connections) from the host&#39;s deinit callback,
+through an <code>//export</code> function, before the host unloads the library.</li>
+<li>A goroutine inside a blocking system call or a C call must return before
+the unload. The runtime waits up to five seconds for it. If it is still
+there, the unload is refused with the fatal error <code>unloading a Go library while goroutines are blocked in system calls or C code</code>, because the
+library&#39;s code is about to disappear under it. Stop such goroutines from
+the deinit callback, for example by closing the file or pipe they read.</li>
+<li>No host thread may be inside a call into the library while it is being
+unloaded; that is a fatal error too.</li>
+<li>Libraries can be unloaded in any order. Signal handlers form a chain: a
+library loaded later (or a crash reporter) saves the handler below it and
+forwards signals to it. On Unix a forgo library therefore installs its
+handler through a small forwarding stub mapped outside the library. While
+the library is loaded the stub forwards to its runtime; at unload it is
+pointed at the handler that was installed before the library&#39;s (or at the
+default or ignore action), so the handlers above keep working. The stub
+then stays mapped, two pages per such unload. Where the process cannot
+map executable memory, such as under a hardened runtime without the
+entitlement for unsigned executable memory, the library installs its
+handler directly, as before, and must be unloaded in the reverse order of
+loading: a handler left in the chain after its library is gone crashes
+the process when a signal is forwarded to it.</li>
+</ul>
+<p><code>TestMultiRuntime/*/unload</code> loads, uses and unloads one library 100 times
+in one process while a second library stays loaded and busy. Each reload
+must start with fresh package state, the library must really be gone after
+every unload, the thread count and (on Linux) the number of memory mappings
+must not grow, and the remaining library must still recover faults and
+preempt goroutines afterwards. <code>UnloadBlocked</code> and <code>ExitBlocked</code> check the
+refusal above and that exiting with such a goroutine still works.
+<code>*/unloadbelow</code> loads A, then B, unloads A while B&#39;s handler sits on top of
+A&#39;s, and checks that B still recovers faults and preempts goroutines and
+that a host <code>SIGSEGV</code> handler installed before A still gets faults in C
+code.</p>

@@ -1,0 +1,83 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+)
+
+// Samples collects the wall time of every timed run, per side and
+// benchmark.
+type Samples struct {
+	order []string
+	by    map[string]map[string][]float64 // implementation → benchmark → wall times
+}
+
+func newSamples() *Samples {
+	s := &Samples{by: map[string]map[string][]float64{"rust": {}}}
+	for _, b := range builds {
+		s.by[b.Impl] = map[string][]float64{}
+	}
+	return s
+}
+
+// harnessFile is the JSON the harness writes (bench/harness; its fields
+// are described in bench/README.md). Only what the report uses is here.
+type harnessFile struct {
+	Commit struct {
+		SHA string `json:"sha"`
+	} `json:"commit"`
+	Host struct {
+		OS     string `json:"os"`
+		Arch   string `json:"arch"`
+		Kernel string `json:"kernel"`
+		CPU    string `json:"cpu"`
+	} `json:"host"`
+	Toolchains     map[string]string `json:"toolchains"`
+	Scale          int               `json:"scale"`
+	ChecksumsMatch bool              `json:"checksums_match"`
+	Results        []struct {
+		Benchmark      string `json:"benchmark"`
+		Implementation string `json:"implementation"`
+		ChecksumOK     bool   `json:"checksum_ok"`
+		Samples        []struct {
+			WallNs float64 `json:"wall_ns"`
+		} `json:"samples"`
+	} `json:"results"`
+}
+
+// readHarness reads the harness results file into s, and fills in what r
+// does not set yet from it: the commit, host, toolchains and scale. Results of
+// implementations the report does not know are skipped.
+func readHarness(name string, s *Samples, r *Run) (err error) {
+	data := os.ReadFile(name)?
+	var f harnessFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		throw fmt.Errorf("%s: %w", name, err)
+	}
+	throw fmt.Errorf("%s: checksums differ between implementations", name) if !f.ChecksumsMatch
+	throw fmt.Errorf("%s: no results", name) if len(f.Results) == 0
+	for _, res := range f.Results {
+		m, ok := s.by[res.Implementation]
+		continue if !ok
+		throw fmt.Errorf("%s: %s/%s checksum mismatch", name, res.Implementation, res.Benchmark) if !res.ChecksumOK
+		s.order = append(s.order, res.Benchmark) if !slices.Contains(s.order, res.Benchmark)
+		for _, x := range res.Samples {
+			throw fmt.Errorf("%s: %s/%s wall time %v is not positive", name, res.Implementation, res.Benchmark, x.WallNs) if x.WallNs <= 0
+			m[res.Benchmark] = append(m[res.Benchmark], x.WallNs)
+		}
+	}
+	r.SHA = f.Commit.SHA if r.SHA == ""
+	if r.Host.OS == "" {
+		r.Host.OS = f.Host.OS
+		r.Host.OS += " " + f.Host.Kernel if f.Host.Kernel != ""
+	}
+	r.Host.Arch = f.Host.Arch if r.Host.Arch == ""
+	r.Host.CPU = f.Host.CPU if r.Host.CPU == ""
+	r.Toolchains.Forgo = f.Toolchains["forgo"] if r.Toolchains.Forgo == ""
+	r.Toolchains.Rustc = f.Toolchains["rustc"] if r.Toolchains.Rustc == ""
+	r.Toolchains.Cargo = f.Toolchains["cargo"] if r.Toolchains.Cargo == ""
+	r.Scale = f.Scale if r.Scale == 0
+	return
+}

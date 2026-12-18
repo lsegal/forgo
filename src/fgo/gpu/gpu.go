@@ -1,0 +1,397 @@
+// Copyright 2026 The Forgo Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package gpu runs GPU kernels and shaders written as ForGo functions.
+//
+// A directive marks a function as a GPU entry point:
+//
+//	//fgo:kernel workgroup(256)
+//	func saxpy(out gpu.Buffer[float32], a float32, x, y gpu.Buffer[float32]) {
+//		i := gpu.GlobalInvocationID.X
+//		if i < uint32(len(out)) {
+//			out[i] = a*x[i] + y[i]
+//		}
+//	}
+//
+// //fgo:kernel marks a compute kernel, //fgo:vertex a vertex shader and
+// //fgo:fragment a fragment shader. The function is type checked as Go,
+// then checked against the subset of Go that runs on a GPU, and the
+// compiler lowers it to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL),
+// WGSL (WebGPU) and, for kernels, OpenCL C and PTX (CUDA), which it
+// embeds in the binary. Source returns them. No
+// shader source is written by hand.
+//
+// Host code launches a kernel through the generic LaunchN functions,
+// whose type parameters come from the kernel's own signature, so a
+// missing, extra or mistyped argument is a compile error:
+//
+//	err := gpu.Launch4(dev, gpu.Threads(len(out)), saxpy, out, 2, x, y)
+//
+// # GPU code
+//
+// GPU functions, and the functions of their package they call, may use:
+// bool, int32, uint32 and float32 (int and uint are 32 bits wide in GPU
+// code), Vec2, Vec3, Vec4 and Mat4, arrays, and structs of those; local
+// variables, if, for, break, continue and return; arithmetic, comparison
+// and logical operators, conversions between numeric types, field
+// selection and indexing; Vec and Mat methods; the functions of this
+// package (Sqrt, Min, Dot, Barrier, AtomicAdd, Sample, ...); and the
+// built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
+// VertexIndex and FragCoord. Package constants are folded in.
+//
+// Anything that needs the Go runtime is a compile error at the line that
+// uses it: allocation (make, new, append, &x, slices other than Buffer),
+// goroutines, channels, select, defer, maps, strings, interfaces, func
+// values and closures, pointers, recursion, panics, package variables,
+// 64-bit and narrow numeric types, and calls to other packages. Only an
+// entry point's own parameters can be textures or samplers. Helper
+// functions can take Buffer parameters, but each Buffer argument must be
+// one of the entry point's Buffer parameters (or a Buffer parameter of
+// the calling helper), passed through unchanged.
+//
+// # Kernels
+//
+// A kernel takes Buffer parameters, bound in order, and value parameters
+// (scalars, vectors, matrices and structs), which are passed in one
+// read-only block together with the buffers' lengths. It returns
+// nothing. workgroup(x[, y[, z]]) sets its workgroup size (default 64),
+// which the compiler checks against the limits every backend supports:
+// each dimension at least 1, x and y at most 1024, z at most 64, and at
+// most 1024 invocations in total. A kernel can declare workgroup-shared
+// variables of type Shared, which the invocations of a workgroup
+// exchange data through around a Barrier.
+//
+// # Shaders
+//
+// A vertex shader's scalar and vector parameters are its vertex
+// attributes (locations 0, 1, ... in order); its struct parameters are
+// uniform blocks; Buffer, Texture2D and Sampler parameters are resources.
+// It returns the clip-space position, a Vec4[float32], and optionally a
+// struct of float32 and float32 vector fields, the varyings handed to the
+// fragment shader (locations 0, 1, ... in field order).
+//
+// A fragment shader whose first parameter is a struct receives the
+// varyings in it; its other struct parameters are uniform blocks. It
+// returns the color, a Vec4[float32].
+//
+// NewPipeline pairs a vertex shader with a fragment shader. The compiler
+// checks the pair: the fragment shader's varyings must be exactly the
+// vertex shader's, so a mismatch is a compile error rather than a
+// pipeline creation failure at run time.
+//
+// Pipeline.Draw draws triangles into a Target, an offscreen RGBA image
+// in Go memory:
+//
+//	target := gpu.NewTarget(256, 256)
+//	err := p.Draw(dev, target, len(positions),
+//		gpu.VertexArgs(vert, positions, colors, transform),
+//		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Linear}))
+//
+// VertexArgs and FragmentArgs bind a shader's parameters in order, and
+// the compiler checks every argument: a vertex attribute of type T takes
+// a Buffer[T] holding one T per vertex, and a uniform struct, Buffer,
+// Texture2D (made by NewTexture2D) or Sampler parameter takes a value of
+// exactly its type. A fragment shader's varyings take no argument.
+// Drawing runs on the Metal device.
+//
+// # Devices
+//
+// Metal runs kernels on Metal (darwin/arm64). Vulkan runs them on a
+// Vulkan 1.1 device on Linux and Windows, loading the Vulkan loader the
+// first time it is called; on Linux it needs cgo. WebGPU runs them
+// through the browser's navigator.gpu on js/wasm. CUDA runs them, from
+// their PTX, on an NVIDIA GPU through the CUDA driver on Linux and
+// Windows, loading the driver the first time it is called; on Linux it,
+// too, needs cgo. CPU runs them as plain
+// Go. Default picks Metal, then Vulkan, then WebGPU, then the CPU
+// device. Only Metal draws so far.
+//
+// WebGPU is asynchronous, so a launch on the WebGPU device waits for the
+// browser, letting the JavaScript event loop run meanwhile. Launching
+// from inside a js.FuncOf callback, which holds up the event loop until
+// it returns, therefore deadlocks; launch from main or from a goroutine
+// the callback starts.
+package gpu
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+	"sync"
+	"unsafe"
+)
+
+// Backend names a form the compiler generates GPU code in.
+type Backend int
+
+const (
+	SPIRV  Backend = iota // SPIR-V for Vulkan, as a binary module
+	MSL                   // Metal Shading Language
+	GLSL                  // GLSL 4.50 for OpenGL
+	WGSL                  // WGSL for WebGPU
+	OpenCL                // OpenCL C, for kernels only
+	PTX                   // PTX for CUDA, for kernels only
+)
+
+var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl", OpenCL: "opencl", PTX: "ptx"}
+
+func (b Backend) String() string {
+	switch b {
+	case SPIRV:
+		return "SPIR-V"
+	case MSL:
+		return "MSL"
+	case GLSL:
+		return "GLSL"
+	case WGSL:
+		return "WGSL"
+	case OpenCL:
+		return "OpenCL"
+	case PTX:
+		return "PTX"
+	}
+	return "Backend(" + strconv.Itoa(int(b)) + ")"
+}
+
+// program is what the compiler generated for one GPU function.
+type program struct {
+	fields map[string]string
+
+	name      string
+	stage     string
+	entry     string
+	workgroup [3]uint32
+	barrier   bool
+	shared    bool // uses workgroup-shared memory
+	args      []argLayout
+	params    int // size of the parameter block, 0 if there is none
+	paramsAt  int // its binding index
+}
+
+// argLayout says how a kernel or shader argument reaches the device.
+type argLayout struct {
+	buffer   bool
+	binding  int
+	elemSize int
+	segs     [][3]int // value arguments: {host offset, block offset, size}
+
+	// Shaders only.
+	kind     byte // 'a' attribute, 'c' uniform block, 'b' buffer, 't' texture, 'm' sampler, 'v' varyings
+	location int  // 'a': the attribute's location
+	scalar   byte // 'a': 'f', 'i' or 'u'
+	comps    int  // 'a': the number of components
+	size     int  // 'c': the size of the block
+}
+
+var (
+	progMu sync.Mutex
+	progs  = map[uintptr]*program{}
+)
+
+// Register records the code the compiler generated for the GPU function
+// fn. The compiler calls it from package initialization; it is not meant
+// to be called by hand.
+func Register(fn any, desc string) bool {
+	p, err := parseProgram(desc)
+	if err != nil {
+		panic("gpu: bad program for " + p.name + ": " + err.Error())
+	}
+	progMu.Lock()
+	progs[funcPC(fn)] = p
+	progMu.Unlock()
+	return true
+}
+
+// funcPC returns the code address of the func value held in fn.
+func funcPC(fn any) uintptr {
+	type eface struct {
+		typ, data unsafe.Pointer
+	}
+	fv := (*eface)(unsafe.Pointer(&fn)).data
+	if fv == nil {
+		return 0
+	}
+	return *(*uintptr)(fv)
+}
+
+func lookup(fn any) (*program, error) {
+	progMu.Lock()
+	p := progs[funcPC(fn)]
+	progMu.Unlock()
+	if p == nil {
+		return nil, errors.New("gpu: not a GPU function")
+	}
+	return p, nil
+}
+
+// Source returns the code the compiler generated for the GPU function fn
+// in backend b. For SPIRV it is the binary module.
+//
+// OpenCL runs only kernels. Its source is OpenCL C 1.2 whose kernel takes
+// the kernel's bindings in order as arguments: a __global pointer to each
+// buffer, then a __global const pointer to the parameter block. Source
+// returns an error for a shader's OpenCL code.
+//
+// PTX, too, is generated for kernels only; for a shader, Source returns
+// an error.
+func Source(fn any, b Backend) (string, error) {
+	p, err := lookup(fn)
+	if err != nil {
+		return "", err
+	}
+	if b < 0 || int(b) >= len(backendKeys) {
+		return "", errors.New("gpu: unknown backend " + b.String())
+	}
+	src, ok := p.fields[backendKeys[b]]
+	if !ok {
+		if b == OpenCL {
+			return "", errors.New("gpu: " + p.name + " is a " + p.stage + " shader; OpenCL runs only kernels")
+		}
+		return "", errors.New("gpu: " + p.name + " is a " + p.stage + " shader; " + b.String() + " is only generated for kernels")
+	}
+	return src, nil
+}
+
+// EntryPoint returns the name of the entry point of the GPU function fn in
+// the generated code, the same in every backend.
+func EntryPoint(fn any) (string, error) {
+	p, err := lookup(fn)
+	if err != nil {
+		return "", err
+	}
+	return p.entry, nil
+}
+
+// WorkgroupSize returns the workgroup size of the kernel fn.
+func WorkgroupSize(fn any) (x, y, z int, err error) {
+	p, err := lookup(fn)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return int(p.workgroup[0]), int(p.workgroup[1]), int(p.workgroup[2]), nil
+}
+
+// parseProgram decodes the compiler's description of a GPU function: a
+// sequence of "key len value\n" records.
+func parseProgram(desc string) (p *program, err error) {
+	p = &program{fields: map[string]string{}}
+	for desc != "" {
+		sp := strings.IndexByte(desc, ' ')
+		if sp < 0 {
+			return p, errors.New("missing key")
+		}
+		key := desc[:sp]
+		desc = desc[sp+1:]
+		sp = strings.IndexByte(desc, ' ')
+		if sp < 0 {
+			return p, errors.New("missing length")
+		}
+		n, err := strconv.Atoi(desc[:sp])
+		if err != nil || n < 0 || sp+1+n > len(desc) {
+			return p, errors.New("bad length")
+		}
+		p.fields[key] = desc[sp+1 : sp+1+n]
+		desc = desc[sp+1+n:]
+		if desc != "" && desc[0] == '\n' {
+			desc = desc[1:]
+		}
+	}
+	p.name = p.fields["name"]
+	p.stage = p.fields["stage"]
+	p.entry = p.fields["entry"]
+	p.barrier = p.fields["barrier"] == "1"
+	p.shared = p.fields["shared"] != ""
+	if wg := p.fields["workgroup"]; wg != "" {
+		for i, s := range strings.Split(wg, ",") {
+			if i < 3 {
+				v, _ := strconv.Atoi(s)
+				p.workgroup[i] = uint32(v)
+			}
+		}
+	}
+	if s := p.fields["params"]; s != "" {
+		f := strings.Split(s, ",")
+		p.params, _ = strconv.Atoi(f[0])
+		if len(f) > 1 {
+			p.paramsAt, _ = strconv.Atoi(f[1])
+		}
+	}
+	if s := p.fields["args"]; s != "" && p.stage != "kernel" {
+		for _, a := range strings.Split(s, ";") {
+			p.args = append(p.args, parseShaderArg(a))
+		}
+	} else if s != "" {
+		for _, a := range strings.Split(s, ";") {
+			var l argLayout
+			switch {
+			case a == "":
+			case a[0] == 'b':
+				f := strings.Split(a[1:], ",")
+				l.buffer = true
+				l.binding, _ = strconv.Atoi(f[0])
+				if len(f) > 1 {
+					l.elemSize, _ = strconv.Atoi(f[1])
+				}
+			case a[0] == 'u':
+				for _, seg := range strings.Split(a[1:], ",") {
+					if seg == "" {
+						continue
+					}
+					var s [3]int
+					for i, v := range strings.Split(seg, "/") {
+						if i < 3 {
+							s[i], _ = strconv.Atoi(v)
+						}
+					}
+					l.segs = append(l.segs, s)
+				}
+			}
+			p.args = append(p.args, l)
+		}
+	}
+	return p, nil
+}
+
+// parseShaderArg decodes one shader argument of the compiler's
+// description (see fgogpu's shaderArgs).
+func parseShaderArg(a string) argLayout {
+	var l argLayout
+	if a == "" {
+		return l
+	}
+	l.kind = a[0]
+	f := strings.Split(a[1:], ",")
+	num := func(i int) int {
+		if i >= len(f) {
+			return 0
+		}
+		n, _ := strconv.Atoi(f[i])
+		return n
+	}
+	switch l.kind {
+	case 'a':
+		l.location = num(0)
+		if len(f) > 1 && f[1] != "" {
+			l.scalar = f[1][0]
+		}
+		l.comps = num(2)
+	case 'c':
+		l.binding, l.size = num(0), num(1)
+		for _, seg := range f[min(2, len(f)):] {
+			var s [3]int
+			for i, v := range strings.Split(seg, "/") {
+				if i < 3 {
+					s[i], _ = strconv.Atoi(v)
+				}
+			}
+			l.segs = append(l.segs, s)
+		}
+	case 'b':
+		l.buffer = true
+		l.binding, l.elemSize = num(0), num(1)
+	case 't', 'm':
+		l.binding = num(0)
+	}
+	return l
+}

@@ -18,7 +18,12 @@ import (
 // conversion type-checks the conversion T(x).
 // The result is in x.
 func (check *Checker) conversion(x *operand, T Type) {
-	constArg := x.mode() == constant_
+	if check.forgoEnumConversion(x, T) { // forgo
+		return
+	}
+	// forgo: composite constants convert like other values of their type,
+	// such as []byte to string, and the result is not a constant.
+	constArg := x.mode() == constant_ && x.val.Kind() != constant.Composite
 
 	var ok bool
 	var cause string
