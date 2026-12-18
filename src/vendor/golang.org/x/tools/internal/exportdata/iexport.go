@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+//go:build !go1.28
+
 // Indexed package export.
 //
 // The indexed export data format is an evolution of the previous
@@ -333,7 +335,7 @@ import (
 // but that's impossible for bytes.Buffer---and as a matter of
 // fact iexportCommon doesn't even check for I/O errors.
 // TODO(adonovan): handle I/O errors properly.
-func iexportCommon(out io.Writer, fset *token.FileSet, shallow bool, version int, pkg *types.Package, allObjects bool) (err error) {
+func iexportCommon(out io.Writer, fset *token.FileSet, shallow bool, version int, pkg *types.Package) (err error) {
 	if !debug {
 		defer func() {
 			if e := recover(); e != nil {
@@ -372,7 +374,7 @@ func iexportCommon(out io.Writer, fset *token.FileSet, shallow bool, version int
 	// Initialize work queue with exported declarations.
 	scope := pkg.Scope()
 	for _, name := range scope.Names() {
-		if token.IsExported(name) || allObjects { // forgo: allObjects
+		if token.IsExported(name) {
 			p.pushDecl(scope.Lookup(name))
 		}
 	}
@@ -1477,11 +1479,6 @@ func (w *exportWriter) value(typ types.Type, v constant.Value, pkg *types.Packag
 		w.int64(int64(v.Kind()))
 	}
 
-	if v.Kind() == constant.Composite {
-		w.forgoComposite(v) // forgo: a struct-, map- or slice-shaped constant
-		return
-	}
-
 	if v.Kind() == constant.Unknown {
 		// golang/go#60605: treat unknown constant values as if they have invalid type
 		//
@@ -1827,59 +1824,4 @@ func (e internalError) Error() string { return "exportdata: " + string(e) }
 // situations like bad input, whose cause is external.
 func internalErrorf(format string, args ...any) error {
 	return internalError(fmt.Sprintf(format, args...))
-}
-
-// forgoComposite writes a forgo composite constant (a Kind-Composite
-// constant.Value): the fields of a struct- or map-shaped one, by key, or
-// the elements of a slice-shaped one. importReader.forgoComposite reads it.
-func (w *exportWriter) forgoComposite(v constant.Value) {
-	if w.bool(constant.CompositeIsArray(v)) {
-		elems := constant.CompositeElems(v)
-		w.uint64(uint64(len(elems)))
-		for _, e := range elems {
-			w.forgoValue(e)
-		}
-		return
-	}
-	keys := constant.CompositeKeys(v)
-	w.uint64(uint64(len(keys)))
-	for _, k := range keys {
-		w.string(k)
-		fv, _ := constant.CompositeField(v, k)
-		w.forgoValue(fv)
-	}
-}
-
-// forgoValue writes a field or element of a forgo composite constant,
-// whose type the export data doesn't record, with its kind.
-func (w *exportWriter) forgoValue(v constant.Value) {
-	w.int64(int64(v.Kind()))
-	switch v.Kind() {
-	case constant.Bool:
-		w.bool(constant.BoolVal(v))
-	case constant.String:
-		w.string(constant.StringVal(v))
-	case constant.Int:
-		w.string(v.ExactString())
-	case constant.Float:
-		var r *big.Rat
-		switch x := constant.Val(v).(type) {
-		case *big.Rat:
-			r = x
-		case *big.Float:
-			r, _ = x.Rat(nil)
-		default:
-			r = new(big.Rat)
-			r.SetString(v.ExactString())
-		}
-		if r == nil {
-			r = new(big.Rat)
-		}
-		w.string(r.String())
-	case constant.Complex:
-		w.forgoValue(constant.Real(v))
-		w.forgoValue(constant.Imag(v))
-	case constant.Composite:
-		w.forgoComposite(v)
-	}
 }
