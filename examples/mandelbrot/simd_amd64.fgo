@@ -46,7 +46,7 @@ func mandelbrotSIMD(escapes []escape, points []point, maximum int32) {
 		var zx, zy, zxSquared, zySquared archsimd.Float32x8
 		iteration := maxIterations.Masked(inside)
 		active := cardioidMetric.Greater(cardioidLimit).And(bulbMetric.Greater(sixteenth))
-		for round := int32(0); round < maximum; round++ {
+		for range maximum {
 			active = active.And(zxSquared.Add(zySquared).LessEqual(four))
 			break if active.ToBits() == 0
 			zy = zx.Mul(two).Mul(zy).Add(cy)
