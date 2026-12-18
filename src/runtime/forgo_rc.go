@@ -861,7 +861,10 @@ const fgoNoArena = 1 << (goarch.PtrSize*8 - 1)
 
 const fgoArenaStep = 4 << 20 // mapped at a time
 
-const fgoArenaSize = 64 << 30
+// fgoArenaSize is the address space reserved for nogc objects: 64 GiB, or
+// 512 MiB on 32-bit systems. (ssa's inline checks assume 64 GiB, and run
+// only on 64-bit systems.)
+const fgoArenaSize = goarch.PtrSize/8*(64<<30) + (1-goarch.PtrSize/8)*(512<<20)
 
 func fgoArenaAlloc(n uintptr) unsafe.Pointer {
 	lock(&fgoArena.lock)
@@ -948,8 +951,8 @@ type fgoEscRec struct {
 // publishes a new table (records stay where they are).
 type fgoEscTab struct {
 	mask  uintptr
-	used  uintptr // live and deleted slots
-	slots [1 << 30]*fgoEscRec
+	used  uintptr                                    // live and deleted slots
+	slots [1 << (26 + goarch.PtrSize/8*4)]*fgoEscRec // really mask+1 (the bound fits 32-bit systems)
 }
 
 var fgoEscTomb fgoEscRec
@@ -968,7 +971,7 @@ var fgoEsc struct {
 	swept   uint32
 }
 
-func fgoEscHash(p uintptr) uintptr { return (p >> 4) * 0x9E3779B97F4A7C15 >> 7 }
+func fgoEscHash(p uintptr) uintptr { return uintptr(uint64(p>>4) * 0x9E3779B97F4A7C15 >> 7) }
 
 func fgoEscFind(t *fgoEscTab, p uintptr) *fgoEscRec {
 	if t == nil {
@@ -1322,7 +1325,6 @@ func fgoHandedObj(p uintptr) uintptr {
 	}
 	g := d / fgoRCAlign
 	first := d / fgoRCChunk * (fgoRCChunk / fgoRCAlign) // objects do not cross chunks
-	st := (*[1 << 40]uint8)(unsafe.Pointer(fgoArena.state))
 	for i := g; i+1 > first; i-- {
 		k := atomic.Load8((*uint8)(unsafe.Pointer(fgoArena.state + i)))
 		if k == fgoNone || k == fgoCounted || k == fgoShared {

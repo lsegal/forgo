@@ -378,10 +378,11 @@ func Size(x Node) Node {
 }
 
 //fgo:macro
-func Declare(x Node) Node {
+func Declare(name, x Node) Node {
 	return Quote(func() {
-		declared := Splice(x)
-		declared += scale
+		sum := Splice(x)
+		sum += scale
+		Splice(name) := sum
 	})
 }
 
@@ -433,7 +434,7 @@ func TestImportedMacros(t *testing.T) {
 import `+test.imp+`
 func F(s string) int {
 	n := `+test.pkg+`Size(s)
-	`+test.pkg+`Declare(n)
+	`+test.pkg+`Declare(declared, n)
 	const c = `+test.pkg+`Scaled(4)
 	var _ [40]int = [c]int{}
 	return n + declared
@@ -467,7 +468,7 @@ func TestImportedMacroErrors(t *testing.T) {
 import "example.com/lib"
 type T struct{}
 func F(n int) {
-	lib.Declare("a")
+	lib.Declare(r, "a"); _ = r
 	_ = lib.Size(undefined)
 	_ = lib.Size
 	lib := T{}
@@ -476,9 +477,8 @@ func F(n int) {
 var v = lib.Size("a")
 `)
 	c.wantErrors(
-		`7:10-7:10: macro Size can only be called, in a function`,
-		`11:13-11:13: macro Size can only be called, in a function`,
-		`5:2-5:18: invalid operation: declared += example.com/lib.scale (mismatched types string and untyped int) (in expansion of macro Declare)`,
+		`7:10-7:10: macro Size can only be called`,
+		`5:2-5:21: invalid operation: _sum_1 += example.com/lib.scale (mismatched types string and untyped int) (in expansion of macro Declare)`,
 		`6:15-6:15: undefined: undefined`,
 		`9:6-9:6: lib.Size undefined (type T has no field or method Size)`,
 	)
@@ -566,6 +566,62 @@ func F(s string) {
 }
 `)
 	c.wantErrors(`6:16-6:16: macro Parse: argument must be a literal`)
+	for name, want := range map[string]string{"a": "int", "b": "string"} {
+		if got := c.info.TypeOf(c.ident(0, name, 0)); got == nil || got.String() != want {
+			t.Errorf("%s has type %v, want %s", name, got, want)
+		}
+	}
+}
+
+// The code that an imported macro runs can use constants of its package.
+func TestImportedMacroConstants(t *testing.T) {
+	c := checkLibrary(t, `package lib
+
+type kind int
+
+const (
+	short kind = iota
+	long
+)
+
+type rule struct {
+	Name string
+	Max  int
+}
+
+const rules = load()
+
+//fgo:comptime
+func load() []rule { return []rule{{"a", 1}, {"b", limit}} }
+
+const limit = 4
+
+//fgo:comptime
+func kindOf(s string) kind {
+	for _, r := range rules {
+		if len(s) <= r.Max {
+			return short
+		}
+	}
+	return long
+}
+
+//fgo:macro
+func Parse(s Node) Node {
+	if kindOf(Literal(s)) == long {
+		return Quote(func() { Splice(Literal(s)) })
+	}
+	return Quote(func() { Splice(limit) })
+}
+`, `package p
+import "example.com/lib"
+func F() {
+	a := lib.Parse("abc")
+	b := lib.Parse("abcde")
+	_, _ = a, b
+}
+`)
+	c.wantErrors()
 	for name, want := range map[string]string{"a": "int", "b": "string"} {
 		if got := c.info.TypeOf(c.ident(0, name, 0)); got == nil || got.String() != want {
 			t.Errorf("%s has type %v, want %s", name, got, want)

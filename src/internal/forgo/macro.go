@@ -13,6 +13,7 @@ import (
 	"go/token"
 	"internal/fgoeval"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -110,8 +111,15 @@ func (in *Interp) quote(call *ast.CallExpr) fgoeval.Expr {
 		return false
 	})
 	h.Eval = func(arg func(i int) Value) Value {
-		return in.evalQuote(call, func(c *ast.CallExpr) Value {
-			i, ok := splices[c]
+		if len(call.Args) != 1 {
+			fail("forgo: Quote takes exactly one func literal argument")
+		}
+		lit, ok := call.Args[0].(*ast.FuncLit)
+		if !ok {
+			fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
+		}
+		return fgoeval.Template(toNode(lit.Body), func(splice *node) Value {
+			i, ok := splices[splice.Src.(*ast.CallExpr)]
 			if !ok {
 				fail("forgo: Splice takes exactly one argument")
 			}
@@ -139,57 +147,6 @@ func (in *Interp) literal(call *ast.CallExpr) fgoeval.Expr {
 		return fgoeval.NodeMethod(in.interp().Expansion, nodeHost{in}, nv, "Value", nil)
 	}
 	return h
-}
-
-// evalQuote implements the Quote(func(){ ... }) builtin available inside
-// //fgo:macro bodies. It captures the function literal's body as an AST
-// template (without evaluating it), substitutes any Splice(x) call it finds
-// for the value of x, which arg evaluates, and returns the
-// result as a NodeVal. A single-statement expression template unwraps to
-// that expression, so the macro can be used in expression position.
-func (in *Interp) evalQuote(call *ast.CallExpr, arg func(splice *ast.CallExpr) Value) Value {
-	if len(call.Args) != 1 {
-		fail("forgo: Quote takes exactly one func literal argument")
-	}
-	lit, ok := call.Args[0].(*ast.FuncLit)
-	if !ok {
-		fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
-	}
-
-	body := in.subst(lit.Body, arg).(*ast.BlockStmt)
-
-	if len(body.List) == 1 {
-		if es, ok := body.List[0].(*ast.ExprStmt); ok {
-			return NodeVal{Node: es.X}
-		}
-		return NodeVal{Node: body.List[0]}
-	}
-	return NodeVal{Node: body}
-}
-
-// subst deep-clones n, replacing every Splice(x) call expression it finds
-// with the value of x in the macro: a copy of a syntax tree (a macro
-// parameter or something quoted), or a literal for a computed scalar. A
-// statement can be spliced where the template has Splice as a statement.
-func (in *Interp) subst(n ast.Node, arg func(*ast.CallExpr) Value) ast.Node {
-	return in.copyTree(n, func(n ast.Node) ast.Node {
-		switch n := n.(type) {
-		case *ast.ExprStmt:
-			if call := spliceCall(n.X); call != nil {
-				tree := in.splice(call, arg(call))
-				x, ok := tree.(ast.Expr)
-				if !ok {
-					return tree
-				}
-				return &ast.ExprStmt{X: x}
-			}
-		case *ast.CallExpr:
-			if call := spliceCall(n); call != nil {
-				return in.splice(call, arg(call))
-			}
-		}
-		return nil
-	})
 }
 
 // spliceCall returns e if it is a call of Splice, or else nil.
@@ -231,11 +188,8 @@ func (h nodeHost) Position(p any) (file string, line, col int) {
 	if h.in.Fset == nil {
 		return "", 0, 0
 	}
-	pos := call.Pos()
-	if in.TemplatePos.IsValid() {
-		pos = in.TemplatePos
-	}
-	return literalNode(pos, v)
+	pos := h.in.Fset.Position(posOf(p))
+	return filepath.Base(pos.Filename), pos.Line, pos.Column
 }
 
 func (nodeHost) End(n *node) any {
@@ -277,11 +231,6 @@ func (in *Interp) copyTree(n ast.Node) ast.Node {
 			if v.IsNil() || !v.Type().Implements(nodeType) || v.Type() == commentsType {
 				return v
 			}
-			if replace != nil {
-				if r := replace(v.Interface().(ast.Node)); r != nil {
-					return reflect.ValueOf(r)
-				}
-			}
 			c := reflect.New(v.Type().Elem())
 			c.Elem().Set(v.Elem())
 			for i := 0; i < c.Elem().NumField(); i++ {
@@ -289,23 +238,16 @@ func (in *Interp) copyTree(n ast.Node) ast.Node {
 					f.Set(cp(f))
 				}
 			}
-			if id, ok := c.Interface().(*ast.Ident); ok && replace != nil {
-				id.Obj = nil
-			}
 			if in.Copied != nil {
-				in.Copied(c.Interface().(ast.Node), v.Interface().(ast.Node), replace != nil)
+				in.Copied(c.Interface().(ast.Node), v.Interface().(ast.Node), false)
 			}
 			return c
 		case reflect.Interface:
 			if v.IsNil() {
 				return v
 			}
-			e := cp(v.Elem())
-			if !e.Type().AssignableTo(v.Type()) {
-				fail("forgo: Splice used where a %s can't be", e.Type())
-			}
 			c := reflect.New(v.Type()).Elem()
-			c.Set(e)
+			c.Set(cp(v.Elem()))
 			return c
 		case reflect.Slice:
 			if v.IsNil() {
@@ -316,9 +258,6 @@ func (in *Interp) copyTree(n ast.Node) ast.Node {
 				c.Index(i).Set(cp(v.Index(i)))
 			}
 			return c
-		}
-		if v.Type() == posType && v.Int() != 0 && replace != nil && in.TemplatePos.IsValid() {
-			return reflect.ValueOf(in.TemplatePos)
 		}
 		return v
 	}
@@ -435,16 +374,12 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 		for _, d := range f.Decls {
 			switch d := d.(type) {
 			case *ast.GenDecl:
+				if d.Tok == token.CONST {
+					ex.interp.DeclareConsts(d)
+				}
 				for _, spec := range d.Specs {
-					switch spec := spec.(type) {
-					case *ast.TypeSpec:
+					if spec, ok := spec.(*ast.TypeSpec); ok {
 						ex.interp.DeclareType(spec)
-					case *ast.ValueSpec:
-						if d.Tok == token.CONST {
-							for _, n := range spec.Names {
-								ex.consts[n.Name] = true
-							}
-						}
 					}
 				}
 			case *ast.FuncDecl:
@@ -486,9 +421,15 @@ func (ex *expander) expand(files []*ast.File, importPkg func(path string) Packag
 			return true
 		})
 		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
-				ex.fn = fd
-				ex.funcBody(fd)
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				ex.files[d] = f
+			case *ast.GenDecl:
+				if d.Tok == token.CONST {
+					for _, spec := range d.Specs {
+						ex.files[spec] = f
+					}
+				}
 			}
 		}
 	}
@@ -607,7 +548,7 @@ type expander struct {
 	depth  int         // nesting of macro calls produced by other macro calls
 	cp     *copyExpand // if set, expand for ExpandCopy
 
-	fn *ast.FuncDecl // the function of this package being expanded
+	at ast.Node // the declaration of this package being expanded
 
 	// holes has what is in scope at the package's string literals that can
 	// have holes, by their position.
@@ -643,23 +584,25 @@ type expander struct {
 	typedPos    token.Pos  // the first of those
 }
 
-// bodyState tells how far the macro calls in a function's body are
-// expanded.
-type bodyState int
+// expandState tells how far the macro calls in a function's body or a
+// constant declaration are expanded.
+type expandState int
 
 const (
-	bodyUnexpanded bodyState = iota
-	bodyExpanding
-	bodyExpanded
+	unexpanded expandState = iota
+	expanding
+	expanded
 )
 
-// funcBody expands the macro calls in fd's body, once.
-func (ex *expander) funcBody(fd *ast.FuncDecl) {
-	if ex.bodies[fd] != bodyUnexpanded {
+// once expands the macro calls in n, a function or constant declaration, by
+// calling expand, unless that was done before. It may be in the middle of
+// expanding something else.
+func (ex *expander) once(n ast.Node, expand func()) {
+	if ex.states[n] != unexpanded {
 		return
 	}
 	if ex.cp != nil {
-		if !ex.cp.owns(fd) && !InLibrary(ex.fset, fd.Pos()) {
+		if ex.files[n] != nil && !ex.cp.owns(n) {
 			return // shared with the source: it has no macro calls
 		}
 		defer func(outer int) { ex.cp.nodes = outer }(ex.cp.nodes)
@@ -753,20 +696,32 @@ func (ex *expander) prepareConst(spec *ast.ValueSpec) {
 // constant implements Interp's Const for the constants of other packages.
 // The interpreter evaluates those of this package itself.
 func (ex *expander) constant(name string, local bool) (constant.Value, fgoeval.Expr, bool) {
-	if path, _, ok := fgoeval.SplitQualified(name); ok && path != "" || !ok && ex.consts[name] {
-		fgoeval.Fail("forgo: cannot use %s in a macro, or in a comptime function it calls: macros are expanded before constants are evaluated", name)
+	path, name, ok := fgoeval.SplitQualified(name)
+	if !ok || path == "" || PackageConst == nil {
+		return nil, nil, false
 	}
-	return nil, nil, false
+	var pkgs []Package
+	for _, imps := range ex.fileImports {
+		for _, imp := range imps {
+			if imp.pkg != nil {
+				pkgs = append(pkgs, imp.pkg)
+			}
+		}
+	}
+	return PackageConst(pkgs, path, name, ex.interp.HasType)
 }
 
-// hasFunc reports whether macros can use the function or type with qualified
-// name q.
-func (ex *expander) hasFunc(q string) bool {
+// hasDecl reports whether macros can use the function, type or constant with
+// qualified name q.
+func (ex *expander) hasDecl(q string) bool {
 	if ex.interp.Funcs[q] != nil || ex.interp.HasType(q) {
 		return true
 	}
+	if _, _, ok := ex.constant(q, false); ok {
+		return true
+	}
 	path, name, _ := fgoeval.SplitQualified(q)
-	return fgoeval.HasNative(fgoeval.NativePackage(path), name)
+	return fgoeval.HasNative(fgoeval.NativePackage(path), name) || path == fgoeval.NodePackage && fgoeval.HasNode(name)
 }
 
 // imported implements Interp's Import.
@@ -777,7 +732,13 @@ func (ex *expander) imported(pos token.Pos, pkg, name string) string {
 			path = imp.pkg.Path()
 		}
 		q := fgoeval.Qualified(path, name)
-		if pkg != "" && imp.name == pkg || pkg == "" && imp.name == "." && ast.IsExported(name) && ex.hasFunc(q) {
+		if pkg != "" && imp.name == pkg {
+			if !ast.IsExported(name) { // the type checker doesn't see macros
+				fgoeval.Fail("forgo: name %s not exported by package %s", name, pkg)
+			}
+			return q
+		}
+		if pkg == "" && imp.name == "." && ast.IsExported(name) && ex.hasDecl(q) {
 			return q
 		}
 	}
@@ -892,7 +853,6 @@ func (ex *expander) unqualify(n ast.Node) {
 		}
 		return true
 	})
-	return node
 }
 
 // errorPos returns the position of err, an error running the macro in call.
@@ -920,7 +880,22 @@ func (ex *expander) runMacro(fdecl *ast.FuncDecl, call *ast.CallExpr) (_ ast.Nod
 	for i, a := range call.Args {
 		argNodes[i] = a
 	}
-	return ex.interp.EvalMacro(fdecl, ex.fn, argNodes)
+	path, _, _ := fgoeval.SplitQualified(ast.Unparen(call.Fun).(*ast.Ident).Name)
+	defer func(pkg string, macro func(string) string) {
+		ex.interp.MacroPkg, ex.interp.Macro = pkg, macro
+	}(ex.interp.MacroPkg, ex.interp.Macro)
+	ex.interp.MacroPkg = path
+	ex.interp.Macro = func(name string) string {
+		if path != "" {
+			name = fgoeval.Qualified(path, name)
+		}
+		if ex.macros[name] != nil {
+			return name
+		}
+		return ""
+	}
+	ex.declared = nil
+	return ex.interp.EvalMacro(fdecl, ex.at, argNodes)
 }
 
 // misused reports a call of a macro whose expansion does not fit where the
@@ -1081,13 +1056,7 @@ func (ex *expander) stmt(s ast.Stmt) []ast.Stmt {
 		return []ast.Stmt{x}
 
 	case *ast.DeclStmt:
-		if gd, ok := x.Decl.(*ast.GenDecl); ok {
-			for _, spec := range gd.Specs {
-				if vs, ok := spec.(*ast.ValueSpec); ok {
-					ex.exprs(vs.Values)
-				}
-			}
-		}
+		ex.decl(x.Decl)
 		return []ast.Stmt{x}
 
 	default:
@@ -1225,6 +1194,7 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 		return x
 
 	case *ast.CompositeLit:
+		x.Type = ex.exprOrNil(x.Type)
 		ex.exprs(x.Elts)
 		return x
 
@@ -1234,6 +1204,7 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 		return x
 
 	case *ast.FuncLit:
+		ex.expr(x.Type)
 		ex.block(x.Body)
 		return x
 
@@ -1246,6 +1217,50 @@ func (ex *expander) expr(e ast.Expr) ast.Expr {
 
 	case *ast.TypeAssertExpr:
 		x.X = ex.expr(x.X)
+		x.Type = ex.exprOrNil(x.Type)
+		return x
+
+	case *ast.IndexListExpr:
+		x.X = ex.expr(x.X)
+		ex.exprs(x.Indices)
+		return x
+
+	case *ast.ArrayType:
+		x.Len = ex.exprOrNil(x.Len)
+		x.Elt = ex.expr(x.Elt)
+		return x
+
+	case *ast.Ellipsis:
+		x.Elt = ex.exprOrNil(x.Elt)
+		return x
+
+	case *ast.MapType:
+		x.Key = ex.expr(x.Key)
+		x.Value = ex.expr(x.Value)
+		return x
+
+	case *ast.ChanType:
+		x.Value = ex.expr(x.Value)
+		return x
+
+	case *ast.StructType:
+		ex.fields(x.Fields)
+		return x
+
+	case *ast.InterfaceType:
+		ex.fields(x.Methods)
+		return x
+
+	case *ast.FuncType:
+		ex.fields(x.TypeParams)
+		ex.fields(x.Params)
+		ex.fields(x.Results)
+		return x
+
+	case *ast.EnumType:
+		for _, v := range x.Variants {
+			ex.fields(v.Params)
+		}
 		return x
 
 	case *ast.CallExpr:

@@ -381,7 +381,9 @@ Constraints:
   (or struct or map): `const table = build(n)` puts the table in the
   binary's data, so prefer it over building lookup tables in `init()`.
   The result can't hold pointers, functions or non-nil interface values
-  (`json.Unmarshal[map[string]int]`, not `map[string]any`).
+  (`json.Unmarshal[map[string]int]`, not `map[string]any`). A map constant
+  is rebuilt at each use other than `m["constant key"]` and `len(m)`: copy
+  it to a package-level `var` for run-time lookups.
   **No `defer`, `goto`, goroutines, channels, enums or package-level
   variables** inside a comptime function body: use parameters, or compute
   the value at runtime (`var`, `init()`) instead.
@@ -402,8 +404,7 @@ Reach for a macro only when you need to generate or transform *syntax* at
 the call site — e.g. duplicating an argument expression, building
 boilerplate control flow around a caller-supplied expression. If a regular
 function, method, or generic would work, use that instead; macros are a
-last resort because they have no hygiene and are harder to read/debug than
-ordinary Go.
+last resort because they are harder to read/debug than ordinary Go.
 
 ```go
 //fgo:macro
@@ -709,10 +710,23 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `internal/forgo/macro.go` mirrors it. Both run before anything is type
   checked, so `EvalMacro` turns panics on ill-typed code into errors, and
   before anything is lowered, so a comptime function's own macro calls are
-  expanded before a macro first uses it (`Interp.Prepare`). Constants have
-  no values yet, so using one there is an error. `Quote`, with the arguments
+  expanded before a macro first uses it (`Interp.Prepare`). The type checker
+  has not evaluated constants yet, so `fgoeval.Interp` evaluates the package's
+  own when they are used (`ConstDecl`), after expanding the macro calls in
+  their declaration (`PrepareConst`). Those of imported packages come from
+  export data: the compiler imports the packages with types2 for it
+  (`importedConst`), and `internal/forgo/macrotypes/const.go` looks them up in
+  `*types.Package` for vet and forgopls. `Quote`, with the arguments
   of the `Splice` calls in it, and `Literal` are `fgoeval.Host` expressions;
   `fgoeval.LiteralText` spells the literals computed values become.
+- Macros work on `fgoeval.Syntax` trees, which both sides share.
+  `cmd/compile/internal/forgo/node.go` and `internal/forgo/node.go` convert
+  each side's trees to them and back: a new syntax node needs a case in both,
+  in both directions, and in both expanders. `fgoeval/syntaxapi.go`
+  implements `src/comptime/ast` (whose own functions only panic) from a table
+  of constructors, which `fgoeval/syntaxinterp.go` makes available to the
+  code being evaluated; `fgoeval/hygiene.go` renames what a macro declares and
+  must follow the scoping rules of any new statement.
 - Macros and comptime functions of other packages:
   `src/internal/fgoeval/library.go` documents the format (`Library`) and
   qualified names. `noder/forgo_library.go` writes the source of a package's
@@ -787,10 +801,12 @@ Users install a release via `install/install.sh` (Linux/macOS) or
   `TestComptimeRun` (`cmd/compile/internal/forgo`) compares with the same
   code at run time; also `cmd/compile/internal/forgo/interp_test.go` and
   `go/types/forgo_test.go`. Composite constants fold through field
-  selection, indexing and `len` in both checkers (`types2`'s
-  `call.go`/`index.go`/`builtins.go`; `go/types`' generated files come from
-  `go test -run=Generate -write=all go/types`, the others are edited by
-  hand). `types2/forgo.go` caches folded values by initializer node
+  selection, indexing and `len` in both checkers (`go/types`' generated
+  files come from `go test -run=Generate -write=all go/types`).
+  `noder/forgo_mapconst.go` writes other uses of constants that are or
+  contain maps as composite literals.
+  `go/types` also treats `throw "..."` as a use of the file's `"errors"`
+  import. `types2/forgo.go` caches folded values by initializer node
   (`forgoConstCache`), since the noder type checks a package twice when it
   has nogc roots.
 - Macro expansion has two passes that must expand the same calls:
@@ -1155,11 +1171,11 @@ Several Go runtimes in one process (c-shared plugins loaded by one host):
 - `src/runtime/cgo/gcc_forgo_multiruntime.c` — tells another forgo runtime's
   signal handler from a C one with `dladdr`/`dlopen`/`dlsym` (weak outside
   macOS) and exports `_forgo_cgo_sighandler` for that check.
-- Stop-the-world and syscall Ps: since Go 1.28, upstream
-  `stopTheWorldWithSema` re-takes the Ps of goroutines that entered a system
-  call on every round of its wait, which fixes the unload hang ForGo used to
-  patch with `forgo_stw.go`; `forgo_stw_cgo_test.go` keeps the regression
-  test.
+- `src/runtime/forgo_stw.go` — a stop-the-world re-takes the Ps of
+  goroutines that entered a system call after it began, hooked into
+  `stopTheWorldWithSema`'s wait loop with one line. Otherwise a host thread
+  that returned from its last call into Go just then kept its P and the stop
+  never finished.
 - `src/runtime/forgo_multiruntime_windows.go` — a per-process registry of
   runtimes (named file mapping keyed by PID) through which the console
   control handler delivers events to every runtime; hooked into `ctrlHandler`

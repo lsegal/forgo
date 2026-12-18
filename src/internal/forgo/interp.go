@@ -4,9 +4,12 @@
 
 // Package forgo implements forgo's compile-time execution ("comptime"
 // functions) and AST macros over go/ast, for go/types and the tools built
-// on it (such as cmd/vet). It is a port of cmd/compile/internal/forgo,
-// which does the same over cmd/compile/internal/syntax for the compiler;
-// keep the two in sync.
+// on it (such as cmd/vet and forgopls). It is a port of
+// cmd/compile/internal/forgo, which does the same over
+// cmd/compile/internal/syntax for the compiler; keep the two in sync.
+// Everything but walking the syntax tree (values, Go's semantics for
+// operations on them, the natively evaluated library calls) is shared
+// with it in internal/fgoeval.
 //
 // A function marked with the //fgo:comptime directive is ordinary Go that
 // is additionally interpretable by this package, so it can be invoked
@@ -27,14 +30,12 @@ package forgo
 
 import (
 	"errors"
-	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"internal/fgoeval"
 	"maps"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -50,14 +51,6 @@ func (in *Interp) HasNative(pkg, fn string) bool { return fgoeval.HasNative(pkg,
 // ToConstant converts a Value EvalExprValue produced into a constant.
 func ToConstant(v Value) (constant.Value, bool) { return fgoeval.ToConstant(v) }
 
-// NodeVal wraps a syntax tree produced or manipulated by a macro.
-type NodeVal struct {
-	Node ast.Node
-}
-
-// IsSyntaxTree implements fgoeval.SyntaxTree.
-func (NodeVal) IsSyntaxTree() {}
-
 // Interp evaluates //fgo:comptime and //fgo:macro function bodies. It
 // translates them to fgoeval's trees (see lower.go), which fgoeval.Interp
 // evaluates.
@@ -72,6 +65,10 @@ type Interp struct {
 	// before it is first used. Macro expansion uses it to expand the macro
 	// calls in its body. It may fail with fgoeval.Fail.
 	Prepare func(*ast.FuncDecl)
+
+	// PrepareConst is like Prepare for declarations of the constants that
+	// DeclareConsts added.
+	PrepareConst func(*ast.ValueSpec)
 
 	// Fset resolves positions to file names, so the "embed"
 	// (comptime/embed) helpers can read files relative to the source
@@ -95,8 +92,9 @@ type Interp struct {
 	// templates. If invalid, it has the positions of the templates.
 	TemplatePos token.Pos
 
-	// Copied, if set, is called for each node of a template, or else of a
-	// spliced tree, that expanding a macro copies.
+	// Copied, if set, is called for each node that expanding a macro makes.
+	// If it is a copy of one of the arguments', that is orig. If the macro
+	// made it, template is set, and orig may be nil.
 	Copied func(node, orig ast.Node, template bool)
 
 	// MaxNodes limits the size of an expansion, if not 0.
@@ -176,6 +174,60 @@ func (in *Interp) DeclareType(d *ast.TypeSpec) {
 		in.types = map[string]*ast.TypeSpec{}
 	}
 	in.types[d.Name.Name] = d
+}
+
+// A constDecl is a declaration of package-level constants.
+type constDecl struct {
+	decl    *ast.ValueSpec
+	init    *ast.ValueSpec // has its type and values: decl, or one before it in its group
+	iota    int
+	lowered *fgoeval.Const // nil until it is used
+}
+
+// DeclareConsts adds the package-level constants that d declares, to be
+// evaluated when they are used instead of with Const.
+func (in *Interp) DeclareConsts(d *ast.GenDecl) {
+	if in.consts == nil {
+		in.consts = map[string]*constDecl{}
+	}
+	var init *ast.ValueSpec
+	for i, spec := range d.Specs {
+		spec, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		if init == nil || spec.Type != nil || spec.Values != nil {
+			init = spec
+		}
+		c := &constDecl{decl: spec, init: init, iota: i}
+		for _, n := range spec.Names {
+			in.consts[n.Name] = c
+		}
+	}
+}
+
+// constDecl returns the declaration of the constant called name translated,
+// or nil if DeclareConsts did not add one.
+func (in *Interp) constDecl(name string) *fgoeval.Const {
+	c := in.consts[name]
+	if c == nil {
+		return nil
+	}
+	if c.lowered == nil {
+		if in.PrepareConst != nil {
+			in.PrepareConst(c.init)
+		}
+		c.lowered = &fgoeval.Const{
+			Src:    at(c.decl),
+			Type:   in.optExpr(c.init.Type),
+			Values: in.exprs(c.init.Values),
+			Iota:   c.iota,
+		}
+		for _, n := range c.decl.Names {
+			c.lowered.Names = append(c.lowered.Names, n.Name)
+		}
+	}
+	return c.lowered
 }
 
 // DeclareLibrary adds the comptime functions of other packages.
@@ -262,6 +314,7 @@ func (in *Interp) interp() *fgoeval.Interp {
 				}
 				return ""
 			},
+			Nodes: nodeHost{in},
 		}
 	}
 	in.eval.Inputs = in.fileInputs()
@@ -298,41 +351,6 @@ func (in *Interp) macroFn(fd *ast.FuncDecl) *fgoeval.Func {
 	}
 	in.lowered[fd] = fn
 	return fn
-}
-
-// EvalMacro runs a //fgo:macro function, binding its parameters to the
-// unevaluated argument syntax trees, and returns the syntax tree the macro
-// expands to. It reads files for the file containing node at.
-func (in *Interp) EvalMacro(fn *ast.FuncDecl, at ast.Node, argNodes []ast.Node) (node ast.Node, err error) {
-	// Nothing has type-checked the macro, or the comptime functions it
-	// calls, so evaluating them can apply an operation to values it is not
-	// defined for. That is the program's error, not the compiler's.
-	defer func() {
-		if r := recover(); r != nil {
-			if _, ok := r.(expandError); ok {
-				panic(r) // from Prepare, already positioned
-			}
-			if r == errTooLarge {
-				node, err = nil, errTooLarge
-				return
-			}
-			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
-		}
-	}()
-	vargs := make([]Value, len(argNodes))
-	for i, n := range argNodes {
-		vargs[i] = NodeVal{Node: n}
-	}
-	interp := in.interp()
-	v, err := interp.Call(in.macroFn(fn), at, vargs)
-	if err != nil {
-		return nil, err
-	}
-	nv, ok := v.(NodeVal)
-	if !ok {
-		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Name)
-	}
-	return nv.Node, nil
 }
 
 // EvalExprValue evaluates a self-contained expression (literals,

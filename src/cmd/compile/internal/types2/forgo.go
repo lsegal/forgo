@@ -110,7 +110,8 @@ func forgoEvalConstCall(check *Checker, x *operand, init syntax.Expr) bool {
 // forgoInterfaceValue looks for a part of val, a compile-time value of type
 // typ, that is held in an interface (or has a type parameter's type). Go has
 // no constants of such types, and val doesn't record the dynamic type that
-// the interface would need. It returns the path from val to the first such
+// the interface would need. It also finds maps whose keys aren't strings,
+// since val only records strings; for those, v is nil. It returns the path from val to the first such
 // part (such as ".Ports[0]", or "" for val itself), its type and its value,
 // or a nil type if there is none. Nil interfaces are not part of val: the
 // interpreter leaves nil fields out, and rejects other nils.
@@ -129,6 +130,9 @@ func forgoInterfaceValue(typ Type, val constant.Value) (path string, t Type, v c
 		}
 		return "", nil, nil
 	case *Map:
+		if len(constant.CompositeKeys(val)) > 0 && !isString(u.key) {
+			return "", typ, nil
+		}
 		for _, key := range constant.CompositeKeys(val) {
 			kv, _ := constant.CompositeField(val, key)
 			if path, t, v := forgoInterfaceValue(u.elem, kv); t != nil {
@@ -153,7 +157,7 @@ func forgoInterfaceValue(typ Type, val constant.Value) (path string, t Type, v c
 
 // forgoReportInterfaceConst reports an error at init, a const initializer of
 // type typ that evaluated to val, if val can't be a constant because of a
-// value in an interface. It reports whether it did.
+// value in an interface or a map key. It reports whether it did.
 func forgoReportInterfaceConst(check *Checker, init syntax.Expr, typ Type, val constant.Value) bool {
 	path, t, v := forgoInterfaceValue(typ, val)
 	if t == nil {
@@ -162,6 +166,10 @@ func forgoReportInterfaceConst(check *Checker, init syntax.Expr, typ Type, val c
 	what := "compile-time value"
 	if path != "" {
 		what = path + " in compile-time value"
+	}
+	if v == nil {
+		check.errorf(init, InvalidConstInit, "%s has type %s, but a constant map must have string keys", what, t)
+		return true
 	}
 	if isTypeParam(t) {
 		check.errorf(init, InvalidConstInit, "%s has type parameter type %s, which a constant can't have", what, t)

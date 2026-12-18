@@ -1,0 +1,480 @@
+# Macros build syntax with comptime/ast: package-level types and functions,
+# with names that don't collide, and calls in every kind of syntax.
+
+go run ./record
+cmp stdout record/want
+go vet ./record
+
+go run ./hygiene
+cmp stdout hygiene/want
+go vet ./hygiene
+
+go run ./kinds
+cmp stdout kinds/want
+go vet ./kinds
+
+# Other packages can export such macros.
+go run ./user
+cmp stdout user/want
+go vet ./user
+
+# A comptime function that declares something from a file does so each time.
+go run ./schema
+stdout '^x y$'
+go vet ./schema
+
+# The output only depends on the source.
+go build -a -trimpath -o a.exe ./record
+go build -a -trimpath -o b.exe ./record
+cmp -q a.exe b.exe
+
+# Errors are where the mistake is, in the compiler and in vet.
+! go build -o $devnull ./badtype
+stderr 'badtype[/\\]main.go:7:43: undefined: nosuch'
+! go build -o $devnull ./badnode
+stderr 'badnode[/\\]main.go:11:6: macro m: forgo: ast.Binary: cannot use a node of kind Return as expression'
+stderr 'badnode[/\\]main.go:12:4: macro s: argument must be a string literal'
+stderr 'badnode[/\\]main.go:13:6: macro stmt expands to statements, so it can''t be used as an expression'
+! go vet ./badnode
+stderr 'badnode[/\\]main.go:11:6: macro m: forgo: ast.Binary: cannot use a node of kind Return as expression'
+! go build -o $devnull ./badbranch
+stderr 'badbranch[/\\]main.go:6:41: break is not in a loop, switch, or select'
+! go build -o $devnull ./private
+stderr 'undefined: hidden'
+
+-- go.mod --
+module example.com/m
+
+go 1.27
+-- record/main.go --
+package main
+
+import (
+	"comptime/ast"
+	"fmt"
+)
+
+// record(v, names...) is a struct with a field for each name, all v.
+//
+//fgo:macro
+func record(v ast.Node, names ...ast.Node) ast.Node {
+	var fields, elems []ast.Node
+	row := ast.Ident("Row")
+	for _, n := range names {
+		name := ast.Ident(n.Value())
+		fields = append(fields, ast.TaggedField(name, ast.Ident("int"), "db:\"x\""))
+		elems = append(elems, ast.KeyValue(name, ast.Ident("v")))
+	}
+	newRow := ast.Ident("newRow")
+	ast.Declare(
+		ast.TypeDecl(row, ast.StructType(fields...)),
+		ast.FuncDecl(
+			newRow,
+			ast.FuncType([]ast.Node{ast.Field(ast.Ident("v"), ast.Ident("int"))}, []ast.Node{ast.Field(ast.None(), row)}),
+			ast.Return(ast.Composite(row, elems...)),
+		),
+	)
+	return ast.Call(newRow, v)
+}
+
+// The caller has all the names the macro uses, and what they might become.
+type Row string
+
+func newRow() Row { return "caller" }
+
+var _Row_1, _newRow_1 = 1, 2
+
+var pkg = record(7, "A", "B")
+
+const answer = double(21)
+
+//fgo:macro
+func double(x ast.Node) ast.Node { return ast.Binary("*", x, ast.Lit(2)) }
+
+func main() {
+	v := 3
+	one := record(v, "ID")
+	two := record(v+1, "ID", "Count")
+	fmt.Println(pkg, one.ID, two.ID+two.Count, newRow(), Row("x"), _Row_1, _newRow_1, answer)
+}
+-- record/want --
+{7 7} 3 8 caller x 1 2 42
+-- hygiene/main.go --
+package main
+
+import (
+	"comptime/ast"
+	"fmt"
+)
+
+//fgo:macro
+func swap(a, b Node) Node {
+	return Quote(func() {
+		tmp := Splice(a)
+		Splice(a) = Splice(b)
+		Splice(b) = tmp
+	})
+}
+
+// Templates of one expansion share its names.
+//
+//fgo:macro
+func sum(xs ...Node) Node {
+	stmts := []ast.Node{Quote(func() { total := 0 })}
+	for _, x := range xs {
+		stmts = append(stmts, Quote(func() { total += Splice(x) }))
+	}
+	stmts = append(stmts, Quote(func() { return total }))
+	return ast.Call(ast.FuncLit(ast.FuncType(nil, []ast.Node{ast.Field(ast.None(), ast.Ident("int"))}), ast.Block(stmts...)))
+}
+
+// A name can be for the caller.
+//
+//fgo:macro
+func define(name, x Node) Node {
+	return ast.Assign(":=", []ast.Node{name, ast.CallerIdent("it")}, []ast.Node{x, x})
+}
+
+//fgo:macro
+func find(xs, x Node) Node {
+	return Quote(func() {
+		found := false
+	loop:
+		for _, row := range Splice(xs) {
+			for _, v := range row {
+				if v == Splice(x) {
+					found = true
+					break loop
+				}
+			}
+		}
+		fmt.Println("found", found)
+	})
+}
+
+//fgo:macro
+func shadows(x Node) Node {
+	return Quote(func() {
+		v := map[string]int{"a": Splice(x)}
+		k := "a"
+		m := map[string]int{k: 1}
+		p := point{k: v[k]}
+		switch v := any(p.k).(type) {
+		case int:
+			k := v + m[k]
+			fmt.Println(k)
+		}
+		func(v, k string) { fmt.Println(v + k) }("v", k)
+	})
+}
+
+type point struct{ k int }
+
+func main() {
+	tmp, other := 1, 2
+	swap(tmp, other)
+	swap(other, tmp)
+	swap(tmp, other)
+	fmt.Println(tmp, other)
+
+	total := 10
+	fmt.Println(sum(total, sum(total, 1), 2), total)
+
+	define(x, 5)
+	fmt.Println(x, it)
+
+	v, k := 8, "caller"
+	shadows(v)
+	fmt.Println(v, k)
+
+	found := "caller's"
+loop:
+	for {
+		find([][]int{{1}, {2, 3}}, 2)
+		find([][]int{{1}, {2, 3}}, 4)
+		break loop
+	}
+	fmt.Println(found)
+}
+-- hygiene/want --
+2 1
+23 10
+5 5
+9
+va
+8 caller
+found true
+found false
+caller's
+-- kinds/main.go --
+package main
+
+import "fmt"
+
+//fgo:macro
+func one(x Node) Node { return Quote(func() { Splice(x) + 1 }) }
+
+//fgo:macro
+func call(f Node) Node { return Quote(func() { Splice(f)() }) }
+
+//fgo:macro
+func say(x Node) Node {
+	return Quote(func() {
+		s := Splice(x)
+		fmt.Println(s)
+	})
+}
+
+type array [one(1)]int
+
+var pkg, fn = one(1), func() int { return one(2) }
+
+const (
+	c0 = one(iota)
+	c1
+)
+
+func generic[T [one(0)]int | [one(1)]int](x T) int { return len(x) }
+
+func fail() (n int, err error) {
+	with f := closer(one(0)) {
+		say(f)
+	}
+	say("postfix") if one(1) == 2
+	n = value(one(1))?
+	throw fmt.Errorf("thrown %d", one(n))
+}
+
+func value(n int) (int, error) { return n, nil }
+
+type closer int
+
+func (closer) Close() error { return nil }
+
+func main() {
+	fmt.Println(pkg, fn(), c0, c1, len(array{}), generic([one(1)]int{}))
+
+	switch x := one(1); one(x) {
+	case one(2):
+		say("switch")
+	default:
+		say("bad")
+	}
+	switch x := any([one(1)]int{}).(type) {
+	case [one(1)]int:
+		say(len(x))
+	}
+	ch := make(chan int, one(0))
+	select {
+	case ch <- one(4):
+		say("select")
+	}
+	select {
+	case x := <-ch:
+		say(x)
+	}
+	s := []int{one(0), one(1): one(5)}
+	m := map[int][]int{one(0): {one(1)}}
+	fmt.Println(s[one(0):one(2)], m, struct{ A [one(0)]int }{A: [...]int{one(8)}})
+	func() {
+		defer call(func() { say("deferred") })
+		say("func")
+	}()
+outer:
+	for i := range one(2) {
+		say(i)
+		continue outer
+	}
+	p := &s[one(1)]
+	*p = one(*p)
+	type local [one(1)]int
+	var l any = local{}
+	fmt.Println(*p, len(l.(local)))
+	fmt.Println(fail())
+}
+-- kinds/want --
+2 3 1 2 2 2
+switch
+2
+select
+5
+[0 6] map[1:[2]] {[9]}
+func
+deferred
+0
+1
+2
+7 2
+1
+postfix
+0 thrown 3
+-- lib/lib.go --
+package lib
+
+import (
+	syn "comptime/ast"
+	"fmt"
+	"strings"
+)
+
+var count, total = 0, "lib"
+
+type base struct{ id int }
+
+func (b base) show(s string) string { return fmt.Sprint(b.id, s) }
+
+func next() base { count++; return base{id: count} }
+
+//fgo:comptime
+func fieldsOf(names []syn.Node) []syn.Node {
+	fields := []syn.Node{syn.Field(syn.Ident("b"), syn.Ident("any"))}
+	for _, n := range names {
+		fields = append(fields, syn.Field(syn.Ident(n.StringValue()), syn.Ident("string")))
+	}
+	return fields
+}
+
+// Record declares a type with unexported fields in the caller's package, and
+// a function that uses this package's unexported declarations.
+//
+//fgo:macro
+func Record(v Node, names ...Node) Node {
+	if len(names) == 0 || names[0].Kind() != syn.KindLiteral {
+		return syn.Lit(0)
+	}
+	syn.Declare(
+		syn.TypeDecl(syn.Ident("row"), syn.StructType(fieldsOf(names)...)),
+		syn.FuncDecl(syn.Ident("next"), syn.FuncType([]syn.Node{syn.Field(syn.Ident("s"), syn.Ident("string"))}, []syn.Node{syn.Field(syn.None(), syn.Ident("row"))}), Quote(func() {
+			var r row
+			r.b = helper().show(s)
+			r.name = strings.ToUpper(s)
+			return r
+		})),
+	)
+	return syn.Call(syn.Ident("next"), syn.Call(Quote(func() { twice }), v))
+}
+
+func helper() base { return next() }
+
+//fgo:macro
+func twice(x Node) Node { return Quote(func() { Splice(x) + Splice(x) }) }
+
+// Sum uses a name in one template that another declares, although the
+// package declares it too.
+//
+//fgo:macro
+func Sum(xs ...Node) Node {
+	stmts := []syn.Node{Quote(func() { total := 0 })}
+	for _, x := range xs {
+		stmts = append(stmts, Quote(func() { total += Splice(x) }))
+	}
+	stmts = append(stmts, Quote(func() { println0(total, len(total0)) }))
+	return syn.Block(stmts...)
+}
+
+func println0(args ...any) { fmt.Println(args...) }
+
+const total0 = "abc"
+-- user/main.go --
+package main
+
+import (
+	"example.com/m/lib"
+	"fmt"
+)
+
+type row int
+
+func next() row { return 5 }
+
+func len() string { return "mine" }
+
+type string0 = string
+
+var r = lib.Record("a", "name")
+
+func main() {
+	type string int
+	total := 4
+	s := lib.Record("b", "name", "Other")
+	fmt.Println(r, s.b, s.name, s.Other == "", next(), len(), string(1))
+	lib.Sum(total, 2)
+	lib.Sum()
+	fmt.Println(total)
+}
+-- user/want --
+{1aa AA} 2bb BB true 5 mine 1
+6 3
+0 3
+4
+-- schema/fields.txt --
+name
+-- schema/main.go --
+package main
+
+import (
+	"comptime/ast"
+	"comptime/embed"
+	"fmt"
+)
+
+//fgo:comptime
+func declare(file string) int {
+	text := embed.ReadFile(file)
+	ast.Declare(ast.TypeDecl(ast.Ident("row"), ast.StructType(ast.Field(ast.Ident(text[:len(text)-1]), ast.Ident("string")))))
+	return 0
+}
+
+//fgo:macro
+func row(v Node) Node {
+	declare("fields.txt")
+	return Quote(func() { row{name: Splice(v)} })
+}
+
+func main() { fmt.Println(row("x").name, row("y").name) }
+-- badtype/main.go --
+package main
+
+import "comptime/ast"
+
+//fgo:macro
+func m(x ast.Node) ast.Node {
+	ast.Declare(ast.TypeDecl(ast.Ident("t"), ast.Ident("nosuch")))
+	return x
+}
+
+func main() { m(println()) }
+-- badnode/main.go --
+package main
+import "comptime/ast"
+//fgo:macro
+func m(x Node) Node { return ast.Binary("+", x, ast.Return(x)) }
+//fgo:macro
+func s(x Node) Node { return ast.Lit(x.StringValue() + "!") }
+//fgo:macro
+func stmt(x Node) Node { return Quote(func() { return Splice(x) }) }
+
+func main() {
+	_ = m(1)
+	s(1)
+	_ = stmt(1)
+}
+-- badbranch/main.go --
+package main
+
+import "comptime/ast"
+
+//fgo:macro
+func stop() ast.Node { return ast.Block(ast.Branch("break", ast.None())) }
+
+func main() { stop() }
+-- private/main.go --
+package main
+
+//fgo:macro
+func m() Node { return Quote(func() { hidden := 1; _ = hidden }) }
+
+func main() {
+	m()
+	println(hidden)
+}

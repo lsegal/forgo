@@ -275,7 +275,8 @@ func (in *Interp) lookupType(sc *scope, e Expr) *Type {
 		return universe[predeclaredName(name)]
 
 	case *Selector: // pkg.T
-		if d := in.typeDecl(in.global(sc, x)); d != nil {
+		name := in.global(sc, x)
+		if d := in.typeDecl(name); d != nil {
 			return in.instance(d, nil)
 		}
 		if t := nodeTypes[name]; t != nil {
@@ -496,6 +497,9 @@ func (in *Interp) zero(t *Type) Value {
 		return s
 	case pointerType, mapType, funcType, interfaceType:
 		return Nil{}
+	}
+	if isNodeType(u) {
+		return NodeVal{}
 	}
 	return Unset{}
 }

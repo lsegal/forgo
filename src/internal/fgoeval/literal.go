@@ -13,10 +13,6 @@ import (
 	"strings"
 )
 
-// A SyntaxTree is a macro's value that stands for unevaluated syntax: each
-// interpreter's NodeVal.
-type SyntaxTree interface{ IsSyntaxTree() }
-
 // An ArgError is an error about Node, a node of the host's tree that is
 // part of a macro's arguments.
 type ArgError struct {
@@ -31,6 +27,12 @@ func (e *ArgError) Error() string { return e.Msg }
 const MaxMacroDepth = 1000
 
 var ErrMacroDepth = errors.New("expansion nested too deeply (does the macro expand to itself?)")
+
+// MaxMacroNodes limits the size of what a macro call expands to: it can grow
+// exponentially, and exceeding it is an error, ErrMacroSize.
+const MaxMacroNodes = 1 << 22
+
+var ErrMacroSize = errors.New("expansion is too large")
 
 // LiteralText returns the source text of v, a value a macro splices into
 // its expansion. Its kind is token.INT, FLOAT or STRING for a basic

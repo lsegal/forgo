@@ -134,7 +134,7 @@ func UsualImport(pkg, name string) string {
 	switch pkg {
 	case "fmt", "strconv":
 		return Qualified(pkg, name)
-	case "embed", "json":
+	case "embed", "json", "ast":
 		return Qualified("comptime/"+pkg, name)
 	}
 	return ""

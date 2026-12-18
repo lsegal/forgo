@@ -6,9 +6,9 @@ package forgo
 
 import (
 	"cmd/compile/internal/syntax"
-	"go/constant"
-	"go/token"
+	"fmt"
 	"internal/fgoeval"
+	"path/filepath"
 	"reflect"
 )
 
@@ -100,8 +100,15 @@ func (in *Interp) quote(call *syntax.CallExpr) fgoeval.Expr {
 		return false
 	})
 	h.Eval = func(arg func(i int) Value) Value {
-		return in.evalQuote(call, func(c *syntax.CallExpr) Value {
-			i, ok := splices[c]
+		if len(call.ArgList) != 1 {
+			fail("forgo: Quote takes exactly one func literal argument")
+		}
+		lit, ok := call.ArgList[0].(*syntax.FuncLit)
+		if !ok {
+			fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
+		}
+		return fgoeval.Template(toNode{pos: in.TemplatePos}.node(lit.Body), func(splice *node) Value {
+			i, ok := splices[splice.Src.(*syntax.CallExpr)]
 			if !ok {
 				fail("forgo: Splice takes exactly one argument")
 			}
@@ -129,59 +136,6 @@ func (in *Interp) literal(call *syntax.CallExpr) fgoeval.Expr {
 		return fgoeval.NodeMethod(in.interp().Expansion, nodeHost{in}, nv, "Value", nil)
 	}
 	return h
-}
-
-// evalQuote implements the Quote(func(){ ... }) builtin available inside
-// //fgo:macro bodies. It captures the function literal's body as an AST
-// template (without evaluating it), substitutes any Splice(x) call it finds
-// for the value of x, which arg evaluates, and returns the
-// result as a NodeVal. A single-statement expression template unwraps to
-// that expression, so the macro can be used in expression position.
-func (in *Interp) evalQuote(call *syntax.CallExpr, arg func(splice *syntax.CallExpr) Value) Value {
-	if len(call.ArgList) != 1 {
-		fail("forgo: Quote takes exactly one func literal argument")
-	}
-	lit, ok := call.ArgList[0].(*syntax.FuncLit)
-	if !ok {
-		fail("forgo: Quote's argument must be a func literal, e.g. Quote(func(){ ... })")
-	}
-
-	body := in.subst(lit.Body, arg).(*syntax.BlockStmt)
-
-	if len(body.List) == 1 {
-		if es, ok := body.List[0].(*syntax.ExprStmt); ok {
-			return NodeVal{Node: es.X}
-		}
-		return NodeVal{Node: body.List[0]}
-	}
-	return NodeVal{Node: body}
-}
-
-// subst deep-clones n, replacing every Splice(x) call expression it finds
-// with the value of x in the macro: a copy of a syntax tree (a macro
-// parameter or something quoted), or a literal for a computed scalar. A
-// statement can be spliced where the template has Splice as a statement.
-func (in *Interp) subst(n syntax.Node, arg func(*syntax.CallExpr) Value) syntax.Node {
-	return copyTree(n, in.TemplatePos, func(n syntax.Node) syntax.Node {
-		switch n := n.(type) {
-		case *syntax.ExprStmt:
-			if call := spliceCall(n.X); call != nil {
-				tree := in.splice(call, arg(call))
-				x, ok := tree.(syntax.Expr)
-				if !ok {
-					return tree
-				}
-				s := &syntax.ExprStmt{X: x}
-				s.SetPos(x.Pos())
-				return s
-			}
-		case *syntax.CallExpr:
-			if call := spliceCall(n); call != nil {
-				return in.splice(call, arg(call))
-			}
-		}
-		return nil
-	})
 }
 
 // spliceCall returns e if it is a call of Splice, or else nil.
@@ -221,74 +175,15 @@ func (h nodeHost) NewPos(src any) any {
 	if h.in.TemplatePos != nil {
 		pos = h.in.TemplatePos(pos)
 	}
-	pos := call.Pos()
-	if in.TemplatePos != nil {
-		pos = in.TemplatePos(pos)
-	}
-	return literalNode(pos, v)
+	return pos
 }
 
-// evalLiteral implements the Literal(x) builtin available inside
-// //fgo:macro bodies: the value of the literal that x, a syntax tree,
-// consists of. A number may have a sign. Anything else is an error at x's
-// position.
-func evalLiteral(x Value) Value {
-	nv, ok := x.(NodeVal)
-	if !ok {
-		fail("forgo: Literal's argument must be syntax, such as a macro parameter")
+func (h nodeHost) Position(p any) (file string, line, col int) {
+	pos := posOf(p)
+	if base := pos.Base(); base != nil {
+		file = filepath.Base(pos.RelFilename())
 	}
-	e, _ := nv.Node.(syntax.Expr)
-	if v := literalOf(e); v != nil {
-		return v
-	}
-	panic(fgoeval.Error{Err: &fgoeval.ArgError{Node: nv.Node, Msg: "argument must be a literal"}})
-}
-
-// literalOf returns the value of literal e, or nil if e is not one.
-func literalOf(e syntax.Expr) constant.Value {
-	switch x := e.(type) {
-	case *syntax.ParenExpr:
-		return literalOf(x.X)
-	case *syntax.BasicLit:
-		if x.Kind != syntax.ImagLit {
-			return constant.MakeFromLiteral(x.Value, literals[x.Kind], 0)
-		}
-	case *syntax.Operation:
-		if x.Y != nil || x.Op != syntax.Sub && x.Op != syntax.Add {
-			return nil
-		}
-		v := literalOf(x.X)
-		if v == nil || v.Kind() != constant.Int && v.Kind() != constant.Float {
-			return nil
-		}
-		return constant.UnaryOp(operators[x.Op], v, 0)
-	}
-	return nil
-}
-
-// literalNode returns a new literal at pos with scalar value v. true and
-// false are qualified names, whatever the package declares them as.
-func literalNode(pos syntax.Pos, v Value) syntax.Expr {
-	text, kind, neg := fgoeval.LiteralText(v)
-	if kind == token.IDENT {
-		return syntax.NewName(pos, fgoeval.Qualified("", text))
-	}
-	lit := &syntax.BasicLit{Value: text}
-	lit.SetPos(pos)
-	switch kind {
-	case token.INT:
-		lit.Kind = syntax.IntLit
-	case token.FLOAT:
-		lit.Kind = syntax.FloatLit
-	case token.STRING:
-		lit.Kind = syntax.StringLit
-	}
-	if !neg {
-		return lit
-	}
-	op := &syntax.Operation{Op: syntax.Sub, X: lit}
-	op.SetPos(pos)
-	return op
+	return file, int(pos.RelLine()), int(pos.RelCol())
 }
 
 func (nodeHost) End(n *node) any { return nil } // compile errors don't have it
@@ -318,17 +213,15 @@ func (nodeHost) OpenHole(lit *node, src string, at func(offset int) any) {} // o
 // Replace returns a deep copy of n in which nodes for which replace returns
 // a node are replaced by it.
 func Replace(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {
-	return copyTree(n, nil, replace)
+	return copyTree(n, replace)
 }
 
 var nodeType = reflect.TypeFor[syntax.Node]()
 
 // copyTree deep copies syntax tree n, except that nodes for which replace
-// returns a node are replaced by it. The copies are at the positions that
-// newPos returns. Both functions may be nil. Pointers between
-// nodes of the tree (such as a branch statement's target) point between the
+// returns a node are replaced by it. Pointers between nodes of the tree (such as a branch statement's target) point between the
 // copies.
-func copyTree(n syntax.Node, newPos func(syntax.Pos) syntax.Pos, replace func(syntax.Node) syntax.Node) syntax.Node {
+func copyTree(n syntax.Node, replace func(syntax.Node) syntax.Node) syntax.Node {
 	memo := map[any]reflect.Value{}
 	var cp func(v reflect.Value) reflect.Value
 	cp = func(v reflect.Value) reflect.Value {
@@ -340,10 +233,8 @@ func copyTree(n syntax.Node, newPos func(syntax.Pos) syntax.Pos, replace func(sy
 			if c, ok := memo[v.Interface()]; ok {
 				return c
 			}
-			if replace != nil {
-				if r := replace(v.Interface().(syntax.Node)); r != nil {
-					return reflect.ValueOf(r)
-				}
+			if r := replace(v.Interface().(syntax.Node)); r != nil {
+				return reflect.ValueOf(r)
 			}
 			c := reflect.New(v.Type().Elem())
 			memo[v.Interface()] = c
@@ -353,16 +244,7 @@ func copyTree(n syntax.Node, newPos func(syntax.Pos) syntax.Pos, replace func(sy
 					f.Set(cp(f))
 				}
 			}
-			if newPos != nil {
-				c := c.Interface().(syntax.Node)
-				c.SetPos(newPos(c.Pos()))
-			}
 			return c
-		case reflect.Struct: // the positions of closing braces
-			if pos, ok := v.Interface().(syntax.Pos); ok && newPos != nil {
-				return reflect.ValueOf(newPos(pos))
-			}
-			return v
 		case reflect.Interface:
 			if v.IsNil() {
 				return v

@@ -24,6 +24,12 @@ type Interp struct {
 	// returns "" if pkg is not an imported package, or name not imported.
 	Import func(at any, pkg, name string) string
 
+	// ConstDecl returns the declaration of the package-level constant
+	// called name, which is evaluated when it is first used, or nil.
+	// Macro expansion uses it, since it runs before the type checker
+	// evaluates constants. It may be nil.
+	ConstDecl func(name string) *Const
+
 	// Const returns the value and type (nil if untyped) of the constant
 	// called name. If local is set name is part of the expression being
 	// folded, which may be in a function that declares constants;
@@ -43,14 +49,20 @@ type Interp struct {
 	// host's tree.
 	FileDir func(at any) string
 
+	// Expansion is the expansion of the macro call being evaluated, or nil,
+	// and Nodes knows where its syntax is.
+	Expansion *Expansion
+	Nodes     NodeHost
+
 	evaluating bool   // in Eval or Call
 	dir        string // directory of the file it reads files for
 
 	instances map[*TypeDecl][]*Type
 	funcs     map[*Func]*FuncVal
 	consts    map[string]operand
-	at        any // what is being evaluated, for errors
-	depth     int // of calls
+	pending   map[string]bool // constants being evaluated
+	at        any             // what is being evaluated, for errors
+	depth     int             // of calls
 }
 
 const (
@@ -258,8 +270,13 @@ func (in *Interp) Call(fn *Func, at any, args []Value) (v Value, err error) {
 	for i, a := range args {
 		ops[i] = operand{v: a}
 	}
-	if len(args) != len(fn.Type.Params) {
-		Fail("forgo: %s takes %d arguments, not %d", fn.Name, len(fn.Type.Params), len(args))
+	n := len(fn.Type.Params)
+	if fn.Type.Variadic && len(args) >= n-1 {
+		rest := operand{v: ArrayVal{Elems: append([]Value(nil), args[n-1:]...)}, t: &Type{kind: sliceType, elem: typeNode}}
+		ops = append(ops[:n-1], rest)
+	}
+	if len(ops) != n {
+		Fail("forgo: %s takes %d arguments, not %d", fn.Name, n, len(args))
 	}
 	res := in.call(fn, in.declared(fn), ops)
 	if len(res) != 1 {
@@ -743,8 +760,9 @@ func (in *Interp) callValue(sc *scope, x *Call, f *FuncVal) []operand {
 	}
 
 	if f.decl != nil || f.recvVal != nil {
-		for _, a := range args {
-			if _, ok := a.v.(SyntaxTree); ok {
+		sig := in.funcSig(f)
+		for i, a := range args {
+			if _, ok := a.v.(NodeVal); ok && !takesNodes(paramAt(sig, i, x.Dots)) {
 				in.fail(x, "cannot pass unevaluated syntax to comptime function %s; use Literal(x) for the value of a literal macro argument", f.name)
 			}
 		}
@@ -1064,7 +1082,7 @@ func (in *Interp) typeSwitch(sc *scope, x *TypeSwitch) ctl {
 	if x.Init != nil {
 		in.stmt(sc, x.Init)
 	}
-	v := in.eval(sc, x.X, nil)
+	v := nodeValue(in.eval(sc, x.X, nil))
 	in.needInterface(x.X, v)
 	var found operand // what the variable is if the clause has one case
 	i := findClause(x.Clauses, func(e Expr) bool {

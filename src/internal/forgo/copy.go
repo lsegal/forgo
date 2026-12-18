@@ -128,7 +128,7 @@ func ExpandCopy(conf any, path string, fset *token.FileSet, files []*ast.File, i
 	ex.interp.MaxNodes = maxCopiedNodes
 
 	// Copy what the expander writes to: files, imports, which it marks as
-	// used, and functions with macro calls.
+	// used, and declarations with macro calls.
 	for i, f := range files {
 		src := *f
 		src.Decls = nil
@@ -153,7 +153,6 @@ func ExpandCopy(conf any, path string, fset *token.FileSet, files []*ast.File, i
 					if spec, ok := spec.(*ast.ImportSpec); ok {
 						nf.Imports = append(nf.Imports, spec)
 					}
-					d = gd
 				}
 				d = gd
 			} else if isMacroDecl(d) || calls {
@@ -182,7 +181,7 @@ func ExpandCopy(conf any, path string, fset *token.FileSet, files []*ast.File, i
 // exponentially: forgopls must survive whatever is being typed.
 const maxCopiedNodes = 1 << 16
 
-var errTooLarge = errors.New("expansion is too large")
+var errTooLarge = fgoeval.ErrMacroSize
 
 // copyExpand is the part of an expander specific to ExpandCopy.
 type copyExpand struct {

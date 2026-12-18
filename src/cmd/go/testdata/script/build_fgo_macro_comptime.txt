@@ -20,7 +20,6 @@ go vet ./uselib
 ! stderr .
 ! go build ./badlib
 stderr 'badlib\.fgo:6:12: macro Split: argument must be a literal'
-stderr 'badlib\.fgo:7:2: macro Const: forgo: cannot use m/lib\.limit in a macro'
 
 # A failing macro is an ordinary compile error, at the argument that is not
 # a literal or at the call, and every failure is reported.
@@ -139,8 +138,6 @@ import (
 	p "m/lib/parse"
 )
 
-const limit = 10
-
 // A type, with methods, that only code a macro runs uses.
 type counter struct{ n int }
 
@@ -180,14 +177,6 @@ func File(name Node) Node {
 	return Quote(func() { fmt.Print(Splice(text)) })
 }
 
-//fgo:macro
-func Const() Node {
-	if limit > 1 {
-		return Quote(func() { show(0, "", "", true) })
-	}
-	return Quote(func() { show(1, "", "", true) })
-}
-
 func show(n int, count, label string, two bool) {
 	fmt.Printf("%d %s %q %t\n", n, count, label, two)
 }
@@ -220,7 +209,6 @@ import "m/lib"
 
 func F(s string) {
 	lib.Split(s)
-	lib.Const()
 }
 -- bad/bad.fgo --
 package bad

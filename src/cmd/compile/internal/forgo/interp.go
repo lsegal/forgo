@@ -26,7 +26,6 @@ package forgo
 import (
 	"cmd/compile/internal/syntax"
 	"errors"
-	"fmt"
 	"go/constant"
 	"internal/fgoeval"
 	"maps"
@@ -45,14 +44,6 @@ func (in *Interp) HasNative(pkg, fn string) bool { return fgoeval.HasNative(pkg,
 // ToConstant converts a Value EvalExprValue produced into a constant.
 func ToConstant(v Value) (constant.Value, bool) { return fgoeval.ToConstant(v) }
 
-// NodeVal wraps a syntax tree produced or manipulated by a macro.
-type NodeVal struct {
-	Node syntax.Node
-}
-
-// IsSyntaxTree implements fgoeval.SyntaxTree.
-func (NodeVal) IsSyntaxTree() {}
-
 // Interp evaluates //fgo:comptime and //fgo:macro function bodies. It
 // translates them to fgoeval's trees (see lower.go), which fgoeval.Interp
 // evaluates.
@@ -67,6 +58,10 @@ type Interp struct {
 	// before it is first used. Macro expansion uses it to expand the macro
 	// calls in its body. It may fail with fgoeval.Fail.
 	Prepare func(*syntax.FuncDecl)
+
+	// PrepareConst is like Prepare for declarations of the constants that
+	// DeclareConsts added.
+	PrepareConst func(*syntax.ConstDecl)
 
 	// TemplatePos, if set, returns the position for the copy of a node of a
 	// macro's template at pos.
@@ -146,6 +141,63 @@ func (in *Interp) DeclareType(d *syntax.TypeDecl) {
 		in.types = map[string]*syntax.TypeDecl{}
 	}
 	in.types[d.Name.Value] = d
+}
+
+// A constDecl is a declaration of package-level constants.
+type constDecl struct {
+	decl    *syntax.ConstDecl
+	init    *syntax.ConstDecl // has its type and values: decl, or one before it in its group
+	iota    int
+	lowered *fgoeval.Const // nil until it is used
+}
+
+// DeclareConsts adds the package-level constants in decls, the declarations
+// of a file, to be evaluated when they are used instead of with Const.
+func (in *Interp) DeclareConsts(decls []syntax.Decl) {
+	if in.consts == nil {
+		in.consts = map[string]*constDecl{}
+	}
+	var last *constDecl
+	for _, d := range decls {
+		d, ok := d.(*syntax.ConstDecl)
+		if !ok {
+			last = nil
+			continue
+		}
+		c := &constDecl{decl: d, init: d}
+		if last != nil && d.Group != nil && d.Group == last.decl.Group {
+			c.iota = last.iota + 1
+			if d.Type == nil && d.Values == nil {
+				c.init = last.init
+			}
+		}
+		last = c
+		for _, n := range d.NameList {
+			in.consts[n.Value] = c
+		}
+	}
+}
+
+// constDecl returns the declaration of the constant called name translated,
+// or nil if DeclareConsts did not add one.
+func (in *Interp) constDecl(name string) *fgoeval.Const {
+	c := in.consts[name]
+	if c == nil {
+		return nil
+	}
+	if c.lowered == nil {
+		if in.PrepareConst != nil {
+			in.PrepareConst(c.init)
+		}
+		c.lowered = &fgoeval.Const{
+			Src:    at(c.decl),
+			Names:  names(c.decl.NameList),
+			Type:   in.optExpr(c.init.Type),
+			Values: in.exprs(c.init.Values),
+			Iota:   c.iota,
+		}
+	}
+	return c.lowered
 }
 
 // DeclareLibrary adds the comptime functions of other packages.
@@ -233,6 +285,7 @@ func (in *Interp) interp() *fgoeval.Interp {
 				}
 				return ""
 			},
+			Nodes: nodeHost{in},
 		}
 	}
 	return in.eval
@@ -268,34 +321,6 @@ func (in *Interp) macroFn(fd *syntax.FuncDecl) *fgoeval.Func {
 	}
 	in.lowered[fd] = fn
 	return fn
-}
-
-// EvalMacro runs a //fgo:macro function, binding its parameters to the
-// unevaluated argument syntax trees, and returns the syntax tree the macro
-// expands to. It reads files for the file containing node at.
-func (in *Interp) EvalMacro(fn *syntax.FuncDecl, at syntax.Node, argNodes []syntax.Node) (node syntax.Node, err error) {
-	// Nothing has type-checked the macro, or the comptime functions it
-	// calls, so evaluating them can apply an operation to values it is not
-	// defined for. That is the program's error, not the compiler's.
-	defer func() {
-		if r := recover(); r != nil {
-			node, err = nil, fmt.Errorf("forgo: invalid operation in macro evaluation: %v", r)
-		}
-	}()
-	vargs := make([]Value, len(argNodes))
-	for i, n := range argNodes {
-		vargs[i] = NodeVal{Node: n}
-	}
-	interp := in.interp()
-	v, err := interp.Call(in.macroFn(fn), at, vargs)
-	if err != nil {
-		return nil, err
-	}
-	nv, ok := v.(NodeVal)
-	if !ok {
-		return nil, fmt.Errorf("macro %s did not return a quoted node", fn.Name.Value)
-	}
-	return nv.Node, nil
 }
 
 // EvalExprValue evaluates a self-contained expression (literals,

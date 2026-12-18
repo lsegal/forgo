@@ -13,6 +13,7 @@ import (
 	"go/types"
 	"internal/fgoeval"
 	"internal/forgo"
+	_ "internal/forgo/macrotypes" // for forgo.PackageConst
 	"strings"
 	"testing"
 )
@@ -39,6 +40,10 @@ func helper(n int) int { return n }
 func Plain(n int) int { return n }
 
 const scale = 10
+
+const Limit uint8 = 3
+
+var Var = 1
 
 func Scaled(n int) int { return n * scale }
 `
@@ -71,6 +76,12 @@ func inner(x Node) Node {
 	return Quote(func() {
 		` + self("helper") + `(` + pkg2 + `(Splice(x)))
 	})
+}
+
+//fgo:macro
+func Times(x Node) Node {
+	n := Literal(x) * ` + self("scale") + `
+	return Quote(func() { Splice(n) })
 }
 
 //fgo:comptime
@@ -125,6 +136,28 @@ func TestLibraryMacros(t *testing.T) {
 //fgo:macro
 func m(x Node) Node { return Quote(func() { lib.Size(Splice(x)) }) }
 func F() int { return m("abc") }`, expansion, ""},
+		{"constant", `import "example.com/go-lib"; func F() int { return lib.Times(4) }`, "{ return 40 }", ""},
+		{"constant in comptime function", `import "example.com/go-lib"
+//fgo:macro
+func m(x Node) Node { n := lib.Scaled(Literal(x)); return Quote(func() { Splice(n) }) }
+func F() int { return m(5) }`, "{ return 50 }", ""},
+		{"constant of import", `import "example.com/go-lib"
+const twice = lib.Limit * 2
+//fgo:macro
+func m() Node { n := lib.Limit * 100 + twice; return Quote(func() { Splice(n) }) }
+func F() int { return m() }`, "{ return 50 }", ""},
+		{"constant of dot import", `import . "example.com/go-lib"
+//fgo:macro
+func m() Node { n := Limit; return Quote(func() { Splice(n) }) }
+func F() int { return m() }`, "{ return 3 }", ""},
+		{"unexported constant", `import "example.com/go-lib"
+//fgo:macro
+func m() Node { n := lib.scale; return Quote(func() { Splice(n) }) }
+func F() int { return m() }`, "", "macro m: forgo: name scale not exported by package lib"},
+		{"variable of import", `import "example.com/go-lib"
+//fgo:macro
+func m() Node { n := lib.Var; return Quote(func() { Splice(n) }) }
+func F() int { return m() }`, "", "macro m: forgo: lib.Var cannot be used at compile time"},
 		{"shadowed", `import "example.com/go-lib"; var _ = lib.Plain; func F() int { lib := 1; return lib.Size("abc") }`, "", "lib.Size undefined"},
 		{"renamed away", `import l "example.com/go-lib"; func F() int { return l.Plain(lib.Size("abc")) }`, "", "undefined: lib"},
 		{"unexported", `import "example.com/go-lib"; func F() int { return lib.inner("abc") }`, "", "undefined: lib.inner"},

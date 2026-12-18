@@ -122,8 +122,9 @@ type Inputs struct {
 	dirs  map[string]dirResult
 	json  map[string]Value
 
-	uses  int // number of calls that depended on an input
-	calls map[callKey]Value
+	uses    int // number of calls that depended on an input
+	effects int // calls of Effect
+	calls   map[callKey]Value
 }
 
 type fileResult struct {
@@ -243,6 +244,10 @@ func (in *Inputs) unmarshalJSON(s string) (Value, error) {
 	return clone(v), nil
 }
 
+// Effect records that the comptime functions being run did something other
+// than return a result, so that Call runs them again for the same call.
+func (in *Inputs) Effect() { in.effects++ }
+
 type callKey struct {
 	fn        any // the function's declaration
 	callerDir string
@@ -251,9 +256,9 @@ type callKey struct {
 
 // Call returns the result of run, which calls the comptime function
 // declared by fn with args. If the same call was made before, read inputs,
-// and took only scalars, Call returns the earlier result without running it
-// again: a library that parses a schema for each of its callers parses it
-// once per package.
+// took only scalars and had no Effect, Call returns the earlier result
+// without running it again: a library that parses a schema for each of its
+// callers parses it once per package.
 func (in *Inputs) Call(fn any, callerDir string, args []Value, run func() (Value, error)) (Value, error) {
 	if in.Dir != "" {
 		callerDir = ""
@@ -277,9 +282,9 @@ func (in *Inputs) Call(fn any, callerDir string, args []Value, run func() (Value
 		in.uses++
 		return clone(v), nil
 	}
-	uses := in.uses
+	uses, effects := in.uses, in.effects
 	v, err := run()
-	if err == nil && in.uses != uses && isTree(v) {
+	if err == nil && in.uses != uses && in.effects == effects && isTree(v) {
 		if in.calls == nil {
 			in.calls = map[callKey]Value{}
 		}

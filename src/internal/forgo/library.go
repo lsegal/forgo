@@ -7,6 +7,7 @@ package forgo
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	"go/token"
 	"internal/fgoeval"
@@ -29,6 +30,13 @@ var (
 	SetPackageLibraries func(pkg Package, data string)
 	PackageLibraries    func(pkg Package) string
 )
+
+// PackageConst returns the value and type, as fgoeval.Interp's Const does, of
+// the constant called name in the package with the given path, which is one of
+// pkgs or one that they depend on. hasType is the HasType of the Interp it is
+// for. Package macrotypes sets it, since go/types' checker, which only
+// evaluates comptime functions, has its own way to find constants.
+var PackageConst func(pkgs []Package, path, name string, hasType func(string) bool) (constant.Value, fgoeval.Expr, bool)
 
 // ImportedLibrary returns the comptime functions that pkgs make available.
 func ImportedLibrary[P Package](fset *token.FileSet, pkgs []P) (*Library, error) {
