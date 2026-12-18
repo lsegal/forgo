@@ -6,7 +6,7 @@ legacy: building
 ---
 <p>This repo's root <em>is</em> a Go distribution checkout (<code>src/</code>, plus <code>bin/</code>, <code>pkg/</code>, <code>lib/</code>, <code>api/</code>, <code>go.env</code> needed to bootstrap-build it) — it's what you get by forking golang/go. Build it like upstream Go:</p>
   <pre>cd src
-GOROOT_BOOTSTRAP=/path/to/a/go1.24+/install ./make.bash   <span style="color:var(--color-neutral-600)"># Linux/macOS</span>
+GOROOT_BOOTSTRAP=/path/to/a/go1.26+/install ./make.bash   <span style="color:var(--color-neutral-600)"># Linux/macOS</span>
 <span style="color:var(--color-neutral-600)"># or ./make.bat on Windows, ./make.rc on Plan 9</span></pre>
   <p>This produces <code>bin/forgo</code>, the name you actually invoke:</p>
   <pre>GOROOT=/path/to/forgo /path/to/forgo/bin/forgo run ./examples/factorial</pre>
