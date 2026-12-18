@@ -530,11 +530,11 @@ func forgoSigStubOwner(h uintptr) uintptr {
 }
 
 const (
-	forgoSIG_DFL    = 0
-	forgoSIG_IGN    = 1
-	forgoPROT_READ  = 0x1
-	forgoPROT_WRITE = 0x2
-	forgoPROT_EXEC  = 0x4
+	forgoSIG_DFL     = 0
+	forgoSIG_IGN     = 1
+	forgoPROT_READ   = 0x1
+	forgoPROT_WRITE  = 0x2
+	forgoPROT_EXEC   = 0x4
 	forgoMAP_PRIVATE = 0x2
 
 	// Large enough for pthread_mutex_t.

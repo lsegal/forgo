@@ -95,7 +95,7 @@ func forgoLibInit(fn uintptr) {
 }
 
 const (
-	forgoNtdll      = "ntdll.dll\x00"
+	forgoNtdll       = "ntdll.dll\x00"
 	forgoDllShutdown = "RtlDllShutdownInProgress\x00"
 )
 
