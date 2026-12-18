@@ -126,9 +126,10 @@ func Encode(fset *token.FileSet, pkg *types.Package, opts EncodeOptions) ([]byte
 	}
 	var buf bytes.Buffer
 	buf.WriteByte('i')
-	if err := iexportCommon(&buf, fset, opts.Shallow, iexportVersion, pkg); err != nil {
+	if err := iexportCommon(&buf, fset, opts.Shallow, iexportVersion, pkg, opts.AllObjects || opts.Libraries != ""); err != nil {
 		return nil, err
 	}
+	forgoEncode(&buf, pkg, opts.Libraries) // forgo
 	return buf.Bytes(), nil
 }
 
@@ -146,6 +147,20 @@ type EncodeOptions struct {
 	// the decoder needs access only to export data for its direct
 	// dependencies.
 	Shallow bool
+
+	// AllObjects (forgo) causes the data to include the package's
+	// unexported package-level objects too: the macros and comptime
+	// functions it exports for other packages to run may refer to them.
+	AllObjects bool
+
+	// Libraries (forgo), if not empty, are the macros and comptime
+	// functions that importers of the package can run, as
+	// macrotypes.Libraries returns them. They are encoded along with the
+	// paths of the packages the package imports, which they may refer to,
+	// and imply AllObjects. Decode gives them to the decoded package (see
+	// forgo.SetPackageLibraries) and lists those packages among its
+	// imports.
+	Libraries string
 }
 
 // Decode decodes export data for the package with the given path.
@@ -177,7 +192,15 @@ func Decode(fset *token.FileSet, path string, data []byte, getPackages func([]Pa
 	if data[0] != 'i' {
 		return nil, fmt.Errorf("decoding %q: not indexed export data", path)
 	}
-	return iimportCommon(fset, getPackages, data[1:], path)
+	var rest []byte
+	pkg, err := iimportCommon(fset, getPackages, data[1:], path, &rest)
+	if err == nil && len(rest) > 0 {
+		err = forgoDecode(pkg, rest, getPackages) // forgo
+	}
+	if err != nil {
+		return nil, err
+	}
+	return pkg, nil
 }
 
 // A PackageRef identifies a package mentioned by export data.

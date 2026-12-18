@@ -384,6 +384,7 @@ func cgoNotifyRuntimeInitDoneOS() {
 		atomic.Storeuintptr(&pthread_g, keyVal)
 		atomic.Storeuintptr(&pthread_key_created, 1)
 	}
+	forgoNoteLoaded() // forgo
 }
 
 //go:linknamestd _cgoBindM runtime.cgoBindM
@@ -481,7 +482,10 @@ func cgoThreadStart(gp *g) (int32, string) {
 	}
 	gp.stackhi = cgoThreadStackSize(&attr)
 
-	err := cgoTryPthreadCreate(&thread, &attr, threadentryPC(), uintptr(unsafe.Pointer(gp)))
+	err, ok := forgoThreadCreate(&thread, &attr, threadentryPC(), uintptr(unsafe.Pointer(gp))) // forgo
+	if !ok {
+		err = cgoTryPthreadCreate(&thread, &attr, threadentryPC(), uintptr(unsafe.Pointer(gp)))
+	}
 	cgoDestroyThreadAttr(&attr)
 	cgoRestoreSigs(&oset)
 
@@ -511,6 +515,7 @@ func threadentry(v unsafe.Pointer) {
 	}
 	runtime_setg(uintptr(v))
 	runtime_mstart()
+	forgoThreadDone() // forgo
 }
 
 //go:linknamestd _cgoSysThreadCreate runtime.cgoSysThreadCreate
@@ -520,6 +525,9 @@ var _cgoSysThreadCreate = cgoSysThreadCreate
 //go:norace
 //go:nocheckptr
 func cgoSysThreadCreate(fn unsafe.Pointer) int32 {
+	if err, ok := forgoSysThreadCreate(fn); ok { // forgo
+		return err
+	}
 	var attr pthreadAttr
 	var p uintptr
 

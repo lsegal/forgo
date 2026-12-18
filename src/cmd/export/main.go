@@ -13,6 +13,7 @@ package main
 
 import (
 	"cmd/internal/objabi"
+	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -22,6 +23,9 @@ import (
 	"go/token"
 	"go/types"
 	"go/types/exportdata"
+	"internal/fgoeval"
+	"internal/forgo"
+	"internal/forgo/macrotypes"
 	"log"
 	"os"
 	"strings"
@@ -53,6 +57,12 @@ type config struct {
 	PackageFile map[string]string // maps package path to file of type information
 	Output      string            // where to write file of type information
 	TrimPath    string            // rewrites for source file paths, as in -trimpath
+
+	// forgo: Dir is the package directory, which relative paths in
+	// comptime evaluation are relative to. ComptimeInputs, if not empty,
+	// names the file to write what comptime evaluation read to.
+	Dir            string
+	ComptimeInputs string
 }
 
 func main() {
@@ -82,6 +92,7 @@ func export(configFile string) error {
 	// Load, parse, type check.
 	fset := token.NewFileSet()
 	var files []*ast.File
+	var forgoSrcs []forgo.SourceFile // forgo: for the macros and comptime functions importers can run
 	for _, name := range cfg.GoFiles {
 		// cmd/compile rewrites paths with -trimpath and prefixes paths in std
 		// with "$GOROOT"; do the same here.
@@ -90,24 +101,54 @@ func export(configFile string) error {
 			return err
 		}
 		name = objabi.AbsFile("", name, cfg.TrimPath) // name is an absolute path
-		f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		// forgo: comments, for //fgo: directives, and objects, for macro
+		// expansion.
+		f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
 		if err != nil {
 			return err
 		}
 		files = append(files, f)
+		forgoSrcs = append(forgoSrcs, forgo.SourceFile{File: f, Src: src})
 	}
+
+	// forgo: evaluate comptime code relative to the package directory, as
+	// the compiler does (file names may have been rewritten above), and
+	// report what it reads so that 'go list -export' reruns when that
+	// changes.
+	inputs := &fgoeval.Inputs{Dir: cfg.Dir}
+	if cfg.ComptimeInputs != "" {
+		inputs.Hash = func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+	}
+	forgo.PackageInputs = inputs
+
+	importer := makeTypesImporter(cfg, fset)
 	tc := &types.Config{
-		Importer:  makeTypesImporter(cfg, fset),
+		Importer:  importer,
 		Sizes:     types.SizesFor("gc", build.Default.GOARCH),
 		GoVersion: cfg.GoVersion,
+	}
+
+	// forgo: the macros and comptime functions that importers of this
+	// package can run, which the export data carries for them.
+	libs := macrotypes.Libraries(fset, cfg.ImportPath, forgoSrcs, importer)
+
+	// forgo: expand //fgo:macro calls before type checking, as the
+	// compiler does. go/types folds //fgo:comptime constants itself.
+	if err := forgo.ExpandTypedMacros(tc, cfg.ImportPath, fset, files, macrotypes.PackageImporter(importer)); err != nil {
+		return err
 	}
 	pkg, err := tc.Check(cfg.ImportPath, fset, files, nil)
 	if err != nil {
 		return err
 	}
+	if cfg.ComptimeInputs != "" {
+		if err := inputs.WriteList(cfg.ComptimeInputs); err != nil {
+			return err
+		}
+	}
 
 	// Write export data.
-	data, err := exportdata.Encode(fset, pkg, exportdata.EncodeOptions{})
+	data, err := exportdata.Encode(fset, pkg, exportdata.EncodeOptions{Libraries: libs})
 	if err != nil {
 		return err
 	}
@@ -131,11 +172,19 @@ func readConfig(filename string) (*config, error) {
 
 func makeTypesImporter(cfg *config, fset *token.FileSet) types.Importer {
 	imports := make(map[string]*types.Package)
-	return importerFunc(func(importPath string) (*types.Package, error) {
+	var importer importerFunc
+	importer = importerFunc(func(importPath string) (*types.Package, error) {
 		if importPath == "unsafe" {
 			return types.Unsafe, nil
 		}
 		pkgPath, ok := cfg.ImportMap[importPath]
+		if !ok {
+			// forgo: a package that an imported package's macros
+			// refer to (see cmd/go's export action).
+			if _, ok = cfg.PackageFile[importPath]; ok {
+				pkgPath = importPath
+			}
+		}
 		if !ok {
 			return nil, fmt.Errorf("can't resolve import %s", importPath)
 		}
@@ -152,8 +201,20 @@ func makeTypesImporter(cfg *config, fset *token.FileSet) types.Importer {
 		if err != nil {
 			return nil, err
 		}
-		return exportdata.Decode(fset, pkgPath, data, exportdata.PackagesFromMap(imports), exportdata.DecodeOptions{})
+		pkg, err := exportdata.Decode(fset, pkgPath, data, exportdata.PackagesFromMap(imports), exportdata.DecodeOptions{})
+		if err == nil && forgo.PackageLibraries(pkg) != "" {
+			// forgo: the packages its macros and comptime functions
+			// may refer to must be complete, not just the parts of
+			// them its export data describes.
+			for _, dep := range pkg.Imports() {
+				if !dep.Complete() {
+					importer.Import(dep.Path()) // ignore error
+				}
+			}
+		}
+		return pkg, err
 	})
+	return importer
 }
 
 type importerFunc func(string) (*types.Package, error)

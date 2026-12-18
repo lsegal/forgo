@@ -682,11 +682,12 @@ forgo moved from Go 1.27 to Go 1.28 (`release-branch.go1.28`; the
 forgo works around, so check these when syncing:
 - `cmd/go` has its own copy of `go/build` (`cmd/go/internal/build`), which
   needs forgo's `.fgo` support too.
-- `GOEXPERIMENT=runtimecgopurego` and `golistexportnewformat` are on in
-  upstream's baseline and off in forgo's (`internal/buildcfg/exp.go`): the
-  c-shared unload and multi-runtime hooks need the C runtime/cgo, and the
-  go/types-based `go list -export` tool doesn't expand macros or read
-  comptime inputs.
+- `GOEXPERIMENT=runtimecgopurego` and `golistexportnewformat` are on, as
+  in upstream's baseline. The c-shared unload and multi-runtime hooks exist
+  in both implementations of runtime/cgo (`gcc_forgo_*.c` and
+  `forgo_purego_*`), and `cmd/export`, the go/types-based `go list -export`
+  tool, expands macros, records comptime inputs and writes macro libraries
+  like vet's unitchecker (`go/types/exportdata/forgo.go`).
 - A package build is an export action and an object action; comptime input
   tracking (`work/forgo_comptime.go`) spans both.
 
@@ -1199,9 +1200,16 @@ Several Go runtimes in one process (c-shared plugins loaded by one host):
   goroutines that entered a system call on every round of its wait, which
   fixes the unload hang `forgo_stw.go` used to patch;
   `forgo_stw_cgo_test.go` keeps the regression test.
-- The C hooks above need the C implementation of runtime/cgo, so forgo
-  turns off Go 1.28's `GOEXPERIMENT=runtimecgopurego` by default
-  (`internal/buildcfg/exp.go`); its files are built only without it.
+- The C hooks above are built only with the C implementation of
+  runtime/cgo (`GOEXPERIMENT=noruntimecgopurego`). With the pure Go one, the
+  default since Go 1.28, `src/runtime/cgo/forgo_purego_*.go` and `.s` are
+  the same hooks in Go and assembly: the stub's code and table are byte for
+  byte the C ones, so runtimes built either way find each other. There is
+  no C destructor, so `x_cgo_forgo_lib_init` registers the unload with
+  `__cxa_atexit` for the library's `__dso_handle` (Unix) or with the DLL's
+  own `atexit` (Windows). `runtime.libInit` calls `_cgo_forgo_lib_hooks`
+  first to fill in the hooks, so executables link neither them nor
+  `dlopen` and the other C functions they use.
 - `src/runtime/forgo_multiruntime_windows.go` — a per-process registry of
   runtimes (named file mapping keyed by PID) through which the console
   control handler delivers events to every runtime; hooked into `ctrlHandler`
