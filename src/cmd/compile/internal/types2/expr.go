@@ -1181,7 +1181,7 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr) exprKin
 			if expansion == nil {
 				goto Error
 			}
-			return check.rawExpr(T, x, expansion, hint, true)
+			return check.rawExpr(T, x, expansion, true)
 		}
 		return check.callExpr(x, e)
 

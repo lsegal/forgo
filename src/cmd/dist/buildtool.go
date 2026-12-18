@@ -80,6 +80,7 @@ var bootstrapDirs = []string{
 	"cmd/go/internal/tool",
 	"cmd/go/internal/toolchain",
 	"cmd/go/internal/trace",
+	"cmd/go/internal/upgrade",
 	"cmd/go/internal/vcs",
 	"cmd/go/internal/vcscmd",
 	"cmd/go/internal/version",

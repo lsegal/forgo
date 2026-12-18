@@ -2202,7 +2202,7 @@ func (r *reader) switchStmt(label *types.Sym) ir.Node {
 	}
 	r.closeScope()
 	if r.Bool() { // forgo: exhaustive expression switch over an enum
-		clauses = append(clauses, forgoEnumDefault(pos))
+		clauses = append(clauses, forgoEnumDefault(r.curfn, pos))
 	}
 
 	n := ir.NewSwitchStmt(pos, tag, clauses)

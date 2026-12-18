@@ -1037,7 +1037,7 @@ func (p *printer) expr1(pos token.Pos, expr ast.Expr, prec1, depth int) {
 		}
 
 	case *ast.TryExpr:
-		p.expr1(x.X, token.HighestPrec, depth)
+		p.expr1(pos, x.X, token.HighestPrec, depth)
 		p.setPos(x.Question)
 		p.print(token.QUESTION)
 

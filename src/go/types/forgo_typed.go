@@ -97,7 +97,7 @@ func (check *Checker) forgoExpandArg(e ast.Expr) {
 	defer func(env environment) { check.environment = env }(check.environment)
 	check.forgoProbe(false, func() {
 		var x operand
-		check.rawExpr(nil, &x, e, nil, true)
+		check.rawExpr(nil, &x, e, true)
 	})
 }
 
@@ -190,7 +190,7 @@ func (h forgoHost) Operand(e ast.Expr, probe bool) fgoeval.Operand {
 	defer func(env environment) { check.environment = env }(check.environment)
 	check.forgoQuery = true
 	var x operand
-	check.forgoProbe(!probe, func() { check.rawExpr(nil, &x, e, nil, true) })
+	check.forgoProbe(!probe, func() { check.rawExpr(nil, &x, e, true) })
 
 	var op fgoeval.Operand
 	switch {

@@ -431,6 +431,7 @@ var passes = [...]ssa.Pass{
 	{Name: "middle opt", Fn: opt, Required: true},
 	{Name: "known bits", Fn: ssa.KnownBits},
 	{Name: "early fuse", Fn: fuseEarly},
+	{Name: "fgo rc", Fn: fgoRC, Required: true}, // forgo: reference counting for nogc pointers
 	{Name: "expand calls", Fn: expandCalls, Required: true},
 	{Name: "decompose builtin", Fn: postExpandCallsDecompose, Required: true},
 	{Name: "decompose deadcode", Fn: deadcode}, // dead uses of a local's address left by earlier passes would otherwise disqualify it in decompose addr and mem2reg

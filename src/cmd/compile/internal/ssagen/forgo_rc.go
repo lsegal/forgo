@@ -12,6 +12,7 @@ import (
 	"cmd/compile/internal/ir"
 	"cmd/compile/internal/objw"
 	"cmd/compile/internal/ssa"
+	"cmd/compile/internal/ssa/ssaop"
 	"cmd/compile/internal/typecheck"
 	"cmd/compile/internal/types"
 	"cmd/internal/obj"
@@ -160,7 +161,7 @@ func (s *state) fgoFieldAddr(n ir.Node) (addr, base *ssa.Value) {
 		x = x.(*ir.StarExpr).X
 	}
 	base = s.exprPtr(x, sel.Bounded(), sel.Pos())
-	return s.newValue1I(ssa.OpOffPtr, types.NewPtr(n.Type()), sel.Offset(), base), base
+	return s.newValue1I(ssaop.OpOffPtr, types.NewPtr(n.Type()), sel.Offset(), base), base
 }
 
 func (s *state) fgoElemSize(t *types.Type) *ssa.Value {

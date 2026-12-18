@@ -78,7 +78,7 @@ func needwb(v *ssa.Value, zeroes map[ssa.ID]ssa.ZeroRegion) bool {
 	if !ok {
 		v.Fatalf("store aux is not a type: %s", v.LongString())
 	}
-	if !t.HasPointers() {
+	if !t.HasPointers() || v.Block.Func.FgoNoWB[v.ID] { // forgo: stores that initialize new nogc objects
 		return false
 	}
 	dst := v.Args[0]

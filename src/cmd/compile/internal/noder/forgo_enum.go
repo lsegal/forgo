@@ -218,7 +218,7 @@ func (r *reader) forgoEnumSwitch(label *types.Sym) ir.Node {
 	enum := tmp.Type()
 	tagField := enum.Field(0)
 	field := func(pos src.XPos, f *types.Field) ir.Node {
-		return typecheck.Expr(ir.NewSelectorExpr(pos, ir.OXDOT, tmp, f.Sym))
+		return typecheck.Expr(r.curfn, ir.NewSelectorExpr(pos, ir.OXDOT, tmp, f.Sym))
 	}
 	tag := field(gpos, tagField)
 
@@ -252,8 +252,8 @@ func (r *reader) forgoEnumSwitch(label *types.Sym) ir.Node {
 			assign.Def = true
 			name.Defn = assign
 			body = append(body,
-				typecheck.Stmt(ir.NewDecl(vpos, ir.ODCL, name)),
-				typecheck.Stmt(assign))
+				typecheck.Stmt(r.curfn, ir.NewDecl(vpos, ir.ODCL, name)),
+				typecheck.Stmt(r.curfn, assign))
 		}
 
 		clause.Body = append(body, r.stmts()...)
@@ -267,7 +267,7 @@ func (r *reader) forgoEnumSwitch(label *types.Sym) ir.Node {
 	// types2 accepted the switch, so without a default clause it names
 	// every variant.
 	if !forgoHasDefault(clauses) {
-		clauses = append(clauses, forgoEnumDefault(pos))
+		clauses = append(clauses, forgoEnumDefault(r.curfn, pos))
 	}
 
 	n := ir.NewSwitchStmt(pos, tag, clauses)
@@ -307,7 +307,7 @@ func forgoHasDefault(clauses []*ir.CaseClause) bool {
 // forgoEnumDefault returns the implicit default clause of an exhaustive
 // switch over an enum, at pos: it panics, since only a value whose tag
 // names no variant reaches it.
-func forgoEnumDefault(pos src.XPos) *ir.CaseClause {
+func forgoEnumDefault(curfn *ir.Func, pos src.XPos) *ir.CaseClause {
 	msg := ir.NewBasicLit(pos, types.Types[types.TSTRING], constant.MakeString("forgo: enum value has an invalid tag"))
-	return ir.NewCaseStmt(pos, nil, []ir.Node{typecheck.Stmt(ir.NewUnaryExpr(pos, ir.OPANIC, msg))})
+	return ir.NewCaseStmt(pos, nil, []ir.Node{typecheck.Stmt(curfn, ir.NewUnaryExpr(pos, ir.OPANIC, msg))})
 }

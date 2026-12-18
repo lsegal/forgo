@@ -13,7 +13,7 @@ import (
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/forgo"
-	"cmd/compile/internal/importer"
+	"cmd/compile/internal/testimporter"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types"
 	"cmd/compile/internal/types2"
@@ -440,7 +440,7 @@ func (ex *forgoExpander) importedConst(q string) *types2.Const {
 		for _, imps := range ex.imports {
 			for _, imp := range imps {
 				if pkg := ex.packages[imp.path]; imp.pr != nil && (pkg == nil || !pkg.Complete()) {
-					importer.ReadPackage(ctxt, ex.packages, *imp.pr)
+					testimporter.ReadPackage(ctxt, ex.packages, *imp.pr)
 				}
 			}
 		}

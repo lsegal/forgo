@@ -27,14 +27,14 @@ func fgoBuildPtrSlices(fn *ir.Func) {
 		case ir.OAS:
 			as := n.(*ir.AssignStmt)
 			if as.Y != nil && ir.FgoPtrSliceField(as.X) {
-				as.Y = fgoBuildPtrSlice(as.Y)
+				as.Y = fgoBuildPtrSlice(fn, as.Y)
 			}
 		case ir.OPTRLIT:
 			if lit, ok := n.(*ir.AddrExpr).X.(*ir.CompLitExpr); ok && lit.Op() == ir.OSTRUCTLIT {
 				for _, e := range lit.List {
 					kv := e.(*ir.StructKeyExpr)
 					if types.FgoPtrSliceType(kv.Field.Type) {
-						kv.Value = fgoBuildPtrSlice(kv.Value)
+						kv.Value = fgoBuildPtrSlice(fn, kv.Value)
 					}
 				}
 			}
@@ -47,7 +47,7 @@ func fgoBuildPtrSlices(fn *ir.Func) {
 // fgoBuildPtrSlice returns an expression building the slice e describes:
 // its pieces (single elements and views) are evaluated in order into
 // temporaries, then copied into a new buffer of the total length.
-func fgoBuildPtrSlice(e ir.Node) ir.Node {
+func fgoBuildPtrSlice(curfn *ir.Func, e ir.Node) ir.Node {
 	if ir.IsNil(e) {
 		return e
 	}
@@ -64,8 +64,8 @@ func fgoBuildPtrSlice(e ir.Node) ir.Node {
 		if many && ir.IsNil(x) {
 			return
 		}
-		tmp := typecheck.TempAt(pos, ir.CurFunc, x.Type())
-		body = append(body, typecheck.Stmt(ir.NewAssignStmt(pos, tmp, x)))
+		tmp := typecheck.TempAt(pos, curfn, x.Type())
+		body = append(body, typecheck.Stmt(curfn, ir.NewAssignStmt(pos, tmp, x)))
 		pieces = append(pieces, piece{tmp, many})
 	}
 	var split func(x ir.Node)
@@ -105,9 +105,9 @@ func fgoBuildPtrSlice(e ir.Node) ir.Node {
 				sum = ir.NewBinaryExpr(pos, ir.OADD, sum, ir.NewUnaryExpr(pos, ir.OLEN, p.v))
 			}
 		}
-		return typecheck.Expr(sum)
+		return typecheck.Expr(curfn, sum)
 	}
-	s := typecheck.TempAt(pos, ir.CurFunc, t)
+	s := typecheck.TempAt(pos, curfn, t)
 	call := func(name string, args ...ir.Node) ir.Node {
 		// One type per "any" the declaration's type substitutes.
 		fn := typecheck.LookupRuntime(name)
@@ -117,20 +117,20 @@ func fgoBuildPtrSlice(e ir.Node) ir.Node {
 		for i := range subst {
 			subst[i] = elem
 		}
-		return typecheck.Call(pos, typecheck.LookupRuntime(name, subst...), args, false)
+		return typecheck.Call(curfn, pos, typecheck.LookupRuntime(name, subst...), args, false)
 	}
-	body = append(body, typecheck.Stmt(ir.NewAssignStmt(pos, s, call("fgoPtrsMake", length()))))
-	i := typecheck.TempAt(pos, ir.CurFunc, intType)
-	body = append(body, typecheck.Stmt(ir.NewAssignStmt(pos, i, ir.NewInt(pos, 0))))
+	body = append(body, typecheck.Stmt(curfn, ir.NewAssignStmt(pos, s, call("fgoPtrsMake", length()))))
+	i := typecheck.TempAt(pos, curfn, intType)
+	body = append(body, typecheck.Stmt(curfn, ir.NewAssignStmt(pos, i, ir.NewInt(pos, 0))))
 	for _, p := range pieces {
 		if p.many {
 			body = append(body, call("fgoPtrsAppendN", s, i, p.v))
-			body = append(body, typecheck.Stmt(ir.NewAssignStmt(pos, i,
-				typecheck.Expr(ir.NewBinaryExpr(pos, ir.OADD, i, ir.NewUnaryExpr(pos, ir.OLEN, p.v))))))
+			body = append(body, typecheck.Stmt(curfn, ir.NewAssignStmt(pos, i,
+				typecheck.Expr(curfn, ir.NewBinaryExpr(pos, ir.OADD, i, ir.NewUnaryExpr(pos, ir.OLEN, p.v))))))
 		} else {
 			body = append(body, call("fgoPtrsAppend1", s, i, p.v))
-			body = append(body, typecheck.Stmt(ir.NewAssignStmt(pos, i,
-				typecheck.Expr(ir.NewBinaryExpr(pos, ir.OADD, i, ir.NewInt(pos, 1))))))
+			body = append(body, typecheck.Stmt(curfn, ir.NewAssignStmt(pos, i,
+				typecheck.Expr(curfn, ir.NewBinaryExpr(pos, ir.OADD, i, ir.NewInt(pos, 1))))))
 		}
 	}
 	inl := ir.NewInlinedCallExpr(pos, body, []ir.Node{s})
