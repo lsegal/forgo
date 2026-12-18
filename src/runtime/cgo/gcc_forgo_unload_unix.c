@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build unix
+//go:build !goexperiment.runtimecgopurego && unix
 
 // Unloading a c-shared library (dlclose). See runtime/forgo_unload.go for
 // the whole sequence; this is the C half.

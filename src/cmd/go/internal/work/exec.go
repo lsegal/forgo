@@ -656,7 +656,10 @@ func (b *Builder) buildExport(ctx context.Context, a *Action) (err error) {
 	need := bit(needBuild, !b.IsCmdList || b.NeedExport) |
 		bit(needCompiledGoFiles, b.NeedCompiledGoFiles)
 
-	actionID := b.buildActionID(a)
+	// forgo: the action ID adds the comptime inputs to the source ID; see
+	// forgo_comptime.go.
+	a.sourceID = b.buildActionID(a)
+	actionID := b.addComptimeInputs(a.sourceID, p, base.Cwd())
 	if b.useCache(a, actionID, p.Target, need&needBuild != 0) {
 		// We found the main output in the cache.
 		// If we don't need any other outputs, we can stop.
@@ -899,6 +902,7 @@ func (b *Builder) buildObject(ctx context.Context, a *Action) error {
 
 	exportAction := a.Deps[0]
 	a.actionID = exportAction.actionID
+	a.sourceID = exportAction.sourceID // forgo
 	a.buildID = exportAction.buildID
 
 	ep, _ := exportAction.Provider.(*exportProvider)
@@ -1056,7 +1060,8 @@ func (b *Builder) buildObject(ctx context.Context, a *Action) error {
 
 	// The compiler has now found out what the package's comptime evaluation
 	// depends on, which is part of its action ID.
-	if id := b.recordComptimeInputs(a.sourceID, a.Objdir+comptimeInputsFile); id != a.sourceID {
+	// The compile ran in the export action's object directory.
+	if id := b.recordComptimeInputs(a.sourceID, exportAction.Objdir+comptimeInputsFile); id != a.sourceID {
 		a.actionID = id
 		if a.json != nil {
 			a.json.ActionID = buildid.HashToString(id)
@@ -1126,12 +1131,12 @@ func (b *Builder) cacheObjdirFile(a *Action, c cache.Cache, name string) error {
 		return err
 	}
 	defer f.Close()
-	_, _, err = c.Put(cache.Subkey(a.sourceID, name), f)
+	_, _, err = c.Put(cache.Subkey(a.objdirCacheID(), name), f)
 	return err
 }
 
 func (b *Builder) findCachedObjdirFile(a *Action, c cache.Cache, name string) (string, error) {
-	file, _, err := cache.GetFile(c, cache.Subkey(a.sourceID, name))
+	file, _, err := cache.GetFile(c, cache.Subkey(a.objdirCacheID(), name))
 	if err != nil {
 		return "", fmt.Errorf("loading cached file %s: %w", name, err)
 	}
@@ -1171,7 +1176,7 @@ func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) {
 			return
 		}
 	}
-	cache.PutBytes(c, cache.Subkey(a.sourceID, "srcfiles"), buf.Bytes())
+	cache.PutBytes(c, cache.Subkey(a.objdirCacheID(), "srcfiles"), buf.Bytes())
 }
 
 // coverProviderCached is the structure we'll use to represent a coverProvider
@@ -1530,7 +1535,7 @@ func (b *Builder) loadCachedRunCgoOutputs(a *Action) (*runCgoProvider, error) {
 
 func (b *Builder) loadCachedSrcFiles(a *Action) ([]string, error) {
 	c := cache.Default()
-	list, _, err := cache.GetBytes(c, cache.Subkey(a.sourceID, "srcfiles"))
+	list, _, err := cache.GetBytes(c, cache.Subkey(a.objdirCacheID(), "srcfiles"))
 	if err != nil {
 		return nil, fmt.Errorf("reading srcfiles list: %w", err)
 	}
@@ -1553,7 +1558,7 @@ func (b *Builder) loadCachedSrcFiles(a *Action) ([]string, error) {
 
 func (b *Builder) loadCachedCompiledGoFiles(a *Action) error {
 	c := cache.Default()
-	list, _, err := cache.GetBytes(c, cache.Subkey(a.sourceID, "srcfiles"))
+	list, _, err := cache.GetBytes(c, cache.Subkey(a.objdirCacheID(), "srcfiles"))
 	if err != nil {
 		return fmt.Errorf("reading srcfiles list: %w", err)
 	}
@@ -1597,6 +1602,8 @@ type vetConfig struct {
 	Stdout      string            // write stdout (JSON, unified diff) to this output file
 	GoVersion   string            // Go version for package
 	FixArchive  string            // write fixed files to this zip archive, if non-empty
+
+	ComptimeInputs string // forgo: write the list of files read by comptime evaluation to this file
 }
 
 // exportConfig is the configuration passed to the export tool describing a single package.
@@ -1812,6 +1819,9 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 	}
 
 	vcfg, vetDir := buildVetConfig(a)
+	if tracksComptimeInputs(a.Package) {
+		vcfg.ComptimeInputs = a.Objdir + "vet." + comptimeInputsFile // forgo
+	}
 	if len(vcfg.GoFiles) == 0 {
 		return deferErr(&load.NoGoError{Package: p})
 	}
@@ -2062,6 +2072,11 @@ cachemiss:
 	if err := sh.reportCmd(p.ImportPath, p.Dir, out, nil); err != nil {
 		return err
 	}
+
+	// forgo: vet has now reported the comptime inputs it used.
+	id = b.recordComptimeInputs(sourceID, vcfg.ComptimeInputs)
+	stdoutKey = cache.Subkey(id, "stdout")
+	fixArchiveKey = cache.Subkey(id, "fix.zip")
 
 	// Save fix archive (if any).
 	if a.needFix {

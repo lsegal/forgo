@@ -131,6 +131,17 @@ type Action struct {
 // BuildActionID returns the action ID section of a's build ID.
 func (a *Action) BuildActionID() string { return buildActionID(a.buildID) }
 
+// objdirCacheID returns the ID under which files derived from a's sources
+// before compiling are cached: the source ID of a build (forgo; see
+// forgo_comptime.go), which does not change with comptime inputs, and the
+// action ID of any other action.
+func (a *Action) objdirCacheID() cache.ActionID {
+	if a.sourceID != (cache.ActionID{}) {
+		return a.sourceID
+	}
+	return a.actionID
+}
+
 // BuildContentID returns the content ID section of a's build ID.
 func (a *Action) BuildContentID() string { return buildObjectID(a.buildID) }
 

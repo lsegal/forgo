@@ -183,6 +183,9 @@ func (gcToolchain) gc(b *Builder, a *Action, export string, importcfg, embedcfg 
 	if earlyExport {
 		args = append(args, "-exportpipe="+ep.name())
 	}
+	if tracksComptimeInputs(p) {
+		args = append(args, "-comptimedir", p.Dir, "-comptimeinputs", objdir+comptimeInputsFile) // forgo
+	}
 
 	for _, f := range gofiles {
 		f := mkAbs(p.Dir, f)

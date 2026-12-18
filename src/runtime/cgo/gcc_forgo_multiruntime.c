@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build linux || darwin || freebsd
+//go:build !goexperiment.runtimecgopurego && (linux || darwin || freebsd)
 
 // Lets a forgo runtime in a c-shared library tell another forgo runtime's
 // signal handler from a C one, so that os/signal.Notify signals reach every
