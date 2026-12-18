@@ -99,6 +99,22 @@ const (
 	forgoDllShutdown = "RtlDllShutdownInProgress\x00"
 )
 
+var forgoUnloadArgs forgoUnloadArg
+
+// forgoDllShutdownInProgress reports whether the process is exiting.
+//
+//go:nosplit
+//go:norace
+//go:nocheckptr
+func forgoDllShutdownInProgress() bool {
+	ntdll := asmcgocallNoG(uintptr(_cgo_forgo_GetModuleHandleA), uintptr(unsafe.Pointer(unsafe.StringData(forgoNtdll))), 0, 0, 0, 0, 0)
+	if ntdll == 0 {
+		return false
+	}
+	shutdown := asmcgocallNoG(uintptr(_cgo_forgo_GetProcAddress), ntdll, uintptr(unsafe.Pointer(unsafe.StringData(forgoDllShutdown))), 0, 0, 0, 0)
+	return shutdown != 0 && uint8(asmcgocallNoG(shutdown, 0, 0, 0, 0, 0, 0)) != 0
+}
+
 // forgoFini is x_cgo_forgo_fini, the library's destructor. It runs on the
 // thread that unloads the library, or exits the process, without a g.
 //
@@ -112,17 +128,16 @@ func forgoFini() {
 	}
 	// At process exit the other threads are already gone; leave the
 	// runtime alone, as it always has been.
-	ntdll := asmcgocallNoG(uintptr(_cgo_forgo_GetModuleHandleA), uintptr(unsafe.Pointer(unsafe.StringData(forgoNtdll))), 0, 0, 0, 0, 0)
-	if ntdll != 0 {
-		shutdown := asmcgocallNoG(uintptr(_cgo_forgo_GetProcAddress), ntdll, uintptr(unsafe.Pointer(unsafe.StringData(forgoDllShutdown))), 0, 0, 0, 0)
-		if shutdown != 0 && uint8(asmcgocallNoG(shutdown, 0, 0, 0, 0, 0, 0)) != 0 {
-			return
-		}
+	if forgoDllShutdownInProgress() {
+		return
 	}
-	cgoWaitRuntimeInitDone()
+	// Wait for the runtime to start; crosscall2 needs no context.
+	cgoWaitRuntimeInit()
 
-	var a forgoUnloadArg
-	asmcgocallNoG(crosscall2, forgoUnloadFn, uintptr(unsafe.Pointer(&a)), unsafe.Sizeof(a), 0, 0, 0)
+	// Not on the stack, which this nosplit function can't spare; only
+	// the loader calls it, one library at a time.
+	a := &forgoUnloadArgs
+	asmcgocallNoG(crosscall2, forgoUnloadFn, uintptr(unsafe.Pointer(a)), unsafe.Sizeof(*a), 0, 0, 0)
 	if a.ok == 0 {
 		return
 	}

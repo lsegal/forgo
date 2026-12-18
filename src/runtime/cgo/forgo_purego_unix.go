@@ -93,6 +93,8 @@ type forgoUnloadArg struct {
 	sigstub     uintptr
 }
 
+var forgoUnloadArgs forgoUnloadArg
+
 // forgoLibInit is x_cgo_forgo_lib_init: it enables unloading. fn is the Go
 // function that runs the teardown. Called before the runtime creates any
 // thread, without a g.
@@ -129,6 +131,28 @@ func forgoThreadAt(i uintptr) *uintptr {
 	return (*uintptr)(unsafe.Pointer(forgoThreads + i*unsafe.Sizeof(uintptr(0))))
 }
 
+// forgoThreadsGrow makes room for one more thread in the list. The list
+// must be locked, or the runtime not yet started.
+//
+//go:nosplit
+//go:norace
+//go:nocheckptr
+func forgoThreadsGrow() {
+	if forgoNThreads < forgoCapThreads {
+		return
+	}
+	ncap := 2 * forgoCapThreads
+	if ncap == 0 {
+		ncap = 16
+	}
+	n := asmcgocallNoG(uintptr(forgo_libc_realloc), forgoThreads, ncap*unsafe.Sizeof(uintptr(0)), 0, 0, 0, 0)
+	if n == 0 {
+		cgoFatal("runtime/cgo: out of memory in thread_start\n\x00")
+	}
+	forgoThreads = n
+	forgoCapThreads = ncap
+}
+
 // forgoThreadCreate creates a runtime thread. In a library that can be
 // unloaded the thread is joinable and listed for the unload, and ok is
 // true; otherwise ok is false and the caller creates a detached thread, as
@@ -145,18 +169,7 @@ func forgoThreadCreate(thread *uintptr, attr *pthreadAttr, pfn, arg uintptr) (er
 	// Hold the lock until the thread is listed, so that a thread that
 	// exits at once cannot miss itself in the list and stay joinable.
 	forgoThreadsLock()
-	if forgoNThreads == forgoCapThreads {
-		ncap := 2 * forgoCapThreads
-		if ncap == 0 {
-			ncap = 16
-		}
-		n := asmcgocallNoG(uintptr(forgo_libc_realloc), forgoThreads, ncap*unsafe.Sizeof(uintptr(0)), 0, 0, 0, 0)
-		if n == 0 {
-			cgoFatal("runtime/cgo: out of memory in thread_start\n\x00")
-		}
-		forgoThreads = n
-		forgoCapThreads = ncap
-	}
+	forgoThreadsGrow()
 	err = cgoTryPthreadCreateNoG(thread, attr, pfn, arg)
 	if err == 0 {
 		*forgoThreadAt(forgoNThreads) = *thread
@@ -227,12 +240,26 @@ func forgoSysThreadCreate(fn unsafe.Pointer) (int32, bool) {
 	if atomic.Load(&forgoLib) == 0 {
 		return 0, false
 	}
-	var attr pthreadAttr
-	var p uintptr
-	asmcgocallNoG(uintptr(libc_pthread_attr_init), uintptr(unsafe.Pointer(&attr)), 0, 0, 0, 0, 0)
-	err, _ := forgoThreadCreate(&p, &attr, abi.FuncPCABI0(x_cgo_forgo_m0_main), uintptr(fn))
-	asmcgocallNoG(uintptr(libc_pthread_attr_destroy), uintptr(unsafe.Pointer(&attr)), 0, 0, 0, 0, 0)
+	// No other thread runs yet, so this needs no lock, and it uses no
+	// stack for the attributes: it runs at the end of a chain of nosplit
+	// calls from the library's initializer.
+	attr := &forgoM0.attr
+	asmcgocallNoG(uintptr(libc_pthread_attr_init), uintptr(unsafe.Pointer(attr)), 0, 0, 0, 0, 0)
+	asmcgocallNoG(uintptr(libc_pthread_attr_setdetachstate), uintptr(unsafe.Pointer(attr)), forgoPthreadCreateJoinable, 0, 0, 0, 0)
+	forgoThreadsGrow()
+	err := cgoTryPthreadCreateNoG(&forgoM0.thread, attr, abi.FuncPCABI0(x_cgo_forgo_m0_main), uintptr(fn))
+	if err == 0 {
+		*forgoThreadAt(forgoNThreads) = forgoM0.thread
+		forgoNThreads++
+	}
+	asmcgocallNoG(uintptr(libc_pthread_attr_destroy), uintptr(unsafe.Pointer(attr)), 0, 0, 0, 0, 0)
 	return err, true
+}
+
+// forgoM0 holds forgoSysThreadCreate's thread and its attributes.
+var forgoM0 struct {
+	attr   pthreadAttr
+	thread uintptr
 }
 
 // forgoNoteLoaded runs on the first call into the library, before the
@@ -292,10 +319,13 @@ func forgoFini() {
 		// always has.
 		return
 	}
-	cgoWaitRuntimeInitDone()
+	// Wait for the runtime to start; crosscall2 needs no context.
+	cgoWaitRuntimeInit()
 
-	var a forgoUnloadArg
-	asmcgocallNoG(crosscall2, forgoUnloadFn, uintptr(unsafe.Pointer(&a)), unsafe.Sizeof(a), 0, 0, 0)
+	// Not on the stack, which this nosplit function can't spare; only
+	// the loader calls it, one library at a time.
+	a := &forgoUnloadArgs
+	asmcgocallNoG(crosscall2, forgoUnloadFn, uintptr(unsafe.Pointer(a)), unsafe.Sizeof(*a), 0, 0, 0)
 	if a.ok == 0 {
 		return
 	}
@@ -365,6 +395,11 @@ func forgoSigStubTableOf(h uintptr) *forgoSigStubTable {
 	return (*forgoSigStubTable)(unsafe.Pointer(t))
 }
 
+// forgoSigaction receives a struct sigaction for forgoSigurgHandler. It is
+// not on the stack, which the destructor's nosplit calls can't spare. Its
+// callers run while the library is initialized or unloaded, one at a time.
+var forgoSigaction [32]uintptr
+
 // forgoSigurgHandler returns the process's handler for SIGURG, the signal
 // every Go runtime installs a handler for and sends to its own threads, or 0
 // when it has none.
@@ -374,8 +409,8 @@ func forgoSigStubTableOf(h uintptr) *forgoSigStubTable {
 //go:nocheckptr
 func forgoSigurgHandler() uintptr {
 	// The handler is the first field of struct sigaction.
-	var sa [32]uintptr
-	if int32(asmcgocallNoG(uintptr(forgo_libc_sigaction), forgoSIGURG, 0, uintptr(unsafe.Pointer(&sa)), 0, 0, 0)) != 0 {
+	sa := &forgoSigaction
+	if int32(asmcgocallNoG(uintptr(forgo_libc_sigaction), forgoSIGURG, 0, uintptr(unsafe.Pointer(sa)), 0, 0, 0)) != 0 {
 		return 0
 	}
 	if h := sa[0]; h != forgoSIG_DFL && h != forgoSIG_IGN {

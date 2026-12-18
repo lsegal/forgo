@@ -2155,6 +2155,12 @@ func (b *Builder) export(ctx context.Context, a *Action) error {
 		if err != nil {
 			return err
 		}
+		// forgo: export data has no build ID to read back, so give a
+		// cached result the one updateBuildID gives a fresh one.
+		if a.buildID == "" {
+			id := buildid.HashToString(aid)
+			a.buildID = id + buildIDSeparator + id + buildIDSeparator + buildid.HashToString(e.OutputID)
+		}
 		a.Package.BuildID = a.buildID
 		a.Package.Export = cache.Default().OutputFile(e.OutputID)
 		return nil
