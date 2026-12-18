@@ -29,3 +29,19 @@ func forgoAddrLitTarget(e *ast.UnaryExpr, T *target) *target {
 	}
 	return nil
 }
+
+// forgoArgLit reports whether an untyped composite literal with target T
+// is a function argument whose parameter has a struct type S or a pointer
+// type *S, which forgo accepted before Go 1.28 accepted untyped composite
+// literals in general.
+func forgoArgLit(T *target) bool {
+	if T.desc != "function parameter" {
+		return false
+	}
+	t := T.typ
+	if p, _ := CommonUnderlying(t).(*Pointer); p != nil {
+		t = p.base
+	}
+	_, ok := CommonUnderlying(t).(*Struct)
+	return ok
+}

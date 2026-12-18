@@ -392,12 +392,18 @@ func processResults(fset *token.FileSet, id, fixArchive string, results []result
 func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]result, error) {
 	// Load, parse, typecheck.
 	var files []*ast.File
+	var forgoSrcs []forgo.SourceFile // forgo: for the macros and comptime functions importers can run
 	for _, name := range cfg.GoFiles {
-		f, err := parser.ParseFile(fset, name, nil, parser.ParseComments)
+		src, err := os.ReadFile(name)
+		if err != nil {
+			return nil, err
+		}
+		f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
 		if err != nil {
 			return nil, err
 		}
 		files = append(files, f)
+		forgoSrcs = append(forgoSrcs, forgo.SourceFile{File: f, Src: src})
 	}
 	// forgo: report what comptime evaluation reads, as the compiler does,
 	// so that 'go vet' reruns when it changes.
@@ -421,8 +427,16 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 
 	// Construct the type importer.
 	imports := make(map[string]*types.Package)
-	importer := importerFunc(func(importPath string) (*types.Package, error) {
+	var importer importerFunc
+	importer = importerFunc(func(importPath string) (*types.Package, error) {
 		path, ok := cfg.ImportMap[importPath] // resolve vendoring, etc
+		if !ok {
+			// forgo: a package that an imported package's macros
+			// refer to (see cmd/go's vet action).
+			if _, ok = vetxEntries[importPath]; ok {
+				path = importPath
+			}
+		}
 		if !ok {
 			return nil, fmt.Errorf("can't resolve import %q", importPath)
 		}
@@ -436,25 +450,42 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 		if !ok {
 			return nil, fmt.Errorf("no package vetx file for %q", path)
 		}
-		return exportdata.Decode(fset, path, entry.types, exportdata.PackagesFromMap(imports), exportdata.DecodeOptions{})
+		pkg, err := exportdata.Decode(fset, path, entry.types, exportdata.PackagesFromMap(imports), exportdata.DecodeOptions{})
+		if err == nil && len(entry.forgoLibs) > 0 {
+			// forgo: see writeVetxFile.
+			forgo.SetPackageLibraries(pkg, string(entry.forgoLibs))
+			var list []*types.Package
+			for _, p := range entry.forgoImports {
+				if dep, err := importer.Import(p); err == nil {
+					list = append(list, dep)
+				}
+			}
+			pkg.SetImports(list)
+		}
+		return pkg, err
 	})
+
+	// forgo: the macros and comptime functions that importers of this
+	// package can run, which the vetx file carries for them (in place of
+	// the compiler's export data, which carries them for the compiler).
+	forgoLibs := macrotypes.Libraries(fset, cfg.ImportPath, forgoSrcs, importer)
+
+	tc := &types.Config{
+		Importer:  importer,
+		Sizes:     types.SizesFor("gc", build.Default.GOARCH),
+		GoVersion: cfg.GoVersion,
+	}
 
 	// forgo: expand //fgo:macro calls before type checking, as the
 	// compiler does. go/types folds //fgo:comptime constants itself.
 	var macroErrs forgo.MacroErrors
-	if err := forgo.ExpandMacrosImporting(fset, files, macrotypes.PackageImporter(importer)); err != nil {
+	if err := forgo.ExpandTypedMacros(tc, cfg.ImportPath, fset, files, macrotypes.PackageImporter(importer)); err != nil {
 		if cfg.SucceedOnTypecheckFailure {
 			return nil, nil
 		}
 		if !errors.As(err, &macroErrs) {
 			return nil, err
 		}
-	}
-
-	tc := &types.Config{
-		Importer:  importer,
-		Sizes:     types.SizesFor("gc", build.Default.GOARCH),
-		GoVersion: cfg.GoVersion,
 	}
 	info := &types.Info{
 		Types:        make(map[ast.Expr]types.TypeAndValue),
@@ -685,7 +716,7 @@ func run(fset *token.FileSet, cfg *Config, analyzers []*analysis.Analyzer) ([]re
 
 	// Export types and facts.
 	if cfg.VetxOutput != "" {
-		if err := writeVetxFile(fset, pkg, cfg.VetxOutput, facts); err != nil {
+		if err := writeVetxFile(fset, pkg, cfg.VetxOutput, facts, forgoLibs); err != nil {
 			return nil, fmt.Errorf("type+fact export failed: %v", err)
 		}
 	}
@@ -711,6 +742,8 @@ const vetxMagic = "vetx"
 
 type vetxEntry struct {
 	types, facts []byte
+	forgoLibs    []byte   // forgo: see writeVetxFile
+	forgoImports []string // forgo: see writeVetxFile
 }
 
 func readVetxFiles(packageVetx map[string]string) (map[string]*vetxEntry, error) {
@@ -754,15 +787,32 @@ func readVetxFile(filename string) (*vetxEntry, error) {
 	if uint64(12)+uint64(typesLen)+uint64(factsLen) > uint64(len(data)) {
 		return nil, fmt.Errorf("invalid vetx file lengths (header claims 12+%d+%d bytes, got %d)", typesLen, factsLen, len(data))
 	}
-	return &vetxEntry{
+	entry := &vetxEntry{
 		types: data[12 : 12+typesLen],
 		facts: data[12+typesLen : 12+typesLen+factsLen],
-	}, nil
+	}
+	if rest := data[12+typesLen+factsLen:]; len(rest) >= 4 { // forgo: see writeVetxFile
+		libsLen := uint64(binary.LittleEndian.Uint32(rest))
+		if 4+libsLen > uint64(len(rest)) {
+			return nil, fmt.Errorf("invalid vetx file %s: forgo libraries length %d", filename, libsLen)
+		}
+		entry.forgoLibs = rest[4 : 4+libsLen]
+		if imports := string(rest[4+libsLen:]); imports != "" {
+			entry.forgoImports = strings.Split(imports, "\n")
+		}
+	}
+	return entry, nil
 }
 
-func writeVetxFile(fset *token.FileSet, pkg *types.Package, filename string, facts *facts.Set) error {
+// forgo: when forgoLibs, the macros and comptime functions that importers
+// of pkg can run (see forgo.SetPackageLibraries), is not empty, it follows
+// the facts, with its length in front, followed by the paths of the packages
+// pkg imports, one per line. Those macros and functions may refer to any of
+// them, and to their unexported objects, which the compiler's export data
+// has but vet's types data would otherwise leave out.
+func writeVetxFile(fset *token.FileSet, pkg *types.Package, filename string, facts *facts.Set, forgoLibs string) error {
 	// types
-	typesData, err := exportdata.Encode(fset, pkg, exportdata.EncodeOptions{})
+	typesData, err := exportdata.Encode(fset, pkg, exportdata.EncodeOptions{AllObjects: forgoLibs != ""}) // forgo: AllObjects
 	if err != nil {
 		return err
 	}
@@ -777,5 +827,14 @@ func writeVetxFile(fset *token.FileSet, pkg *types.Package, filename string, fac
 	data = binary.LittleEndian.AppendUint32(data, uint32(len(factsData)))
 	data = append(data, typesData...)
 	data = append(data, factsData...)
+	if forgoLibs != "" {
+		data = binary.LittleEndian.AppendUint32(data, uint32(len(forgoLibs)))
+		data = append(data, forgoLibs...)
+		paths := make([]string, len(pkg.Imports()))
+		for i, imp := range pkg.Imports() {
+			paths[i] = imp.Path()
+		}
+		data = append(data, strings.Join(paths, "\n")...)
+	}
 	return os.WriteFile(filename, data, 0666)
 }

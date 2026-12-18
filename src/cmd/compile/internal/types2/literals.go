@@ -129,7 +129,9 @@ func (check *Checker) compositeLit(T *target, x *operand, e *syntax.CompositeLit
 		// no composite literal type present - use assignment context
 		assert(T.typ != nil)
 		// report a version error only if we have an inferred type that is not a hint
-		_ = T.hint || check.verifyVersionf(e, go1_28, "missing type in composite literal")
+		// forgo: call arguments have taken untyped struct literals since
+		// before Go 1.28, whatever the go.mod version (see forgo_argcomplit.go).
+		_ = T.hint || forgoArgLit(T) || check.verifyVersionf(e, go1_28, "missing type in composite literal")
 		typ = T.typ
 		base = typ
 		// *T implies &T{}

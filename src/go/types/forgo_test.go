@@ -593,6 +593,7 @@ var k string
 			"[0] in compile-time value has type map[int]int, but a constant map must have string keys"},
 	} {
 		var got []string
+		fset := token.NewFileSet()
 		conf := &Config{
 			Importer: defaultImporter(fset),
 			Error: func(err error) {
@@ -808,7 +809,7 @@ const (
 // forgoErrors returns the errors from type checking src.
 func forgoErrors(src string) (errs []string) {
 	conf := &Config{
-		Importer: defaultImporter(fset),
+		Importer: defaultImporter(testFSet),
 		Error:    func(err error) { errs = append(errs, err.Error()) },
 	}
 	typecheck(src, conf, nil)

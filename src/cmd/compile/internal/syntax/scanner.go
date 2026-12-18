@@ -322,7 +322,6 @@ redo:
 		s.tok = _Operator
 
 	case '?':
-		s.nextch()
 		s.nlsemi = true
 		s.tok = _Question
 

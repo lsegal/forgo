@@ -355,6 +355,9 @@ func testWatchReload(t *testing.T, src0, src1 string, want []string) {
 			saved = time.Now()
 		}
 	}
+	if err := sc.Err(); err != nil {
+		t.Errorf("reading the program's output: %v", err)
+	}
 	err = cmd.Wait()
 	got := strings.Join(out, "\n")
 	if err != nil {

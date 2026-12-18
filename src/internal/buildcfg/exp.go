@@ -86,7 +86,10 @@ func ParseGOEXPERIMENT(goos, goarch, goexp string) (*ExperimentFlags, error) {
 		GreenTeaGC:            true,
 		JSONv2:                true,
 		MapSplitGroup:         true,
-		GoListExportNewFormat: true,
+		// forgo: off by default. The go/types-based export tool doesn't
+		// expand //fgo:macro calls or read comptime inputs, so 'go list
+		// -export' uses the compiler's export data, as before Go 1.28.
+		GoListExportNewFormat: false,
 		// forgo: off by default. ForGo's c-shared library unloading and
 		// multi-runtime support hook into the C implementation of
 		// runtime/cgo; GOEXPERIMENT=runtimecgopurego still selects the

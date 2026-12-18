@@ -1939,6 +1939,34 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 			}
 		}
 	}
+	// forgo: the macros and comptime functions of imported packages may
+	// refer to packages this one doesn't import, which the compiler finds
+	// through its import config. Give vet the vetx files of every package
+	// this one depends on.
+	if !a.Package.Standard {
+		var walk func(deps []*Action)
+		seen := map[*Action]bool{}
+		walk = func(deps []*Action) {
+			for _, a1 := range deps {
+				if a1.Mode != "vet" || seen[a1] {
+					continue
+				}
+				seen[a1] = true
+				walk(a1.Deps)
+				path := a1.Package.ImportPath
+				if _, ok := vcfg.PackageVetx[path]; ok || a1.built == "" {
+					continue
+				}
+				fmt.Fprintf(h, "vetout %q %s\n", path, b.fileHash(a1.built))
+				vcfg.PackageVetx[path] = a1.built
+			}
+		}
+		for _, a1 := range a.Deps {
+			if a1.Mode == "vet" {
+				walk(a1.Deps)
+			}
+		}
+	}
 	// The package may be vetted without being compiled, so vet reports the
 	// comptime inputs it used itself. It runs in the package directory.
 	sourceID := cache.ActionID(h.Sum())

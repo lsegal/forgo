@@ -131,7 +131,7 @@ func Encode(fset *token.FileSet, pkg *types.Package, opts EncodeOptions) ([]byte
 	}
 	var buf bytes.Buffer
 	buf.WriteByte('i')
-	if err := iexportCommon(&buf, fset, opts.Shallow, iexportVersion, pkg); err != nil {
+	if err := iexportCommon(&buf, fset, opts.Shallow, iexportVersion, pkg, opts.AllObjects); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -151,6 +151,11 @@ type EncodeOptions struct {
 	// the decoder needs access only to export data for its direct
 	// dependencies.
 	Shallow bool
+
+	// AllObjects (forgo) causes the data to include the package's
+	// unexported package-level objects too: the macros and comptime
+	// functions it exports for other packages to run may refer to them.
+	AllObjects bool
 }
 
 // Decode decodes export data for the package with the given path.
