@@ -164,6 +164,11 @@ func (check *Checker) _CapLen(z *operand, call *syntax.CallExpr, isLen bool, nam
 	case *Map:
 		if isLen {
 			z.mode_ = value
+			// forgo: so is the number of keys of a constant map.
+			if x.mode() == constant_ {
+				z.mode_ = constant_
+				z.val = constant.MakeInt64(int64(len(constant.CompositeKeys(x.val))))
+			}
 		}
 
 	case *Interface:
@@ -229,6 +234,9 @@ func (check *Checker) _Clear(z *operand, call *syntax.CallExpr) {
 		check.errorf(x, InvalidClear, invalidArg+"cannot clear %s: argument must be (or constrained by) map or slice", x)
 		return false
 	}) {
+		return
+	}
+	if check.forgoModifiesConst(x, "clear", InvalidClear) { // forgo
 		return
 	}
 
@@ -461,6 +469,10 @@ func (check *Checker) _Delete(z *operand, call *syntax.CallExpr) {
 		key = map_.key
 		return true
 	}) {
+		check.use(call.ArgList[1:]...)
+		return
+	}
+	if check.forgoModifiesConst(x, "delete", InvalidDelete) { // forgo
 		check.use(call.ArgList[1:]...)
 		return
 	}
