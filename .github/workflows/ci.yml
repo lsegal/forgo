@@ -592,3 +592,61 @@ jobs:
           & "$env:FORGO_INSTALL_DIR\bin\forgo.exe" run .
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Pop-Location
+
+  # Merges Dependabot's patch and minor updates once every other CI job has
+  # passed (#231). Majors, and any update that touches .github/workflows/,
+  # stay open for manual review. The release branch has no required checks,
+  # so GitHub's auto-merge has nothing to wait on; instead this job runs after
+  # the rest of CI succeeds and merges the exact commit that CI tested.
+  # The 7-day cooldown and minor/patch grouping live in .github/dependabot.yml.
+  dependabot:
+    needs:
+      - site
+      - vscode-extension
+      - windows-installer-upgrade
+      - darwin-amd64-multiruntime
+      - build-and-test
+    # Only Dependabot's own PRs from its branch prefix in this repository:
+    # never forks, and never a run started by someone else pushing to the PR.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'dependabot/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge patch and minor updates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          GROUP: ${{ steps.metadata.outputs.dependency-group }}
+        run: |
+          set -euo pipefail
+          echo "Update type: ${UPDATE_TYPE:-unknown}; group: ${GROUP:-none}"
+          case "$UPDATE_TYPE" in
+            version-update:semver-patch|version-update:semver-minor) ;;
+            *)
+              echo "::notice::Not a patch or minor update; leaving #$PR_NUMBER for manual review."
+              exit 0
+              ;;
+          esac
+          workflow_files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[].filename' | grep '^\.github/workflows/' || true)
+          if [ -n "$workflow_files" ]; then
+            echo "::notice::Touches .github/workflows/; leaving #$PR_NUMBER for manual review:"
+            echo "$workflow_files"
+            exit 0
+          fi
+          gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
