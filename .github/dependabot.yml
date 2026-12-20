@@ -1,0 +1,42 @@
+# Dependabot version updates for forgo-owned manifests.
+#
+# Update rules:
+#   - A 7-day cooldown, so a compromised release is usually yanked before
+#     Dependabot picks it up.
+#   - Minor and patch updates are batched into one grouped PR per ecosystem
+#     per run.
+#   - Major updates stay ungrouped (one PR each) and are reviewed by hand;
+#     nothing here auto-merges them.
+#
+# Go modules under src/ and misc/ are synced from upstream golang/go and are
+# updated with the toolchain, not by Dependabot. bench/ is left out because it
+# declares go 1.28, which has no released toolchain for Dependabot to use, and
+# it has no requirements to update anyway.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: gomod
+    directories:
+      - /forgopls
+      - /pluginval
+      - /examples/**
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      gomod-minor-and-patch:
+        update-types:
+          - minor
+          - patch
