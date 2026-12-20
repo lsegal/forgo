@@ -9,9 +9,11 @@
 #     nothing here auto-merges them.
 #
 # Go modules under src/ and misc/ are synced from upstream golang/go and are
-# updated with the toolchain, not by Dependabot. bench/ is left out because it
-# declares go 1.28, which has no released toolchain for Dependabot to use, and
-# it has no requirements to update anyway.
+# updated with the toolchain, not by Dependabot. bench/, examples/mandelbrot,
+# examples/nogcbench and examples/schemajson are left out because they declare
+# go 1.28, which has no released toolchain for Dependabot to download (it
+# fails with "toolchain not available"), and they have no requirements to
+# update anyway. Add them back once Go 1.28 is released.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -30,7 +32,27 @@ updates:
     directories:
       - /forgopls
       - /pluginval
-      - /examples/**
+      - /examples/embeddedlang
+      - /examples/embeddedlang/route
+      - /examples/embeddedlang/sql
+      - /examples/embedfile
+      - /examples/embedfs
+      - /examples/enum
+      - /examples/factorial
+      - /examples/gpu
+      - /examples/hotreload
+      - /examples/macrocomptime
+      - /examples/macronodes
+      - /examples/macroparts
+      - /examples/macros
+      - /examples/macrotyped
+      - /examples/mini
+      - /examples/nogc
+      - /examples/nogcstrict
+      - /examples/nogcstruct
+      - /examples/rbtree
+      - /examples/tryop
+      - /examples/with
     schedule:
       interval: weekly
     cooldown:
