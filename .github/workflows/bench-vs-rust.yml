@@ -49,7 +49,7 @@ jobs:
         run: echo "OUT=$RUNNER_TEMP/bench" >> "$GITHUB_ENV"
 
       - name: Set up bootstrap Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.26.1"
 
