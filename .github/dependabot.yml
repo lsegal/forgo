@@ -5,8 +5,10 @@
 #     Dependabot picks it up.
 #   - Minor and patch updates are batched into one grouped PR per ecosystem
 #     per run.
-#   - Major updates stay ungrouped (one PR each) and are reviewed by hand;
-#     nothing here auto-merges them.
+#   - Major updates stay ungrouped (one PR each).
+#   - Every update, majors and GitHub Actions bumps that touch
+#     .github/workflows/ included, merges automatically once CI passes (see
+#     the dependabot job in .github/workflows/ci.yml).
 #
 # Go modules under src/ and misc/ are synced from upstream golang/go and are
 # updated with the toolchain, not by Dependabot. bench/, examples/mandelbrot,
