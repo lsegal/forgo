@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Test install.ps1 upgrade over a running forgo.exe
         shell: pwsh
@@ -79,10 +79,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up bootstrap Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.26.1"
 
@@ -121,13 +121,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Only used to bootstrap-build the forgo toolchain; forgo is
       # self-hosting once built (src/go.mod requires Go 1.28, which per
       # go.dev/doc/install/source needs a Go 1.26.0+ bootstrap compiler).
       - name: Set up bootstrap Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.26.1"
 
@@ -593,12 +593,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Pop-Location
 
-  # Merges Dependabot's patch and minor updates once every other CI job has
-  # passed (#231). Majors, and any update that touches .github/workflows/,
-  # stay open for manual review. The release branch has no required checks,
-  # so GitHub's auto-merge has nothing to wait on; instead this job runs after
-  # the rest of CI succeeds and merges the exact commit that CI tested.
-  # The 7-day cooldown and minor/patch grouping live in .github/dependabot.yml.
+  # Merges every Dependabot update, majors and GitHub Actions bumps that
+  # touch .github/workflows/ included, once every other CI job has passed
+  # (#231, #242). The release branch has no required checks, so GitHub's
+  # auto-merge has nothing to wait on; instead this job runs after the rest
+  # of CI succeeds and merges the exact commit that CI tested.
+  # The 7-day cooldown and minor/patch grouping live in .github/dependabot.yml;
+  # majors arrive as individual ungrouped PRs and merge the same way.
   dependabot:
     needs:
       - site
@@ -625,7 +626,7 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Merge patch and minor updates
+      - name: Merge the update
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -636,17 +637,4 @@ jobs:
         run: |
           set -euo pipefail
           echo "Update type: ${UPDATE_TYPE:-unknown}; group: ${GROUP:-none}"
-          case "$UPDATE_TYPE" in
-            version-update:semver-patch|version-update:semver-minor) ;;
-            *)
-              echo "::notice::Not a patch or minor update; leaving #$PR_NUMBER for manual review."
-              exit 0
-              ;;
-          esac
-          workflow_files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[].filename' | grep '^\.github/workflows/' || true)
-          if [ -n "$workflow_files" ]; then
-            echo "::notice::Touches .github/workflows/; leaving #$PR_NUMBER for manual review:"
-            echo "$workflow_files"
-            exit 0
-          fi
           gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
