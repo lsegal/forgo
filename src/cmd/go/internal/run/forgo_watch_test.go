@@ -59,6 +59,13 @@ func check(v any) string {
 	return fmt.Sprintf("assert=%v sametype=%v note=%s", ok, reflect.TypeOf(v) == hostType, p.Note)
 }
 
+// isFunc is never reloaded: it asserts a func value made by whatever
+// generation of render is running against the original build's func().
+func isFunc(v any) bool {
+	_, ok := v.(func())
+	return ok
+}
+
 // none is a nil pointer for reloaded code to dereference.
 var none *payload
 
@@ -78,7 +85,7 @@ func render(i int) bool {
 }
 
 func main() {
-	if boxedShouter == nil || guard(func() string { return "ok" }) != "ok" {
+	if boxedShouter == nil || !isFunc(main) || guard(func() string { return "ok" }) != "ok" {
 		os.Exit(4)
 	}
 	for i := 0; i < 600; i++ {
@@ -166,6 +173,27 @@ func TestWatchReloadUsesTypes(t *testing.T) {
 	fmt.Println("reflect", m.Type(), r[0], r[1])
 	return true`,
 			want: []string{"reflect func(int8) [2]string hey9 shouted"},
+		},
+		{
+			// The new code starts a timer with time.AfterFunc, whose
+			// callback the original build's time.goFunc asserts to func().
+			// The image used to carry its own copy of the descriptor of an
+			// unchanged type such as func(), so the assertion failed on the
+			// system stack and ended the program (lsegal/forgo#246). The
+			// new code also declares an interface type, whose method refers
+			// to func() by type offset, and asserts a value of that
+			// method's type against the original build's func().
+			name: "afterfunc",
+			gen0: `time.AfterFunc(time.Hour, func() {})
+	fmt.Println("gen0", i)
+	return false`,
+			gen1: `ran := make(chan bool)
+	time.AfterFunc(time.Millisecond, func() { ran <- true })
+	var runner interface{ Run() }
+	m := reflect.TypeOf(&runner).Elem().Method(0).Type
+	fmt.Println("afterfunc", <-ran, isFunc(func() {}), isFunc(reflect.Zero(m).Interface()))
+	return true`,
+			want: []string{"afterfunc true true true"},
 		},
 		{
 			// The new code dereferences a nil pointer, which the CPU traps
