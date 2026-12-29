@@ -66,6 +66,23 @@ func isAbort(r *windows.Context) bool {
 	return isAbortPC(pc)
 }
 
+// inGoText reports whether pc is in the text of a Go module: the
+// program itself or an image linked into the module list later, such
+// as code that forgo run --watch reloaded (lsegal/forgo#247).
+//
+// It is nosplit because it's part of the isgoexception
+// implementation.
+//
+//go:nosplit
+func inGoText(pc uintptr) bool {
+	for datap := &firstmoduledata; datap != nil; datap = datap.next {
+		if datap.text <= pc && pc <= datap.etext {
+			return true
+		}
+	}
+	return false
+}
+
 // isgoexception reports whether this exception should be translated
 // into a Go panic or throw.
 //
@@ -76,8 +93,7 @@ func isAbort(r *windows.Context) bool {
 func isgoexception(info *windows.ExceptionRecord, r *windows.Context) bool {
 	// Only handle exception if executing instructions in Go binary
 	// (not Windows library code).
-	// TODO(mwhudson): needs to loop to support shared libs
-	if r.PC() < firstmoduledata.text || firstmoduledata.etext < r.PC() {
+	if !inGoText(r.PC()) {
 		return false
 	}
 
@@ -313,7 +329,7 @@ func lastcontinuehandler(info *windows.ExceptionRecord, r *windows.Context, gp *
 	// non-Go code, then assume it's this runtime probing happen, and
 	// pass that onward to SEH.
 	if GOARCH == "arm64" && info.ExceptionCode == windows.EXCEPTION_ILLEGAL_INSTRUCTION &&
-		(r.PC() < firstmoduledata.text || firstmoduledata.etext < r.PC()) {
+		!inGoText(r.PC()) {
 		return windows.EXCEPTION_CONTINUE_SEARCH
 	}
 

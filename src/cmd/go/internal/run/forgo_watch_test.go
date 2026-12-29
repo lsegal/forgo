@@ -66,12 +66,26 @@ func isFunc(v any) bool {
 	return ok
 }
 
+// none is a nil pointer for reloaded code to dereference.
+var none *payload
+
+// guard is never reloaded: it recovers from a panic in whatever generation
+// of render is running.
+func guard(f func() string) (s string) {
+	defer func() {
+		if e := recover(); e != nil {
+			s = fmt.Sprint("recovered: ", e)
+		}
+	}()
+	return f()
+}
+
 func render(i int) bool {
 	GEN
 }
 
 func main() {
-	if boxedShouter == nil || !isFunc(main) {
+	if boxedShouter == nil || !isFunc(main) || guard(func() string { return "ok" }) != "ok" {
 		os.Exit(4)
 	}
 	for i := 0; i < 600; i++ {
@@ -180,6 +194,26 @@ func TestWatchReloadUsesTypes(t *testing.T) {
 	fmt.Println("afterfunc", <-ran, isFunc(func() {}), isFunc(reflect.Zero(m).Interface()))
 	return true`,
 			want: []string{"afterfunc true true true"},
+		},
+		{
+			// The new code dereferences a nil pointer, which the CPU traps
+			// at a PC in the hot image. The runtime has to turn the fault
+			// into a panic that code from the original build recovers, as
+			// it does for a fault in the original build; on Windows it
+			// ended the program (lsegal/forgo#247).
+			name: "nilderef",
+			gen0: `fmt.Println("gen0", i)
+	return false`,
+			gen1: `fmt.Println("nil", guard(func() string { return none.Note }))
+	fmt.Println("after", func() (s string) {
+		defer func() { s = fmt.Sprint(recover() != nil) }()
+		return none.Note
+	}())
+	return true`,
+			want: []string{
+				"nil recovered: runtime error: invalid memory address or nil pointer dereference",
+				"after true",
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
