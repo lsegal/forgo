@@ -165,16 +165,21 @@ func TestWatchReloadUsesTypes(t *testing.T) {
 			// callback the original build's time.goFunc asserts to func().
 			// The image used to carry its own copy of the descriptor of an
 			// unchanged type such as func(), so the assertion failed on the
-			// system stack and ended the program (lsegal/forgo#246).
+			// system stack and ended the program (lsegal/forgo#246). The
+			// new code also declares an interface type, whose method refers
+			// to func() by type offset, and asserts a value of that
+			// method's type against the original build's func().
 			name: "afterfunc",
 			gen0: `time.AfterFunc(time.Hour, func() {})
 	fmt.Println("gen0", i)
 	return false`,
 			gen1: `ran := make(chan bool)
 	time.AfterFunc(time.Millisecond, func() { ran <- true })
-	fmt.Println("afterfunc", <-ran, isFunc(func() {}))
+	var runner interface{ Run() }
+	m := reflect.TypeOf(&runner).Elem().Method(0).Type
+	fmt.Println("afterfunc", <-ran, isFunc(func() {}), isFunc(reflect.Zero(m).Interface()))
 	return true`,
-			want: []string{"afterfunc true true"},
+			want: []string{"afterfunc true true true"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

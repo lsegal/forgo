@@ -485,6 +485,15 @@ func (st *relocSymState) relocsym(s loader.Sym, P []byte) {
 				break
 			}
 			sect := ldr.SymSect(rs)
+			if off, ok := fgohotPinnedTypeOff(ldr, rs); ok && sect == nil {
+				// A type descriptor this hot image reuses from the running
+				// program (see fgohotUnpinSectionRelative).
+				o = off + r.Add()
+				if o != int64(int32(o)) {
+					st.err.Errorf(s, "hot reload: type descriptor %s is too far from the image to refer to by offset: %#x", ldr.SymName(rs), o)
+				}
+				break
+			}
 			if sect == nil {
 				if rst == sym.SDYNIMPORT {
 					st.err.Errorf(s, "cannot target DYNIMPORT sym in section-relative reloc: %s", ldr.SymName(rs))

@@ -751,19 +751,32 @@ func fgohotSectionRelative(t objabi.RelocType) bool {
 // copied into the image after all. In practice this is the garbage collection
 // bitmaps and name tables that stack maps point at — data with no identity of
 // its own, which is why copying it is harmless.
+//
+// A type descriptor is the exception. It has an identity, so it is never
+// copied for this; the image refers to the running program's copy by an
+// offset that reaches outside its own types (fgohotPinnedTypeOff).
+//
+// Only what this image contains can refer to anything, so the walk starts
+// from that: the reachable symbols it lays out fresh, and the funcdata of its
+// functions. It must not start from symbols dead code elimination dropped.
+// The loader holds plenty of those, such as interface and shape types, and
+// they refer to type descriptors by offset; copying a descriptor the running
+// program already has gives the image a second descriptor for the same type,
+// and code comparing descriptors by address, as a type assertion does, then
+// tells values from the two generations apart (lsegal/forgo#246).
 func fgohotUnpinSectionRelative(ctxt *Link) {
 	ldr := ctxt.loader
-	// Every symbol, not just the reachable ones: stack maps and other funcdata
-	// only become reachable when the pclntab is generated, well after this.
-	work := make([]loader.Sym, 0, ldr.NSym())
-	for s := loader.Sym(1); s < loader.Sym(ldr.NSym()); s++ {
+	work := make([]loader.Sym, 0, len(fgohot.snap)-len(fgohot.isPinned))
+	for s := range fgohot.snap {
 		if !fgohot.isPinned[s] {
 			work = append(work, s)
 		}
 	}
 	// The stack maps and argument maps of every function this image contains
 	// are copied into it wholesale, so they and anything they point at by
-	// offset have to be part of the image too.
+	// offset have to be part of the image too. They only become reachable
+	// when the pclntab is generated, well after this, so the loop above does
+	// not see them.
 	var fd []loader.Sym
 	for _, s := range ctxt.Textp {
 		if fgohot.isPinned[s] {
@@ -775,12 +788,15 @@ func fgohotUnpinSectionRelative(ctxt *Link) {
 		}
 		fi.Preload()
 		for _, fdSym := range funcData(ldr, s, fi, 0, fd[:0]) {
-			if fdSym != 0 && fgohot.isPinned[fdSym] {
+			if fdSym == 0 {
+				continue
+			}
+			if fgohot.isPinned[fdSym] {
 				delete(fgohot.isPinned, fdSym)
 				ldr.SetSymValue(fdSym, 0)
 				ldr.SetAttrNotInSymbolTable(fdSym, false)
-				work = append(work, fdSym)
 			}
+			work = append(work, fdSym)
 		}
 	}
 
@@ -794,12 +810,59 @@ func fgohotUnpinSectionRelative(ctxt *Link) {
 			if rs == 0 || !fgohot.isPinned[rs] || !fgohotSectionRelative(r.Type()) {
 				continue
 			}
+			if fgohotTypeOffReloc(r.Type()) && fgohotTypeDescriptor(fgohot.snap[rs]) {
+				// A type descriptor keeps its identity: the image refers
+				// to the running program's copy (fgohotPinnedTypeOff).
+				continue
+			}
 			delete(fgohot.isPinned, rs)
 			ldr.SetSymValue(rs, 0)
 			ldr.SetAttrNotInSymbolTable(rs, false)
 			work = append(work, rs)
 		}
 	}
+}
+
+// fgohotTypeDescriptor reports whether e, an entry of the snapshot, is a type
+// descriptor, as opposed to the names, import paths and other data the
+// compiler emits under the same type: prefix.
+//
+// A type descriptor is the type's identity: code compares descriptors by
+// address, as a type assertion or a type switch does, so there is one per
+// type in the process.
+func fgohotTypeDescriptor(e *fgohotSym) bool {
+	return e != nil && strings.HasPrefix(e.name, "type:") && !strings.HasPrefix(e.name, "type:.")
+}
+
+// fgohotTypeOffReloc reports whether a relocation of type t is resolved as an
+// offset from the start of the types of the module that holds it, as the
+// runtime resolves a typeOff (resolveTypeOff).
+func fgohotTypeOffReloc(t objabi.RelocType) bool {
+	switch t {
+	case objabi.R_ADDROFF, objabi.R_WEAKADDROFF, objabi.R_METHODOFF:
+		return true
+	}
+	return false
+}
+
+// fgohotPinnedTypeOff returns the offset at which this image refers to rs, a
+// type descriptor it reuses from the running program, and whether rs is one.
+//
+// The runtime resolves a type offset found in this image from the start of
+// this image's types, and finds a descriptor past either end of them in
+// whichever module holds it (resolveTypeOff, fgohotTypeAt). So the offset is
+// the distance from there to the running program's copy, which keeps the
+// descriptor's identity: the new code builds, asserts and compares values
+// with the very descriptor the running program uses.
+func fgohotPinnedTypeOff(ldr *loader.Loader, rs loader.Sym) (int64, bool) {
+	if !fgohotPinnedSym(rs) || !fgohotTypeDescriptor(fgohot.snap[rs]) {
+		return 0, false
+	}
+	types := ldr.SymSect(ldr.Lookup("runtime.types", 0))
+	if types == nil {
+		return 0, false
+	}
+	return ldr.SymValue(rs) - int64(types.Vaddr), true
 }
 
 // fgohotPinnedSym reports whether s keeps an address it already has in the
