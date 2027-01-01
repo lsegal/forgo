@@ -164,6 +164,7 @@ type program struct {
 	workgroup [3]uint32
 	barrier   bool
 	shared    bool // uses workgroup-shared memory
+	textures  bool // a kernel that takes textures or samplers
 	args      []argLayout
 	params    int // size of the parameter block, 0 if there is none
 	paramsAt  int // its binding index
@@ -176,8 +177,10 @@ type argLayout struct {
 	elemSize int
 	segs     [][3]int // value arguments: {host offset, block offset, size}
 
+	kind byte // 'a' attribute, 'c' uniform block, 'b' buffer, 't' texture, 'm' sampler, 'v' varyings (kernels: only 't' and 'm')
+	slot int  // kernels, 't' and 'm': the Metal texture or sampler index
+
 	// Shaders only.
-	kind     byte // 'a' attribute, 'c' uniform block, 'b' buffer, 't' texture, 'm' sampler, 'v' varyings
 	location int  // 'a': the attribute's location
 	scalar   byte // 'a': 'f', 'i' or 'u'
 	comps    int  // 'a': the number of components
@@ -234,7 +237,8 @@ func lookup(fn any) (*program, error) {
 // returns an error for a shader's OpenCL code.
 //
 // PTX, too, is generated for kernels only; for a shader, Source returns
-// an error.
+// an error. Neither is generated for a kernel that takes a Texture2D or
+// a Sampler.
 func Source(fn any, b Backend) (string, error) {
 	p, err := lookup(fn)
 	if err != nil {
@@ -244,6 +248,9 @@ func Source(fn any, b Backend) (string, error) {
 		return "", errors.New("gpu: unknown backend " + b.String())
 	}
 	src, ok := p.fields[backendKeys[b]]
+	if !ok && p.textures && (b == OpenCL || b == PTX) {
+		return "", errors.New("gpu: " + p.name + " takes textures or samplers; " + b.String() + " is not generated for such kernels")
+	}
 	if !ok {
 		if b == OpenCL {
 			return "", errors.New("gpu: " + p.name + " is a " + p.stage + " shader; OpenCL runs only kernels")
@@ -302,6 +309,7 @@ func parseProgram(desc string) (p *program, err error) {
 	p.entry = p.fields["entry"]
 	p.barrier = p.fields["barrier"] == "1"
 	p.shared = p.fields["shared"] != ""
+	p.textures = p.fields["textures"] == "1"
 	if wg := p.fields["workgroup"]; wg != "" {
 		for i, s := range strings.Split(wg, ",") {
 			if i < 3 {
@@ -326,6 +334,13 @@ func parseProgram(desc string) (p *program, err error) {
 			var l argLayout
 			switch {
 			case a == "":
+			case a[0] == 't' || a[0] == 'm':
+				f := strings.Split(a[1:], ",")
+				l.kind = a[0]
+				l.binding, _ = strconv.Atoi(f[0])
+				if len(f) > 1 {
+					l.slot, _ = strconv.Atoi(f[1])
+				}
 			case a[0] == 'b':
 				f := strings.Split(a[1:], ",")
 				l.buffer = true

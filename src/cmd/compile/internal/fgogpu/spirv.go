@@ -76,6 +76,9 @@ const (
 	opCompositeExtract     = 81
 	opSampledImage         = 86
 	opImageSampleImplicit  = 87
+	opImageSampleExplicit  = 88
+	opImageFetch           = 95
+	opImageQuerySizeLod    = 103
 	opConvertFToU          = 109
 	opConvertFToS          = 110
 	opConvertSToF          = 111
@@ -199,6 +202,8 @@ type spv struct {
 	colorVar uint32
 	params   uint32 // the params block variable
 	shared   map[*Var]uint32
+
+	imageQuery bool // uses OpImageQuerySizeLod, which needs the ImageQuery capability
 
 	// The function being emitted.
 	cur        *Func
@@ -508,6 +513,9 @@ func (s *spv) module() []uint32 {
 
 	var head []uint32
 	emit(&head, opCapability, 1) // Shader
+	if s.imageQuery {
+		emit(&head, opCapability, 50) // ImageQuery
+	}
 	emit(&head, opExtInstImport, append([]uint32{s.glsl}, strWords("GLSL.std.450")...)...)
 	emit(&head, opMemoryModel, 0, 1) // Logical GLSL450
 	model := map[Stage]uint32{Kernel: 5, Vertex: 0, Fragment: 4}[f.Stage]
@@ -1074,14 +1082,31 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		p := s.chain(scStorageBuffer, s.typ(e.T), s.resVars[buf.Res], s.constUint(0), i)
 		return s.op(opAtomicIAdd, s.typ(e.T), p, s.constUint(1), s.constUint(0), v)
 	}
-	if e.Name == "Sample" {
+	switch e.Name {
+	case "Sample", "SampleLevel", "SampleGrad":
 		tex := e.Args[0].(*Ref).V
 		samp := e.Args[1].(*Ref).V
 		img := s.load(s.typ(tTex), s.resVars[tex.Res])
 		smp := s.load(s.typ(tSamp), s.resVars[samp.Res])
 		si := s.typeOnce("sampledimage", func(id uint32) { emit(&s.types, opTypeSampledImage, id, s.typ(tTex)) })
 		combined := s.op(opSampledImage, si, img, smp)
-		return s.op(opImageSampleImplicit, s.typ(e.T), combined, s.expr(e.Args[2]))
+		uv := s.expr(e.Args[2])
+		switch e.Name {
+		case "SampleLevel":
+			return s.op(opImageSampleExplicit, s.typ(e.T), combined, uv, 0x2, s.expr(e.Args[3])) // Lod
+		case "SampleGrad":
+			dx, dy := s.expr(e.Args[3]), s.expr(e.Args[4])
+			return s.op(opImageSampleExplicit, s.typ(e.T), combined, uv, 0x4, dx, dy) // Grad
+		}
+		return s.op(opImageSampleImplicit, s.typ(e.T), combined, uv)
+	case "Load":
+		img := s.load(s.typ(tTex), s.resVars[e.Args[0].(*Ref).V.Res])
+		coord, lod := s.expr(e.Args[1]), s.expr(e.Args[2])
+		return s.op(opImageFetch, s.typ(e.T), img, coord, 0x2, lod) // Lod
+	case "TextureSize":
+		s.imageQuery = true
+		img := s.load(s.typ(tTex), s.resVars[e.Args[0].(*Ref).V.Res])
+		return s.op(opImageQuerySizeLod, s.typ(e.T), img, s.expr(e.Args[1]))
 	}
 	var args []uint32
 	for _, a := range e.Args {

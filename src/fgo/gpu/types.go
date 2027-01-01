@@ -267,6 +267,3 @@ func AtomicAdd[T ~int32 | ~uint32](b Buffer[T], i uint32, v T) T {
 // invocations one at a time and refuses kernels that call it.
 func Barrier() {}
 
-// Sample returns the texel of t at the normalized coordinates uv,
-// filtered as s says. Only fragment shaders can call it.
-func Sample(t Texture2D, s Sampler, uv Vec2[float32]) Vec4[float32] { return Vec4[float32]{} }

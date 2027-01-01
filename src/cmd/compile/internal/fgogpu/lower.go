@@ -528,10 +528,6 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 			f.Resources = append(f.Resources, r)
 			continue
 		case KTexture, KSampler:
-			if dir.Stage == Kernel {
-				c.errorf(paramPos(i), "parameter %s: textures and samplers are only supported in shaders", p.Name())
-				continue
-			}
 			k := RTexture
 			if t.Kind == KSampler {
 				k = RSampler
@@ -799,31 +795,32 @@ func (c *compiler) segments(goT types2.Type, t *Type, goOff, gpuOff int, out [][
 }
 
 // helperKey identifies a lowered helper: the Go function and, for a
-// helper with gpu.Buffer parameters, the entry point buffers they are
-// bound to.
+// helper with gpu.Buffer, gpu.Texture2D or gpu.Sampler parameters, the
+// entry point resources they are bound to.
 type helperKey struct {
-	obj  *types2.Func
-	bufs string
+	obj *types2.Func
+	res string
 }
 
 // helper lowers the same-package function obj, called from GPU code.
 //
-// bufs are the entry point buffer parameters passed for obj's
-// gpu.Buffer parameters, in order. Such a helper is specialized for
-// them: each buffer parameter is bound to its entry point buffer, so the
-// lowered helper refers to that buffer directly and its Params hold only
-// its value parameters. SPIR-V's logical addressing does not allow
-// pointers to storage buffers as function parameters, and GLSL and WGSL
-// buffers are globals, so this lets every backend use the buffer the
-// way the entry point does.
-func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []*Var) *Func {
+// res are the entry point resource parameters passed for obj's
+// gpu.Buffer, gpu.Texture2D and gpu.Sampler parameters, in order. Such a
+// helper is specialized for them: each resource parameter is bound to
+// its entry point resource, so the lowered helper refers to that
+// resource directly and its Params hold only its value parameters.
+// SPIR-V's logical addressing does not allow pointers to storage
+// buffers as function parameters, and GLSL and WGSL resources are
+// globals (GLSL has no separate samplers to pass), so this lets every
+// backend use the resource the way the entry point does.
+func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, res []*Var) *Func {
 	key := helperKey{obj: obj}
-	if len(bufs) > 0 {
+	if len(res) > 0 {
 		var b strings.Builder
-		for _, v := range bufs {
+		for _, v := range res {
 			fmt.Fprintf(&b, "%p,", v)
 		}
-		key.bufs = b.String()
+		key.res = b.String()
 	}
 	if h := c.helpers[key]; h != nil {
 		return h
@@ -882,7 +879,7 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []
 		pnodes = append(pnodes, fd.Type.ParamList[i].Pos())
 	}
 	ok := true
-	nbuf := 0
+	nres := 0
 	for i, p := range params {
 		t, why := c.typeOf(p.Type())
 		if t == nil {
@@ -890,9 +887,9 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []
 			ok = false
 			continue
 		}
-		if t.Kind == KBuffer && nbuf < len(bufs) {
-			l.vars[p] = bufs[nbuf]
-			nbuf++
+		if isResource(t) && nres < len(res) {
+			l.vars[p] = res[nres]
+			nres++
 			continue
 		}
 		if !t.IsValue() {
@@ -938,6 +935,13 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []
 	h.Body = body
 	c.helpers[key] = h
 	return h
+}
+
+// isResource reports whether t is a resource type: a helper's
+// parameters of such types are bound to the entry point's resources
+// rather than passed.
+func isResource(t *Type) bool {
+	return t.Kind == KBuffer || t.Kind == KTexture || t.Kind == KSampler
 }
 
 // reach returns the helpers f calls, directly or not, callees first.
@@ -1899,6 +1903,7 @@ var intrinsics = map[string]int{
 	"Pow": 2, "Min": 2, "Max": 2, "Clamp": 3, "Mix": 3,
 	"Length": 1, "Normalize": 1, "Cross": 2,
 	"AtomicAdd": 3, "Barrier": 0, "Sample": 3,
+	"SampleLevel": 4, "SampleGrad": 5, "Load": 3, "TextureSize": 2,
 	// methods
 	"Vec.Add": 2, "Vec.Sub": 2, "Vec.Mul": 2, "Vec.Div": 2, "Vec.Scale": 2, "Vec.Dot": 2,
 	"Mat4.MulVec": 2, "Mat4.Mul": 2,
@@ -1985,23 +1990,23 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 		c.errorf(x.Pos(), "calls to package %s are not supported in GPU code", fobj.Pkg().Name())
 		return nil
 	}
-	// gpu.Buffer arguments select the helper's specialization rather
-	// than being passed; see helper.
-	var bufs []*Var
+	// gpu.Buffer, gpu.Texture2D and gpu.Sampler arguments select the
+	// helper's specialization rather than being passed; see helper.
+	var res []*Var
 	vals := args[:0:0]
 	for _, a := range args {
-		if a.Type().Kind != KBuffer {
+		if !isResource(a.Type()) {
 			vals = append(vals, a)
 			continue
 		}
-		r, ok := a.(*Ref)
-		if !ok || r.V.Res == nil || r.V.Res.Kind != RBuffer {
-			c.errorf(x.Pos(), "a gpu.Buffer argument to %s must be a gpu.Buffer parameter", fobj.Name())
+		if !l.isResourceRef(a) {
+			name := resourceTypeName(a.Type())
+			c.errorf(x.Pos(), "a %s argument to %s must be a %s parameter", name, fobj.Name(), name)
 			return nil
 		}
-		bufs = append(bufs, r.V)
+		res = append(res, a.(*Ref).V)
 	}
-	h := c.helper(x.Pos(), fobj, l.entry, bufs)
+	h := c.helper(x.Pos(), fobj, l.entry, res)
 	if h == nil {
 		return nil
 	}
@@ -2011,6 +2016,34 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 	call := &Call{Fn: h, Args: vals}
 	c.pos[call] = x.Pos()
 	return call
+}
+
+// isResourceRef reports whether e names one of the entry point's
+// resource parameters (passed down through helpers unchanged).
+func (l *fn) isResourceRef(e Expr) bool {
+	r, ok := e.(*Ref)
+	if !ok || r.V.Res == nil {
+		return false
+	}
+	switch r.V.Res.Kind {
+	case RBuffer:
+		return e.Type().Kind == KBuffer
+	case RTexture:
+		return e.Type().Kind == KTexture
+	case RSampler:
+		return e.Type().Kind == KSampler
+	}
+	return false
+}
+
+func resourceTypeName(t *Type) string {
+	switch t.Kind {
+	case KTexture:
+		return "gpu.Texture2D"
+	case KSampler:
+		return "gpu.Sampler"
+	}
+	return "gpu.Buffer"
 }
 
 func derefRecv(t types2.Type) types2.Type {
@@ -2037,16 +2070,19 @@ func (l *fn) intrinsic(x *syntax.CallExpr, name string, args []Expr, goResult ty
 		}
 	}
 	switch name {
-	case "Sample":
-		if l.entry.Stage != Fragment {
-			c.errorf(x.Pos(), "gpu.Sample is only available in a fragment shader")
+	case "Sample", "SampleLevel", "SampleGrad", "Load", "TextureSize":
+		if name == "Sample" && l.entry.Stage != Fragment {
+			if l.f != l.entry {
+				c.errorf(x.Pos(), "gpu.Sample is only available in a fragment shader, but %s is called from the GPU %s %s (use gpu.SampleLevel)", l.f.GoName, l.entry.Stage, l.entry.GoName)
+			} else {
+				c.errorf(x.Pos(), "gpu.Sample is only available in a fragment shader (use gpu.SampleLevel)")
+			}
 			return nil
 		}
-		if _, ok := args[0].(*Ref); !ok {
-			return nil
-		}
-		if _, ok := args[1].(*Ref); !ok {
-			return nil
+		for _, a := range args {
+			if (a.Type().Kind == KTexture || a.Type().Kind == KSampler) && !l.isResourceRef(a) {
+				return nil
+			}
 		}
 	case "Barrier":
 		if l.entry.Stage != Kernel {
@@ -2257,9 +2293,17 @@ func describe(f *Func, c *compiler) string {
 		for _, in := range f.Inputs {
 			inputs[in.Var] = in
 		}
+		slots := mslSlots(f)
 		for _, v := range c.entryParams(f) {
-			if v.Res != nil {
-				args = append(args, fmt.Sprintf("b%d,%d", v.Res.Binding, stride(v.Res.Type)))
+			if r := v.Res; r != nil {
+				switch r.Kind {
+				case RTexture:
+					args = append(args, fmt.Sprintf("t%d,%d", r.Binding, slots[r]))
+				case RSampler:
+					args = append(args, fmt.Sprintf("m%d,%d", r.Binding, slots[r]))
+				default:
+					args = append(args, fmt.Sprintf("b%d,%d", r.Binding, stride(r.Type)))
+				}
 				continue
 			}
 			in := inputs[v]
@@ -2284,10 +2328,27 @@ func describe(f *Func, c *compiler) string {
 	put("glsl", GLSL(f))
 	put("wgsl", WGSL(f))
 	if f.Stage == Kernel {
-		put("opencl", OpenCL(f))
-		put("ptx", PTX(f))
+		if usesTextures(f) {
+			// OpenCL C and PTX are not generated for kernels that take
+			// textures or samplers yet.
+			put("textures", "1")
+		} else {
+			put("opencl", OpenCL(f))
+			put("ptx", PTX(f))
+		}
 	}
 	return b.String()
+}
+
+// usesTextures reports whether the entry point f takes a texture or a
+// sampler.
+func usesTextures(f *Func) bool {
+	for _, r := range f.Resources {
+		if r.Kind == RTexture || r.Kind == RSampler {
+			return true
+		}
+	}
+	return false
 }
 
 // shaderArgs encodes how host code binds each parameter of the shader
