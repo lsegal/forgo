@@ -110,6 +110,7 @@ const (
 	opLogicalEqual         = 164
 	opLogicalNotEqual      = 165
 	opLogicalNot           = 168
+	opSelect               = 169
 	opIEqual               = 170
 	opINotEqual            = 171
 	opUGreaterThan         = 172
@@ -1033,6 +1034,9 @@ func (s *spv) binary(e *Binary) uint32 {
 	case syntax.Div:
 		op = pick(opSDiv, opUDiv, opFDiv)
 	case syntax.Rem:
+		if remNeedsFix(e) {
+			return s.spvRem(t, x, y)
+		}
 		op = pick(opSRem, opUMod, 0)
 	case syntax.And:
 		op = opBitwiseAnd
@@ -1042,10 +1046,14 @@ func (s *spv) binary(e *Binary) uint32 {
 		op = opBitwiseXor
 	case syntax.AndNot:
 		return s.op(opBitwiseAnd, t, x, s.op(opNot, t, y))
-	case syntax.Shl:
+	case syntax.Shl, syntax.Shr:
 		op = opShiftLeftLogical
-	case syntax.Shr:
-		op = pick(opShiftRightArithmetic, opShiftRightLogical, 0)
+		if e.Op == syntax.Shr {
+			op = pick(opShiftRightArithmetic, opShiftRightLogical, 0)
+		}
+		if shiftNeedsGuard(e) {
+			return s.spvShift(e, op, t, x, y)
+		}
 	case syntax.Eql:
 		if k == KBool {
 			op = opLogicalEqual
