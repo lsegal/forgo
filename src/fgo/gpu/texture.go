@@ -15,10 +15,16 @@ import "math"
 // lower precision, so its results can differ in the last bits.
 
 // Sample returns the texel of t at the normalized coordinates uv,
-// filtered as s says. The GPU picks the mip level from how fast uv
-// changes between neighboring pixels, so only fragment shaders can call
-// it, also through helpers; other GPU code uses SampleLevel or
-// SampleGrad.
+// filtered as s says. It picks the mip level from how uv changes between
+// neighboring fragments, so only fragment shaders can call it, also
+// through helpers; other GPU code uses SampleLevel or SampleGrad. For
+// the same reason, call it only where control flow is uniform: not after
+// a return, or inside an if or a loop, that depends on the varyings,
+// FragCoord, or data read from a Buffer or with Sample. Uniform structs
+// and constants are uniform. The compiler reports a Sample, called
+// directly or through helpers, that is not in uniform control flow,
+// following WGSL's uniformity rules; sample before the condition and use
+// the result in it instead.
 func Sample(t Texture2D, s Sampler, uv Vec2[float32]) Vec4[float32] {
 	return t.sample(s, uv)
 }
