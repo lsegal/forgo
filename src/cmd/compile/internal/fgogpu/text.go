@@ -179,7 +179,13 @@ func (t *text) typ(ty *Type) string {
 			return t.clArrayName(ty)
 		}
 		if t.lang == langGLSL {
-			return fmt.Sprintf("%s[%d]", t.typ(ty.Elem), ty.N)
+			// The outermost dimension comes first: [2][3]T is T[2][3].
+			dims := ""
+			for ty.Kind == KArray {
+				dims += fmt.Sprintf("[%d]", ty.N)
+				ty = ty.Elem
+			}
+			return t.typ(ty) + dims
 		}
 		return fmt.Sprintf("array<%s, %d>", t.typ(ty.Elem), ty.N)
 	case KStruct:

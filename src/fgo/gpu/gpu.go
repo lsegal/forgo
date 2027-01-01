@@ -75,6 +75,33 @@
 // varyings in it; its other struct parameters are uniform blocks. It
 // returns the color, a Vec4[float32].
 //
+// A uniform struct is passed in a uniform buffer: var<uniform> in WGSL,
+// a std140 uniform block in GLSL, the Uniform storage class in SPIR-V
+// and a constant reference in MSL. Its layout there is std140's, the
+// layout of WGSL's uniform address space: array elements and nested
+// structs start at multiples of 16 bytes, so a [8]float32 takes 128
+// bytes. Go types need no padding for it; host code packs the values
+// field by field. A uniform struct larger than MaxUniformBufferSize
+// (16 KiB, what Vulkan guarantees) is passed in a read-only storage
+// buffer instead, with the std430 layout.
+//
+// By default a vertex shader's resources (uniform structs, Buffers,
+// textures and samplers) are in bind group (descriptor set) 0 and a
+// fragment shader's in bind group 1, at bindings 0, 1, ... in parameter
+// order; in GLSL a fragment shader's bindings start at 8. The directive
+// can place them: group(N) puts them all in group N, binding(N)
+// numbers them from N, and group(p=N) and binding(p=N) place the
+// parameter p, the parameters after it continuing from its binding:
+//
+//	//fgo:fragment group(0) binding(4) binding(shadow=9)
+//
+// Two resources in the same place are a compile error. GLSL has no
+// groups and uses only the binding. Bindings reports where every
+// parameter ended up in a backend's code, with each uniform struct's
+// size and field offsets, and Binding.Append packs a value into the
+// buffer a uniform struct is read from, for programs that load the code
+// from Source themselves.
+//
 // NewPipeline pairs a vertex shader with a fragment shader. The compiler
 // checks the pair: the fragment shader's varyings must be exactly the
 // vertex shader's, so a mismatch is a compile error rather than a

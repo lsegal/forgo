@@ -1717,7 +1717,9 @@ func main() {
   uniformity rules, which WebGPU enforces and which on other backends
   avoid hangs and wrong results.
 - **Shaders.** A vertex shader's scalar and vector parameters are its
-  attributes. Its struct parameters are uniform blocks, and its `Buffer`,
+  attributes. Its struct parameters are uniform buffers (std140: array
+  elements and nested structs start at 16-byte multiples; over 16 KiB
+  they stay read-only storage buffers), and its `Buffer`,
   `Texture2D` and `Sampler` parameters are resources. It returns the clip
   position and, optionally, a struct of varyings. A fragment shader reads
   those varyings in its first parameter and returns its color.
@@ -1742,8 +1744,13 @@ func main() {
   gives the entry point name for loading it into your own Vulkan,
   OpenGL or WebGPU code. Resources are bound in parameter order. A kernel's
   value parameters and its buffers' lengths come last, in one read-only
-  storage block. Fragment shaders use descriptor set (or bind group) 1;
-  in GLSL their bindings start at 8. `gpu.Source(kernel, gpu.OpenCL)`
+  storage block. By default fragment shaders use descriptor set (or bind
+  group) 1, and in GLSL their bindings start at 8; a shader's directive
+  can place them instead (`//fgo:fragment group(0) binding(4)`, or per
+  parameter `binding(tex=9)`), and clashes are compile errors.
+  `gpu.Bindings(fn, gpu.WGSL)` reports every parameter's kind, group,
+  binding, size and field offsets, and `Binding.Append` packs a uniform
+  struct's buffer. `gpu.Source(kernel, gpu.OpenCL)`
   returns OpenCL C 1.2 for `clCreateProgramWithSource`: the kernel takes
   each buffer as a `__global` pointer, then the parameter block as a
   `__global const` pointer, in that same order, with the same layout.
