@@ -144,11 +144,11 @@ var filemap = map[string]action{
 		renameSelectors(f, "ArgList->Args")
 		fixFSet(f)
 	},
-	"errors_test.go": func(f *ast.File) { renameIdents(f, "nopos->noposn") },
-	"errsupport.go":  nil,
-	"forgo_query.go": nil,
+	"errors_test.go":   func(f *ast.File) { renameIdents(f, "nopos->noposn") },
+	"errsupport.go":    nil,
+	"forgo_query.go":   nil,
 	"forgo_untyped.go": nil,
-	"gccgosizes.go":  nil,
+	"gccgosizes.go":    nil,
 	"gcsizes.go": func(f *ast.File) {
 		renameIdents(f, "IsSyncAtomicAlign64->_IsSyncAtomicAlign64", "IsSyncAtomicAlign128->_IsSyncAtomicAlign128")
 	},
