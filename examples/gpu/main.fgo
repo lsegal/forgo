@@ -155,8 +155,13 @@ func main() {
 	for _, b := range []gpu.Backend{gpu.SPIRV, gpu.MSL, gpu.GLSL, gpu.WGSL} {
 		fmt.Printf("%s: vertex shader %d bytes, fragment shader %d bytes\n", b, len(p.VertexSource(b)), len(p.FragmentSource(b)))
 	}
-	if dev, err := gpu.Metal(); err == nil {
-		draw(dev, p)
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"Metal", gpu.Metal}, {"Vulkan", gpu.Vulkan}, {"WebGPU", gpu.WebGPU}} {
+		if dev, err := d.open(); err == nil {
+			draw(d.name, dev, p)
+		}
 	}
 	wgsl, _ := gpu.Source(saxpy, gpu.WGSL)
 	fmt.Println("saxpy in WGSL:")
@@ -164,9 +169,9 @@ func main() {
 }
 
 // draw renders one triangle covering an 8×8 target with the pipeline p on
-// dev, textured with a texture whose left half is red and right half
-// blue, and prints the image.
-func draw(dev *gpu.Device, p *gpu.Pipeline) {
+// dev, named name, textured with a texture whose left half is red and
+// right half blue, and prints the image.
+func draw(name string, dev *gpu.Device, p *gpu.Pipeline) {
 	positions := gpu.Buffer[gpu.Vec3[float32]]{{X: -1, Y: -1}, {X: 3, Y: -1}, {X: -1, Y: 3}}
 	white := gpu.Vec4[float32]{X: 1, Y: 1, Z: 1, W: 1}
 	colors := gpu.Buffer[gpu.Vec4[float32]]{white, white, white}
@@ -187,7 +192,7 @@ func draw(dev *gpu.Device, p *gpu.Pipeline) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Println("drawn on Metal:")
+	fmt.Printf("drawn on %s:\n", name)
 	for y := range target.H {
 		var row strings.Builder
 		for x := range target.W {
