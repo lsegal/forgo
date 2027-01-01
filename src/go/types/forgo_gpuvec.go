@@ -25,8 +25,8 @@ package types
 
 import (
 	"go/ast"
-	"go/token"
 	"go/constant"
+	"go/token"
 	. "internal/types/errors"
 )
 
