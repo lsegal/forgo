@@ -90,6 +90,62 @@ const (
 	MirrorRepeat                    // the texture, repeated and mirrored every other time
 )
 
+// BlendMode is how Pipeline.Draw combines the color src that the
+// fragment shader writes with the target pixel dst underneath it. Each
+// mode computes the pixel's new color and alpha, with components in
+// [0, 1], from src and dst, and clamps the result to [0, 1].
+type BlendMode int
+
+const (
+	// BlendNone replaces dst with src.
+	BlendNone BlendMode = iota
+	// BlendAlpha draws src, whose color is not multiplied by its alpha,
+	// over dst: color = src.rgb*src.a + dst.rgb*(1-src.a) and
+	// alpha = src.a + dst.a*(1-src.a).
+	BlendAlpha
+	// BlendPremultiplied draws src, whose color is already multiplied by
+	// its alpha, over dst: color = src.rgb + dst.rgb*(1-src.a) and
+	// alpha = src.a + dst.a*(1-src.a).
+	BlendPremultiplied
+	// BlendAdd adds src to dst: color = src.rgb + dst.rgb and
+	// alpha = src.a + dst.a.
+	BlendAdd
+)
+
+// blendFactor is a factor of a blend equation, which every device
+// spells its own way.
+type blendFactor int
+
+const (
+	blendZero blendFactor = iota
+	blendOne
+	blendSrcAlpha
+	blendOneMinusSrcAlpha
+)
+
+// blendState is a blend mode as blend equations for the devices: each
+// of color and alpha is src*src factor + dst*dst factor.
+type blendState struct {
+	enabled            bool
+	srcColor, dstColor blendFactor
+	srcAlpha, dstAlpha blendFactor
+}
+
+// state returns the blend equations of b, which must be valid.
+func (b BlendMode) state() blendState {
+	switch b {
+	case BlendAlpha:
+		return blendState{true, blendSrcAlpha, blendOneMinusSrcAlpha, blendOne, blendOneMinusSrcAlpha}
+	case BlendPremultiplied:
+		return blendState{true, blendOne, blendOneMinusSrcAlpha, blendOne, blendOneMinusSrcAlpha}
+	case BlendAdd:
+		return blendState{true, blendOne, blendOne, blendOne, blendOne}
+	}
+	return blendState{}
+}
+
+func (b BlendMode) valid() bool { return b >= BlendNone && b <= BlendAdd }
+
 // Args binds values to the parameters of a vertex or fragment shader for
 // Pipeline.Draw. Make one with VertexArgs or FragmentArgs.
 type Args struct {
@@ -123,6 +179,7 @@ func shaderArgs(fn any, stage string, args []any) Args {
 // drawCall is one Pipeline.Draw for a device to run.
 type drawCall struct {
 	pipe     *Pipeline
+	blend    BlendMode // pipe.Blend when Draw was called
 	target   *Target
 	vertices int
 	vertex   []any // one per p.vertex.args entry; nil for varyings
@@ -144,7 +201,10 @@ func (p *Pipeline) Draw(d *Device, t *Target, vertices int, v, f Args) error {
 	if vertices < 0 {
 		return errors.New("gpu: negative vertex count")
 	}
-	dc := &drawCall{pipe: p, target: t, vertices: vertices}
+	if !p.Blend.valid() {
+		return errors.New("gpu: unknown blend mode " + strconv.Itoa(int(p.Blend)))
+	}
+	dc := &drawCall{pipe: p, blend: p.Blend, target: t, vertices: vertices}
 	var err error
 	if dc.vertex, err = bindArgs(p.vertex, v, vertices); err != nil {
 		return err

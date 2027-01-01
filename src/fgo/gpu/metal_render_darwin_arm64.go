@@ -23,7 +23,18 @@ const (
 	mtlVertexFormatFloat        = 28 // Float2, Float3, Float4 follow
 	mtlVertexFormatInt          = 32 // likewise
 	mtlVertexFormatUInt         = 36 // likewise
+	mtlBlendOperationAdd        = 0
 )
+
+// mtlBlendFactors maps blendFactor to MTLBlendFactor.
+var mtlBlendFactors = [...]uintptr{blendZero: 0, blendOne: 1, blendSrcAlpha: 4, blendOneMinusSrcAlpha: 5}
+
+// A renderKey names a Metal render pipeline state: a Pipeline's shaders
+// with a blend mode.
+type renderKey struct {
+	p     *Pipeline
+	blend BlendMode
+}
 
 // mtlAddressModes maps AddressMode to MTLSamplerAddressMode.
 var mtlAddressModes = [...]uintptr{ClampToEdge: 0, Repeat: 2, MirrorRepeat: 3}
@@ -33,11 +44,13 @@ var mtlAddressModes = [...]uintptr{ClampToEdge: 0, Repeat: 2, MirrorRepeat: 3}
 // match metalAttributeBuffer in cmd/compile/internal/fgogpu.
 const metalAttributeBuffer = 30
 
-// renderPipeline returns the Metal render pipeline state for p.
-func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
+// renderPipeline returns the Metal render pipeline state for p drawing
+// with the blend mode blend.
+func (m *metalDevice) renderPipeline(p *Pipeline, blend BlendMode) (uintptr, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if ps, ok := m.renders[p]; ok {
+	key := renderKey{p, blend}
+	if ps, ok := m.renders[key]; ok {
 		return ps, nil
 	}
 	defer autoreleasePool()()
@@ -58,6 +71,15 @@ func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
 	msg(desc, "setFragmentFunction:", ffn)
 	ca := msg(msg(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
 	msg(ca, "setPixelFormat:", mtlPixelFormatRGBA8Unorm)
+	if bs := blend.state(); bs.enabled {
+		msg(ca, "setBlendingEnabled:", 1)
+		msg(ca, "setRgbBlendOperation:", mtlBlendOperationAdd)
+		msg(ca, "setAlphaBlendOperation:", mtlBlendOperationAdd)
+		msg(ca, "setSourceRGBBlendFactor:", mtlBlendFactors[bs.srcColor])
+		msg(ca, "setDestinationRGBBlendFactor:", mtlBlendFactors[bs.dstColor])
+		msg(ca, "setSourceAlphaBlendFactor:", mtlBlendFactors[bs.srcAlpha])
+		msg(ca, "setDestinationAlphaBlendFactor:", mtlBlendFactors[bs.dstAlpha])
+	}
 	var vd uintptr
 	for _, l := range p.vertex.args {
 		if l.kind != 'a' {
@@ -91,7 +113,7 @@ func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
 	if ps == 0 {
 		return 0, errors.New("gpu: creating the Metal render pipeline for " + p.vertex.name + " and " + p.fragment.name + ": " + nsError(errp).Error())
 	}
-	m.renders[p] = ps
+	m.renders[key] = ps
 	return ps, nil
 }
 
@@ -111,7 +133,7 @@ func (m *metalDevice) texture(w, h int, pix []byte, usage uintptr) (uintptr, err
 }
 
 func (m *metalDevice) draw(dc *drawCall) error {
-	ps, err := m.renderPipeline(dc.pipe)
+	ps, err := m.renderPipeline(dc.pipe, dc.blend)
 	if err != nil {
 		return err
 	}

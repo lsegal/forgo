@@ -138,7 +138,7 @@ type metalDevice struct {
 	dev, queue uintptr
 	mu         sync.Mutex
 	pipelines  map[*program]uintptr
-	renders    map[*Pipeline]uintptr
+	renders    map[renderKey]uintptr
 }
 
 var (
@@ -157,7 +157,7 @@ func Metal() (*Device, error) {
 			metalErr = errors.New("gpu: no Metal device")
 			return
 		}
-		m := &metalDevice{dev: dev, queue: msg(dev, "newCommandQueue"), pipelines: map[*program]uintptr{}, renders: map[*Pipeline]uintptr{}}
+		m := &metalDevice{dev: dev, queue: msg(dev, "newCommandQueue"), pipelines: map[*program]uintptr{}, renders: map[renderKey]uintptr{}}
 		name := goString(msg(msg(dev, "name"), "UTF8String"))
 		metalDev = &Device{name: "metal: " + name, run: m.run, compile: m.compile, draw: m.draw}
 	})

@@ -165,8 +165,18 @@ func Launch8[A, B, C, E, F, G, H, I any](d *Device, threads Size, k func(A, B, C
 //	err = p.Draw(dev, target, len(positions),
 //		gpu.VertexArgs(vert, positions, colors, transform),
 //		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Linear}))
+//
+// Set Blend to blend what the fragment shader writes with the target's
+// pixels instead of replacing them:
+//
+//	p.Blend = gpu.BlendAlpha
 type Pipeline struct {
 	vertex, fragment *program
+
+	// Blend is how a draw combines the fragment shader's color with the
+	// target pixel underneath. The zero value, BlendNone, replaces the
+	// pixel.
+	Blend BlendMode
 }
 
 // NewPipeline pairs the vertex shader vertex with the fragment shader
@@ -185,7 +195,7 @@ func NewPipeline(vertex, fragment any) (*Pipeline, error) {
 	if v.stage != "vertex" || f.stage != "fragment" {
 		return nil, errors.New("gpu: NewPipeline needs a vertex and a fragment shader")
 	}
-	return &Pipeline{v, f}, nil
+	return &Pipeline{vertex: v, fragment: f}, nil
 }
 
 // Compile compiles the pipeline's shaders for d, reporting whatever the
