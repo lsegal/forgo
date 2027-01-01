@@ -58,6 +58,12 @@ func (l *fn) structList(list []Stmt, loops int) (out []Stmt, pending []*jumpTarg
 	for i, s := range list {
 		o, p := l.structStmt(s, loops)
 		out = append(out, o...)
+		if len(o) > 0 {
+			if _, ok := o[len(o)-1].(*Branch); ok {
+				// The rest of list cannot run.
+				return out, union(pending, p)
+			}
+		}
 		if len(p) > 0 && i+1 < len(list) {
 			rest, rp := l.structList(list[i+1:], loops)
 			if len(rest) > 0 {
@@ -389,7 +395,7 @@ func (l *fn) returnStmt(s *syntax.ReturnStmt) []Stmt {
 		for _, v := range l.named {
 			exprs = append(exprs, &Ref{V: v})
 		}
-	case l.results > 1 && len(results) == 1:
+	case l.nresults > 1 && len(results) == 1:
 		// return f(), where f has results of the same types.
 		e := l.expr(results[0])
 		if e == nil {
@@ -398,7 +404,7 @@ func (l *fn) returnStmt(s *syntax.ReturnStmt) []Stmt {
 		if e.Type() == l.f.Result {
 			return []Stmt{&Return{Results: []Expr{e}}}
 		}
-		out, exprs = l.unpack(results[0].Pos(), e, l.results)
+		out, exprs = l.unpack(results[0].Pos(), e, l.nresults)
 		if exprs == nil {
 			return nil
 		}
@@ -407,7 +413,7 @@ func (l *fn) returnStmt(s *syntax.ReturnStmt) []Stmt {
 			exprs = append(exprs, l.expr(x))
 		}
 	}
-	if l.results > 1 {
+	if l.nresults > 1 {
 		for _, e := range exprs {
 			if e == nil {
 				return nil

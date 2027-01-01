@@ -428,12 +428,9 @@ func main() {
 		fmt.Println("ok")
 		return
 	}
-	for _, k := range []struct {
-		name string
-		fn   any
-	}{{"switches", switches}, {"labels", labels}, {"multi", multi}} {
-		dump(k.name, "comp", func(b gpu.Backend) (string, error) { return gpu.Source(k.fn, b) })
-	}
+	dump("switches", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(switches, b) })
+	dump("labels", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(labels, b) })
+	dump("multi", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(multi, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
 	fmt.Println("ok")

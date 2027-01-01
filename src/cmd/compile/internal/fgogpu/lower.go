@@ -425,9 +425,9 @@ type fn struct {
 	loops  int
 	depth  int // nesting of blocks; the function body is 1
 
-	// results is the number of results a helper returns: with more
+	// nresults is the number of results a helper returns: with more
 	// than one, its Result is a struct of them (see resultsType).
-	results int
+	nresults int
 	// targets are the loops and switches around the statement being
 	// lowered, innermost last.
 	targets []*jumpTarget
@@ -935,8 +935,8 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []
 			break
 		}
 		h.Result = st
-		l.results = sig.Results().Len()
-		for i := range l.results {
+		l.nresults = sig.Results().Len()
+		for i := range l.nresults {
 			r := sig.Results().At(i)
 			if r.Name() == "" {
 				continue
