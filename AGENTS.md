@@ -973,10 +973,17 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   `LaunchN`, the CPU device, the Metal device
   (`metal_darwin_arm64.go`), the Vulkan device (`vulkan.go`) and the
   CUDA device (`cuda.go`). `render.go` holds `Target`,
-  `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`, and
-  `metal_render_darwin_arm64.go` draws on Metal. A shader's descriptor
+  `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`;
+  `metal_render_darwin_arm64.go`, `vulkan_render.go` and
+  `webgpu_render_js.go` draw on Metal, Vulkan and WebGPU. Each uploads
+  the `Target`, renders into it with a load/store render pass, and
+  copies it back. Clip space is Metal's on every device: the SPIR-V
+  backend negates the vertex position's y (`spv.flipY`) rather than the
+  Vulkan device flipping its viewport. A shader's descriptor
   carries an `args` record per parameter with its Metal slot
-  (`fgogpu.shaderArgs`, `mslSlots`); vertex attribute `i` is read from
+  (`fgogpu.shaderArgs`, `mslSlots`) and a `bind` record with its SPIR-V
+  and WGSL binding (`fgogpu.shaderBindings`), which Vulkan and WebGPU
+  use; vertex attribute `i` is read from
   Metal vertex buffer 30-`i`. The Metal device calls objc_msgSend through
   `runtime/sys_darwin.go`'s `fgo_gpu_syscalln`, the way
   `crypto/x509/internal/macos` does. The
@@ -985,8 +992,11 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   `vkCall`, which wrap `cLibrary`, `cSymbol` and `cCall`: cgo and dlopen
   on Linux (`ccall_linux.go`, so `fgo/gpu` is in cmd/dist's
   `cgoPackages`), `syscall.SyscallN` on Windows (`ccall_windows.go`).
-  Every kernel binding is a storage buffer in descriptor set 0. It runs
-  kernels only; it has no `draw`. The CUDA device (`cuda.go`) loads the
+  Every kernel binding is a storage buffer in descriptor set 0. It
+  draws with a render pass (Vulkan 1.1 has no dynamic rendering) and a
+  graphics pipeline whose descriptor sets 0 and 1 hold the vertex and
+  fragment shaders' resources; uniform blocks are read-only storage
+  buffers. The CUDA device (`cuda.go`) loads the
   CUDA driver the same way, loads each kernel's PTX with
   `cuModuleLoadDataEx` in its primary context (cached per program), and
   launches it with one device pointer per buffer in binding order, then
