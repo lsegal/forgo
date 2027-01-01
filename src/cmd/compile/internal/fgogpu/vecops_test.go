@@ -102,8 +102,8 @@ type Params struct {
 
 const (
 	nf = 24
-	ni = 16
-	nu = 12
+	ni = 17
+	nu = 13
 )
 
 // vecops computes, for invocation i, every operator on vectors a and b
@@ -176,6 +176,7 @@ func vecops(fo gpu.Buffer[gpu.Vec4[float32]], io gpu.Buffer[gpu.Vec4[int32]], uo
 	io[o+13] = h
 	io[o+14] = gpu.Convert4[int32](a)
 	io[o+15] = gpu.Convert4[int32](e)
+	io[o+16] = c>>gpu.Convert4[int32](f%64) + c<<gpu.Convert4[int32](e%40)
 
 	o = i * nu
 	uo[o+0] = e + f
@@ -195,6 +196,7 @@ func vecops(fo gpu.Buffer[gpu.Vec4[float32]], io gpu.Buffer[gpu.Vec4[int32]], uo
 	uo[o+9] = k
 	uo[o+10] = 7 - e
 	uo[o+11] = gpu.Splat4(e.W) ^ f.WZYX()
+	uo[o+12] = e>>f | e<<(f%40)
 }
 
 // The same arithmetic, part by part.
@@ -259,6 +261,9 @@ func want(a, b gpu.Vec4[float32], c, d gpu.Vec4[int32], e, f gpu.Vec4[uint32], p
 		h,
 		{int32(a.X), int32(a.Y), int32(a.Z), int32(a.W)},
 		{int32(e.X), int32(e.Y), int32(e.Z), int32(e.W)},
+		each4i(each4i(c, gpu.Vec4[int32]{int32(f.X % 64), int32(f.Y % 64), int32(f.Z % 64), int32(f.W % 64)}, func(x, y int32) int32 { return x >> y }),
+			each4i(c, gpu.Vec4[int32]{int32(e.X % 40), int32(e.Y % 40), int32(e.Z % 40), int32(e.W % 40)}, func(x, y int32) int32 { return x << y }),
+			func(x, y int32) int32 { return x + y }),
 	}
 	hx, hy, hz := hashPart(e.X, e.Y, e.Z)
 	us = []gpu.Vec4[uint32]{
@@ -274,6 +279,7 @@ func want(a, b gpu.Vec4[float32], c, d gpu.Vec4[int32], e, f gpu.Vec4[uint32], p
 		each4u(e, f, func(x, y uint32) uint32 { return x * y >> 3 & 0xffff }),
 		each4u(e, e, func(x, _ uint32) uint32 { return 7 - x }),
 		each4u(gpu.Vec4[uint32]{e.W, e.W, e.W, e.W}, gpu.Vec4[uint32]{f.W, f.Z, f.Y, f.X}, func(x, y uint32) uint32 { return x ^ y }),
+		each4u(e, f, func(x, y uint32) uint32 { return x>>y | x<<(y%40) }),
 	}
 	return
 }
