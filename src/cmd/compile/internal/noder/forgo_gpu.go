@@ -27,6 +27,10 @@ import (
 // Both can also be passed to gpu.Source, gpu.EntryPoint,
 // gpu.WorkgroupSize and gpu.Bindings.
 //
+// GPU code can call the exported functions of other packages, which
+// their packages lower with fgogpu.ExportLibrary when they import fgo/gpu
+// or such a package, and put in their export data.
+//
 // For each GPU function it adds
 //
 //	var _ = gpu.Register(fn, "<generated code>")
@@ -45,7 +49,7 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 	}
 	importsGPU := false
 	for _, imp := range pkg.Imports() {
-		if imp.Path() == fgogpu.GPUPkg {
+		if imp.Path() == fgogpu.GPUPkg || forgoGPULibrary(imp.Path()) != "" {
 			importsGPU = true
 		}
 	}
@@ -57,7 +61,15 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 	}
 
 	sizes := types2.SizesFor("gc", buildcfg.GOARCH)
-	entries, errs := fgogpu.Compile(info, sizes, files, forgoGPUDirective)
+	// Lower the functions that GPU code of other packages can call. The
+	// standard library's functions have float64 signatures, and fgo/gpu's
+	// are intrinsics.
+	if importsGPU && !base.Flag.Std && pkg.Name() != "main" && pkg.Path() != fgogpu.GPUPkg {
+		forgoExport.gpu = fgogpu.ExportLibrary(pkg, info, sizes, files, forgoGPULibrary, func(pos syntax.Pos) string {
+			return fmt.Sprintf("%s:%d:%d", trimFilename(pos.Base()), pos.RelLine(), pos.RelCol())
+		})
+	}
+	entries, errs := fgogpu.Compile(pkg, info, sizes, files, forgoGPUDirective, forgoGPULibrary)
 	for _, e := range errs {
 		errorAt(e.Pos, "%s", e.Msg)
 	}
@@ -262,6 +274,17 @@ func forgoGPUShaderArgs(info *types2.Info, e *fgogpu.Entry, call *syntax.CallExp
 			errorAt(a.Pos(), "cannot bind a value of type %s to parameter %s (%s) of GPU %s shader %s", types2.TypeString(at, qual), p.Name(), pt, e.Stage, e.Obj.Name())
 		}
 	}
+}
+
+// forgoGPULibrary returns the GPU code that the export data of the
+// imported package with the given path has for GPU code of other packages
+// to call (see fgogpu.ExportLibrary), or "".
+func forgoGPULibrary(path string) string {
+	imp, err := openImport(path)
+	if err != nil {
+		return ""
+	}
+	return imp.pr.ForgoGPU()
 }
 
 // forgoGPUDirective returns fd's GPU directive text, or "".

@@ -96,6 +96,7 @@ const (
 	opSRem                 = 138
 	opFMod                 = 141
 	opVectorTimesScalar    = 142
+	opTranspose            = 84
 	opMatrixTimesVector    = 145
 	opMatrixTimesMatrix    = 146
 	opDot                  = 148
@@ -157,47 +158,49 @@ const (
 	scFunction        = 7
 	scStorageBuffer   = 12
 
-	glslRoundEven   = 2
-	glslTrunc       = 3
-	glslFAbs        = 4
-	glslSAbs        = 5
-	glslFSign       = 6
-	glslFloor       = 8
-	glslCeil        = 9
-	glslFract       = 10
-	glslSin         = 13
-	glslCos         = 14
-	glslTan         = 15
-	glslAsin        = 16
-	glslAcos        = 17
-	glslAtan        = 18
-	glslSinh        = 19
-	glslCosh        = 20
-	glslTanh        = 21
-	glslAtan2       = 25
-	glslPow         = 26
-	glslExp         = 27
-	glslLog         = 28
-	glslExp2        = 29
-	glslLog2        = 30
-	glslSqrt        = 31
-	glslInverseSqrt = 32
-	glslFMin        = 37
-	glslUMin        = 38
-	glslSMin        = 39
-	glslFMax        = 40
-	glslUMax        = 41
-	glslSMax        = 42
-	glslFClamp      = 43
-	glslUClamp      = 44
-	glslSClamp      = 45
-	glslFMix        = 46
-	glslStep        = 48
-	glslLength      = 66
-	glslDistance    = 67
-	glslCross       = 68
-	glslNormalize   = 69
-	glslReflect     = 71
+	glslRoundEven     = 2
+	glslTrunc         = 3
+	glslFAbs          = 4
+	glslSAbs          = 5
+	glslFSign         = 6
+	glslFloor         = 8
+	glslCeil          = 9
+	glslFract         = 10
+	glslSin           = 13
+	glslCos           = 14
+	glslTan           = 15
+	glslAsin          = 16
+	glslAcos          = 17
+	glslAtan          = 18
+	glslSinh          = 19
+	glslCosh          = 20
+	glslTanh          = 21
+	glslAtan2         = 25
+	glslPow           = 26
+	glslExp           = 27
+	glslLog           = 28
+	glslExp2          = 29
+	glslLog2          = 30
+	glslSqrt          = 31
+	glslInverseSqrt   = 32
+	glslDeterminant   = 33
+	glslMatrixInverse = 34
+	glslFMin          = 37
+	glslUMin          = 38
+	glslSMin          = 39
+	glslFMax          = 40
+	glslUMax          = 41
+	glslSMax          = 42
+	glslFClamp        = 43
+	glslUClamp        = 44
+	glslSClamp        = 45
+	glslFMix          = 46
+	glslStep          = 48
+	glslLength        = 66
+	glslDistance      = 67
+	glslCross         = 68
+	glslNormalize     = 69
+	glslReflect       = 71
 )
 
 type spv struct {
@@ -323,8 +326,8 @@ func (s *spv) typeIn(t *Type, m layMode) uint32 {
 		elem := s.typ(t.Elem)
 		return s.typeOnce(typeKey(t), func(id uint32) { emit(&s.types, opTypeVector, id, elem, uint32(t.N)) })
 	case KMat:
-		col := s.typ(&Type{Kind: KVec, Elem: tFloat, N: 4})
-		return s.typeOnce("mat4", func(id uint32) { emit(&s.types, opTypeMatrix, id, col, 4) })
+		col := s.typ(t.Elem)
+		return s.typeOnce(typeKey(t), func(id uint32) { emit(&s.types, opTypeMatrix, id, col, uint32(t.N)) })
 	case KArray:
 		elem := s.typeIn(t.Elem, m)
 		n := s.constUint(uint32(t.N))
@@ -345,7 +348,7 @@ func (s *spv) typeIn(t *Type, m layMode) uint32 {
 			emit(&s.types, opTypeStruct, append([]uint32{id}, members...)...)
 			if m != layPlain {
 				for i, off := range fieldOffsetsOf(t, m.rules()) {
-					s.memberLayout(id, uint32(i), off, t.Fields[i].Type)
+					s.memberLayout(id, uint32(i), off, t.Fields[i].Type, m.rules())
 				}
 			}
 		})
@@ -361,7 +364,7 @@ func (s *spv) typeIn(t *Type, m layMode) uint32 {
 	panic(fmt.Sprintf("fgogpu: no SPIR-V type for %v", t.Kind))
 }
 
-func (s *spv) memberLayout(st, i uint32, off int, t *Type) {
+func (s *spv) memberLayout(st, i uint32, off int, t *Type, r Rules) {
 	emit(&s.annot, opMemberDecorate, st, i, decOffset, uint32(off))
 	inner := t
 	for inner.Kind == KArray {
@@ -369,7 +372,7 @@ func (s *spv) memberLayout(st, i uint32, off int, t *Type) {
 	}
 	if inner.Kind == KMat {
 		emit(&s.annot, opMemberDecorate, st, i, decColMajor)
-		emit(&s.annot, opMemberDecorate, st, i, decMatrixStride, 16)
+		emit(&s.annot, opMemberDecorate, st, i, decMatrixStride, uint32(matStride(inner, r)))
 	}
 }
 
@@ -470,7 +473,7 @@ func (s *spv) module() []uint32 {
 			blk := s.id()
 			emit(&s.types, opTypeStruct, blk, rt)
 			emit(&s.annot, opDecorate, blk, decBlock)
-			s.memberLayout(blk, 0, 0, r.Type)
+			s.memberLayout(blk, 0, 0, r.Type, Std430)
 			v := s.global(scStorageBuffer, blk)
 			bind(v, r)
 			s.resVars[r] = v
@@ -482,7 +485,7 @@ func (s *spv) module() []uint32 {
 				emit(&s.types, opTypeStruct, blk, s.utyp(r.Type))
 			}
 			emit(&s.annot, opDecorate, blk, decBlock)
-			s.memberLayout(blk, 0, 0, r.Type)
+			s.memberLayout(blk, 0, 0, r.Type, r.Rules())
 			var v uint32
 			if r.Large {
 				v = s.global(scStorageBuffer, blk)
@@ -507,7 +510,7 @@ func (s *spv) module() []uint32 {
 		emit(&s.types, opTypeStruct, append([]uint32{blk}, members...)...)
 		emit(&s.annot, opDecorate, blk, decBlock)
 		for i, off := range fieldOffsets(p.Type) {
-			s.memberLayout(blk, uint32(i), off, p.Type.Fields[i].Type)
+			s.memberLayout(blk, uint32(i), off, p.Type.Fields[i].Type, Std430)
 		}
 		s.params = s.global(scStorageBuffer, blk)
 		emit(&s.annot, opDecorate, s.params, decNonWritable)
@@ -1297,10 +1300,16 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 			}
 		}
 		return sum
-	case "Mat4.MulVec":
+	case "Mat.MulVec":
 		return s.op(opMatrixTimesVector, t, args...)
-	case "Mat4.Mul":
+	case "Mat.Mul":
 		return s.op(opMatrixTimesMatrix, t, args...)
+	case "Transpose":
+		return s.op(opTranspose, t, args...)
+	case "Determinant":
+		return s.ext(t, glslDeterminant, args...)
+	case "Inverse":
+		return s.ext(t, glslMatrixInverse, args...)
 	}
 	panic("fgogpu: no SPIR-V for intrinsic " + e.Name)
 }

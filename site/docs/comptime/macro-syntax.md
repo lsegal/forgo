@@ -40,6 +40,10 @@ var r = record("ID", "Name") // r.ID and r.Name are strings
   to the package that calls the macro.
 - `Splice` takes any node, and `Quote` returns one, so templates and
   constructors mix.
+- Made nodes are compiled on the line of the macro call. `ast.At(pos, n)`
+  puts the nodes the macro made in `n` at the start of `pos` instead, so a
+  statement rebuilt from an argument keeps that argument's line in the
+  debugger and in errors.
 
 Runnable: [examples/macronodes](https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/macronodes/main.fgo)
 makes a struct and a parser for it from a column list.

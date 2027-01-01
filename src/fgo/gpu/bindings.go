@@ -74,8 +74,10 @@ type Binding struct {
 	Group int
 	// Binding is the binding number: for GLSL the binding of the
 	// uniform block, storage block or sampler2D; for MSL the index in
-	// the buffer, texture or sampler argument table; for a vertex
-	// attribute its location.
+	// the buffer, texture or sampler argument table; for GLSL ES, which
+	// has no binding qualifiers, the N of the resource's name
+	// (S_uniformN, S_texN; see Source); for a vertex attribute its
+	// location.
 	Binding int
 	// Size is the size in bytes of a uniform struct's buffer, or the
 	// element stride of a Buffer.
@@ -117,7 +119,7 @@ func Bindings(fn any, b Backend) ([]Binding, error) {
 		return nil, err
 	}
 	switch b {
-	case SPIRV, MSL, GLSL, WGSL:
+	case SPIRV, MSL, GLSL, WGSL, GLSLES:
 	default:
 		return nil, errors.New("gpu: no bindings for backend " + b.String())
 	}
@@ -152,13 +154,15 @@ func Bindings(fn any, b Backend) ([]Binding, error) {
 				bd.Binding = num(4)
 			case MSL:
 				bd.Binding = num(5)
+			case GLSLES:
+				bd.Binding = num(6)
 			}
-			bd.Size = num(6)
-			if len(f) > 7 && f[7] != "" {
-				bd.Fields, _ = parseFields(strings.Split(f[7], ","), 0)
+			bd.Size = num(7)
+			if len(f) > 8 && f[8] != "" {
+				bd.Fields, _ = parseFields(strings.Split(f[8], ","), 0)
 			}
-			if len(f) > 8 {
-				bd.goType = f[8]
+			if len(f) > 9 {
+				bd.goType = f[9]
 			}
 		}
 		out = append(out, bd)
