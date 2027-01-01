@@ -191,7 +191,7 @@ type program struct {
 // argLayout says how a kernel or shader argument reaches the device.
 type argLayout struct {
 	buffer   bool
-	binding  int
+	binding  int // a kernel argument's binding; a shader resource's Metal slot
 	elemSize int
 	segs     [][3]int // value arguments: {host offset, block offset, size}
 
@@ -201,6 +201,7 @@ type argLayout struct {
 	scalar   byte // 'a': 'f', 'i' or 'u'
 	comps    int  // 'a': the number of components
 	size     int  // 'c': the size of the block
+	bind     int  // 'b', 'c', 't', 'm': the SPIR-V and WGSL binding in the stage's set
 }
 
 var (
@@ -339,6 +340,11 @@ func parseProgram(desc string) (p *program, err error) {
 	if s := p.fields["args"]; s != "" && p.stage != "kernel" {
 		for _, a := range strings.Split(s, ";") {
 			p.args = append(p.args, parseShaderArg(a))
+		}
+		for i, b := range strings.Split(p.fields["bind"], ";") {
+			if i < len(p.args) && b != "" {
+				p.args[i].bind, _ = strconv.Atoi(b)
+			}
 		}
 	} else if s != "" {
 		for _, a := range strings.Split(s, ";") {

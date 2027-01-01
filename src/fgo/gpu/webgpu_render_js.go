@@ -174,7 +174,7 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 			entries := js.Global().Get("Array").New()
 			for _, l := range s.args {
 				e := jsObject()
-				e.Set("binding", l.binding)
+				e.Set("binding", l.bind)
 				e.Set("visibility", vis)
 				res := jsObject()
 				switch l.kind {
@@ -406,7 +406,7 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 					continue
 				}
 				e := jsObject()
-				e.Set("binding", l.binding)
+				e.Set("binding", l.bind)
 				e.Set("resource", res)
 				entries.Call("push", e)
 			}
