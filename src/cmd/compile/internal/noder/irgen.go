@@ -12,6 +12,7 @@ import (
 	"sort"
 
 	"cmd/compile/internal/base"
+	"cmd/compile/internal/fgogpu"
 	"cmd/compile/internal/midway"
 	"cmd/compile/internal/rangefunc"
 	"cmd/compile/internal/syntax"
@@ -58,6 +59,7 @@ func checkFiles(m posMap, noders []*noder) (*types2.Package, *types2.Info, map[*
 	didWith := false
 	didNogc := false
 	didGPU := false
+	didVecOps := false
 
 recheck:
 	// typechecking
@@ -252,6 +254,20 @@ recheck:
 		// forgo: compile //fgo:kernel, //fgo:vertex and //fgo:fragment
 		// functions, and register the generated code.
 		if forgoGPU(m, pkg, info, files) {
+			for _, p := range types.PkgMap() {
+				p.Direct = false
+			}
+			typecheck.Target.Imports = nil
+			goto recheck
+		}
+	}
+
+	if !didVecOps {
+		didVecOps = true
+		// forgo: rewrite the operators on fgo/gpu vectors, which the GPU
+		// functions were compiled from, into ordinary Go. Only packages
+		// that can reach fgo/gpu have vectors (see midway above).
+		if importer.packages[fgogpu.GPUPkg] != nil && forgoLowerVecOps(m, info, files) {
 			for _, p := range types.PkgMap() {
 				p.Direct = false
 			}

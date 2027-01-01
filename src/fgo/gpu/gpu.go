@@ -36,23 +36,29 @@
 // those; local variables, if, for, switch (without fallthrough), break
 // and continue (also with a label) and return; functions with several
 // results; arithmetic, comparison and logical operators, conversions
-// between numeric types, field selection and indexing; Vec and Mat
-// methods; the functions of this package (Sqrt, Min, Smoothstep,
-// Transpose, Inverse, Barrier, AtomicAdd, Sample, Discard, Dpdx, Fwidth,
-// ...), whose math functions also work component by component on
-// vectors; and the built-in inputs GlobalInvocationID, LocalInvocationID,
-// WorkgroupID, VertexIndex and FragCoord. Package constants are folded
-// in.
+// between numeric types, field selection and indexing; the vector and
+// matrix operators (v*2 - w, m * v, p ^ p>>16; see Vec2), swizzles
+// (v.ZYX()) and Vec and Mat methods; the functions of this package (Sqrt,
+// Min, Smoothstep, Transpose, Inverse, Convert3, Splat4, Barrier,
+// AtomicAdd, Sample, Discard, Dpdx, Fwidth, ...), whose math functions
+// also work component by component on vectors; and the built-in inputs
+// GlobalInvocationID, LocalInvocationID, WorkgroupID, VertexIndex and
+// FragCoord. Package constants are folded in.
+//
+// Texture2D parameters are read with Sample, SampleLevel, SampleGrad,
+// Load and TextureSize. Sample picks the mip level from the derivatives
+// of its coordinates between neighboring pixels, so only fragment
+// shaders can call it, directly or through helpers; every other
+// function works in every kind of GPU function, kernels included.
 //
 // Anything that needs the Go runtime is a compile error at the line that
 // uses it: allocation (make, new, append, &x, slices other than Buffer),
 // goroutines, channels, select, defer, maps, strings, interfaces, func
 // values and closures, pointers, recursion, panics, package variables,
-// 64-bit and narrow numeric types, and calls to other packages. Only an
-// entry point's own parameters can be textures or samplers. Helper
-// functions can take Buffer parameters, but each Buffer argument must be
-// one of the entry point's Buffer parameters (or a Buffer parameter of
-// the calling helper), passed through unchanged.
+// 64-bit and narrow numeric types, and calls to other packages. Helper
+// functions can take Buffer, Texture2D and Sampler parameters, but each
+// such argument must be one of the entry point's parameters (or a
+// parameter of the calling helper), passed through unchanged.
 //
 // Integer operators give Go's results on every backend: % takes the sign
 // of its left operand, and a shift by 32 or more gives 0 (or -1 for >>
@@ -67,7 +73,9 @@
 // A kernel takes Buffer parameters, bound in order, and value parameters
 // (scalars, vectors, matrices and structs), which are passed in one
 // read-only block together with the buffers' lengths. It returns
-// nothing. workgroup(x[, y[, z]]) sets its workgroup size (default 64),
+// nothing. It can also take Texture2D and Sampler parameters; such
+// kernels run on the Metal and CPU devices, and have no OpenCL C or PTX
+// yet. workgroup(x[, y[, z]]) sets its workgroup size (default 64),
 // which the compiler checks against the limits every backend supports:
 // each dimension at least 1, x and y at most 1024, z at most 64, and at
 // most 1024 invocations in total. A kernel can declare workgroup-shared
@@ -200,6 +208,7 @@ type program struct {
 	workgroup [3]uint32
 	barrier   bool
 	shared    bool // uses workgroup-shared memory
+	textures  bool // a kernel that takes textures or samplers
 	args      []argLayout
 	params    int // size of the parameter block, 0 if there is none
 	paramsAt  int // its binding index
@@ -212,8 +221,10 @@ type argLayout struct {
 	elemSize int
 	segs     [][3]int // value arguments: {host offset, block offset, size}
 
+	kind byte // 'a' attribute, 'c' uniform block, 'b' buffer, 't' texture, 'm' sampler, 'v' varyings (kernels: only 't' and 'm')
+	slot int  // kernels, 't' and 'm': the Metal texture or sampler index
+
 	// Shaders only.
-	kind     byte // 'a' attribute, 'c' uniform block, 'b' buffer, 't' texture, 'm' sampler, 'v' varyings
 	location int  // 'a': the attribute's location
 	scalar   byte // 'a': 'f', 'i' or 'u'
 	comps    int  // 'a': the number of components
@@ -271,7 +282,8 @@ func lookup(fn any) (*program, error) {
 // returns an error for a shader's OpenCL code.
 //
 // PTX, too, is generated for kernels only; for a shader, Source returns
-// an error.
+// an error. Neither is generated for a kernel that takes a Texture2D or
+// a Sampler.
 //
 // GLSLES is GLSL ES 3.00, for WebGL 2 and OpenGL ES 3.0. That language
 // has no compute shaders and no storage buffers, so Source returns an
@@ -363,6 +375,7 @@ func parseProgram(desc string) (p *program, err error) {
 	p.entry = p.fields["entry"]
 	p.barrier = p.fields["barrier"] == "1"
 	p.shared = p.fields["shared"] != ""
+	p.textures = p.fields["textures"] == "1"
 	if wg := p.fields["workgroup"]; wg != "" {
 		for i, s := range strings.Split(wg, ",") {
 			if i < 3 {
@@ -392,6 +405,13 @@ func parseProgram(desc string) (p *program, err error) {
 			var l argLayout
 			switch {
 			case a == "":
+			case a[0] == 't' || a[0] == 'm':
+				f := strings.Split(a[1:], ",")
+				l.kind = a[0]
+				l.binding, _ = strconv.Atoi(f[0])
+				if len(f) > 1 {
+					l.slot, _ = strconv.Atoi(f[1])
+				}
 			case a[0] == 'b':
 				f := strings.Split(a[1:], ",")
 				l.buffer = true
