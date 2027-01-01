@@ -2073,7 +2073,11 @@ func (l *fn) intrinsic(x *syntax.CallExpr, name string, args []Expr, goResult ty
 	case "Sample", "SampleLevel", "SampleGrad", "Load", "TextureSize":
 		if name == "Sample" && l.entry.Stage != Fragment {
 			if l.f != l.entry {
-				c.errorf(x.Pos(), "gpu.Sample is only available in a fragment shader, but %s is called from the GPU %s %s (use gpu.SampleLevel)", l.f.GoName, l.entry.Stage, l.entry.GoName)
+				what := "vertex shader"
+				if l.entry.Stage == Kernel {
+					what = "kernel"
+				}
+				c.errorf(x.Pos(), "gpu.Sample is only available in a fragment shader, but %s is called from the %s %s (use gpu.SampleLevel)", l.f.GoName, what, l.entry.GoName)
 			} else {
 				c.errorf(x.Pos(), "gpu.Sample is only available in a fragment shader (use gpu.SampleLevel)")
 			}

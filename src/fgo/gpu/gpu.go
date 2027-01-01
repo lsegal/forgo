@@ -40,22 +40,29 @@
 // built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
 // VertexIndex and FragCoord. Package constants are folded in.
 //
+// Texture2D parameters are read with Sample, SampleLevel, SampleGrad,
+// Load and TextureSize. Sample picks the mip level from the derivatives
+// of its coordinates between neighboring pixels, so only fragment
+// shaders can call it, directly or through helpers; every other
+// function works in every kind of GPU function, kernels included.
+//
 // Anything that needs the Go runtime is a compile error at the line that
 // uses it: allocation (make, new, append, &x, slices other than Buffer),
 // goroutines, channels, select, defer, maps, strings, interfaces, func
 // values and closures, pointers, recursion, panics, package variables,
-// 64-bit and narrow numeric types, and calls to other packages. Only an
-// entry point's own parameters can be textures or samplers. Helper
-// functions can take Buffer parameters, but each Buffer argument must be
-// one of the entry point's Buffer parameters (or a Buffer parameter of
-// the calling helper), passed through unchanged.
+// 64-bit and narrow numeric types, and calls to other packages. Helper
+// functions can take Buffer, Texture2D and Sampler parameters, but each
+// such argument must be one of the entry point's parameters (or a
+// parameter of the calling helper), passed through unchanged.
 //
 // # Kernels
 //
 // A kernel takes Buffer parameters, bound in order, and value parameters
 // (scalars, vectors, matrices and structs), which are passed in one
 // read-only block together with the buffers' lengths. It returns
-// nothing. workgroup(x[, y[, z]]) sets its workgroup size (default 64),
+// nothing. It can also take Texture2D and Sampler parameters; such
+// kernels run on the Metal and CPU devices, and have no OpenCL C or PTX
+// yet. workgroup(x[, y[, z]]) sets its workgroup size (default 64),
 // which the compiler checks against the limits every backend supports:
 // each dimension at least 1, x and y at most 1024, z at most 64, and at
 // most 1024 invocations in total. A kernel can declare workgroup-shared

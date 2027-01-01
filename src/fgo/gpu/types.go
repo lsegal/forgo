@@ -266,4 +266,3 @@ func AtomicAdd[T ~int32 | ~uint32](b Buffer[T], i uint32, v T) T {
 // following WGSL's uniformity rules. The CPU device runs
 // invocations one at a time and refuses kernels that call it.
 func Barrier() {}
-
