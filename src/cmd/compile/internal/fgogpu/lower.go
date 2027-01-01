@@ -761,6 +761,23 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 			}
 		}
 	}
+	if f.Stage == Fragment {
+		// gpu.Sample computes the texture's mip level from derivatives,
+		// which are only defined in uniform control flow. Only an entry
+		// point has textures, so only it can call gpu.Sample.
+		samples := false
+		walkFunc(f, func(x Expr) {
+			if in, ok := x.(*Intrinsic); ok && in.Name == "Sample" {
+				samples = true
+			}
+		})
+		if samples {
+			c.checkUniformity(f)
+			if len(c.errs) > before {
+				return e
+			}
+		}
+	}
 	e.Func = f
 	return e
 }
