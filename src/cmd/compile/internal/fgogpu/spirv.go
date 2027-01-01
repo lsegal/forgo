@@ -80,6 +80,7 @@ const (
 	opAccessChain          = 65
 	opDecorate             = 71
 	opMemberDecorate       = 72
+	opVectorShuffle        = 79
 	opCompositeConstruct   = 80
 	opCompositeExtract     = 81
 	opCompositeInsert      = 82
@@ -967,6 +968,13 @@ func (s *spv) expr(e Expr) uint32 {
 		return s.binary(e)
 	case *Conv:
 		return s.conv(e.T, e.X.Type(), s.expr(e.X))
+	case *Swizzle:
+		x := s.expr(e.X)
+		operands := []uint32{x, x}
+		for _, i := range e.Parts {
+			operands = append(operands, uint32(i))
+		}
+		return s.op(opVectorShuffle, s.typ(e.T), operands...)
 	case *Call:
 		var args []uint32
 		for _, a := range e.Args {
@@ -1021,16 +1029,18 @@ func (s *spv) builtin(e *Builtin) uint32 {
 
 func (s *spv) conv(to, from *Type, x uint32) uint32 {
 	t := s.typ(to)
+	// Vector conversions convert each component, with the same opcodes.
+	tk, fk := to.Scalar().Kind, from.Scalar().Kind
 	switch {
-	case to.Kind == from.Kind:
+	case tk == fk:
 		return x
-	case to.Kind == KFloat && from.Kind == KInt:
+	case tk == KFloat && fk == KInt:
 		return s.op(opConvertSToF, t, x)
-	case to.Kind == KFloat && from.Kind == KUint:
+	case tk == KFloat && fk == KUint:
 		return s.op(opConvertUToF, t, x)
-	case to.Kind == KInt && from.Kind == KFloat:
+	case tk == KInt && fk == KFloat:
 		return s.op(opConvertFToS, t, x)
-	case to.Kind == KUint && from.Kind == KFloat:
+	case tk == KUint && fk == KFloat:
 		return s.op(opConvertFToU, t, x)
 	}
 	return s.op(opBitcast, t, x)
@@ -1215,6 +1225,12 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		return i
 	}
 	switch e.Name {
+	case "Splat":
+		splat := make([]uint32, e.T.N)
+		for i := range splat {
+			splat[i] = args[0]
+		}
+		return s.op(opCompositeConstruct, t, splat...)
 	case "Sqrt":
 		return s.ext(t, glslSqrt, args...)
 	case "Abs":

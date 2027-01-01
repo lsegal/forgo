@@ -1198,6 +1198,8 @@ func walkExpr(e Expr, fn func(Expr)) {
 		walkExpr(e.Y, fn)
 	case *Conv:
 		walkExpr(e.X, fn)
+	case *Swizzle:
+		walkExpr(e.X, fn)
 	case *FieldOf:
 		walkExpr(e.X, fn)
 	case *Index:
@@ -1790,14 +1792,14 @@ func (l *fn) operation(x *syntax.Operation) Expr {
 		case syntax.Add:
 			return e
 		case syntax.Sub:
-			if !e.Type().IsNumeric() {
+			if !e.Type().IsNumeric() && e.Type().Kind != KVec {
 				break
 			}
 			return &Unary{Op: syntax.Sub, X: e}
 		case syntax.Not:
 			return &Unary{Op: syntax.Not, X: e}
 		case syntax.Xor:
-			if e.Type().Kind == KInt || e.Type().Kind == KUint {
+			if k := e.Type().Scalar().Kind; (k == KInt || k == KUint) && e.Type().Kind != KMat {
 				return &Unary{Op: syntax.Xor, X: e}
 			}
 		}
@@ -1819,6 +1821,11 @@ func (l *fn) operation(x *syntax.Operation) Expr {
 func (l *fn) binary(pos syntax.Pos, op syntax.Operator, a, b Expr, rt *Type) Expr {
 	c := l.c
 	at := a.Type()
+	if vecOperand(at) || vecOperand(b.Type()) {
+		if e := l.vecBinary(op, a, b, rt); e != nil {
+			return e
+		}
+	}
 	switch op {
 	case syntax.OrOr, syntax.AndAnd:
 		e := &Binary{Op: op, X: a, Y: b, T: tBool}
@@ -1858,6 +1865,58 @@ func (l *fn) binary(pos syntax.Pos, op syntax.Operator, a, b Expr, rt *Type) Exp
 	}
 	c.errorf(pos, "operator %s on %s is not supported in GPU code", op, at.Kind)
 	return nil
+}
+
+func vecOperand(t *Type) bool { return t.Kind == KVec || t.Kind == KMat }
+
+// vecBinary lowers an operator with a vector or matrix operand, which the
+// type checker has already checked (see types2/forgo_gpuvec.go): the
+// vector operators of the shading languages, with a number operand
+// splatted to a vector, and the matrix products. It returns nil for
+// operators it leaves to binary, such as comparisons.
+func (l *fn) vecBinary(op syntax.Operator, a, b Expr, rt *Type) Expr {
+	at, bt := a.Type(), b.Type()
+	switch op {
+	case syntax.Eql, syntax.Neq, syntax.OrOr, syntax.AndAnd, syntax.Lss, syntax.Leq, syntax.Gtr, syntax.Geq:
+		return nil
+	}
+	if at.Kind == KMat {
+		if bt.Kind == KMat {
+			return &Intrinsic{Name: "Mat.Mul", Args: []Expr{a, b}, T: rt}
+		}
+		return &Intrinsic{Name: "Mat.MulVec", Args: []Expr{a, b}, T: rt}
+	}
+	if at.Kind != KVec || rt.Kind != KVec {
+		if bt.Kind != KVec || rt.Kind != KVec {
+			return nil
+		}
+		a = &Intrinsic{Name: "Splat", Args: []Expr{a}, T: rt}
+	} else if bt.Kind != KVec {
+		if b.Type() != at.Elem {
+			b = &Conv{T: at.Elem, X: b} // a shift count of another integer type
+		}
+		b = &Intrinsic{Name: "Splat", Args: []Expr{b}, T: rt}
+	} else if bt != at {
+		b = &Conv{T: at, X: b}
+	}
+	return &Binary{Op: op, X: a, Y: b, T: rt}
+}
+
+// swizzleParts returns the components a swizzle method such as ZYX
+// reads, or nil when name is not one.
+func swizzleParts(name string, n int) []int {
+	if len(name) < 2 || len(name) > 4 {
+		return nil
+	}
+	var parts []int
+	for _, r := range name {
+		i := strings.IndexRune("XYZW", r)
+		if i < 0 || i >= n {
+			return nil
+		}
+		parts = append(parts, i)
+	}
+	return parts
 }
 
 func (l *fn) index(x *syntax.IndexExpr) Expr {
@@ -2052,6 +2111,8 @@ var intrinsics = map[string]int{
 	"Vec.Add": 2, "Vec.Sub": 2, "Vec.Mul": 2, "Vec.Div": 2, "Vec.Scale": 2, "Vec.Dot": 2,
 	"Mat.MulVec": 2, "Mat.Mul": 2,
 	"Transpose": 1, "Determinant": 1, "Inverse": 1,
+	// conversions and splats, lowered to Conv and to the Splat intrinsic
+	"Convert2": 1, "Convert3": 1, "Convert4": 1, "Splat2": 1, "Splat3": 1, "Splat4": 1,
 }
 
 func (l *fn) call(x *syntax.CallExpr) Expr {
@@ -2121,6 +2182,15 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 				default:
 					name = tn + "." + name
 				}
+			}
+		}
+		if recv != nil && strings.HasPrefix(name, "Vec.") && len(args) == 1 {
+			if parts := swizzleParts(fobj.Name(), args[0].Type().N); parts != nil {
+				t := c.posType(x.Pos(), rt)
+				if t == nil {
+					return nil
+				}
+				return &Swizzle{X: args[0], Parts: parts, T: t}
 			}
 		}
 		goName := name
@@ -2424,6 +2494,13 @@ func (l *fn) intrinsic(x *syntax.CallExpr, name string, args []Expr, goResult ty
 			return nil
 		}
 		l.entry.Barrier = true
+	case "Convert2", "Convert3", "Convert4":
+		if args[0].Type() == rt {
+			return args[0]
+		}
+		return &Conv{T: rt, X: args[0]}
+	case "Splat2", "Splat3", "Splat4":
+		return &Intrinsic{Name: "Splat", Args: args, T: rt}
 	case "AtomicAdd":
 		if l.entry.Stage != Kernel {
 			c.errorf(x.Pos(), "gpu.AtomicAdd is only available in a kernel")
