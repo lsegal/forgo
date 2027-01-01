@@ -187,12 +187,14 @@ jobs:
           else
             echo "ptxas unavailable; its checks will be skipped"
           fi
-          # TestGPURunWebGPU runs the kernels on WebGPU in the runner's
-          # headless Chrome (SwiftShader without a GPU).
+          # TestGPURunWebGPU runs the kernels on WebGPU, and TestGPUWebGL2
+          # links the GLSL ES shaders in WebGL 2, in the runner's headless
+          # Chrome (SwiftShader without a GPU).
           if command -v google-chrome >/dev/null; then
             echo "FORGO_GPU_REQUIRE_WEBGPU=1" >> "$GITHUB_ENV"
+            echo "FORGO_GPU_REQUIRE_WEBGL=1" >> "$GITHUB_ENV"
           else
-            echo "Chrome unavailable; the WebGPU checks will be skipped"
+            echo "Chrome unavailable; the WebGPU and WebGL checks will be skipped"
           fi
 
       # Windows runners have no Vulkan loader or driver. Install the loader
