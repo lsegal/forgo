@@ -2499,6 +2499,7 @@ func describe(f *Func, c *compiler) string {
 		put("args", strings.Join(args, ";"))
 	} else {
 		put("args", shaderArgs(f, c))
+		put("bind", shaderBindings(f, c))
 	}
 	put("bindings", bindings(f))
 	put("spirv", string(SPIRV(f)))
@@ -2571,6 +2572,34 @@ func shaderArgs(f *Func, c *compiler) string {
 		}
 	}
 	return strings.Join(args, ";")
+}
+
+// shaderBindings lists, separated by semicolons, the SPIR-V and WGSL
+// binding of each parameter of the shader f that is a resource or a
+// uniform block, in its descriptor set or bind group, and nothing for
+// the other parameters. Unlike shaderArgs' Metal slots, which count
+// buffers, textures and samplers separately, these are unique within
+// the shader.
+func shaderBindings(f *Func, c *compiler) string {
+	uniforms := map[*Var]*Resource{}
+	for _, in := range f.Inputs {
+		if in.Kind == InUniform {
+			uniforms[in.Var] = in.Res
+		}
+	}
+	var binds []string
+	for _, v := range c.entryParams(f) {
+		r := v.Res
+		if r == nil {
+			r = uniforms[v]
+		}
+		if r == nil {
+			binds = append(binds, "")
+			continue
+		}
+		binds = append(binds, strconv.Itoa(r.Binding))
+	}
+	return strings.Join(binds, ";")
 }
 
 // bindings describes f's resources for people.
