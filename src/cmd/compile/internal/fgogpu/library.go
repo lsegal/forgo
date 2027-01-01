@@ -296,6 +296,8 @@ func portableKey(t *Type) string {
 		return fmt.Sprintf("[%d]%s", t.N, portableKey(t.Elem))
 	case KBuffer:
 		return "buffer<" + portableKey(t.Elem) + ">"
+	case KMat:
+		return fmt.Sprintf("mat%d", t.N)
 	case KStruct:
 		return "go:" + t.Key
 	}
@@ -605,7 +607,7 @@ func (d *decoder) typ(i int) *Type {
 	case KFloat:
 		t = tFloat
 	case KMat:
-		t = tMat
+		t = c.matType(lt.N)
 	case KTexture:
 		t = tTex
 	case KSampler:
