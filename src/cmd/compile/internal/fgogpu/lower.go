@@ -691,6 +691,25 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	}
 	f.Helpers = c.reach(f)
 	f.Structs = structsOf(f)
+	// A helper lowered for an earlier entry point is reused without
+	// lowering it again, so check the stage of the fragment shader
+	// functions every helper calls here.
+	derivs := false
+	for _, h := range f.Helpers {
+		walkFunc(h, func(x Expr) {
+			in, ok := x.(*Intrinsic)
+			if !ok || !fragmentOnly[in.Name] {
+				return
+			}
+			if f.Stage != Fragment {
+				c.errorf(c.pos[in], "gpu.%s is only available in a fragment shader, but %s %s reaches it through %s", in.Name, stageNoun[f.Stage], obj.Name(), h.GoName)
+			}
+			derivs = derivs || in.Name != "Discard"
+		})
+	}
+	if len(c.errs) > before {
+		return e
+	}
 	if f.Stage == Kernel {
 		// A helper lowered for an earlier kernel is reused without
 		// lowering it again, so look for barriers in every helper.
@@ -710,15 +729,15 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	}
 	if f.Stage == Fragment {
 		// gpu.Sample computes the texture's mip level from derivatives,
-		// which are only defined in uniform control flow. Only an entry
-		// point has textures, so only it can call gpu.Sample.
-		samples := false
+		// and derivatives are only defined in uniform control flow. Only
+		// an entry point has textures, so only it can call gpu.Sample;
+		// derivatives can also be taken in helpers (see above).
 		walkFunc(f, func(x Expr) {
-			if in, ok := x.(*Intrinsic); ok && (in.Name == "Sample" || in.Name == "Tex.Sample" || in.Name == "Tex.SampleCompare") {
-				samples = true
+			if in, ok := x.(*Intrinsic); ok && (in.Name == "Sample" || in.Name == "Tex.Sample" || in.Name == "Tex.SampleCompare" || fragmentOnly[in.Name] && in.Name != "Discard") {
+				derivs = true
 			}
 		})
-		if samples {
+		if derivs {
 			c.checkUniformity(f)
 			if len(c.errs) > before {
 				return e
@@ -1427,7 +1446,7 @@ func sideEffect(e Expr) Expr {
 	case *Call:
 		return e
 	case *Intrinsic:
-		if e.Name == "AtomicAdd" || e.Name == "Barrier" {
+		if e.Name == "AtomicAdd" || e.Name == "Barrier" || e.Name == "Discard" {
 			return e
 		}
 	}
@@ -1995,6 +2014,11 @@ func (l *fn) matLiteral(x *syntax.CompositeLit, t *Type) Expr {
 	return &Composite{T: t, Elems: cols}
 }
 
+var stageNoun = map[Stage]string{Kernel: "kernel", Vertex: "vertex shader", Fragment: "fragment shader"}
+
+// fragmentOnly holds the intrinsics only fragment shaders can call.
+var fragmentOnly = map[string]bool{"Discard": true, "Dpdx": true, "Dpdy": true, "Fwidth": true}
+
 // intrinsics maps gpu package functions and Vec and Mat methods to their
 // number of arguments (counting the receiver). Each backend implements
 // every name in this one table.
@@ -2007,6 +2031,7 @@ var intrinsics = map[string]int{
 	"Length": 1, "Normalize": 1, "Cross": 2, "Distance": 2, "Reflect": 2,
 	"Float32bits": 1, "Float32frombits": 1,
 	"AtomicAdd": 3, "Barrier": 0, "Sample": 3,
+	"Discard": 0, "Dpdx": 1, "Dpdy": 1, "Fwidth": 1,
 	// reads of the other texture types; see texReads
 	"Tex.Sample": -1, "Tex.SampleLevel": -1, "Tex.Load": -1, "Tex.Dimensions": 2, "Tex.Layers": 1,
 	"Tex.SampleCompare": 4, "Tex.SampleCompareLevel": 4,
@@ -2336,6 +2361,11 @@ func (l *fn) intrinsic(x *syntax.CallExpr, name string, args []Expr, goResult ty
 			return nil
 		}
 		if _, ok := args[1].(*Ref); !ok {
+			return nil
+		}
+	case "Discard", "Dpdx", "Dpdy", "Fwidth":
+		if l.entry.Stage != Fragment {
+			c.errorf(x.Pos(), "gpu.%s is only available in a fragment shader", name)
 			return nil
 		}
 	case "Barrier":

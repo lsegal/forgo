@@ -37,8 +37,8 @@
 // arithmetic, comparison and logical operators, conversions between
 // numeric types, field selection and indexing; Vec and Mat methods; the
 // functions of this package (Sqrt, Min, Smoothstep, Transpose, Inverse,
-// Barrier, AtomicAdd, Sample, ...), whose math functions also work
-// component by component on vectors; and the
+// Barrier, AtomicAdd, Sample, Discard, Dpdx, Fwidth, ...), whose math
+// functions also work component by component on vectors; and the
 // built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
 // VertexIndex and FragCoord. Package constants are folded in.
 //
