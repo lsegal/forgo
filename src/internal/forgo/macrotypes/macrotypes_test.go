@@ -557,3 +557,25 @@ func list(args ...any) []any { return args }
 		}
 	}
 }
+
+// Errors in what a macro made are reported at the macro call, or where
+// ast.At put it.
+func TestAt(t *testing.T) {
+	c := check(t, "\n"+`import "comptime/ast"
+
+//fgo:macro
+func add(x ast.Node) ast.Node { return ast.At(x, ast.Binary("+", ast.Lit(1), ast.Lit("a"))) }
+
+//fgo:macro
+func addHere(x ast.Node) ast.Node { return ast.Binary("+", ast.Lit(1), ast.Lit("a")) }
+
+func F(n int) {
+	_ = add(   n)
+	_ = addHere(   n)
+}
+`)
+	c.wantErrors(
+		`12:13-12:13: invalid operation: 1 + "a" (mismatched types untyped int and untyped string)`,
+		`13:6-13:19: invalid operation: 1 + "a" (mismatched types untyped int and untyped string) (in expansion of macro addHere)`,
+	)
+}

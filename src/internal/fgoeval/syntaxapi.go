@@ -114,7 +114,7 @@ func HasNode(name string) bool {
 
 // NodeFuncs returns the names of comptime/ast's functions, in order.
 func NodeFuncs() []string {
-	names := []string{"Ident", "CallerIdent", "Lit", "None", "Declare", "Lookup"}
+	names := []string{"Ident", "CallerIdent", "Lit", "None", "Declare", "Lookup", "At"}
 	for name := range nodeFuncs {
 		names = append(names, name)
 	}
@@ -159,6 +159,13 @@ func NodeCall(e *Expansion, pos any, fn string, args []Value) Value {
 	case "Lit":
 		nargs(1)
 		return NodeVal{LiteralSyntax(pos, Scalar(args[0], "ast.Lit"))}
+	case "At":
+		nargs(2)
+		at := nodeArg(fn, args[0])
+		if at == nil {
+			Fail("forgo: ast.At: cannot use None as the position")
+		}
+		return NodeVal{positioned(nodeArg(fn, args[1]), at.Start().Pos)}
 	case "Declare":
 		for _, a := range args {
 			d := nodeArg(fn, a)
@@ -228,6 +235,25 @@ func NodeCall(e *Expansion, pos any, fn string, args []Value) Value {
 	}
 	checkNode(fn, n)
 	return NodeVal{n}
+}
+
+// positioned returns n with the nodes that the macro made, which are not from
+// the macro call's arguments, at pos. Nodes are never changed, so it copies
+// them.
+func positioned(n *Syntax, pos any) *Syntax {
+	if n == nil || n.Src != nil && !n.Template {
+		return n
+	}
+	c := *n
+	c.Pos, c.Placed = pos, true
+	if c.End != nil {
+		c.End = pos
+	}
+	c.Kids = make([]*Syntax, len(n.Kids))
+	for i, k := range n.Kids {
+		c.Kids[i] = positioned(k, pos)
+	}
+	return &c
 }
 
 // checkNode fails if n, made by ast's function fn, is not what the parser

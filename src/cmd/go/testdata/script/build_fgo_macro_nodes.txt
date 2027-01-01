@@ -31,6 +31,19 @@ exec ./rebuild.exe
 stderr '^1 3$'
 go vet ./rebuild
 
+# ast.At puts the made statement, and its made condition, where the if it is
+# made from was: the comparison is on that line (21), not the call's (16).
+go build -o rebuildat.exe ./rebuildat
+exec ./rebuildat.exe
+stderr '^1 3$'
+go tool objdump -s 'main\.init\.func1$' rebuildat.exe
+stdout 'main.go:21\s'
+! stdout 'main.go:16\s'
+go build -o rebuildcall.exe ./rebuildcall
+go tool objdump -s 'main\.init\.func1$' rebuildcall.exe
+stdout 'main.go:16\s'
+go vet ./rebuildat
+
 # The output only depends on the source.
 go build -a -trimpath -o a.exe ./record
 go build -a -trimpath -o b.exe ./record
@@ -47,6 +60,14 @@ stderr 'badnode[/\\]main.go:13:6: macro stmt expands to statements, so it can''t
 stderr 'badnode[/\\]main.go:11:6: macro m: forgo: ast.Binary: cannot use a node of kind Return as expression'
 ! go build -o $devnull ./badbranch
 stderr 'badbranch[/\\]main.go:6:41: break is not in a loop, switch, or select'
+! go build -o $devnull ./badat
+stderr 'badat[/\\]main.go:15:13: invalid operation'
+! go vet ./badat
+stderr 'badat[/\\]main.go:15:13: invalid operation'
+! go build -o $devnull ./baderror
+stderr 'baderror[/\\]main.go:13:2: bad call'
+! go vet ./baderror
+stderr 'baderror[/\\]main.go:13:2: bad call'
 ! go build -o $devnull ./private
 stderr 'undefined: hidden'
 
@@ -466,6 +487,93 @@ var f = again(func(x int) int {
 })
 
 func main() { println(f(0), f(1)) }
+-- rebuildat/main.go --
+package main
+
+import "comptime/ast"
+
+// again returns f with its second statement, an if, made anew where it was.
+//
+//fgo:macro
+func again(f ast.Node) ast.Node {
+	s := f.Children()[1].Children()
+	c := s[1].Children()
+	x := c[1].Children()
+	cond := ast.Binary(c[1].Op(), x[0], x[1])
+	return ast.FuncLit(f.Children()[0], ast.Block(s[0], ast.At(s[1], ast.If(c[0], cond, c[2], c[3])), s[2]))
+}
+
+var f = again(func(x int) int {
+	if x == 0 {
+		y := x + 1
+		return y
+	}
+	if x == 1 {
+		return 3
+	}
+	return x
+})
+
+func main() { println(f(0), f(1)) }
+-- rebuildcall/main.go --
+package main
+
+import "comptime/ast"
+
+// again returns f with its second statement, an if, made anew where the call is.
+//
+//fgo:macro
+func again(f ast.Node) ast.Node {
+	s := f.Children()[1].Children()
+	c := s[1].Children()
+	x := c[1].Children()
+	cond := ast.Binary(c[1].Op(), x[0], x[1])
+	return ast.FuncLit(f.Children()[0], ast.Block(s[0], ast.If(c[0], cond, c[2], c[3]), s[2]))
+}
+
+var f = again(func(x int) int {
+	if x == 0 {
+		y := x + 1
+		return y
+	}
+	if x == 1 {
+		return 3
+	}
+	return x
+})
+
+func main() { println(f(0), f(1)) }
+-- badat/main.go --
+package main
+
+import "comptime/ast"
+
+// add makes 1 + "a" where x is.
+//
+//fgo:macro
+func add(x ast.Node) ast.Node {
+	return ast.At(x, ast.Binary("+", ast.Lit(1), ast.Lit("a")))
+}
+
+func main() {
+	var v int
+	_ = v
+	_ = add(   v)
+}
+-- baderror/main.go --
+package main
+
+import "comptime/ast"
+
+//fgo:macro
+func call(x ast.Node) ast.Node {
+	n := ast.At(x, ast.Call(ast.Ident("println")))
+	n.Error("bad call")
+	return n
+}
+
+func main() { call(
+	2) }
 -- badtype/main.go --
 package main
 

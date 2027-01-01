@@ -6,6 +6,7 @@ package forgo
 
 import (
 	"bytes"
+	"fmt"
 	"go/ast"
 	"go/doc"
 	"go/format"
@@ -388,11 +389,74 @@ func TestNodeErrors(t *testing.T) {
 		{`x.Nosuch()`, "has no method Nosuch"},
 		{`ast.Lit(x.IntValue())`, "dir/p.go:5:11: macro m: argument must be an integer literal"},
 		{`Quote(func() { f(Splice(ast.Return())) })`, "cannot splice a statement where an expression is needed"},
+		{`ast.At(x)`, "ast.At takes 2 argument(s), not 1"},
+		{`ast.At(ast.None(), x)`, "ast.At: cannot use None as the position"},
+		{`ast.At(x, 1)`, "use ast.Lit for a literal"},
 	} {
 		_, err := expandAll(t, "\n//fgo:macro\nfunc m(x Node) Node { return "+test.expr+" }\nvar F = m(y)\n")
 		if err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("%s: got error %v, want %q", test.expr, err, test.want)
 		}
+	}
+}
+
+// TestNodeAt checks that ast.At puts the nodes the macro made at the start of
+// another node, and leaves those from the arguments where they are.
+func TestNodeAt(t *testing.T) {
+	src := `package p
+
+import "comptime/ast"
+
+//fgo:macro
+func m(x, y Node) Node {
+	made := ast.Binary("+", ast.Call(ast.Ident("f")), x)
+	return ast.Binary("*", ast.At(y, made), made)
+}
+
+var F = m(a,
+	b + c)
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "dir/p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ExpandMacros(fset, []*ast.File{f}); err != nil {
+		t.Fatal(err)
+	}
+	var mul *ast.BinaryExpr
+	ast.Inspect(f, func(n ast.Node) bool {
+		if b, ok := n.(*ast.BinaryExpr); ok && b.Op == token.MUL {
+			mul = b
+		}
+		return true
+	})
+	if mul == nil {
+		t.Fatal("no expansion")
+	}
+	pos := func(n ast.Node) string {
+		p := fset.Position(n.Pos())
+		return fmt.Sprintf("%d:%d", p.Line, p.Column)
+	}
+	at, made := mul.X.(*ast.BinaryExpr), mul.Y.(*ast.BinaryExpr)
+	call := at.X.(*ast.CallExpr)
+	for _, test := range []struct {
+		what string
+		n    ast.Node
+		want string
+	}{
+		{"placed call", call, "12:2"},
+		{"placed identifier", call.Fun, "12:2"},
+		{"argument in placed node", at.Y, "11:11"},
+		{"node made where it was", made.X, "7:35"},
+		{"argument in made node", made.Y, "11:11"},
+	} {
+		if got := pos(test.n); got != test.want {
+			t.Errorf("%s: at %s, want %s", test.what, got, test.want)
+		}
+	}
+	if got := fset.Position(at.OpPos); got.Line != 12 {
+		t.Errorf("placed operator at %v, want line 12", got)
 	}
 }
 
