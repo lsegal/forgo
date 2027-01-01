@@ -7,6 +7,7 @@ package fgogpu
 import (
 	"fmt"
 	"go/constant"
+	"strings"
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
@@ -323,10 +324,12 @@ func convertConst(x Expr, t *Type) Expr {
 // fields the assignment or return that made the call reads.
 
 // resultsType returns the struct that holds the results res of obj.
-// Helpers whose results have the same GPU types share it.
+// Helpers whose results have the same GPU types share it, in every
+// package: its Key names the result types, and libraries intern imported
+// structs by their Key.
 func (c *compiler) resultsType(pos syntax.Pos, obj *types2.Func, res *types2.Tuple) *Type {
 	var fields []*Field
-	key := "results("
+	var keys []string
 	for i := range res.Len() {
 		r := res.At(i)
 		t, why := c.typeOf(r.Type())
@@ -338,18 +341,15 @@ func (c *compiler) resultsType(pos syntax.Pos, obj *types2.Func, res *types2.Tup
 			c.errorf(pos, "result %d of %s, called from GPU code, cannot be a %s", i+1, obj.Name(), types2.TypeString(r.Type(), func(p *types2.Package) string { return p.Name() }))
 			return nil
 		}
-		if i > 0 {
-			key += ","
-		}
-		key += typeKey(t)
+		keys = append(keys, portableKey(t))
 		fields = append(fields, &Field{Name: fmt.Sprintf("r%d", i), Type: t})
 	}
-	key += ")"
-	if old := c.types[key]; old != nil {
+	key := "fgo/gpu.results(" + strings.Join(keys, ",") + ")"
+	if old := c.types["go:"+key]; old != nil {
 		return old
 	}
-	st := &Type{Kind: KStruct, Name: c.uniqueName("fgo_results"), GoName: types2.TypeString(res, func(p *types2.Package) string { return "" }), Fields: fields}
-	c.types[key] = st
+	st := &Type{Kind: KStruct, Name: c.uniqueName("fgo_results"), GoName: types2.TypeString(res, func(p *types2.Package) string { return "" }), Key: key, Fields: fields}
+	c.types["go:"+key] = st
 	c.types["struct "+st.Name] = st
 	return st
 }

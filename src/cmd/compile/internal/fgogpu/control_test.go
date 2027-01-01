@@ -398,6 +398,8 @@ func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 	if ext == "comp" {
 		files[gpu.OpenCL] = name + ".cl"
 		files[gpu.PTX] = name + ".ptx"
+	} else {
+		files[gpu.GLSLES] = name + "_es." + ext + ".glsl"
 	}
 	for b, file := range files {
 		src, err := source(b)
@@ -470,9 +472,184 @@ func TestGPUControlRun(t *testing.T) {
 		if n.stage == "comp" {
 			validateOpenCL(t, dir, n.name+".cl")
 			validate(t, dir, "ptxas", "-arch=sm_75", "-o", os.DevNull, n.name+".ptx")
+		} else {
+			validate(t, dir, "glslangValidator", n.name+"_es."+n.stage+".glsl")
 		}
 		if runtime.GOOS == "darwin" {
 			validate(t, dir, "xcrun", "-sdk", "macosx", "metal", "-c", n.name+".metal", "-o", os.DevNull)
+		}
+	}
+}
+
+// controlLibraryFiles is a module whose GPU code calls helpers of another
+// package that have several results, use switch, and break out of loops
+// with a label, and a helper of its own that returns an imported
+// helper's results with return f().
+var controlLibraryFiles = map[string]string{
+	"probe/go.mod": "module example.com/probe\n\ngo 1.27\n",
+	"probe/ctl/ctl.fgo": `package ctl
+
+import "fgo/gpu"
+
+func DivMod(a, b int32) (int32, int32) { return a / b, a % b }
+
+func Forward(a int32) (q, r int32) {
+	q, r = DivMod(a+7, 3)
+	return
+}
+
+func Polar(p gpu.Vec2[float32]) (radius, slope float32) {
+	return gpu.Length(p), p.Y / p.X
+}
+
+// Pick uses switch and a labeled break.
+func Pick(mode int32, x float32) float32 {
+	switch mode % 3 {
+	case 0:
+		x = 1 - x
+	case 1, 2:
+		x *= 2
+	}
+rows:
+	for i := range int32(4) {
+		for j := range int32(4) {
+			if x > float32(i*j) {
+				break rows
+			}
+			x += .5
+		}
+	}
+	return x
+}
+`,
+	"probe/main.fgo": `package main
+
+import (
+	"fmt"
+	"os"
+
+	"example.com/probe/ctl"
+	"fgo/gpu"
+)
+
+// local returns the results of an imported helper.
+func local(a int32) (int32, int32) { return ctl.DivMod(a, 4) }
+
+type Vary struct{ UV gpu.Vec2[float32] }
+
+//fgo:vertex
+func vert(pos gpu.Vec2[float32]) (gpu.Vec4[float32], Vary) {
+	return gpu.Vec4[float32]{X: pos.X, Y: pos.Y, W: 1}, Vary{pos}
+}
+
+//fgo:fragment
+func frag(v Vary) gpu.Vec4[float32] {
+	r, s := ctl.Polar(v.UV)
+	return gpu.Vec4[float32]{X: r, Y: s, Z: ctl.Pick(int32(r), s), W: 1}
+}
+
+//fgo:kernel
+func kern(out gpu.Buffer[int32], fout gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out)) {
+		return
+	}
+	k := int32(i)
+	q, m := ctl.DivMod(k+10, 4)
+	var a, b = ctl.Forward(k)
+	c, d := local(k * 3)
+	out[i] = q*1000 + m*100 + a*10 + b + c + d
+	r, s := ctl.Polar(gpu.Vec2[float32]{float32(k) + 1, 2})
+	fout[i] = r + s + ctl.Pick(k, float32(k)/8)
+}
+
+func check(cond bool, format string, args ...any) {
+	if !cond {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		os.Exit(1)
+	}
+}
+
+func run(dev *gpu.Device) (gpu.Buffer[int32], gpu.Buffer[float32]) {
+	out, fout := gpu.NewBuffer[int32](64), gpu.NewBuffer[float32](64)
+	err := gpu.Launch2(dev, gpu.Threads(64), kern, out, fout)
+	check(err == nil, "%v: kern: %v", dev, err)
+	return out, fout
+}
+
+func dump(name, ext string, source func(gpu.Backend) (string, error)) {
+	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
+	if ext == "comp" {
+		files[gpu.OpenCL] = name + ".cl"
+		files[gpu.PTX] = name + ".ptx"
+	} else {
+		files[gpu.GLSLES] = name + "_es." + ext + ".glsl"
+	}
+	for b, file := range files {
+		src, err := source(b)
+		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
+		check(os.WriteFile(file, []byte(src), 0o666) == nil, "write %s", file)
+	}
+}
+
+func main() {
+	out, fout := run(gpu.CPU())
+	for i := range out {
+		k := int32(i)
+		want := (k+10)/4*1000 + (k+10)%4*100 + (k+7)/3*10 + (k+7)%3 + 3*k/4 + 3*k%4
+		check(out[i] == want, "cpu: out[%d] = %d, want %d", i, out[i], want)
+	}
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"cuda", gpu.CUDA}} {
+		dev, err := d.open()
+		if err != nil {
+			continue
+		}
+		gout, gfout := run(dev)
+		for i := range out {
+			diff := gfout[i] - fout[i]
+			check(gout[i] == out[i] && diff < 1e-4 && diff > -1e-4, "%s: [%d] = %d, %v; cpu %d, %v", d.name, i, gout[i], gfout[i], out[i], fout[i])
+		}
+		fmt.Printf("%s: ok\n", d.name)
+	}
+	dump("kern", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(kern, b) })
+	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
+	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
+	fmt.Println("ok")
+}
+`,
+}
+
+// TestGPUControlLibrary checks helpers with several results, switch and
+// labeled break across the package boundary, on every device there is
+// and with every backend's validator.
+func TestGPUControlLibrary(t *testing.T) {
+	testenv.MustHaveGoRun(t)
+	t.Parallel()
+	dir := t.TempDir()
+	writeFiles(t, dir, controlLibraryFiles)
+	probe := filepath.Join(dir, "probe")
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "run", ".")
+	cmd.Dir = probe
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []struct{ name, stage string }{{"kern", "comp"}, {"vert", "vert"}, {"frag", "frag"}} {
+		validate(t, probe, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
+		validate(t, probe, "glslangValidator", n.name+"."+n.stage+".glsl")
+		validate(t, probe, "naga", n.name+".wgsl")
+		if n.stage == "comp" {
+			validateOpenCL(t, probe, n.name+".cl")
+			validate(t, probe, "ptxas", "-arch=sm_75", "-o", os.DevNull, n.name+".ptx")
+		} else {
+			validate(t, probe, "glslangValidator", n.name+"_es."+n.stage+".glsl")
+		}
+		if runtime.GOOS == "darwin" {
+			validate(t, probe, "xcrun", "-sdk", "macosx", "metal", "-c", n.name+".metal", "-o", os.DevNull)
 		}
 	}
 }
