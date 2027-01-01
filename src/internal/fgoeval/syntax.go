@@ -39,6 +39,11 @@ type Syntax struct {
 	// Template marks a node of a template of the macro.
 	Template bool
 
+	// Placed marks a node that the macro made and gave the position of
+	// another node with ast.At. Its Pos and End are that position, and not
+	// the macro's.
+	Placed bool
+
 	Pos any // in the tree the node was converted from
 	End any // the position of the closing brace or colon, or nil
 	Src any // the node it was converted from, or nil
