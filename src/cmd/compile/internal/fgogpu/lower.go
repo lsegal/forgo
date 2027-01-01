@@ -197,6 +197,9 @@ func newCompiler(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, fil
 		bases:     map[string]*syntax.PosBase{},
 		tctxt:     types2.NewContext(),
 	}
+	for _, name := range intOpNames {
+		c.names[name] = 1 // emitted by the text backends; see intops.go
+	}
 	for _, f := range files {
 		for _, d := range f.DeclList {
 			fd, ok := d.(*syntax.FuncDecl)
