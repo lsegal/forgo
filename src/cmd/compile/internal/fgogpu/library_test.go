@@ -158,23 +158,23 @@ func main() {
 		m := int32(i) - 9
 		check(n == 2*m+m*m, "cpu: ns[%d] = %d", i, n)
 	}
-	if os.Getenv("FORGO_GPU_LIBRARY_DEVICES") != "" {
-		for _, d := range []struct {
-			name string
-			open func() (*gpu.Device, error)
-		}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"cuda", gpu.CUDA}} {
-			dev, err := d.open()
-			if err != nil {
-				continue
-			}
-			out, ns := run(dev)
-			for i := range out {
-				diff := out[i] - cpuOut[i]
-				check(diff < 1e-3 && diff > -1e-3, "%s: out[%d] = %v, want %v", d.name, i, out[i], cpuOut[i])
-				check(ns[i] == cpuNs[i], "%s: ns[%d] = %d, want %d", d.name, i, ns[i], cpuNs[i])
-			}
-			fmt.Printf("%s: ok\n", d.name)
+	// The kernel on each GPU device there is computes what it does on
+	// the CPU, where it runs as Go.
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"cuda", gpu.CUDA}} {
+		dev, err := d.open()
+		if err != nil {
+			continue
 		}
+		out, ns := run(dev)
+		for i := range out {
+			diff := out[i] - cpuOut[i]
+			check(diff < 1e-3 && diff > -1e-3, "%s: out[%d] = %v, want %v", d.name, i, out[i], cpuOut[i])
+			check(ns[i] == cpuNs[i], "%s: ns[%d] = %d, want %d", d.name, i, ns[i], cpuNs[i])
+		}
+		fmt.Printf("%s: ok\n", d.name)
 	}
 	dump("kern", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(kern, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
@@ -273,7 +273,7 @@ func frag(v Vary) gpu.Vec4[float32] {
 	t := lib.T{X: 1}
 	d := t.Ptr() // ERROR "GPU code cannot call Ptr, which has a pointer receiver"
 	e := lib.Any(v.X) // ERROR "GPU code cannot call lib.Any: LIB:27:COL: Any is generic"
-	f := float32(math.Sqrt(2)) // ERROR "calls to package math are not supported in GPU code"
+	f := float32(math.Float32bits(v.X)) // ERROR "calls to package math are not supported in GPU code"
 	return gpu.Vec4[float32]{X: a + b + c + d + e + f}
 }
 
