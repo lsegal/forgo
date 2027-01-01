@@ -231,6 +231,8 @@ func (u *uniformity) expr(e Expr, cf *reason) *reason {
 		return join(x, u.expr(e.Y, cf))
 	case *Conv:
 		return u.expr(e.X, cf)
+	case *Swizzle:
+		return u.expr(e.X, cf)
 	case *FieldOf:
 		return u.expr(e.X, cf)
 	case *Index:

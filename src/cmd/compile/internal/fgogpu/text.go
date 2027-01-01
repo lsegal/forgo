@@ -965,8 +965,12 @@ func (t *text) expr(e Expr) string {
 		if e.Op == syntax.AndNot {
 			return fmt.Sprintf("(%s & ~%s)", x, y)
 		}
-		if (e.Op == syntax.Shl || e.Op == syntax.Shr) && t.lang == langWGSL && e.Y.Type().Kind != KUint {
-			y = "u32(" + y + ")"
+		if (e.Op == syntax.Shl || e.Op == syntax.Shr) && t.lang == langWGSL && e.Y.Type().Scalar().Kind != KUint {
+			if yt := e.Y.Type(); yt.Kind == KVec {
+				y = t.conv(&Type{Kind: KVec, Elem: tUint, N: yt.N}, y) // WGSL shift counts are unsigned
+			} else {
+				y = "u32(" + y + ")"
+			}
 		}
 		return fmt.Sprintf("(%s %s %s)", x, opText[e.Op], y)
 	case *Conv:
@@ -974,6 +978,12 @@ func (t *text) expr(e Expr) string {
 			return t.clConv(e.T, e.X.Type(), t.expr(e.X))
 		}
 		return t.conv(e.T, t.expr(e.X))
+	case *Swizzle:
+		var parts string
+		for _, i := range e.Parts {
+			parts += components[i]
+		}
+		return "(" + t.expr(e.X) + ")." + parts
 	case *FieldOf:
 		if t.lang == langCL {
 			return t.clRead(e)
@@ -1056,6 +1066,11 @@ func (t *text) intrinsic(e *Intrinsic) string {
 	case "Sqrt", "Abs", "Floor", "Ceil", "Sin", "Cos", "Exp", "Log", "Pow", "Min", "Max", "Clamp", "Mix",
 		"Length", "Normalize", "Cross":
 		return fmt.Sprintf("%s(%s)", strings.ToLower(e.Name), strings.Join(a, ", "))
+	case "Splat":
+		if t.lang == langCL {
+			return fmt.Sprintf("((%s)(%s))", t.typ(e.T), a[0])
+		}
+		return t.conv(e.T, a[0])
 	case "Vec.Add":
 		return fmt.Sprintf("(%s + %s)", a[0], a[1])
 	case "Vec.Sub":

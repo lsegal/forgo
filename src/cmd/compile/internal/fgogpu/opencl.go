@@ -279,6 +279,18 @@ func (t *text) clZero(ty *Type) string {
 }
 
 func (t *text) clConv(to, from *Type, x string) string {
+	if to.Kind == KVec {
+		// OpenCL C has no casts between vector types: as_ reinterprets
+		// between int and uint, as Go's conversions do, and convert_
+		// converts to and from float, truncating toward zero as Go does.
+		switch {
+		case to.Elem.Kind == from.Elem.Kind:
+			return x
+		case to.Elem.Kind != KFloat && from.Elem.Kind != KFloat:
+			return "as_" + t.typ(to) + "(" + x + ")"
+		}
+		return "convert_" + t.typ(to) + "(" + x + ")"
+	}
 	switch {
 	case to.Kind == from.Kind:
 		return x
