@@ -632,6 +632,9 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   attribute of type `T` takes a `gpu.Buffer[T]`, every other parameter a
   value of exactly its type (`gpu.NewTexture2D`, `gpu.Sampler{...}`,
   uniform structs), and the fragment shader's varyings take nothing.
+  For depth, give the target a buffer with `target.ClearDepth(1)` and set
+  `p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}`;
+  clip-space z/w runs from 0 (near) to 1 (far).
 - Besides `gpu.Texture2D` there are `Texture2DArray`, `TextureCube`,
   `Texture3D` and `DepthTexture2D` (made by `gpu.NewTexture2DArray`,
   `NewTextureCube`, `NewTexture3D`, `NewDepthTexture2D`). Read them with
@@ -974,7 +977,8 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   implementations, `Register`/`Source`, the descriptor parser,
   `LaunchN`, the CPU device, the Metal device
   (`metal_darwin_arm64.go`), the Vulkan device (`vulkan.go`) and the
-  CUDA device (`cuda.go`). `render.go` holds `Target`,
+  CUDA device (`cuda.go`). `render.go` holds `Target` (with its
+  optional `Depth` buffer), `Depth`/`Compare`,
   `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`;
   `textures.go` the other texture types, `ComparisonSampler` and their
   reads (lowered as `Tex.*` intrinsics, see `fgogpu.texReads`); and

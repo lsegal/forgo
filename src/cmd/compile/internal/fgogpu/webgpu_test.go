@@ -243,6 +243,12 @@ func TestGPURenderWebGPU(t *testing.T) {
 	runWebGPU(t, renderProgram, "webgpu: render ok")
 }
 
+// TestGPUDepthWebGPU runs depthProgram (see TestGPUDepth) on WebGPU in
+// the same way, so it draws with a depth buffer on the WebGPU device.
+func TestGPUDepthWebGPU(t *testing.T) {
+	runWebGPU(t, depthProgram, "webgpu: depth ok")
+}
+
 // TestGPUMathWebGPU runs mathProgram (see TestGPUMath) on WebGPU in the
 // same way.
 func TestGPUMathWebGPU(t *testing.T) {

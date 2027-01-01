@@ -55,34 +55,21 @@ type DepthTexture2D struct {
 // DepthTexture2D (see SampleCompare). It can only be a parameter of a
 // shader. A ComparisonSampler and a Sampler are different types, so
 // passing one where the other is needed is a compile error. The zero
-// ComparisonSampler compares with LessEqual, reads the nearest texel
-// and clamps coordinates to the texture's edges.
+// ComparisonSampler compares with Less, reads the nearest texel and
+// clamps coordinates to the texture's edges.
 type ComparisonSampler struct {
 	_ [0]func()
 	// Compare is how the reference value is compared with a depth: a
-	// texel passes when Compare(reference, depth) holds.
-	Compare CompareFunc
+	// texel passes when the reference, on the left, compares true with
+	// its depth, as a fragment's depth does with the target's in a
+	// depth test (see Depth).
+	Compare Compare
 	// Filter is how the results of the comparisons of neighboring
 	// texels are filtered.
 	Filter Filter
 	// Address is what is read outside [0, 1], along both axes.
 	Address AddressMode
 }
-
-// CompareFunc is how a ComparisonSampler compares a reference value with
-// a depth.
-type CompareFunc int
-
-const (
-	LessEqual    CompareFunc = iota // reference <= depth
-	Less                            // reference < depth
-	Greater                         // reference > depth
-	GreaterEqual                    // reference >= depth
-	Equal                           // reference == depth
-	NotEqual                        // reference != depth
-	Always                          // always passes
-	Never                           // never passes
-)
 
 // texKind is the kind of a texture.
 type texKind int

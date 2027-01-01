@@ -72,7 +72,8 @@ type webgpuDevice struct {
 	maxCount  uint32
 	maxBuffer float64
 	pipelines map[*program]*wgpuPipeline
-	renders   map[*Pipeline]*wgpuRender
+	renders   map[wgpuRenderKey]*wgpuRender
+	depthLoad *wgpuRender // the pipeline that loads a Target's depth buffer
 }
 
 type wgpuPipeline struct {
@@ -176,7 +177,7 @@ func openWebGPU() (dev *Device, err error) {
 		maxCount:  uint32(limit("maxComputeWorkgroupsPerDimension")),
 		maxBuffer: min(limit("maxStorageBufferBindingSize"), limit("maxBufferSize")),
 		pipelines: map[*program]*wgpuPipeline{},
-		renders:   map[*Pipeline]*wgpuRender{},
+		renders:   map[wgpuRenderKey]*wgpuRender{},
 	}
 	name := "webgpu"
 	if info := adapter.Get("info"); info.Type() == js.TypeObject {
