@@ -94,6 +94,7 @@ const (
 	opFDiv                 = 136
 	opUMod                 = 137
 	opSRem                 = 138
+	opFMod                 = 141
 	opVectorTimesScalar    = 142
 	opMatrixTimesVector    = 145
 	opMatrixTimesMatrix    = 146
@@ -155,29 +156,47 @@ const (
 	scFunction        = 7
 	scStorageBuffer   = 12
 
-	glslFAbs      = 4
-	glslSAbs      = 5
-	glslFloor     = 8
-	glslCeil      = 9
-	glslSin       = 13
-	glslCos       = 14
-	glslPow       = 26
-	glslExp       = 27
-	glslLog       = 28
-	glslSqrt      = 31
-	glslFMin      = 37
-	glslUMin      = 38
-	glslSMin      = 39
-	glslFMax      = 40
-	glslUMax      = 41
-	glslSMax      = 42
-	glslFClamp    = 43
-	glslUClamp    = 44
-	glslSClamp    = 45
-	glslFMix      = 46
-	glslLength    = 66
-	glslCross     = 68
-	glslNormalize = 69
+	glslRoundEven   = 2
+	glslTrunc       = 3
+	glslFAbs        = 4
+	glslSAbs        = 5
+	glslFSign       = 6
+	glslFloor       = 8
+	glslCeil        = 9
+	glslFract       = 10
+	glslSin         = 13
+	glslCos         = 14
+	glslTan         = 15
+	glslAsin        = 16
+	glslAcos        = 17
+	glslAtan        = 18
+	glslSinh        = 19
+	glslCosh        = 20
+	glslTanh        = 21
+	glslAtan2       = 25
+	glslPow         = 26
+	glslExp         = 27
+	glslLog         = 28
+	glslExp2        = 29
+	glslLog2        = 30
+	glslSqrt        = 31
+	glslInverseSqrt = 32
+	glslFMin        = 37
+	glslUMin        = 38
+	glslSMin        = 39
+	glslFMax        = 40
+	glslUMax        = 41
+	glslSMax        = 42
+	glslFClamp      = 43
+	glslUClamp      = 44
+	glslSClamp      = 45
+	glslFMix        = 46
+	glslStep        = 48
+	glslLength      = 66
+	glslDistance    = 67
+	glslCross       = 68
+	glslNormalize   = 69
+	glslReflect     = 71
 )
 
 type spv struct {
@@ -1084,6 +1103,19 @@ func (s *spv) logical(e *Binary) uint32 {
 	return s.op(opPhi, s.typ(tBool), short, from, y, rhsEnd)
 }
 
+// splat returns the scalar x as a value of type t: x itself for a
+// scalar t, a vector of copies of it for a vector t.
+func (s *spv) splat(t *Type, x uint32) uint32 {
+	if t.Kind != KVec {
+		return x
+	}
+	elems := make([]uint32, t.N)
+	for i := range elems {
+		elems[i] = x
+	}
+	return s.op(opCompositeConstruct, s.typ(t), elems...)
+}
+
 func (s *spv) ext(t uint32, inst uint32, args ...uint32) uint32 {
 	return s.op(opExtInst, t, append([]uint32{s.glsl, inst}, args...)...)
 }
@@ -1156,7 +1188,58 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 	case "Clamp":
 		return s.ext(t, pick(glslSClamp, glslUClamp, glslFClamp), args...)
 	case "Mix":
+		if e.T.Kind == KVec {
+			args[2] = s.splat(e.T, args[2])
+		}
 		return s.ext(t, glslFMix, args...)
+	case "InverseSqrt":
+		return s.ext(t, glslInverseSqrt, args...)
+	case "Trunc":
+		return s.ext(t, glslTrunc, args...)
+	case "Round":
+		return s.ext(t, glslRoundEven, args...)
+	case "Fract":
+		return s.ext(t, glslFract, args...)
+	case "Sign":
+		return s.ext(t, glslFSign, args...)
+	case "Tan":
+		return s.ext(t, glslTan, args...)
+	case "Asin":
+		return s.ext(t, glslAsin, args...)
+	case "Acos":
+		return s.ext(t, glslAcos, args...)
+	case "Atan":
+		return s.ext(t, glslAtan, args...)
+	case "Sinh":
+		return s.ext(t, glslSinh, args...)
+	case "Cosh":
+		return s.ext(t, glslCosh, args...)
+	case "Tanh":
+		return s.ext(t, glslTanh, args...)
+	case "Atan2":
+		return s.ext(t, glslAtan2, args...)
+	case "Exp2":
+		return s.ext(t, glslExp2, args...)
+	case "Log2":
+		return s.ext(t, glslLog2, args...)
+	case "Step":
+		return s.ext(t, glslStep, args...)
+	case "Mod":
+		return s.op(opFMod, t, args...)
+	case "Smoothstep":
+		// t = clamp((x-a)/(b-a), 0, 1); t*t*(3-2t), written out so that
+		// a > b is defined too.
+		a, b, x := args[0], args[1], args[2]
+		c := func(v float64) uint32 { return s.splat(e.T, s.constant(tFloat, constant.MakeFloat64(v))) }
+		q := s.op(opFDiv, t, s.op(opFSub, t, x, a), s.op(opFSub, t, b, a))
+		u := s.ext(t, glslFClamp, q, c(0), c(1))
+		return s.op(opFMul, t, s.op(opFMul, t, u, u), s.op(opFSub, t, c(3), s.op(opFMul, t, c(2), u)))
+	case "Distance":
+		return s.ext(t, glslDistance, args...)
+	case "Reflect":
+		return s.ext(t, glslReflect, args...)
+	case "Float32bits", "Float32frombits":
+		return s.op(opBitcast, t, args...)
 	case "Length":
 		return s.ext(t, glslLength, args...)
 	case "Normalize":

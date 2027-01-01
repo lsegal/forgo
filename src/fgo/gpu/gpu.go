@@ -36,7 +36,8 @@
 // variables, if, for, break, continue and return; arithmetic, comparison
 // and logical operators, conversions between numeric types, field
 // selection and indexing; Vec and Mat methods; the functions of this
-// package (Sqrt, Min, Dot, Barrier, AtomicAdd, Sample, ...); and the
+// package (Sqrt, Min, Smoothstep, Barrier, AtomicAdd, Sample, ...),
+// whose math functions also work component by component on vectors; and the
 // built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
 // VertexIndex, InstanceIndex, FragCoord and FrontFacing. Package
 // constants are folded in.

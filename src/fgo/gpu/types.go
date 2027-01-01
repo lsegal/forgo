@@ -4,8 +4,6 @@
 
 package gpu
 
-import "math"
-
 // Scalar is the set of element types GPU code computes with. Go's int
 // and uint are 32 bits wide in GPU code.
 type Scalar interface {
@@ -183,82 +181,6 @@ func (m Mat4) Mul(n Mat4) Mat4 {
 	}
 	return r
 }
-
-// Length returns the Euclidean length of v.
-func Length[V Vec2[float32] | Vec3[float32] | Vec4[float32]](v V) float32 {
-	switch v := any(v).(type) {
-	case Vec2[float32]:
-		return Sqrt(v.Dot(v))
-	case Vec3[float32]:
-		return Sqrt(v.Dot(v))
-	case Vec4[float32]:
-		return Sqrt(v.Dot(v))
-	}
-	return 0
-}
-
-// Normalize returns v scaled to length 1.
-func Normalize[V Vec2[float32] | Vec3[float32] | Vec4[float32]](v V) V {
-	l := Length(v)
-	switch w := any(v).(type) {
-	case Vec2[float32]:
-		return any(w.Scale(1 / l)).(V)
-	case Vec3[float32]:
-		return any(w.Scale(1 / l)).(V)
-	case Vec4[float32]:
-		return any(w.Scale(1 / l)).(V)
-	}
-	return v
-}
-
-// Cross returns the cross product of v and w.
-func Cross(v, w Vec3[float32]) Vec3[float32] {
-	return Vec3[float32]{v.Y*w.Z - v.Z*w.Y, v.Z*w.X - v.X*w.Z, v.X*w.Y - v.Y*w.X}
-}
-
-// Sqrt returns the square root of x.
-func Sqrt(x float32) float32 { return float32(math.Sqrt(float64(x))) }
-
-// Abs returns the absolute value of x.
-func Abs[T Scalar](x T) T {
-	if x < 0 {
-		return -x
-	}
-	return x
-}
-
-// Min returns the smaller of x and y.
-func Min[T Scalar](x, y T) T { return min(x, y) }
-
-// Max returns the larger of x and y.
-func Max[T Scalar](x, y T) T { return max(x, y) }
-
-// Clamp returns x limited to the range [lo, hi].
-func Clamp[T Scalar](x, lo, hi T) T { return min(max(x, lo), hi) }
-
-// Floor returns the greatest integer value not greater than x.
-func Floor(x float32) float32 { return float32(math.Floor(float64(x))) }
-
-// Ceil returns the least integer value not less than x.
-func Ceil(x float32) float32 { return float32(math.Ceil(float64(x))) }
-
-// Sin returns the sine of x radians.
-func Sin(x float32) float32 { return float32(math.Sin(float64(x))) }
-
-// Cos returns the cosine of x radians.
-func Cos(x float32) float32 { return float32(math.Cos(float64(x))) }
-
-// Exp returns e**x.
-func Exp(x float32) float32 { return float32(math.Exp(float64(x))) }
-
-// Log returns the natural logarithm of x.
-func Log(x float32) float32 { return float32(math.Log(float64(x))) }
-
-// Pow returns x**y.
-func Pow(x, y float32) float32 { return float32(math.Pow(float64(x), float64(y))) }
-
-// Mix returns the linear blend of x and y: x*(1-t) + y*t.
-func Mix(x, y, t float32) float32 { return x*(1-t) + y*t }
 
 // AtomicAdd adds v to b[i] atomically and returns the old value.
 func AtomicAdd[T ~int32 | ~uint32](b Buffer[T], i uint32, v T) T {
