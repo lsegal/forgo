@@ -32,12 +32,13 @@
 //
 // GPU functions, and the functions of their package they call, may use:
 // bool, int32, uint32 and float32 (int and uint are 32 bits wide in GPU
-// code), Vec2, Vec3, Vec4 and Mat4, arrays, and structs of those; local
-// variables, if, for, break, continue and return; arithmetic, comparison
-// and logical operators, conversions between numeric types, field
-// selection and indexing; Vec and Mat methods; the functions of this
-// package (Sqrt, Min, Smoothstep, Barrier, AtomicAdd, Sample, ...),
-// whose math functions also work component by component on vectors; and the
+// code), Vec2, Vec3, Vec4, Mat2, Mat3 and Mat4, arrays, and structs of
+// those; local variables, if, for, break, continue and return;
+// arithmetic, comparison and logical operators, conversions between
+// numeric types, field selection and indexing; Vec and Mat methods; the
+// functions of this package (Sqrt, Min, Smoothstep, Transpose, Inverse,
+// Barrier, AtomicAdd, Sample, ...), whose math functions also work
+// component by component on vectors; and the
 // built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
 // VertexIndex and FragCoord. Package constants are folded in.
 //

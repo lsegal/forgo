@@ -141,6 +141,27 @@ type Mixed struct {
 func layouts2(b gpu.Buffer[Mixed]) { // ERROR "field B is at offset 8 on the GPU but 4 in Go"
 }
 
+type Normals struct {
+	N gpu.Mat3
+	W float32
+}
+
+//fgo:kernel
+func layouts3(a gpu.Buffer[gpu.Mat3]) { // ERROR "a Mat3 takes 48 bytes on the GPU but 36 in Go"
+}
+
+//fgo:kernel
+func layouts4(a gpu.Buffer[Normals]) { // ERROR "a Mat3 takes 48 bytes on the GPU but 36 in Go"
+}
+
+//fgo:kernel
+func layouts5(a gpu.Buffer[gpu.Mat2], b gpu.Buffer[gpu.Mat4]) {
+	m := gpu.Mat3{}
+	_ = m.Cols // ERROR "a gpu.Mat3's Cols can only be indexed in GPU code"
+	var cols [2]gpu.Vec2[float32]
+	_ = gpu.Mat2{Cols: cols} // ERROR "a gpu.Mat2 literal in GPU code must list its columns"
+}
+
 //fgo:kernel
 func results() int { // ERROR "a GPU kernel cannot return results"
 	return 0
