@@ -300,7 +300,7 @@ func (v *vulkanDevice) graphics(p *Pipeline, blend BlendMode) (*vkGraphics, erro
 				continue
 			}
 			e := unsafe.Add(lb, 24*n)
-			put32(e, 0, uint32(l.binding))
+			put32(e, 0, uint32(l.bind))
 			put32(e, 4, uint32(t))
 			put32(e, 8, 1)
 			put32(e, 12, stage)
@@ -599,7 +599,7 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 				continue
 			}
 			counts[typ]++
-			binding := l.binding
+			binding := l.bind
 			writes[i] = append(writes[i], func(set uintptr) unsafe.Pointer {
 				w := m.alloc(64)
 				put32(w, 0, stWriteDescriptorSet)
