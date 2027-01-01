@@ -18,8 +18,8 @@
 // //fgo:fragment a fragment shader. The function is type checked as Go,
 // then checked against the subset of Go that runs on a GPU, and the
 // compiler lowers it to SPIR-V (Vulkan), MSL (Metal), GLSL (OpenGL),
-// WGSL (WebGPU) and, for kernels, OpenCL C and PTX (CUDA), which it
-// embeds in the binary. Source returns them. No
+// WGSL (WebGPU), for shaders GLSL ES 3.00 (WebGL 2) and, for kernels,
+// OpenCL C and PTX (CUDA), which it embeds in the binary. Source returns them. No
 // shader source is written by hand.
 //
 // Host code launches a kernel through the generic LaunchN functions,
@@ -78,7 +78,9 @@
 // A vertex shader's scalar and vector parameters are its vertex
 // attributes (locations 0, 1, ... in order); its struct parameters are
 // uniform blocks; Buffer, Texture2D and Sampler parameters are resources.
-// It returns the clip-space position, a Vec4[float32], and optionally a
+// It returns the clip-space position, a Vec4[float32], with z in [0, w]
+// as in Metal, Vulkan and WebGPU (the GLSL and GLSL ES code converts it
+// to OpenGL's [-w, w]), and optionally a
 // struct of float32 and float32 vector fields, the varyings handed to the
 // fragment shader (locations 0, 1, ... in field order).
 //
@@ -143,9 +145,10 @@ const (
 	WGSL                  // WGSL for WebGPU
 	OpenCL                // OpenCL C, for kernels only
 	PTX                   // PTX for CUDA, for kernels only
+	GLSLES                // GLSL ES 3.00 for WebGL 2 and OpenGL ES 3.0, for shaders only
 )
 
-var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl", OpenCL: "opencl", PTX: "ptx"}
+var backendKeys = [...]string{SPIRV: "spirv", MSL: "msl", GLSL: "glsl", WGSL: "wgsl", OpenCL: "opencl", PTX: "ptx", GLSLES: "glsles"}
 
 func (b Backend) String() string {
 	switch b {
@@ -161,6 +164,8 @@ func (b Backend) String() string {
 		return "OpenCL"
 	case PTX:
 		return "PTX"
+	case GLSLES:
+		return "GLSL ES"
 	}
 	return "Backend(" + strconv.Itoa(int(b)) + ")"
 }
@@ -246,6 +251,27 @@ func lookup(fn any) (*program, error) {
 //
 // PTX, too, is generated for kernels only; for a shader, Source returns
 // an error.
+//
+// GLSLES is GLSL ES 3.00, for WebGL 2 and OpenGL ES 3.0. That language
+// has no compute shaders and no storage buffers, so Source returns an
+// error for a kernel's GLSL ES code and for a shader with a Buffer
+// parameter. It has no binding qualifiers either, so the host looks each
+// resource up by name. With S the stage prefix, fgo_vs for a vertex
+// shader and fgo_fs for a fragment shader, and N the resource's binding,
+// its index among the shader's uniform struct, Texture2D and Sampler
+// parameters as in the other backends:
+//
+//   - a uniform struct is the std140 uniform block S_uniformN, whose one
+//     member, data, holds the struct;
+//   - a Texture2D is the sampler2D uniform S_texN; Sampler parameters are
+//     not declared, so set the sampler state on the texture's unit;
+//   - vertex attribute N is fgo_attrN, at layout(location = N);
+//   - varying N (field N of the varyings struct) is fgo_varyN in both
+//     stages, which match by name; integer varyings are flat;
+//   - the fragment color is fgo_color, at layout(location = 0).
+//
+// Floats, integers and samplers are highp. As in GLSL, the vertex shader
+// converts the position's z from [0, w] to OpenGL's [-w, w].
 func Source(fn any, b Backend) (string, error) {
 	p, err := lookup(fn)
 	if err != nil {
@@ -255,6 +281,9 @@ func Source(fn any, b Backend) (string, error) {
 		return "", errors.New("gpu: unknown backend " + b.String())
 	}
 	src, ok := p.fields[backendKeys[b]]
+	if msg, bad := p.fields[backendKeys[b]+".err"]; !ok && bad {
+		return "", errors.New("gpu: " + msg)
+	}
 	if !ok {
 		if b == OpenCL {
 			return "", errors.New("gpu: " + p.name + " is a " + p.stage + " shader; OpenCL runs only kernels")
