@@ -41,19 +41,21 @@ var (
 	webgpuErr  error
 )
 
-// WebGPU returns a device that runs kernels with WebGPU, through the
-// browser's navigator.gpu. It is only supported on js/wasm, and returns
-// an error when the JavaScript host has no WebGPU or no adapter. It runs
-// a kernel's WGSL code (Source(k, WGSL)), binding its buffers in order
-// and then the read-only parameter block in bind group 0.
+// WebGPU returns a device that runs kernels and draws with WebGPU,
+// through the browser's navigator.gpu. It is only supported on js/wasm,
+// and returns an error when the JavaScript host has no WebGPU or no
+// adapter. It runs a kernel's WGSL code (Source(k, WGSL)), binding its
+// buffers in order and then the read-only parameter block in bind group
+// 0.
 //
-// WebGPU is asynchronous, and a launch on this device waits for the
-// browser to finish it. The waiting goroutine lets the JavaScript event
-// loop run, but a js.FuncOf callback blocks the event loop until it
-// returns, so launching from inside one deadlocks. Launch from main, or
-// from a goroutine the callback starts, instead. WebGPU itself must be
-// called the same way the first time, because it waits for the browser
-// to hand out the adapter and the device.
+// WebGPU is asynchronous, and a launch or a draw on this device waits
+// for the browser to finish it. The waiting goroutine lets the
+// JavaScript event loop run, but a js.FuncOf callback blocks the event
+// loop until it returns, so launching or drawing from inside one
+// deadlocks. Launch from main, or from a goroutine the callback starts,
+// instead. WebGPU itself must be called the same way the first time,
+// because it waits for the browser to hand out the adapter and the
+// device.
 func WebGPU() (*Device, error) {
 	webgpuOnce.Do(func() {
 		webgpuDev, webgpuErr = openWebGPU()
@@ -70,6 +72,7 @@ type webgpuDevice struct {
 	maxCount  uint32
 	maxBuffer float64
 	pipelines map[*program]*wgpuPipeline
+	renders   map[renderKey]*wgpuRender
 }
 
 type wgpuPipeline struct {
@@ -173,6 +176,7 @@ func openWebGPU() (dev *Device, err error) {
 		maxCount:  uint32(limit("maxComputeWorkgroupsPerDimension")),
 		maxBuffer: min(limit("maxStorageBufferBindingSize"), limit("maxBufferSize")),
 		pipelines: map[*program]*wgpuPipeline{},
+		renders:   map[renderKey]*wgpuRender{},
 	}
 	name := "webgpu"
 	if info := adapter.Get("info"); info.Type() == js.TypeObject {
@@ -183,7 +187,7 @@ func openWebGPU() (dev *Device, err error) {
 			}
 		}
 	}
-	return &Device{name: name, run: w.run, compile: w.compile}, nil
+	return &Device{name: name, run: w.run, compile: w.compile, draw: w.draw}, nil
 }
 
 func panicMessage(r any) string {

@@ -146,6 +146,14 @@ func (b BlendMode) state() blendState {
 
 func (b BlendMode) valid() bool { return b >= BlendNone && b <= BlendAdd }
 
+// A renderKey names a device's render pipeline: a Pipeline's shaders
+// with the blend mode it draws with. Setting Pipeline.Blend between
+// draws selects another one.
+type renderKey struct {
+	p     *Pipeline
+	blend BlendMode
+}
+
 // Args binds values to the parameters of a vertex or fragment shader for
 // Pipeline.Draw. Make one with VertexArgs or FragmentArgs.
 type Args struct {

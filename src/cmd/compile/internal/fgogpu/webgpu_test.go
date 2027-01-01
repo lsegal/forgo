@@ -233,11 +233,61 @@ func findChrome() string {
 // Chrome or the browser offers no WebGPU adapter, unless
 // FORGO_GPU_REQUIRE_WEBGPU is set.
 func TestGPURunWebGPU(t *testing.T) {
+	out := runWebGPU(t, runProgram)
+	if !strings.Contains(out, "webgpu: ok") || !strings.Contains(out, "webgpu: shared ok") {
+		skipWebGPU(t, out)
+		t.Fatalf("WebGPU did not run")
+	}
+}
+
+// TestGPURenderWebGPU runs renderProgram the same way, so its pipelines
+// draw on the WebGPU device and the image is compared with the
+// reference.
+func TestGPURenderWebGPU(t *testing.T) {
+	out := runWebGPU(t, renderProgram)
+	if !strings.Contains(out, "webgpu: render ok") {
+		skipWebGPU(t, out)
+		t.Fatalf("WebGPU did not render")
+	}
+}
+
+// TestGPUBlendWebGPU runs blendProgram the same way, so each blend mode
+// draws on the WebGPU device.
+func TestGPUBlendWebGPU(t *testing.T) {
+	out := runWebGPU(t, blendProgram)
+	if !strings.Contains(out, "webgpu: blend ok") {
+		skipWebGPU(t, out)
+		t.Fatalf("WebGPU did not blend")
+	}
+}
+
+// requireWebGPU reports whether the WebGPU tests must run rather than
+// skip.
+func requireWebGPU() bool { return os.Getenv("FORGO_GPU_REQUIRE_WEBGPU") != "" }
+
+// skipWebGPU skips the test when the program's output says the browser
+// has no WebGPU device, unless FORGO_GPU_REQUIRE_WEBGPU is set.
+func skipWebGPU(t *testing.T, out string) {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "webgpu: ") && !strings.HasPrefix(line, "webgpu: ok") && !strings.HasPrefix(line, "webgpu: shared ok") && !strings.HasPrefix(line, "webgpu: render ok") {
+			if requireWebGPU() {
+				t.Fatalf("WebGPU did not run: %s", line)
+			}
+			t.Skipf("WebGPU did not run: %s", line)
+		}
+	}
+}
+
+// runWebGPU builds program for js/wasm, runs it in a headless Chrome with
+// WebGPU enabled and returns its output. It skips when there is no
+// Chrome, unless FORGO_GPU_REQUIRE_WEBGPU is set, and fails when the
+// program does.
+func runWebGPU(t *testing.T, program string) string {
 	testenv.MustHaveGoBuild(t)
-	require := os.Getenv("FORGO_GPU_REQUIRE_WEBGPU") != ""
 	skip := func(format string, args ...any) {
 		t.Helper()
-		if require {
+		if requireWebGPU() {
 			t.Fatalf(format, args...)
 		}
 		t.Skipf(format, args...)
@@ -252,7 +302,7 @@ func TestGPURunWebGPU(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gpurun\n\ngo 1.27\n"), 0o666); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(runProgram), 0o666); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(program), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	cmd := testenv.Command(t, testenv.GoToolPath(t), "build", "-o", "main.wasm", ".")
@@ -306,14 +356,7 @@ func TestGPURunWebGPU(t *testing.T) {
 	if res.Code != 0 {
 		t.Fatalf("the program failed in the browser; browser output:\n%s", log)
 	}
-	if !strings.Contains(res.Out, "webgpu: ok") || !strings.Contains(res.Out, "webgpu: shared ok") {
-		for _, line := range strings.Split(res.Out, "\n") {
-			if strings.HasPrefix(line, "webgpu: ") {
-				skip("WebGPU did not run: %s", line)
-			}
-		}
-		t.Fatalf("WebGPU did not run")
-	}
+	return res.Out
 }
 
 // TestPageRunner checks which browser failures pageRunner recovers from,

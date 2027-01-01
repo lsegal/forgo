@@ -122,7 +122,14 @@ type vkFuncs struct {
 	createCommandPool, allocateCommandBuffers, resetCommandBuffer,
 	beginCommandBuffer, endCommandBuffer, cmdBindPipeline,
 	cmdBindDescriptorSets, cmdDispatch, cmdPipelineBarrier, queueSubmit,
-	createFence, resetFences, waitForFences uintptr
+	createFence, resetFences, waitForFences,
+	// drawing
+	createImage, destroyImage, getImageMemoryRequirements, bindImageMemory,
+	createImageView, destroyImageView, createSampler, destroySampler,
+	createRenderPass, createFramebuffer, destroyFramebuffer,
+	createGraphicsPipelines, cmdBeginRenderPass, cmdEndRenderPass, cmdDraw,
+	cmdBindVertexBuffers, cmdCopyBufferToImage, cmdCopyImageToBuffer,
+	cmdSetViewport, cmdSetScissor uintptr
 }
 
 type vkPipeline struct {
@@ -138,12 +145,16 @@ type vulkanDevice struct {
 	queue    uintptr
 	family   uint32
 	memType  uint32    // a host-visible, host-coherent memory type
+	memFlags []uint32  // the property flags of every memory type
+	canDraw  bool      // the queue can draw
 	maxCount [3]uint32 // maxComputeWorkGroupCount
 	maxSize  [3]uint32 // maxComputeWorkGroupSize
 	maxInvoc uint32    // maxComputeWorkGroupInvocations
 
 	mu        sync.Mutex // guards everything below and the queue
 	pipelines map[*program]*vkPipeline
+	gfx       map[renderKey]*vkGraphics
+	rpass     uintptr // the render pass of every draw, made by the first
 	cmdPool   uintptr
 	cmdBuf    uintptr
 	fence     uintptr
@@ -157,10 +168,12 @@ var (
 
 // Vulkan returns a Vulkan device: the first discrete GPU, or else the
 // first integrated, virtual or CPU device, that supports Vulkan 1.1
-// and compute. It loads the Vulkan loader (libvulkan.so.1 on Linux,
-// vulkan-1.dll on Windows) the first time it is called, and returns an
-// error if there is no loader or no such device. On Linux it needs cgo,
-// because a Vulkan driver runs as C code inside the process.
+// and compute. It draws too when the device has a queue family that
+// does both graphics and compute, as every GPU does. It loads the Vulkan
+// loader (libvulkan.so.1 on Linux, vulkan-1.dll on Windows) the first
+// time it is called, and returns an error if there is no loader or no
+// such device. On Linux it needs cgo, because a Vulkan driver runs as C
+// code inside the process.
 func Vulkan() (*Device, error) {
 	vulkanOnce.Do(func() {
 		vulkanDev, vulkanErr = openVulkan()
@@ -209,7 +222,7 @@ func openVulkan() (*Device, error) {
 		}
 		return nil, vkError("vkCreateInstance", r)
 	}
-	v := &vulkanDevice{instance: *instp, pipelines: map[*program]*vkPipeline{}}
+	v := &vulkanDevice{instance: *instp, pipelines: map[*program]*vkPipeline{}, gfx: map[renderKey]*vkGraphics{}}
 	ok := false
 	defer func() {
 		if !ok && v.f.destroyInstance != 0 {
@@ -239,7 +252,7 @@ func openVulkan() (*Device, error) {
 		return nil, err
 	}
 
-	// One compute queue.
+	// One queue, which can draw too when the device has such a family.
 	prio := (*float32)(m.alloc(4))
 	*prio = 1
 	qci := m.alloc(40)
@@ -294,6 +307,26 @@ func openVulkan() (*Device, error) {
 		{&f.createFence, "vkCreateFence"},
 		{&f.resetFences, "vkResetFences"},
 		{&f.waitForFences, "vkWaitForFences"},
+		{&f.createImage, "vkCreateImage"},
+		{&f.destroyImage, "vkDestroyImage"},
+		{&f.getImageMemoryRequirements, "vkGetImageMemoryRequirements"},
+		{&f.bindImageMemory, "vkBindImageMemory"},
+		{&f.createImageView, "vkCreateImageView"},
+		{&f.destroyImageView, "vkDestroyImageView"},
+		{&f.createSampler, "vkCreateSampler"},
+		{&f.destroySampler, "vkDestroySampler"},
+		{&f.createRenderPass, "vkCreateRenderPass"},
+		{&f.createFramebuffer, "vkCreateFramebuffer"},
+		{&f.destroyFramebuffer, "vkDestroyFramebuffer"},
+		{&f.createGraphicsPipelines, "vkCreateGraphicsPipelines"},
+		{&f.cmdBeginRenderPass, "vkCmdBeginRenderPass"},
+		{&f.cmdEndRenderPass, "vkCmdEndRenderPass"},
+		{&f.cmdDraw, "vkCmdDraw"},
+		{&f.cmdBindVertexBuffers, "vkCmdBindVertexBuffers"},
+		{&f.cmdCopyBufferToImage, "vkCmdCopyBufferToImage"},
+		{&f.cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer"},
+		{&f.cmdSetViewport, "vkCmdSetViewport"},
+		{&f.cmdSetScissor, "vkCmdSetScissor"},
 	} {
 		if *e.p = dproc(e.name); *e.p == 0 {
 			return nil, errors.New("gpu: no " + e.name + " in the Vulkan driver")
@@ -328,11 +361,16 @@ func openVulkan() (*Device, error) {
 	}
 	v.fence = *h
 	ok = true
-	return &Device{name: "vulkan: " + name, run: v.run, compile: v.compile}, nil
+	d := &Device{name: "vulkan: " + name, run: v.run, compile: v.compile}
+	if v.canDraw {
+		d.draw = v.draw
+	}
+	return d, nil
 }
 
-// pickDevice chooses the physical device, its compute queue family and a
-// host-visible, coherent memory type, and returns the device's name.
+// pickDevice chooses the physical device, its compute queue family
+// (preferring one that can draw too) and a host-visible, coherent memory
+// type, and returns the device's name.
 func (v *vulkanDevice) pickDevice(m *cmem) (string, error) {
 	f := &v.f
 	n := (*uint32)(m.alloc(4))
@@ -365,10 +403,17 @@ func (v *vulkanDevice) pickDevice(m *cmem) (string, error) {
 		vkCall(f.getPhysicalDeviceQueueFamilyProperties, pd, uintptr(unsafe.Pointer(qn)), 0)
 		qf := m.alloc(24 * int(*qn))
 		vkCall(f.getPhysicalDeviceQueueFamilyProperties, pd, uintptr(unsafe.Pointer(qn)), uintptr(qf))
-		family := -1
+		family, graphics := -1, false
 		for q := 0; q < int(*qn); q++ {
-			if get32(qf, uintptr(24*q))&vkQueueCompute != 0 && get32(qf, uintptr(24*q+4)) > 0 {
+			flags := get32(qf, uintptr(24*q))
+			if flags&vkQueueCompute == 0 || get32(qf, uintptr(24*q+4)) == 0 {
+				continue
+			}
+			if family < 0 {
 				family = q
+			}
+			if flags&vkQueueGraphics != 0 {
+				family, graphics = q, true
 				break
 			}
 		}
@@ -391,6 +436,11 @@ func (v *vulkanDevice) pickDevice(m *cmem) (string, error) {
 		v.phys = pd
 		v.family = uint32(family)
 		v.memType = uint32(memType)
+		v.canDraw = graphics
+		v.memFlags = v.memFlags[:0]
+		for t := 0; t < int(get32(mem, 0)) && t < 32; t++ {
+			v.memFlags = append(v.memFlags, get32(mem, uintptr(4+8*t)))
+		}
 		// VkPhysicalDeviceLimits starts at offset 296.
 		const limits = 296
 		for d := range 3 {
@@ -516,13 +566,14 @@ type vkBuffer struct {
 	size     int
 }
 
-func (v *vulkanDevice) newBuffer(size int, m *cmem) (*vkBuffer, error) {
+// newBuffer returns a host-visible buffer of size bytes for usage.
+func (v *vulkanDevice) newBuffer(size int, usage uint32, m *cmem) (*vkBuffer, error) {
 	f := &v.f
 	size = max(size, 16)
 	bci := m.alloc(56)
 	put32(bci, 0, stBufferCreateInfo)
 	put64(bci, 24, uint64(size))
-	put32(bci, 32, vkBufferStorage)
+	put32(bci, 32, usage)
 	h := (*uintptr)(m.alloc(8))
 	if r := vkCall(f.createBuffer, v.dev, uintptr(bci), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
 		return nil, vkError("vkCreateBuffer", r)
@@ -605,7 +656,7 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 		if l.buffer {
 			h := (*sliceHeader)(a.p)
 			n := h.len * l.elemSize
-			b, err := v.newBuffer(n, &m)
+			b, err := v.newBuffer(n, vkBufferStorage, &m)
 			if err != nil {
 				return err
 			}
@@ -623,7 +674,7 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 		}
 	}
 	if p.params > 0 {
-		b, err := v.newBuffer(p.params, &m)
+		b, err := v.newBuffer(p.params, vkBufferStorage, &m)
 		if err != nil {
 			return err
 		}
@@ -677,15 +728,9 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 	}
 
 	// Record, submit and wait.
-	cb := v.cmdBuf
-	if r := vkCall(f.resetCommandBuffer, cb, 0); vkResult(r) != vkSuccess {
-		return vkError("vkResetCommandBuffer", r)
-	}
-	cbi := m.alloc(32)
-	put32(cbi, 0, stCommandBufferBeginInfo)
-	put32(cbi, 16, 1) // one-time submit
-	if r := vkCall(f.beginCommandBuffer, cb, uintptr(cbi)); vkResult(r) != vkSuccess {
-		return vkError("vkBeginCommandBuffer", r)
+	cb, err := v.begin(&m)
+	if err != nil {
+		return err
 	}
 	vkCall(f.cmdBindPipeline, cb, vkBindPointCompute, pl.pipeline)
 	if set != 0 {
@@ -700,11 +745,42 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 	put32(mb, 16, vkAccessShaderWrite)
 	put32(mb, 20, vkAccessHostRead)
 	vkCall(f.cmdPipelineBarrier, cb, vkPipeStageCompute, vkPipeStageHost, 0, 1, uintptr(mb), 0, 0, 0, 0)
+	if err := v.submit(cb, "running "+p.name, &m); err != nil {
+		return err
+	}
+	for _, b := range binds {
+		if b.n > 0 {
+			copy(unsafe.Slice((*byte)(b.dst), b.n), unsafe.Slice((*byte)(b.buf.data), b.n))
+		}
+	}
+	return nil
+}
+
+// begin resets the device's command buffer and starts recording it.
+// v.mu is held.
+func (v *vulkanDevice) begin(m *cmem) (uintptr, error) {
+	cb := v.cmdBuf
+	if r := vkCall(v.f.resetCommandBuffer, cb, 0); vkResult(r) != vkSuccess {
+		return 0, vkError("vkResetCommandBuffer", r)
+	}
+	cbi := m.alloc(32)
+	put32(cbi, 0, stCommandBufferBeginInfo)
+	put32(cbi, 16, 1) // one-time submit
+	if r := vkCall(v.f.beginCommandBuffer, cb, uintptr(cbi)); vkResult(r) != vkSuccess {
+		return 0, vkError("vkBeginCommandBuffer", r)
+	}
+	return cb, nil
+}
+
+// submit ends the command buffer cb, submits it and waits for it to
+// finish. what names the work in errors. v.mu is held.
+func (v *vulkanDevice) submit(cb uintptr, what string, m *cmem) error {
+	f := &v.f
 	if r := vkCall(f.endCommandBuffer, cb); vkResult(r) != vkSuccess {
 		return vkError("vkEndCommandBuffer", r)
 	}
 	cbs := m.alloc(8)
-	putp(cbs, 0, unsafe.Pointer(cb))
+	put64(cbs, 0, uint64(cb))
 	si := m.alloc(72)
 	put32(si, 0, stSubmitInfo)
 	put32(si, 40, 1)
@@ -715,21 +791,15 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 		return vkError("vkResetFences", r)
 	}
 	if r := vkCall(f.queueSubmit, v.queue, 1, uintptr(si), v.fence); vkResult(r) != vkSuccess {
-		return errors.New("gpu: running " + p.name + " on Vulkan: vkQueueSubmit returned VkResult " + strconv.Itoa(int(vkResult(r))))
+		return errors.New("gpu: " + what + " on Vulkan: vkQueueSubmit returned VkResult " + strconv.Itoa(int(vkResult(r))))
 	}
 	for {
 		r := vkCall(f.waitForFences, v.dev, 1, uintptr(fences), 1, ^uintptr(0))
 		if vkResult(r) == vkSuccess {
-			break
+			return nil
 		}
 		if vkResult(r) != vkTimeout {
-			return errors.New("gpu: running " + p.name + " on Vulkan: vkWaitForFences returned VkResult " + strconv.Itoa(int(vkResult(r))))
+			return errors.New("gpu: " + what + " on Vulkan: vkWaitForFences returned VkResult " + strconv.Itoa(int(vkResult(r))))
 		}
 	}
-	for _, b := range binds {
-		if b.n > 0 {
-			copy(unsafe.Slice((*byte)(b.dst), b.n), unsafe.Slice((*byte)(b.buf.data), b.n))
-		}
-	}
-	return nil
 }

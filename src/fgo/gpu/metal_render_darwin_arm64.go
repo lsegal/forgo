@@ -29,13 +29,6 @@ const (
 // mtlBlendFactors maps blendFactor to MTLBlendFactor.
 var mtlBlendFactors = [...]uintptr{blendZero: 0, blendOne: 1, blendSrcAlpha: 4, blendOneMinusSrcAlpha: 5}
 
-// A renderKey names a Metal render pipeline state: a Pipeline's shaders
-// with a blend mode.
-type renderKey struct {
-	p     *Pipeline
-	blend BlendMode
-}
-
 // mtlAddressModes maps AddressMode to MTLSamplerAddressMode.
 var mtlAddressModes = [...]uintptr{ClampToEdge: 0, Repeat: 2, MirrorRepeat: 3}
 
