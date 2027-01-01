@@ -1721,6 +1721,9 @@ func main() {
   neighboring fragments: sampling under a condition on the varyings,
   `FragCoord`, `FrontFacing`, or data read from a buffer or texture is a compile error
   (conditions on uniform structs are fine), so sample before the `if`.
+  The derivatives `gpu.Dpdx`, `gpu.Dpdy` and `gpu.Fwidth` follow it too,
+  and `gpu.Discard` drops a fragment; take derivatives before a
+  discard that depends on the pixel.
 - **Shaders.** A vertex shader's scalar and vector parameters are its
   attributes. Its struct parameters are uniform blocks, and its `Buffer`,
   `Texture2D` and `Sampler` parameters are resources. It returns the clip
@@ -1752,12 +1755,19 @@ func main() {
   one target accumulate. `p.DrawInstances(dev, target, n, instances,
   ...)` draws the vertices `instances` times. Drawing runs on the Metal,
   Vulkan and WebGPU devices; the CPU device can't run shaders. A target
-  has one color and no depth, so only color output 0 reaches it.
+  has one color, so only color output 0 reaches it.
 - **Clip space.** It is the same on every device: y points up and z
   runs from 0 to w, as in Metal and WebGPU. Vulkan's y points down, so
   the SPIR-V negates the y of the position a vertex shader returns;
   Vulkan code that loads the SPIR-V itself uses an ordinary viewport,
   not one of negative height.
+- **Depth.** `target.ClearDepth(1)` gives a target a depth buffer
+  (`target.Depth`, one `float32` per pixel, 0 near and 1 far), and
+  `p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}` makes
+  the pipeline test and write it, so nearer triangles hide farther ones
+  whatever order they're drawn in. Depth is the clip-space z divided by
+  w, in [0, 1] on every device. Without a depth buffer, or with the zero
+  `gpu.Depth`, later triangles cover earlier ones.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,

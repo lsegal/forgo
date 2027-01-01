@@ -17,6 +17,11 @@ import (
 // pixels, and copies the result back, so it accumulates draws the way
 // the Metal device does. WebGPU's clip space is Metal's: y points up and
 // z runs from 0 to w.
+//
+// A Target's depth buffer goes into a depth32float texture, which WebGPU
+// can copy out of but not into, so a draw with depth first draws a
+// triangle over the whole target that writes each pixel's depth from a
+// storage buffer (wgpuDepthLoad), then the caller's triangles.
 
 // WebGPU usage and visibility flags for drawing, from the WebGPU
 // specification.
@@ -33,6 +38,37 @@ const (
 
 // wgpuAddressModes maps AddressMode to GPUAddressMode.
 var wgpuAddressModes = [...]string{ClampToEdge: "clamp-to-edge", Repeat: "repeat", MirrorRepeat: "mirror-repeat"}
+
+// wgpuCompares maps Compare to GPUCompareFunction.
+var wgpuCompares = [...]string{Never: "never", Less: "less", Equal: "equal", LessEqual: "less-equal", Greater: "greater", NotEqual: "not-equal", GreaterEqual: "greater-equal", Always: "always"}
+
+// wgpuDepthLoad is the shader that loads a depth buffer: its vertex
+// shader covers the target with one triangle, and its fragment shader
+// writes each pixel's depth from a storage buffer holding the target's
+// width and then its depth values, row by row from the top. It writes no
+// color.
+const wgpuDepthLoad = `@group(0) @binding(0) var<storage, read> depth: array<u32>;
+
+@vertex fn fgo_depth_vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+	let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+	return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+struct DepthOut { @builtin(frag_depth) depth: f32 }
+
+@fragment fn fgo_depth_fragment(@builtin(position) pos: vec4<f32>) -> DepthOut {
+	let w = depth[0];
+	return DepthOut(bitcast<f32>(depth[1u + u32(pos.y) * w + u32(pos.x)]));
+}
+`
+
+// wgpuRenderKey identifies a render pipeline: a Pipeline and the depth
+// settings it draws with, the zero Depth for a draw without a depth
+// attachment (see Depth.key).
+type wgpuRenderKey struct {
+	p     *Pipeline
+	depth Depth
+}
 
 // wgpuRender is a Pipeline's render pipeline: bind group 0 holds the
 // vertex shader's resources and bind group 1 the fragment shader's.
@@ -58,11 +94,65 @@ func wgpuVertexFormat(l argLayout) string {
 	return f
 }
 
-// renderPipeline returns the render pipeline of p, creating it the
-// first time. Its bind group layouts are explicit, like a kernel's. w.mu
-// is held.
-func (w *webgpuDevice) renderPipeline(p *Pipeline) (*wgpuRender, error) {
-	if r := w.renders[p]; r != nil {
+// depthStencil returns a GPUDepthStencilState of a depth32float
+// attachment.
+func depthStencil(write bool, compare Compare) js.Value {
+	ds := jsObject()
+	ds.Set("format", "depth32float")
+	ds.Set("depthWriteEnabled", write)
+	ds.Set("depthCompare", wgpuCompares[compare])
+	return ds
+}
+
+// depthLoader returns the pipeline that loads a depth buffer, creating
+// it the first time. w.mu is held.
+func (w *webgpuDevice) depthLoader() (*wgpuRender, error) {
+	if w.depthLoad != nil {
+		return w.depthLoad, nil
+	}
+	r := &wgpuRender{}
+	err := w.scoped("creating the depth-loading pipeline", func() error {
+		desc := jsObject()
+		desc.Set("code", wgpuDepthLoad)
+		mod := w.dev.Call("createShaderModule", desc)
+		vertex := jsObject()
+		vertex.Set("module", mod)
+		vertex.Set("entryPoint", "fgo_depth_vertex")
+		target := jsObject()
+		target.Set("format", "rgba8unorm")
+		target.Set("writeMask", 0)
+		fragment := jsObject()
+		fragment.Set("module", mod)
+		fragment.Set("entryPoint", "fgo_depth_fragment")
+		fragment.Set("targets", js.Global().Get("Array").New(target))
+		rpd := jsObject()
+		rpd.Set("label", "depth load")
+		rpd.Set("layout", "auto")
+		rpd.Set("vertex", vertex)
+		rpd.Set("fragment", fragment)
+		rpd.Set("depthStencil", depthStencil(true, Always))
+		pipe, err := awaitJS(w.dev.Call("createRenderPipelineAsync", rpd))
+		if err != nil {
+			return err
+		}
+		r.pipeline = pipe
+		r.layouts[0] = pipe.Call("getBindGroupLayout", 0)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	w.depthLoad = r
+	return r, nil
+}
+
+// renderPipeline returns the render pipeline of p drawing with the depth
+// settings depth (the zero Depth for no depth attachment), creating it
+// the first time. Its bind group layouts are explicit, like a kernel's.
+// w.mu is held.
+func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, error) {
+	key := wgpuRenderKey{p, depth.key()}
+	if r := w.renders[key]; r != nil {
 		return r, nil
 	}
 	name := p.vertex.name + " and " + p.fragment.name
@@ -152,14 +242,13 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline) (*wgpuRender, error) {
 		rpd.Set("vertex", vertex)
 		rpd.Set("fragment", fragment)
 		rpd.Set("primitive", prim)
-		if p.fragment.depth {
+		if depth.on() {
+			rpd.Set("depthStencil", depthStencil(depth.Write, depth.compare()))
+		} else if p.fragment.depth {
 			// WebGPU only lets a fragment shader write the depth with a
-			// depth attachment; draw sets a scratch one up.
-			ds := jsObject()
-			ds.Set("format", "depth32float")
-			ds.Set("depthWriteEnabled", false)
-			ds.Set("depthCompare", "always")
-			rpd.Set("depthStencil", ds)
+			// depth attachment; without a depth buffer, draw sets a
+			// scratch one up.
+			rpd.Set("depthStencil", depthStencil(false, Always))
 		}
 		pipe, err := awaitJS(w.dev.Call("createRenderPipelineAsync", rpd))
 		if err != nil {
@@ -171,16 +260,23 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline) (*wgpuRender, error) {
 	if err != nil {
 		return nil, err
 	}
-	w.renders[p] = r
+	w.renders[key] = r
 	return r, nil
 }
 
 func (w *webgpuDevice) draw(dc *drawCall) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	r, err := w.renderPipeline(dc.pipe)
+	depthOn := dc.depth.on()
+	r, err := w.renderPipeline(dc.pipe, dc.depth)
 	if err != nil {
 		return err
+	}
+	var loader *wgpuRender
+	if depthOn {
+		if loader, err = w.depthLoader(); err != nil {
+			return err
+		}
 	}
 	var made []js.Value // buffers and textures to destroy
 	defer func() {
@@ -236,9 +332,24 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 		ca.Set("storeOp", "store")
 		rpd := jsObject()
 		rpd.Set("colorAttachments", js.Global().Get("Array").New(ca))
-		if dc.pipe.fragment.depth {
-			// A Target has no depth, so the depth the fragment shader
-			// writes goes to a scratch attachment that is thrown away.
+		var depthTex js.Value
+		if depthOn {
+			d := jsObject()
+			d.Set("size", js.Global().Get("Array").New(t.W, t.H))
+			d.Set("format", "depth32float")
+			d.Set("usage", wgpuTextureRenderAttachment|wgpuTextureCopySrc)
+			depthTex = w.dev.Call("createTexture", d)
+			made = append(made, depthTex)
+			da := jsObject()
+			da.Set("view", depthTex.Call("createView"))
+			da.Set("depthClearValue", 1)
+			da.Set("depthLoadOp", "clear")
+			da.Set("depthStoreOp", "store")
+			rpd.Set("depthStencilAttachment", da)
+		} else if dc.pipe.fragment.depth {
+			// The target has no depth buffer, so the depth the fragment
+			// shader writes goes to a scratch attachment that is thrown
+			// away.
 			d := jsObject()
 			d.Set("size", js.Global().Get("Array").New(t.W, t.H))
 			d.Set("format", "depth32float")
@@ -253,6 +364,23 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 			rpd.Set("depthStencilAttachment", da)
 		}
 		pass := enc.Call("beginRenderPass", rpd)
+		if depthOn {
+			// Load the depth buffer: the width, then the depth values.
+			data := make([]byte, 4+4*len(t.Depth))
+			*(*uint32)(unsafe.Pointer(&data[0])) = uint32(t.W)
+			copy(data[4:], unsafe.Slice((*byte)(unsafe.Pointer(&t.Depth[0])), 4*len(t.Depth)))
+			e := jsObject()
+			e.Set("binding", 0)
+			res := jsObject()
+			res.Set("buffer", upload(data, wgpuBufferStorage))
+			e.Set("resource", res)
+			bgd := jsObject()
+			bgd.Set("layout", loader.layouts[0])
+			bgd.Set("entries", js.Global().Get("Array").New(e))
+			pass.Call("setPipeline", loader.pipeline)
+			pass.Call("setBindGroup", 0, w.dev.Call("createBindGroup", bgd))
+			pass.Call("draw", 3)
+		}
 		pass.Call("setPipeline", r.pipeline)
 		slot := 0
 		for i, st := range []struct {
@@ -329,9 +457,33 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 		dst.Set("bytesPerRow", stride)
 		dst.Set("rowsPerImage", t.H)
 		enc.Call("copyTextureToBuffer", src, dst, js.Global().Get("Array").New(t.W, t.H))
+		readDepth := depthOn && dc.depth.Write
+		var depthBack js.Value
+		if readDepth {
+			depthBack = newBuffer(stride*t.H, wgpuBufferMapRead|wgpuBufferCopyDst)
+			src := jsObject()
+			src.Set("texture", depthTex)
+			src.Set("aspect", "depth-only")
+			dst := jsObject()
+			dst.Set("buffer", depthBack)
+			dst.Set("bytesPerRow", stride)
+			dst.Set("rowsPerImage", t.H)
+			enc.Call("copyTextureToBuffer", src, dst, js.Global().Get("Array").New(t.W, t.H))
+		}
 		w.queue.Call("submit", js.Global().Get("Array").New(enc.Call("finish")))
 		if _, err := awaitJS(readback.Call("mapAsync", wgpuMapModeRead)); err != nil {
 			return err
+		}
+		if readDepth {
+			if _, err := awaitJS(depthBack.Call("mapAsync", wgpuMapModeRead)); err != nil {
+				return err
+			}
+			mapped := js.Global().Get("Uint8Array").New(depthBack.Call("getMappedRange"))
+			depth := unsafe.Slice((*byte)(unsafe.Pointer(&t.Depth[0])), 4*len(t.Depth))
+			for y := range t.H {
+				js.CopyBytesToGo(depth[y*row:(y+1)*row], mapped.Call("subarray", y*stride, y*stride+row))
+			}
+			depthBack.Call("unmap")
 		}
 		mapped := js.Global().Get("Uint8Array").New(readback.Call("getMappedRange"))
 		for y := range t.H {
