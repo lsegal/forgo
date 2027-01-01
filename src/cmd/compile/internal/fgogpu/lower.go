@@ -2282,6 +2282,11 @@ func describe(f *Func, c *compiler) string {
 	put("spirv", string(SPIRV(f)))
 	put("msl", MSL(f))
 	put("glsl", GLSL(f))
+	if src, err := GLSLES(f); err != nil {
+		put("glsles.err", err.Error())
+	} else {
+		put("glsles", src)
+	}
 	put("wgsl", WGSL(f))
 	if f.Stage == Kernel {
 		put("opencl", OpenCL(f))
