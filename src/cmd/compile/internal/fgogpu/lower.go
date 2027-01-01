@@ -150,6 +150,9 @@ func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, direct
 		params:  map[*Func][]*Var{},
 		pos:     map[any]syntax.Pos{},
 	}
+	for _, name := range intOpNames {
+		c.names[name] = 1 // emitted by the text backends; see intops.go
+	}
 	var entries []*Entry
 	for _, f := range files {
 		for _, d := range f.DeclList {
