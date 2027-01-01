@@ -585,6 +585,9 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   variables and calls into other packages are compile errors. The
   built-in inputs (`gpu.GlobalInvocationID`, ...) can only be read in the
   entry point itself, so pass them to helpers.
+- Integer `%` and shifts match Go on every backend (sign of the left
+  operand; shifts by 32+ give 0 or -1). Division or `%` by zero cannot
+  panic on a GPU and gives a backend-dependent value, so guard divisors.
 - Buffer element types must have the same layout in Go and on the GPU:
   no `Vec3` elements, and pad structs so that every `Vec2`/`Vec4`/`Mat4`
   field is naturally aligned. The compiler names the offending field.
