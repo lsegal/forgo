@@ -187,7 +187,7 @@ func bindArgs(s *program, a Args, vertices int) ([]any, error) {
 			}
 		case 't':
 			if textureOf(val) == nil {
-				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a texture made by NewTexture2D, NewTexture2DArray, NewTextureCube, NewTexture3D or NewDepthTexture2D")
+				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a texture made by " + textureMaker(val))
 			}
 		case 'm':
 			switch val.(type) {

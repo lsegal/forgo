@@ -66,7 +66,7 @@
 //
 // A vertex shader's scalar and vector parameters are its vertex
 // attributes (locations 0, 1, ... in order); its struct parameters are
-// uniform blocks; Buffer, Texture2D and Sampler parameters are resources.
+// uniform blocks; Buffer, texture and sampler parameters are resources.
 // It returns the clip-space position, a Vec4[float32], and optionally a
 // struct of float32 and float32 vector fields, the varyings handed to the
 // fragment shader (locations 0, 1, ... in field order).
@@ -94,6 +94,20 @@
 // Texture2D (made by NewTexture2D) or Sampler parameter takes a value of
 // exactly its type. A fragment shader's varyings take no argument.
 // Drawing runs on the Metal device.
+//
+// # Textures
+//
+// Shaders read five texture types: Texture2D, Texture2DArray,
+// TextureCube, Texture3D and DepthTexture2D, made by NewTexture2D,
+// NewTexture2DArray, NewTextureCube, NewTexture3D and NewDepthTexture2D.
+// Sample, SampleArray, SampleCube and Sample3D pick the mipmap level from
+// the derivatives of the coordinates, so only fragment shaders can call
+// them; the SampleLevel, Load and Dimensions methods work in every
+// shader. SampleCompare and SampleCompareLevel compare a reference value
+// with the depths of a DepthTexture2D through a ComparisonSampler, which
+// is a different type from Sampler, so passing the wrong kind of sampler
+// is a compile error. A shader can either compare a DepthTexture2D
+// parameter's depths or read them, not both.
 //
 // # Devices
 //

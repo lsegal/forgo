@@ -609,6 +609,16 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   attribute of type `T` takes a `gpu.Buffer[T]`, every other parameter a
   value of exactly its type (`gpu.NewTexture2D`, `gpu.Sampler{...}`,
   uniform structs), and the fragment shader's varyings take nothing.
+- Besides `gpu.Texture2D` there are `Texture2DArray`, `TextureCube`,
+  `Texture3D` and `DepthTexture2D` (made by `gpu.NewTexture2DArray`,
+  `NewTextureCube`, `NewTexture3D`, `NewDepthTexture2D`). Read them with
+  `gpu.SampleArray`, `SampleCube`, `Sample3D` (fragment shaders only) or
+  their methods `SampleLevel`, `Load`, `Dimensions` (any shader).
+  `gpu.SampleCompare` / `SampleCompareLevel` compare depths and take a
+  `gpu.ComparisonSampler`, a different type from `gpu.Sampler`, so mixing
+  them up is a compile error. One shader cannot both compare and read the
+  same `DepthTexture2D` parameter (OpenGL binds one sampler type); use
+  `SampleCompareLevel` under non-uniform conditions.
 - Only reach for this for real data-parallel work. Plain Go stays the
   default for everything else.
 
@@ -942,7 +952,9 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   `LaunchN`, the CPU device, the Metal device
   (`metal_darwin_arm64.go`), the Vulkan device (`vulkan.go`) and the
   CUDA device (`cuda.go`). `render.go` holds `Target`,
-  `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`, and
+  `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`;
+  `textures.go` the other texture types, `ComparisonSampler` and their
+  reads (lowered as `Tex.*` intrinsics, see `fgogpu.texReads`); and
   `metal_render_darwin_arm64.go` draws on Metal. A shader's descriptor
   carries an `args` record per parameter with its Metal slot
   (`fgogpu.shaderArgs`, `mslSlots`); vertex attribute `i` is read from

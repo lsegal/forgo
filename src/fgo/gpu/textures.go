@@ -189,6 +189,22 @@ func textureOf(v any) *texture {
 	return nil
 }
 
+// textureMaker returns the name of the function that makes textures of
+// the type of v.
+func textureMaker(v any) string {
+	switch v.(type) {
+	case Texture2DArray:
+		return "NewTexture2DArray"
+	case TextureCube:
+		return "NewTextureCube"
+	case Texture3D:
+		return "NewTexture3D"
+	case DepthTexture2D:
+		return "NewDepthTexture2D"
+	}
+	return "NewTexture2D"
+}
+
 // Reads of the texture types in GPU code. Their host implementations
 // return zero values: only shaders read textures.
 
