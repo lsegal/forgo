@@ -13,6 +13,7 @@ import (
 // Metal constants used for drawing.
 const (
 	mtlPixelFormatRGBA8Unorm    = 70
+	mtlPixelFormatDepth32Float  = 252
 	mtlTextureUsageShaderRead   = 1
 	mtlTextureUsageRenderTarget = 4
 	mtlStorageModeShared        = 0
@@ -25,6 +26,9 @@ const (
 	mtlVertexFormatUInt         = 36 // likewise
 )
 
+// mtlCompares maps Compare to MTLCompareFunction.
+var mtlCompares = [...]uintptr{Never: 0, Less: 1, Equal: 2, LessEqual: 3, Greater: 4, NotEqual: 5, GreaterEqual: 6, Always: 7}
+
 // mtlAddressModes maps AddressMode to MTLSamplerAddressMode.
 var mtlAddressModes = [...]uintptr{ClampToEdge: 0, Repeat: 2, MirrorRepeat: 3}
 
@@ -33,11 +37,13 @@ var mtlAddressModes = [...]uintptr{ClampToEdge: 0, Repeat: 2, MirrorRepeat: 3}
 // match metalAttributeBuffer in cmd/compile/internal/fgogpu.
 const metalAttributeBuffer = 30
 
-// renderPipeline returns the Metal render pipeline state for p.
-func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
+// renderPipeline returns the Metal render pipeline state for p, drawing
+// with a Depth32Float depth attachment if depth is set.
+func (m *metalDevice) renderPipeline(p *Pipeline, depth bool) (uintptr, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if ps, ok := m.renders[p]; ok {
+	key := renderKey{p, depth}
+	if ps, ok := m.renders[key]; ok {
 		return ps, nil
 	}
 	defer autoreleasePool()()
@@ -58,6 +64,9 @@ func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
 	msg(desc, "setFragmentFunction:", ffn)
 	ca := msg(msg(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
 	msg(ca, "setPixelFormat:", mtlPixelFormatRGBA8Unorm)
+	if depth {
+		msg(desc, "setDepthAttachmentPixelFormat:", mtlPixelFormatDepth32Float)
+	}
 	var vd uintptr
 	for _, l := range p.vertex.args {
 		if l.kind != 'a' {
@@ -91,13 +100,46 @@ func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
 	if ps == 0 {
 		return 0, errors.New("gpu: creating the Metal render pipeline for " + p.vertex.name + " and " + p.fragment.name + ": " + nsError(errp).Error())
 	}
-	m.renders[p] = ps
+	m.renders[key] = ps
 	return ps, nil
+}
+
+// depthState returns the Metal depth stencil state for d.
+func (m *metalDevice) depthState(d Depth) (uintptr, error) {
+	key := d.compare()
+	if d.Write {
+		key += 8
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ds, ok := m.depths[key]; ok {
+		return ds, nil
+	}
+	desc := msg(class("MTLDepthStencilDescriptor"), "new")
+	defer msg(desc, "release")
+	msg(desc, "setDepthCompareFunction:", mtlCompares[d.compare()])
+	write := uintptr(0)
+	if d.Write {
+		write = 1
+	}
+	msg(desc, "setDepthWriteEnabled:", write)
+	ds := msg(m.dev, "newDepthStencilStateWithDescriptor:", desc)
+	if ds == 0 {
+		return 0, errors.New("gpu: cannot create a Metal depth stencil state")
+	}
+	m.depths[key] = ds
+	return ds, nil
 }
 
 // texture returns a new shared RGBA8 Metal texture holding pix.
 func (m *metalDevice) texture(w, h int, pix []byte, usage uintptr) (uintptr, error) {
-	desc := msg(class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", mtlPixelFormatRGBA8Unorm, uintptr(w), uintptr(h), 0)
+	return m.newTexture(mtlPixelFormatRGBA8Unorm, w, h, unsafe.Pointer(&pix[0]), usage)
+}
+
+// newTexture returns a new shared Metal texture of a 4-byte pixel format
+// holding the w×h pixels at pix.
+func (m *metalDevice) newTexture(format uintptr, w, h int, pix unsafe.Pointer, usage uintptr) (uintptr, error) {
+	desc := msg(class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", format, uintptr(w), uintptr(h), 0)
 	msg(desc, "setUsage:", usage)
 	msg(desc, "setStorageMode:", mtlStorageModeShared)
 	tex := msg(m.dev, "newTextureWithDescriptor:", desc)
@@ -106,14 +148,21 @@ func (m *metalDevice) texture(w, h int, pix []byte, usage uintptr) (uintptr, err
 	}
 	// MTLRegion is larger than 16 bytes, so arm64 passes it by reference.
 	region := &[6]uint64{0, 0, 0, uint64(w), uint64(h), 1}
-	msg(tex, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", uintptr(unsafe.Pointer(region)), 0, uintptr(unsafe.Pointer(&pix[0])), uintptr(4*w))
+	msg(tex, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", uintptr(unsafe.Pointer(region)), 0, uintptr(pix), uintptr(4*w))
 	return tex, nil
 }
 
 func (m *metalDevice) draw(dc *drawCall) error {
-	ps, err := m.renderPipeline(dc.pipe)
+	depthOn := dc.depth.on()
+	ps, err := m.renderPipeline(dc.pipe, depthOn)
 	if err != nil {
 		return err
+	}
+	var ds uintptr
+	if depthOn {
+		if ds, err = m.depthState(dc.depth); err != nil {
+			return err
+		}
 	}
 	defer autoreleasePool()()
 	var release []uintptr
@@ -134,10 +183,25 @@ func (m *metalDevice) draw(dc *drawCall) error {
 	msg(ca, "setTexture:", target)
 	msg(ca, "setLoadAction:", mtlLoadActionLoad)
 	msg(ca, "setStoreAction:", mtlStoreActionStore)
+	var depthTex uintptr
+	if depthOn {
+		depthTex, err = m.newTexture(mtlPixelFormatDepth32Float, t.W, t.H, unsafe.Pointer(&t.Depth[0]), mtlTextureUsageRenderTarget)
+		if err != nil {
+			return err
+		}
+		release = append(release, depthTex)
+		da := msg(rpd, "depthAttachment")
+		msg(da, "setTexture:", depthTex)
+		msg(da, "setLoadAction:", mtlLoadActionLoad)
+		msg(da, "setStoreAction:", mtlStoreActionStore)
+	}
 
 	cb := msg(m.queue, "commandBuffer")
 	enc := msg(cb, "renderCommandEncoderWithDescriptor:", rpd)
 	msg(enc, "setRenderPipelineState:", ps)
+	if depthOn {
+		msg(enc, "setDepthStencilState:", ds)
+	}
 	bindErr := m.bindStage(enc, "Vertex", dc.pipe.vertex, dc.vertex, &release)
 	if bindErr == nil {
 		bindErr = m.bindStage(enc, "Fragment", dc.pipe.fragment, dc.fragment, &release)
@@ -156,6 +220,9 @@ func (m *metalDevice) draw(dc *drawCall) error {
 	}
 	region := &[6]uint64{0, 0, 0, uint64(t.W), uint64(t.H), 1}
 	msg(target, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", uintptr(unsafe.Pointer(&t.Pix[0])), uintptr(4*t.W), uintptr(unsafe.Pointer(region)), 0)
+	if depthOn && dc.depth.Write {
+		msg(depthTex, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", uintptr(unsafe.Pointer(&t.Depth[0])), uintptr(4*t.W), uintptr(unsafe.Pointer(region)), 0)
+	}
 	return nil
 }
 
