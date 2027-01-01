@@ -153,8 +153,9 @@ type vulkanDevice struct {
 
 	mu        sync.Mutex // guards everything below and the queue
 	pipelines map[*program]*vkPipeline
-	gfx       map[*Pipeline]*vkGraphics
+	gfx       map[vkGraphicsKey]*vkGraphics
 	rpass     uintptr // the render pass of every draw, made by the first
+	rpassZ    uintptr // the same with a depth attachment
 	cmdPool   uintptr
 	cmdBuf    uintptr
 	fence     uintptr
@@ -222,7 +223,7 @@ func openVulkan() (*Device, error) {
 		}
 		return nil, vkError("vkCreateInstance", r)
 	}
-	v := &vulkanDevice{instance: *instp, pipelines: map[*program]*vkPipeline{}, gfx: map[*Pipeline]*vkGraphics{}}
+	v := &vulkanDevice{instance: *instp, pipelines: map[*program]*vkPipeline{}, gfx: map[vkGraphicsKey]*vkGraphics{}}
 	ok := false
 	defer func() {
 		if !ok && v.f.destroyInstance != 0 {

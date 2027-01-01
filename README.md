@@ -1747,6 +1747,13 @@ func main() {
   the SPIR-V negates the y of the position a vertex shader returns;
   Vulkan code that loads the SPIR-V itself uses an ordinary viewport,
   not one of negative height.
+- **Depth.** `target.ClearDepth(1)` gives a target a depth buffer
+  (`target.Depth`, one `float32` per pixel, 0 near and 1 far), and
+  `p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}` makes
+  the pipeline test and write it, so nearer triangles hide farther ones
+  whatever order they're drawn in. Depth is the clip-space z divided by
+  w, in [0, 1] on every device. Without a depth buffer, or with the zero
+  `gpu.Depth`, later triangles cover earlier ones.
 - **Textures.** Helpers can take `Texture2D` and `Sampler` parameters
   passed through from the entry point. `gpu.Sample` works in fragment
   shaders; `gpu.SampleLevel`, `SampleGrad`, `Load` and `TextureSize`

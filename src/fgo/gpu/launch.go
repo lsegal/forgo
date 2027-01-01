@@ -172,8 +172,18 @@ func Launch8[A, B, C, E, F, G, H, I any](d *Device, threads Size, k func(A, B, C
 //	err = p.Draw(dev, target, len(positions),
 //		gpu.VertexArgs(vert, positions, colors, transform),
 //		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Linear}))
+//
+// Set Depth to test and write the depth buffer of a Target, so nearer
+// triangles hide farther ones whatever order they are drawn in:
+//
+//	p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}
+//	target.ClearDepth(1)
 type Pipeline struct {
 	vertex, fragment *program
+
+	// Depth is the depth test and write settings for drawing into a
+	// Target with a depth buffer. The zero value turns them off.
+	Depth Depth
 }
 
 // NewPipeline pairs the vertex shader vertex with the fragment shader
@@ -192,7 +202,7 @@ func NewPipeline(vertex, fragment any) (*Pipeline, error) {
 	if v.stage != "vertex" || f.stage != "fragment" {
 		return nil, errors.New("gpu: NewPipeline needs a vertex and a fragment shader")
 	}
-	return &Pipeline{v, f}, nil
+	return &Pipeline{vertex: v, fragment: f}, nil
 }
 
 // Compile compiles the pipeline's shaders for d, reporting whatever the
