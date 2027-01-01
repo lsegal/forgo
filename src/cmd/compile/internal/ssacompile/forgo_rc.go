@@ -4383,12 +4383,24 @@ func (p *fgoRCPass) materialize() {
 	clones := map[*ssa.Value]*ssa.Value{}   // string load -> its copy
 	cloneMem := map[*ssa.Value]*ssa.Value{} // a copy -> the memory after making it
 	cloneCalls := map[*ssa.Value]bool{}
+	shadowStores := map[*ssa.Value]bool{} // shadow slot stores and keep-alives
 	for _, r := range p.reqs {
 		pos := r.b.Pos.WithNotStmt()
 		var mem *ssa.Value
 		switch {
 		case r.shadow != nil:
+			if r.order == fgoOrderZero {
+				// Mark the slot as fully written here, so liveness
+				// does not see it live at entry on targets (wasm)
+				// whose stores only take its address.
+				if ins[r.b] == nil {
+					ins[r.b] = map[int][]*ssa.Value{}
+				}
+				def := r.b.NewValue1A(pos, ssaop.OpVarDef, types.TypeMem, r.shadow, p.initMem)
+				ins[r.b][r.slot] = append(ins[r.b][r.slot], def)
+			}
 			mem = p.shadowOp(r)
+			shadowStores[mem] = true
 		case r.escape:
 			_, mem, _ = p.call(r.b, pos, p.syms.escape, []*ssa.Value{r.v}, nil)
 		case r.fused:
@@ -4551,6 +4563,13 @@ func (p *fgoRCPass) materialize() {
 			h := fgoHolder(m)
 			holders[h] = true
 			h.SetArg(len(h.Args)-1, prev)
+			if shadowStores[m] && m.Op == ssaop.OpStore {
+				// The slot's address follows the memory the store
+				// follows, so it is not taken before the slot's
+				// VarDef (a use of the slot, to liveness).
+				m.Args[0].SetArg(len(m.Args[0].Args)-1, prev)
+				holders[m.Args[0]] = true
+			}
 			prev = m
 		}
 		end[b] = prev

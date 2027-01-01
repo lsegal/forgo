@@ -578,11 +578,17 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   with at most one result. Helpers can take `gpu.Buffer[T]` parameters
   that the entry point passes through. Vector math goes through methods (`v.Add(w)`,
   `v.Scale(s)`, `m.MulVec(v)`), because Go has no operator overloading.
+  The `gpu` math functions (`gpu.Sin`, `gpu.Fract`, `gpu.Smoothstep`, `gpu.Mix`,
+  ...) take float32 vectors as well as float32 and work component by component,
+  so write `gpu.Floor(uv)` rather than one call per component.
   Allocation, goroutines, channels, `defer`, maps, strings, interfaces,
   closures, func values, pointers, recursion, `panic`, `switch`, package
   variables and calls into other packages are compile errors. The
   built-in inputs (`gpu.GlobalInvocationID`, ...) can only be read in the
   entry point itself, so pass them to helpers.
+- Integer `%` and shifts match Go on every backend (sign of the left
+  operand; shifts by 32+ give 0 or -1). Division or `%` by zero cannot
+  panic on a GPU and gives a backend-dependent value, so guard divisors.
 - Buffer element types must have the same layout in Go and on the GPU:
   no `Vec3` elements, and pad structs so that every `Vec2`/`Vec4`/`Mat4`
   field is naturally aligned. The compiler names the offending field.
