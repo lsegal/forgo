@@ -2642,16 +2642,14 @@ func describe(f *Func, c *compiler) string {
 	put("wgsl", WGSL(f))
 	if f.Stage == Kernel {
 		if usesTextures(f) {
-			// OpenCL C and PTX are not generated for kernels that take
-			// textures or samplers yet.
+			// Only some devices run kernels that take textures or
+			// samplers; the CUDA device needs to know which texture
+			// objects the PTX takes.
 			put("textures", "1")
-			for _, b := range []string{"opencl", "ptx"} {
-				put(b+".err", f.GoName+" takes textures or samplers; "+map[string]string{"opencl": "OpenCL", "ptx": "PTX"}[b]+" is not generated for such kernels")
-			}
-		} else {
-			put("opencl", OpenCL(f))
-			put("ptx", PTX(f))
+			put("ptxtex", PTXTextures(f))
 		}
+		put("opencl", OpenCL(f))
+		put("ptx", PTX(f))
 	}
 	return b.String()
 }

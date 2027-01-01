@@ -14,9 +14,12 @@ import (
 // OpenCL runs only kernels.
 //
 // The kernel's arguments are its bindings in order: a __global pointer
-// to each buffer, then a __global const pointer to the parameter block,
-// laid out exactly as for the other backends. Its work-group size is
-// fixed with reqd_work_group_size.
+// to each buffer, a read_only image2d_t for each texture and a sampler_t
+// for each sampler, then a __global const pointer to the parameter
+// block, laid out exactly as for the other backends. Its work-group size
+// is fixed with reqd_work_group_size. OpenCL C 1.2 images have no mip
+// levels, so SampleLevel and SampleGrad read level 0 with read_imagef,
+// as do Load and TextureSize.
 //
 // OpenCL C differs from the other languages in ways the emitter hides:
 // arrays are not values, so each array type is wrapped in a struct; a
@@ -191,9 +194,14 @@ func (t *text) clEntry(f *Func) {
 			if r.Binding != b {
 				continue
 			}
-			if r.Kind == RParams {
+			switch r.Kind {
+			case RParams:
 				params = append(params, fmt.Sprintf("__global const %s* fgo_params", r.Type.Name))
-			} else {
+			case RTexture:
+				params = append(params, "read_only image2d_t "+resName(r.Var))
+			case RSampler:
+				params = append(params, "sampler_t "+resName(r.Var))
+			default:
 				params = append(params, fmt.Sprintf("__global %s* %s", t.typ(r.Type), resName(r.Var)))
 			}
 		}

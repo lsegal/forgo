@@ -206,8 +206,9 @@ type program struct {
 	entry     string
 	workgroup [3]uint32
 	barrier   bool
-	shared    bool // uses workgroup-shared memory
-	textures  bool // a kernel that takes textures or samplers
+	shared    bool     // uses workgroup-shared memory
+	textures  bool     // a kernel that takes textures or samplers
+	ptxTex    [][2]int // the PTX's texture objects: texture and sampler bindings (-1: point-filtered)
 	args      []argLayout
 	params    int // size of the parameter block, 0 if there is none
 	paramsAt  int // its binding index
@@ -277,12 +278,22 @@ func lookup(fn any) (*program, error) {
 //
 // OpenCL runs only kernels. Its source is OpenCL C 1.2 whose kernel takes
 // the kernel's bindings in order as arguments: a __global pointer to each
-// buffer, then a __global const pointer to the parameter block. Source
+// buffer, a read_only image2d_t for each Texture2D (CL_RGBA, CL_UNORM_INT8)
+// and a sampler_t for each Sampler (with normalized coordinates, and the
+// Sampler's filter and addressing), then a __global const pointer to the
+// parameter block. OpenCL C 1.2 images have no mip levels, so SampleLevel
+// and SampleGrad read level 0, the only level NewTexture2D makes. Source
 // returns an error for a shader's OpenCL code.
 //
 // PTX, too, is generated for kernels only; for a shader, Source returns
-// an error. Neither is generated for a kernel that takes a Texture2D or
-// a Sampler.
+// an error. Its entry point takes a .u64 global pointer to each buffer in
+// binding order, then CUDA texture objects (.u64 cudaTextureObject_t),
+// then the parameter block by value. A texture object holds a texture
+// together with a sampler's state: there is one for each Texture2D and
+// Sampler pair that SampleLevel or SampleGrad reads with, ordered by the
+// texture's binding and then the sampler's, and, first among a texture's
+// objects, one for the texture alone when Load or TextureSize reads it,
+// with point filtering, unnormalized coordinates and a zero border.
 //
 // GLSLES is GLSL ES 3.00, for WebGL 2 and OpenGL ES 3.0. That language
 // has no compute shaders and no storage buffers, so Source returns an
@@ -375,6 +386,15 @@ func parseProgram(desc string) (p *program, err error) {
 	p.barrier = p.fields["barrier"] == "1"
 	p.shared = p.fields["shared"] != ""
 	p.textures = p.fields["textures"] == "1"
+	if s := p.fields["ptxtex"]; s != "" {
+		for _, o := range strings.Split(s, ";") {
+			t, m, _ := strings.Cut(o, ",")
+			var b [2]int
+			b[0], _ = strconv.Atoi(t)
+			b[1], _ = strconv.Atoi(m)
+			p.ptxTex = append(p.ptxTex, b)
+		}
+	}
 	if wg := p.fields["workgroup"]; wg != "" {
 		for i, s := range strings.Split(wg, ",") {
 			if i < 3 {
