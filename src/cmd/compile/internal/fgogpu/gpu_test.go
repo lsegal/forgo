@@ -465,10 +465,11 @@ func vertOnly(x float32) float32 {
 
 //fgo:fragment
 func fragOK(v V) gpu.Vec4[float32] {
+	w := edge(v.T)
 	if v.T < 0 {
 		drop()
 	}
-	return gpu.Vec4[float32]{X: edge(v.T)}
+	return gpu.Vec4[float32]{X: w}
 }
 
 //fgo:vertex

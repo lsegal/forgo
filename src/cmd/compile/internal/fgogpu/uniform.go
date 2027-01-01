@@ -13,18 +13,21 @@ import (
 
 // Uniformity analysis.
 //
-// Every invocation of a workgroup must reach the same gpu.Barrier. WGSL
-// checks this statically with its uniformity analysis, and WebGPU
-// rejects a kernel that breaks the rule; on the other backends such a
-// barrier is undefined behavior. checkUniformity follows the WGSL rules
-// over the IR, so that every kernel it accepts also passes Tint's and
-// naga's checks:
+// Every invocation of a workgroup must reach the same gpu.Barrier, and
+// the derivatives a fragment shader takes (gpu.Dpdx, gpu.Dpdy,
+// gpu.Fwidth) come from neighboring invocations, which must all compute
+// them. WGSL checks both statically with its uniformity analysis, and
+// WebGPU rejects a shader that breaks the rule; on the other backends
+// such a barrier or derivative is undefined behavior. checkUniformity
+// follows the WGSL rules over the IR, so that every kernel and fragment
+// shader it accepts also passes Tint's and naga's checks:
 //
 //   - Values are uniform unless they derive from a per-invocation
-//     source: gpu.GlobalInvocationID, gpu.LocalInvocationID, data read
-//     from a gpu.Buffer or gpu.Shared, or gpu.AtomicAdd's result. Kernel
-//     value parameters, buffer lengths, gpu.WorkgroupID and constants are
-//     uniform. A variable assigned in non-uniform control flow becomes
+//     source: gpu.GlobalInvocationID, gpu.LocalInvocationID,
+//     gpu.FragCoord, a fragment shader's varyings, data read from a
+//     gpu.Buffer or gpu.Shared, gpu.AtomicAdd's result, or gpu.Sample's
+//     result. Kernel value parameters, uniform blocks, buffer lengths,
+//     gpu.WorkgroupID and constants are uniform. A variable assigned in non-uniform control flow becomes
 //     non-uniform. Variables are tracked flow-insensitively: once
 //     non-uniform, always non-uniform.
 //   - Control flow becomes non-uniform inside an if or a for loop whose
@@ -35,6 +38,10 @@ import (
 //     flow is as non-uniform as the loop's body ever ends (a non-uniform
 //     break or continue makes the next iteration non-uniform). After the
 //     loop it is uniform again unless the body can return.
+//   - Unlike in WGSL, where discard makes an invocation a helper
+//     invocation that goes on, control flow is non-uniform after a
+//     gpu.Discard in non-uniform control flow, because Vulkan's OpKill
+//     and OpenGL's discard stop the invocation.
 //   - A helper is analyzed at each call, with its parameters as uniform
 //     as the arguments and the caller's control flow; its result is
 //     non-uniform when it returns a non-uniform value or returns from
@@ -82,8 +89,9 @@ type uniformCall struct {
 	pos syntax.Pos
 }
 
-// checkUniformity reports every gpu.Barrier the kernel f can reach in
-// non-uniform control flow.
+// checkUniformity reports every gpu.Barrier the kernel f, or every
+// derivative the fragment shader f, can reach in non-uniform control
+// flow.
 func (c *compiler) checkUniformity(f *Func) {
 	u := &uniformity{c: c, taint: map[*Var]*reason{}}
 	for _, in := range f.Inputs {
@@ -108,9 +116,8 @@ func (u *uniformity) stmts(list []Stmt, cf *reason) (*reason, behaviors) {
 	for _, s := range list {
 		var b behaviors
 		cf, b = u.stmt(s, cf)
-		// On the backends where gpu.Discard stops the invocation, the
-		// invocations that go on after a non-uniform one are not all of
-		// them.
+		// After a gpu.Discard in non-uniform control flow, only some
+		// invocations go on on the backends where it stops them.
 		cf = join(cf, u.killed)
 		if beh&bNext != 0 {
 			beh = beh&^bNext | b
@@ -262,7 +269,12 @@ func (u *uniformity) expr(e Expr, cf *reason) *reason {
 			r = join(r, u.expr(x, cf))
 		}
 		switch e.Name {
-		case "Barrier", "Dpdx", "Dpdy", "Fwidth":
+		case "Barrier":
+			if cf != nil {
+				u.report(e, cf)
+			}
+			return nil
+		case "Dpdx", "Dpdy", "Fwidth":
 			if cf != nil {
 				u.report(e, cf)
 			}
@@ -276,9 +288,6 @@ func (u *uniformity) expr(e Expr, cf *reason) *reason {
 			return &reason{what: "gpu.AtomicAdd's result"}
 		case "Sample":
 			return &reason{what: "gpu.Sample's result"}
-		}
-		if e.Name == "Barrier" {
-			return nil
 		}
 		return r
 	case *Call:
