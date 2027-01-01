@@ -12,7 +12,9 @@
 //   - % & | ^ &^ << >> do too on vectors of an integer element type; a
 //     shift count is a vector of the same type or any integer;
 //   - unary - and + on vectors, and unary ^ on integer vectors;
-//   - Mat4 * Vec4[float32] is m.MulVec(v) and Mat4 * Mat4 is m.Mul(n).
+//   - a matrix (gpu.Mat2, gpu.Mat3 or gpu.Mat4) times a float32 vector of
+//     its size is m.MulVec(v), and a matrix times a matrix of the same
+//     size is m.Mul(n).
 //
 // Anything else with a vector or matrix operand, such as vectors of
 // different sizes or element types, or Vec4 * Mat4, is an error at the
@@ -35,8 +37,8 @@ import (
 const forgoGPUPkg = "fgo/gpu"
 
 // ForgoGPUVec reports whether t is a vector or matrix type of package
-// fgo/gpu: n is the vector's size (or 0 for gpu.Mat4), and elem is its
-// element type (float32 for gpu.Mat4).
+// fgo/gpu: n is the vector's size (or 0 for a matrix), and elem is its
+// element type (float32 for a matrix).
 func ForgoGPUVec(t Type) (n int, elem Type, ok bool) {
 	nt, _ := Unalias(t).(*Named)
 	if nt == nil || nt.Obj().Pkg() == nil || nt.Obj().Pkg().Path() != forgoGPUPkg {
@@ -49,7 +51,7 @@ func ForgoGPUVec(t Type) (n int, elem Type, ok bool) {
 		n = 3
 	case "Vec4":
 		n = 4
-	case "Mat4":
+	case "Mat2", "Mat3", "Mat4":
 		return 0, Typ[Float32], true
 	default:
 		return 0, nil, false
@@ -89,16 +91,17 @@ func (check *Checker) forgoVecBinary(x, y *operand, e, lhs, rhs ast.Expr, op tok
 		return true
 	}
 
-	// Matrices only multiply vectors and matrices.
+	// Matrices only multiply vectors and matrices of their size.
 	if xok && xn == 0 || yok && yn == 0 {
+		xm, ym := forgoGPUMatSize(x.typ()), forgoGPUMatSize(y.typ())
 		switch {
 		case op != token.MUL:
-			return fail("operator %s not defined on %s; only * is", op, forgoPickOperand(xok && xn == 0, x, y).typ())
-		case xok && xn == 0 && yok && yn == 0:
+			return fail("operator %s not defined on %s; only * is", op, forgoPickOperand(xm > 0, x, y).typ())
+		case xm > 0 && ym > 0 && xm == ym:
 			return result(x.typ())
-		case xok && xn == 0 && yok && yn == 4 && Identical(ye, Typ[Float32]):
+		case xm > 0 && yok && yn == xm && Identical(ye, Typ[Float32]):
 			return result(y.typ())
-		case yok && yn == 0 && xok && xn == 4:
+		case ym > 0 && xok && xn > 0:
 			return fail("%s * %s is not defined; write the matrix first", x.typ(), y.typ())
 		}
 		return mismatched()
@@ -170,6 +173,15 @@ func (check *Checker) forgoVecBinary(x, y *operand, e, lhs, rhs ast.Expr, op tok
 		return mismatched()
 	}
 	return result(vec.typ())
+}
+
+// forgoGPUMatSize returns the size of t when it is gpu.Mat2, gpu.Mat3 or
+// gpu.Mat4, and 0 otherwise.
+func forgoGPUMatSize(t Type) int {
+	if n, _, ok := ForgoGPUVec(t); !ok || n != 0 {
+		return 0
+	}
+	return int(Unalias(t).(*Named).Obj().Name()[3] - '0')
 }
 
 // forgoVecUnary checks the unary operation op x when x is a gpu vector or

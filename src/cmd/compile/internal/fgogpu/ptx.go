@@ -159,7 +159,7 @@ func scalars(t *Type) []*Type {
 	case KVec:
 		return repeat(t.Elem, t.N)
 	case KMat:
-		return repeat(tFloat, 16)
+		return repeat(tFloat, t.N*t.N)
 	case KArray:
 		var out []*Type
 		for range t.N {
@@ -195,8 +195,10 @@ func offsets(t *Type) []int {
 		return out
 	case KMat:
 		var out []int
-		for i := range 16 {
-			out = append(out, 4*i)
+		for c := range t.N {
+			for r := range t.N {
+				out = append(out, c*stride(t.Elem)+4*r)
+			}
 		}
 		return out
 	case KArray:
@@ -221,15 +223,9 @@ func offsets(t *Type) []int {
 	return []int{0}
 }
 
-// elemOf returns the element type of an indexable value type.
-func elemOf(t *Type) *Type {
-	if t.Kind == KMat {
-		return vec4f
-	}
-	return t.Elem
-}
-
-var vec4f = &Type{Kind: KVec, Elem: tFloat, N: 4}
+// elemOf returns the element type of an indexable value type: for a
+// matrix, its column type.
+func elemOf(t *Type) *Type { return t.Elem }
 
 // part returns the first component and the component count of t's
 // field or vector component i.
@@ -1019,12 +1015,39 @@ func (p *ptx) intrinsic(e *Intrinsic) []string {
 		return out
 	case "Vec.Dot":
 		return []string{p.dot(st, args[0], args[1])}
-	case "Mat4.MulVec":
+	case "Mat.MulVec":
 		return p.mulVec(args[0], args[1])
-	case "Mat4.Mul":
+	case "Mat.Mul":
+		n := e.T.N
 		var out []string
-		for c := range 4 {
-			out = append(out, p.mulVec(args[0], args[1][4*c:4*c+4])...)
+		for c := range n {
+			out = append(out, p.mulVec(args[0], args[1][n*c:n*c+n])...)
+		}
+		return out
+	case "Transpose":
+		n := e.T.N
+		var out []string
+		for c := range n {
+			for r := range n {
+				out = append(out, args[0][n*r+c])
+			}
+		}
+		return out
+	case "Determinant", "Inverse":
+		n := e.Args[0].Type().N
+		m := make([][]string, n)
+		for c := range m {
+			m[c] = args[0][n*c : n*c+n]
+		}
+		x := newMatExpander(m, func(op syntax.Operator, a, b string) string { return p.arith(op, tFloat, a, b) })
+		if e.Name == "Determinant" {
+			return []string{x.determinant()}
+		}
+		one := p.scalarConst(tFloat, constant.MakeInt64(1))
+		minusOne := p.scalarConst(tFloat, constant.MakeInt64(-1))
+		var out []string
+		for _, col := range x.inverse(one, minusOne) {
+			out = append(out, col...)
 		}
 		return out
 	}
@@ -1209,11 +1232,12 @@ func (p *ptx) dot(t *Type, a, b []string) string {
 // mulVec multiplies the matrix m, whose components are its columns in
 // order, by the vector v.
 func (p *ptx) mulVec(m, v []string) []string {
+	n := len(v)
 	var out []string
-	for row := range 4 {
+	for row := range n {
 		var col []string
-		for c := range 4 {
-			col = append(col, m[4*c+row])
+		for c := range n {
+			col = append(col, m[n*c+row])
 		}
 		out = append(out, p.dot(tFloat, col, v))
 	}

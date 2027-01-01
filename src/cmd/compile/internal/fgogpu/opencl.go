@@ -22,8 +22,8 @@ import (
 // arrays are not values, so each array type is wrapped in a struct; a
 // three-component vector takes 16 bytes, so struct fields of that type
 // are stored as packed three-float structs and padding is explicit, as
-// for MSL; and there is no matrix type, so Mat4 is a struct of four
-// float4 columns with helper functions for its products.
+// for MSL; and there is no matrix type, so a matrix is a struct of its
+// columns with functions written out for its operations.
 func OpenCL(f *Func) string {
 	if f.Stage != Kernel {
 		return ""
@@ -125,10 +125,7 @@ func (t *text) clDecls() {
 	order, packed := clTypes(t.f)
 	for _, ty := range order {
 		if ty.Kind == KMat {
-			t.line("typedef struct { float4 c[4]; } fgo_mat4;")
-			t.line("float4 fgo_mat4_mulvec(fgo_mat4 m, float4 v) { return m.c[0] * v.x + m.c[1] * v.y + m.c[2] * v.z + m.c[3] * v.w; }")
-			t.line("fgo_mat4 fgo_mat4_mul(fgo_mat4 a, fgo_mat4 b) { fgo_mat4 r; for (int i = 0; i < 4; i++) { r.c[i] = fgo_mat4_mulvec(a, b.c[i]); } return r; }")
-			t.line("")
+			t.matFuncs(ty.N)
 		}
 	}
 	for _, v := range packed {

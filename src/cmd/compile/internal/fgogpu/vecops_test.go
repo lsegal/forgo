@@ -104,7 +104,7 @@ type Params struct {
 }
 
 const (
-	nf = 24
+	nf = 25
 	ni = 17
 	nu = 13
 )
@@ -156,6 +156,10 @@ func vecops(fo gpu.Buffer[gpu.Vec4[float32]], io gpu.Buffer[gpu.Vec4[int32]], uo
 	fo[o+21] = gpu.Vec4[float32]{q.X, q.Y, 0, 0}
 	fo[o+22] = (a - b) * (a + b) / 2
 	fo[o+23] = gpu.Convert4[float32](gpu.Convert4[int32](a))
+	m3 := gpu.Mat3{Cols: [3]gpu.Vec3[float32]{a.XYZ(), b.XYZ(), a.ZYX()}}
+	m2 := gpu.Mat2{Cols: [2]gpu.Vec2[float32]{b.XY(), a.WZ()}}
+	r3, r2 := m3*m3*b.XYZ(), m2*a.XY()
+	fo[o+24] = gpu.Vec4[float32]{r3.X, r3.Y, r3.Z, r2.X + r2.Y}
 
 	o = i * ni
 	io[o+0] = c + d
@@ -216,6 +220,14 @@ func each4u(a, b gpu.Vec4[uint32], f func(x, y uint32) uint32) gpu.Vec4[uint32] 
 	return gpu.Vec4[uint32]{f(a.X, b.X), f(a.Y, b.Y), f(a.Z, b.Z), f(a.W, b.W)}
 }
 
+func mats(a, b gpu.Vec4[float32]) gpu.Vec4[float32] {
+	m3 := gpu.Mat3{Cols: [3]gpu.Vec3[float32]{{a.X, a.Y, a.Z}, {b.X, b.Y, b.Z}, {a.Z, a.Y, a.X}}}
+	m2 := gpu.Mat2{Cols: [2]gpu.Vec2[float32]{{b.X, b.Y}, {a.W, a.Z}}}
+	r3 := m3.Mul(m3).MulVec(gpu.Vec3[float32]{b.X, b.Y, b.Z})
+	r2 := m2.MulVec(gpu.Vec2[float32]{a.X, a.Y})
+	return gpu.Vec4[float32]{r3.X, r3.Y, r3.Z, r2.X + r2.Y}
+}
+
 func hashPart(x, y, z uint32) (uint32, uint32, uint32) {
 	x, y, z = x*1664525+1013904223, y*1664525+1013904223, z*1664525+1013904223
 	x += y * z
@@ -244,6 +256,7 @@ func want(a, b gpu.Vec4[float32], c, d gpu.Vec4[int32], e, f gpu.Vec4[uint32], p
 		{qx, qy, 0, 0},
 		each4f(each4f(each4f(a, b, sub), each4f(a, b, add), mul), k(2), div),
 		{float32(int32(a.X)), float32(int32(a.Y)), float32(int32(a.Z)), float32(int32(a.W))},
+		mats(a, b),
 	}
 	ki := func(s int32) gpu.Vec4[int32] { return gpu.Vec4[int32]{s, s, s, s} }
 	h := each4i(each4i(each4i(each4i(c, ki(7), func(x, y int32) int32 { return x % y }), ki(1), func(x, y int32) int32 { return x << y }), d, func(x, y int32) int32 { return x | y }), ki(3), func(x, y int32) int32 { return x ^ y })

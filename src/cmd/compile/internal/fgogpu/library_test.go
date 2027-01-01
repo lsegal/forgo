@@ -32,7 +32,8 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 // libraryFiles is a module whose GPU functions call functions, methods,
 // constants and types of a package of the same module (noise) and of
 // another module (example.com/other), which has a function of the same
-// name, and generic functions of both its own package and noise.
+// name, generic functions of both its own package and noise, and a noise
+// function that takes a matrix and uses the matrix functions.
 var libraryFiles = map[string]string{
 	"probe/go.mod": `module example.com/probe
 
@@ -83,6 +84,12 @@ func Lerp[T gpu.Float](a, b, t T) T { return a + (b-a)*t }
 
 func Both(x float32) float32 { return other.Pair(x).Len2() + other.Hash(x) }
 
+// Spin uses a matrix of each size, across the package boundary.
+func Spin(m gpu.Mat3, v gpu.Vec3[float32]) float32 {
+	f := gpu.Mat2{Cols: [2]gpu.Vec2[float32]{{1, 2}, {3, 4}}}
+	return gpu.Inverse(m).MulVec(v).Z + gpu.Transpose(m).MulVec(v).Z + gpu.Determinant(m) + gpu.Transpose(f).Cols[0].Y
+}
+
 func Host() string { return "not GPU code" }
 
 // Swirl and Mix3 use the vector operators and a swizzle.
@@ -123,8 +130,9 @@ func kern(out gpu.Buffer[float32], ns gpu.Buffer[int32]) {
 		return
 	}
 	x := float32(i) / 16
+	m := gpu.Mat3{Cols: [3]gpu.Vec3[float32]{{2, 0, 0}, {0, 4, 0}, {x, 0, 1}}}
 	s := noise.Swirl(gpu.Vec2[float32]{x, 1})
-	out[i] = noise.Hash(x) + other.Hash(x) + noise.Both(x) + sq(x) + s.X - s.Y
+	out[i] = noise.Hash(x) + other.Hash(x) + noise.Both(x) + sq(x) + noise.Spin(m, gpu.Vec3[float32]{1, 2, 3}) + s.X - s.Y
 	h := noise.Mix3(gpu.Vec3[uint32]{i, 7, 9})
 	ns[i] = noise.Twice(ns[i]) + sq(ns[i]) + int32(h.X&1)
 }

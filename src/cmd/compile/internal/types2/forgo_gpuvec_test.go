@@ -21,6 +21,8 @@ type Scalar interface{ ~int32 | ~uint32 | ~float32 | ~int | ~uint }
 type Vec2[T Scalar] struct{ X, Y T }
 type Vec3[T Scalar] struct{ X, Y, Z T }
 type Vec4[T Scalar] struct{ X, Y, Z, W T }
+type Mat2 struct{ Cols [2]Vec2[float32] }
+type Mat3 struct{ Cols [3]Vec3[float32] }
 type Mat4 struct{ Cols [4]Vec4[float32] }
 `
 
@@ -46,6 +48,7 @@ var (
 	u    gpu.Vec3[uint32]
 	i    gpu.Vec4[int32]
 	m    gpu.Mat4
+	m3   gpu.Mat3
 	f    float32
 	k    int8
 )
@@ -67,6 +70,11 @@ var (
 		{"^i", "fgo/gpu.Vec4[int32]"},
 		{"m * a", "fgo/gpu.Vec4[float32]"},
 		{"m * m", "fgo/gpu.Mat4"},
+		{"m3 * v3", "fgo/gpu.Vec3[float32]"},
+		{"m3 * m3 * v3", "fgo/gpu.Vec3[float32]"},
+		{"m3 * m", "invalid operation: m3 * m (mismatched types gpu.Mat3 and gpu.Mat4)"},
+		{"m3 * a", "invalid operation: m3 * a (mismatched types gpu.Mat3 and gpu.Vec4[float32])"},
+		{"v3 * m3", "invalid operation: v3 * m3 (gpu.Vec3[float32] * gpu.Mat3 is not defined; write the matrix first)"},
 		{"a == b", "bool"},
 		{"a + v3", "invalid operation: a + v3 (mismatched types gpu.Vec4[float32] and gpu.Vec3[float32])"},
 		{"a + i", "invalid operation: a + i (mismatched types gpu.Vec4[float32] and gpu.Vec4[int32])"},
