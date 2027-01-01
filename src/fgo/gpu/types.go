@@ -246,7 +246,8 @@ func Discard() { panic(Discarded{}) }
 // other backends keep the neighbors' values defined.
 //
 // The window's y axis points down, as in FragCoord, on every backend: the
-// GLSL backend negates OpenGL's dFdy, whose y axis points up.
+// GLSL and GLSL ES backends negate OpenGL's dFdy, whose y axis points
+// up.
 //
 // In Go code, on the CPU, they return 0.
 func Dpdx[T FloatOrVec](x T) T {

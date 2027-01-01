@@ -23,6 +23,27 @@ func (pr *PkgDecoder) ForgoLibraries() string {
 	return r.String()
 }
 
+// ForgoGPU returns the GPU code of the functions that GPU code of
+// importers can call, encoded by cmd/compile/internal/fgogpu.ExportLibrary,
+// or "" if there is none. The compiler puts it after ForgoLibraries.
+func (pr *PkgDecoder) ForgoGPU() string {
+	r := pr.NewDecoder(SectionMeta, PublicRootIdx, SyncPublic)
+	r.Sync(SyncPkg)
+	r.Reloc(SectionPkg)
+	if r.Version().Has(HasInit) {
+		r.Bool()
+	}
+	r.forgoObjects(func(RelElemIdx) {})
+	if r.Data.Len() == 0 {
+		return ""
+	}
+	_ = r.String() // ForgoLibraries
+	if r.Data.Len() == 0 {
+		return ""
+	}
+	return r.String()
+}
+
 // ForgoPackage returns the package's name.
 func (pr *PkgDecoder) ForgoPackage() string {
 	r := pr.NewDecoder(SectionMeta, PublicRootIdx, SyncPublic)
