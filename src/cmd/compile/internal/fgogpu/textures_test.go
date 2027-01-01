@@ -24,6 +24,7 @@ const textureProgram = `package main
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"fgo/gpu"
 )
@@ -196,14 +197,27 @@ func main() {
 	w, h = (gpu.DepthTexture2D{}).Size()
 	check(w == 0 && h == 0, "zero DepthTexture2D is %d×%d", w, h)
 
+	square := gpu.Buffer[gpu.Vec2[float32]]{{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}}
+	nearest := gpu.Sampler{Filter: gpu.Nearest}
+	cs := gpu.ComparisonSampler{Compare: gpu.LessEqual}
+	// Vulkan does not draw with these texture types yet; it says so.
+	if vk, err := gpu.Vulkan(); err == nil {
+		p, err := gpu.NewPipeline(cover, cubeFrag)
+		check(err == nil, "NewPipeline: %v", err)
+		err = p.Draw(vk, gpu.NewTarget(2, 2), len(square), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, sky, nearest))
+		check(err != nil && err.Error() == "gpu: drawing with a TextureCube is only supported on Metal so far, not on Vulkan", "vulkan: drawing with a cube map: %v", err)
+		p, err = gpu.NewPipeline(cover, shadowFrag)
+		check(err == nil, "NewPipeline: %v", err)
+		err = p.Draw(vk, gpu.NewTarget(2, 2), len(square), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, cs))
+		check(err != nil && strings.Contains(err.Error(), "only supported on Metal so far"), "vulkan: drawing with a depth texture: %v", err)
+		fmt.Println("vulkan: refuses textures ok")
+	}
+
 	dev, err := gpu.Metal()
 	if err != nil {
 		fmt.Println("metal:", err)
 		return
 	}
-	square := gpu.Buffer[gpu.Vec2[float32]]{{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}}
-	nearest := gpu.Sampler{Filter: gpu.Nearest}
-	cs := gpu.ComparisonSampler{Compare: gpu.LessEqual}
 	draw := func(name string, p *gpu.Pipeline, v, f gpu.Args, want [4]byte) {
 		target := gpu.NewTarget(2, 2)
 		err := p.Draw(dev, target, len(square), v, f)
@@ -257,6 +271,9 @@ func TestGPUTextures(t *testing.T) {
 	}
 	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" && !bytes.Contains(out, []byte("textures: ok")) {
 		t.Errorf("Metal did not draw")
+	}
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && !bytes.Contains(out, []byte("vulkan: refuses textures ok")) {
+		t.Errorf("Vulkan did not run")
 	}
 	for _, n := range []struct{ name, stage string }{
 		{"exampleVert", "vert"}, {"frag", "frag"}, {"cover", "vert"}, {"arrayFrag", "frag"}, {"cubeFrag", "frag"},

@@ -16,6 +16,13 @@ import (
 
 // SPIRV returns f as a SPIR-V 1.3 module for Vulkan (little endian).
 // Resources are in descriptor set 0, or 1 for a fragment shader.
+//
+// A vertex shader's clip space is the same on every backend: y points
+// up, as in Metal, WebGPU and OpenGL, and z runs from 0 to w. Vulkan's y
+// points down, so the SPIR-V negates the y of the position a vertex
+// shader returns. Vulkan code that loads the module itself draws the
+// image the right way up with an ordinary viewport, and must not also
+// flip it with a viewport of negative height.
 func SPIRV(f *Func) []byte {
 	s := &spv{
 		f:        f,
@@ -75,6 +82,7 @@ const (
 	opMemberDecorate       = 72
 	opCompositeConstruct   = 80
 	opCompositeExtract     = 81
+	opCompositeInsert      = 82
 	opSampledImage         = 86
 	opImageSampleImplicit  = 87
 	opImageSampleExplicit  = 88
@@ -841,7 +849,7 @@ func (s *spv) ret(st *Return) {
 			emit(&s.body, opReturnValue, s.expr(st.Results[0]))
 		}
 	case g.Stage == Vertex:
-		pos := s.expr(st.Results[0])
+		pos := s.flipY(s.expr(st.Results[0]))
 		var vary uint32
 		if g.Varying != nil {
 			vary = s.expr(st.Results[1])
@@ -860,6 +868,15 @@ func (s *spv) ret(st *Return) {
 		emit(&s.body, opReturn)
 	}
 	s.terminated = true
+}
+
+// flipY returns the clip-space position pos, a vec4, with its y negated,
+// turning the y-up clip space of the other backends into Vulkan's y-down
+// one (see SPIRV).
+func (s *spv) flipY(pos uint32) uint32 {
+	f32 := s.typ(tFloat)
+	y := s.op(opCompositeExtract, f32, pos, 1)
+	return s.op(opCompositeInsert, s.typ(&Type{Kind: KVec, Elem: tFloat, N: 4}), s.op(opFNegate, f32, y), pos, 1)
 }
 
 // Expressions.
