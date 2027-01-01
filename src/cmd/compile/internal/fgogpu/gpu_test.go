@@ -327,6 +327,74 @@ func main() {}
 `)
 	})
 
+	t.Run("sample uniformity", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `package main
+
+import "fgo/gpu"
+
+type Vary struct{ UV gpu.Vec2[float32] }
+
+type Uni struct{ On uint32 }
+
+func look(t gpu.Texture2D, s gpu.Sampler, uv gpu.Vec2[float32]) gpu.Vec4[float32] {
+	return gpu.Sample(t, s, uv) // ERROR "gpu.Sample must be called in uniform control flow, where neighboring fragments run it too to pick the texture's mip level, but it is in non-uniform control flow (in look, called at line 58): the if at line 57 depends on gpu.FragCoord; call gpu.Sample before the condition and use its result there"
+}
+
+//fgo:fragment
+func frag(v Vary, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	if v.UV.X > .5 {
+		return gpu.Sample(t, s, v.UV) // ERROR "gpu.Sample must be called in uniform control flow, where neighboring fragments run it too to pick the texture's mip level, but it is in non-uniform control flow: the if at line 15 depends on the fragment shader's varyings; call gpu.Sample before the condition and use its result there"
+	}
+	return gpu.Vec4[float32]{}
+}
+
+//fgo:fragment
+func fragEarly(v Vary, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	uv := v.UV.Scale(2)
+	if uv.Y < 0 {
+		return gpu.Vec4[float32]{}
+	}
+	return gpu.Sample(t, s, v.UV) // ERROR "the if at line 24 depends on the fragment shader's varyings"
+}
+
+//fgo:fragment
+func fragTexel(v Vary, t gpu.Texture2D, s gpu.Sampler, b gpu.Buffer[float32]) gpu.Vec4[float32] {
+	c := gpu.Sample(t, s, v.UV)
+	for i := float32(0); i < c.X; i++ {
+		c = gpu.Sample(t, s, v.UV) // ERROR "the for loop at line 33 depends on a texel read with gpu.Sample"
+	}
+	if b[0] > 0 {
+		c = gpu.Sample(t, s, v.UV) // ERROR "the if at line 36 depends on data read from a gpu.Buffer"
+	}
+	return c
+}
+
+//fgo:fragment
+func fragOK(v Vary, u Uni, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	c := gpu.Sample(t, s, v.UV) // ok: before the condition
+	d := look(t, s, gpu.Vec2[float32]{v.UV.Y, v.UV.X})
+	if u.On != 0 {
+		c = gpu.Sample(t, s, gpu.Vec2[float32]{d.X, d.Y}) // ok: a uniform struct is uniform
+	}
+	if v.UV.X > .5 {
+		c = d // ok: uses a result sampled before the condition
+	}
+	return c
+}
+
+//fgo:fragment
+func fragHelper(v Vary, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	if gpu.FragCoord.X > 4 {
+		return look(t, s, v.UV)
+	}
+	return gpu.Vec4[float32]{}
+}
+
+func main() {}
+`)
+	})
+
 	t.Run("host", func(t *testing.T) {
 		t.Parallel()
 		expectErrors(t, `package main
