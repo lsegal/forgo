@@ -233,8 +233,24 @@ func findChrome() string {
 // Chrome or the browser offers no WebGPU adapter, unless
 // FORGO_GPU_REQUIRE_WEBGPU is set.
 func TestGPURunWebGPU(t *testing.T) {
-	res, skip := runInChrome(t, runProgram, "FORGO_GPU_REQUIRE_WEBGPU")
-	if !strings.Contains(res.Out, "webgpu: ok") || !strings.Contains(res.Out, "webgpu: shared ok") {
+	runWebGPU(t, runProgram, "webgpu: ok", "webgpu: shared ok")
+}
+
+// TestGPUMathWebGPU runs mathProgram (see TestGPUMath) on WebGPU in the
+// same way.
+func TestGPUMathWebGPU(t *testing.T) {
+	runWebGPU(t, mathProgram(), "webgpu: math ok")
+}
+
+// runWebGPU builds program for js/wasm and runs it in a headless Chrome
+// with WebGPU enabled. It checks that the program's output has each of
+// the lines in want, which report that WebGPU ran.
+func runWebGPU(t *testing.T, program string, want ...string) {
+	res, skip := runInChrome(t, program, "FORGO_GPU_REQUIRE_WEBGPU")
+	for _, w := range want {
+		if strings.Contains(res.Out, w) {
+			continue
+		}
 		for _, line := range strings.Split(res.Out, "\n") {
 			if strings.HasPrefix(line, "webgpu: ") {
 				skip("WebGPU did not run: %s", line)

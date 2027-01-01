@@ -106,6 +106,7 @@ type text struct {
 	b      strings.Builder
 	indent int
 	atomic map[*Var]bool // WGSL: buffers used atomically
+	math   []*Intrinsic  // one call of each math helper function f uses; see mathHelper
 	tmp    int
 
 	// MSL and OpenCL C: the entry point resources each helper uses, directly or
@@ -122,13 +123,23 @@ type helperRes struct {
 
 func newText(l lang, f *Func) *text {
 	t := &text{lang: l, f: f, atomic: map[*Var]bool{}, helperRes: map[*Func]*helperRes{}}
+	math := map[string]bool{}
 	for _, g := range append(append([]*Func(nil), f.Helpers...), f) {
 		walkFunc(g, func(e Expr) {
-			if in, ok := e.(*Intrinsic); ok && in.Name == "AtomicAdd" {
+			in, ok := e.(*Intrinsic)
+			if !ok {
+				return
+			}
+			if in.Name == "AtomicAdd" {
 				t.atomic[in.Args[0].(*Ref).V] = true
+			}
+			if name := t.mathHelper(in); name != "" && !math[name] {
+				math[name] = true
+				t.math = append(t.math, in)
 			}
 		})
 	}
+	sort.Slice(t.math, func(i, j int) bool { return t.mathHelper(t.math[i]) < t.mathHelper(t.math[j]) })
 	// Helpers come callees first, so each callee's set is complete
 	// before its callers use it.
 	for _, h := range f.Helpers {
@@ -516,6 +527,7 @@ func (t *text) emit() string {
 		t.structs()
 		t.globals()
 	}
+	t.mathHelpers()
 	for _, h := range f.Helpers {
 		t.function(h)
 	}
@@ -1151,9 +1163,57 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			return fmt.Sprintf("atomic_add(&%s[%s], %s)", resName(e.Args[0].(*Ref).V), a[1], a[2])
 		}
 	}
+	if name := t.mathHelper(e); name != "" {
+		return fmt.Sprintf("%s(%s)", name, strings.Join(a, ", "))
+	}
 	switch e.Name {
-	case "Sqrt", "Abs", "Floor", "Ceil", "Sin", "Cos", "Exp", "Log", "Pow", "Min", "Max", "Clamp", "Mix",
-		"Length", "Normalize", "Cross":
+	case "Abs":
+		if e.T.Scalar().Kind == KUint {
+			return a[0]
+		}
+	case "Mix":
+		if t.lang == langMSL && e.T.Kind == KVec {
+			a[2] = fmt.Sprintf("%s(%s)", t.typ(e.T), a[2]) // MSL's mix takes no scalar t for vectors
+		}
+	case "Atan2":
+		if t.isGLSL() {
+			return fmt.Sprintf("atan(%s, %s)", a[0], a[1])
+		}
+	case "InverseSqrt":
+		switch t.lang {
+		case langWGSL:
+			return fmt.Sprintf("inverseSqrt(%s)", a[0])
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("inversesqrt(%s)", a[0])
+		}
+		return fmt.Sprintf("rsqrt(%s)", a[0])
+	case "Round":
+		switch t.lang {
+		case langWGSL:
+			return fmt.Sprintf("round(%s)", a[0]) // rounds halves to even
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("roundEven(%s)", a[0])
+		}
+		return fmt.Sprintf("rint(%s)", a[0])
+	case "Float32bits", "Float32frombits":
+		to := t.typ(e.T)
+		switch t.lang {
+		case langWGSL:
+			return fmt.Sprintf("bitcast<%s>(%s)", to, a[0])
+		case langGLSL, langGLSLES:
+			if e.Name == "Float32bits" {
+				return fmt.Sprintf("floatBitsToUint(%s)", a[0])
+			}
+			return fmt.Sprintf("uintBitsToFloat(%s)", a[0])
+		case langMSL:
+			return fmt.Sprintf("as_type<%s>(%s)", to, a[0])
+		}
+		return fmt.Sprintf("as_%s(%s)", to, a[0])
+	}
+	switch e.Name {
+	case "Sqrt", "Abs", "Floor", "Ceil", "Trunc", "Fract", "Sign", "Sin", "Cos", "Tan", "Asin", "Acos", "Atan",
+		"Atan2", "Sinh", "Cosh", "Tanh", "Exp", "Exp2", "Log", "Log2", "Pow", "Mod", "Step", "Min", "Max",
+		"Clamp", "Mix", "Length", "Normalize", "Cross", "Distance", "Reflect":
 		return fmt.Sprintf("%s(%s)", strings.ToLower(e.Name), strings.Join(a, ", "))
 	case "Vec.Add":
 		return fmt.Sprintf("(%s + %s)", a[0], a[1])
@@ -1197,4 +1257,87 @@ func (t *text) intrinsic(e *Intrinsic) string {
 		return fmt.Sprintf("textureSample(%s, %s, %s)", tex, samp, a[2])
 	}
 	return "?"
+}
+
+// mathHelper returns the name of the function this backend defines for
+// the math intrinsic e, because its language has no built-in function
+// with the same meaning, or "" when it has one. Smoothstep is always a
+// helper, because the languages' smoothstep is undefined for a falling
+// edge.
+func (t *text) mathHelper(e *Intrinsic) string {
+	switch e.Name {
+	case "Smoothstep":
+	case "Mod": // WGSL's %, MSL's fmod and OpenCL C's fmod truncate
+		if t.isGLSL() {
+			return ""
+		}
+	case "Fract", "Reflect": // OpenCL C's fract also returns the floor; it has no reflect
+		if t.lang != langCL {
+			return ""
+		}
+	default:
+		return ""
+	}
+	n := 1
+	if e.T.Kind == KVec {
+		n = e.T.N
+	}
+	return fmt.Sprintf("fgo_%s%d", strings.ToLower(e.Name), n)
+}
+
+// mathHelpers defines the math helper functions f uses.
+func (t *text) mathHelpers() {
+	for _, e := range t.math {
+		ty := t.typ(e.T)
+		lit := func(v float64) string { return t.constant(tFloat, constant.MakeFloat64(v)) }
+		var params []string
+		var body []string
+		switch e.Name {
+		case "Mod":
+			params = []string{"x", "y"}
+			body = []string{"x - y * floor(x / y)"}
+		case "Fract":
+			params = []string{"x"}
+			body = []string{"x - floor(x)"}
+		case "Reflect":
+			params = []string{"v", "n"}
+			body = []string{fmt.Sprintf("v - %s * dot(n, v) * n", lit(2))}
+		case "Smoothstep":
+			params = []string{"a", "b", "x"}
+			q := "(x - a) / (b - a)"
+			switch t.lang {
+			case langWGSL, langMSL:
+				q = "saturate(" + q + ")"
+			default:
+				q = fmt.Sprintf("clamp(%s, %s, %s)", q, lit(0), lit(1))
+			}
+			body = []string{q, fmt.Sprintf("t * t * (%s - %s * t)", lit(3), lit(2))}
+		}
+		name := t.mathHelper(e)
+		if t.lang == langWGSL {
+			var ps []string
+			for _, p := range params {
+				ps = append(ps, p+": "+ty)
+			}
+			t.line("fn %s(%s) -> %s {", name, strings.Join(ps, ", "), ty)
+		} else {
+			var ps []string
+			for _, p := range params {
+				ps = append(ps, ty+" "+p)
+			}
+			t.line("%s %s(%s) {", ty, name, strings.Join(ps, ", "))
+		}
+		t.indent++
+		if len(body) == 2 {
+			if t.lang == langWGSL {
+				t.line("let t = %s;", body[0])
+			} else {
+				t.line("%s t = %s;", ty, body[0])
+			}
+		}
+		t.line("return %s;", body[len(body)-1])
+		t.indent--
+		t.line("}")
+		t.line("")
+	}
 }

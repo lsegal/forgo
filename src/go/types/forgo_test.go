@@ -806,6 +806,51 @@ const (
 	}
 }
 
+// TestForgoUntypedDefault checks that an untyped numeric constant
+// argument whose default type is not in its type parameter's type set
+// takes the one basic numeric type of that set, as gpu.Sqrt(2) needs,
+// and that other inference is unchanged. go/types and types2 have the
+// same test.
+func TestForgoUntypedDefault(t *testing.T) {
+	const header = `package p
+
+type (
+	Vec struct{ X, Y float32 }
+	F   float32
+)
+
+func f[V float32 | Vec](x V) V            { return x }
+func mix[V float32 | Vec](x, y V, t float32) V { return x }
+func two[T int32 | uint32 | Vec](x T) T   { return x }
+func wide[T ~float32 | ~float64](x T) T   { return x }
+func named[T F | Vec](x T) T              { return x }
+func str[T string | Vec](x T) T           { return x }
+
+`
+	for _, test := range []struct {
+		src  string
+		want string // error, or "" if src is valid
+	}{
+		{"var _ float32 = f(2)", ""},
+		{"var _ float32 = f(2.5)", ""},
+		{"var _ float32 = f('a')", ""},
+		{"var _ float32 = mix(0, 1, 0.5)", ""},
+		{"var _ Vec = f(Vec{})", ""},
+		{"var _ float64 = wide(1.5)", ""},
+		{"var _ float32 = f(1e100)", "overflows"},
+		{"var _ = f(1 + 2i)", "cannot use 1 + 2i"},
+		{"var _ = two(1)", "int does not satisfy"},
+		{"var _ = named(1)", "int does not satisfy"},
+		{`var _ = str(1)`, "int does not satisfy"},
+		{`var _ = str("s")`, ""},
+	} {
+		got := forgoErrors(header + test.src)
+		if test.want == "" && len(got) != 0 || test.want != "" && (len(got) != 1 || !strings.Contains(got[0], test.want)) {
+			t.Errorf("%s:\ngot  %q\nwant %q", test.src, got, test.want)
+		}
+	}
+}
+
 // forgoErrors returns the errors from type checking src.
 func forgoErrors(src string) (errs []string) {
 	conf := &Config{
