@@ -33,7 +33,7 @@ func g(vs []val) string {
 
 func main() {
 	vs := []val{{s: "a"}, {a: []string{"x"}, s: "b"}}
-	if got := fmt.Sprint(len(f(nil)), f(vs), g(vs)); got != "0 ab ab" {
+	if got := fmt.Sprintf("%d %s %s", len(f(nil)), f(vs), g(vs)); got != "0 ab ab" {
 		panic(got)
 	}
 }
