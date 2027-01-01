@@ -424,6 +424,13 @@ type fn struct {
 	named  []*Var // named results
 	loops  int
 	depth  int // nesting of blocks; the function body is 1
+
+	// results is the number of results a helper returns: with more
+	// than one, its Result is a struct of them (see resultsType).
+	results int
+	// targets are the loops and switches around the statement being
+	// lowered, innermost last.
+	targets []*jumpTarget
 }
 
 func (l *fn) newVar(name string, t *Type) *Var {
@@ -622,7 +629,7 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	if len(c.errs) > before {
 		return e
 	}
-	f.Body = l.block(fd.Body.List)
+	f.Body = l.structure(l.block(fd.Body.List))
 	if dir.Stage != Kernel && !terminates(f.Body) {
 		c.errorf(fd.Body.Rbrace, "missing return")
 	}
@@ -921,8 +928,24 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []
 			l.named = append(l.named, v)
 		}
 	default:
-		c.errorf(fd.Pos(), "%s, called from GPU code, returns %d results; GPU helper functions return at most one", obj.Name(), sig.Results().Len())
-		ok = false
+		// Several results return one struct holding them.
+		st := c.resultsType(fd.Pos(), obj, sig.Results())
+		if st == nil {
+			ok = false
+			break
+		}
+		h.Result = st
+		l.results = sig.Results().Len()
+		for i := range l.results {
+			r := sig.Results().At(i)
+			if r.Name() == "" {
+				continue
+			}
+			// A result named _ still holds a value a bare return returns.
+			v := l.newVar(r.Name(), st.Fields[i].Type)
+			l.vars[r] = v
+			l.named = append(l.named, v)
+		}
 	}
 	if !ok {
 		return nil
@@ -932,6 +955,7 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []
 		body = append(body, &Decl{V: v})
 	}
 	body = append(body, l.block(fd.Body.List)...)
+	body = l.structure(body)
 	if h.Result != nil && !terminates(body) {
 		c.errorf(fd.Body.Rbrace, "missing return")
 	}
@@ -1149,13 +1173,18 @@ func (l *fn) stmt(s syntax.Stmt) []Stmt {
 				continue // constants are folded; local types need no code
 			}
 			values := syntax.UnpackListExpr(vd.Values)
-			if len(values) > 0 && len(values) != len(vd.NameList) {
-				c.errorf(vd.Pos(), "multiple-value calls are not supported in GPU code")
-				continue
-			}
 			var inits []Expr
-			for _, v := range values {
-				inits = append(inits, l.expr(v))
+			if len(values) == 1 && len(vd.NameList) > 1 {
+				var pre []Stmt
+				pre, inits = l.results(values[0], len(vd.NameList))
+				if inits == nil {
+					continue
+				}
+				out = append(out, pre...)
+			} else {
+				for _, v := range values {
+					inits = append(inits, l.expr(v))
+				}
 			}
 			for i, n := range vd.NameList {
 				obj, _ := c.info.Defs[n].(*types2.Var)
@@ -1205,34 +1234,19 @@ func (l *fn) stmt(s syntax.Stmt) []Stmt {
 		}
 		return out
 	case *syntax.ForStmt:
-		return l.forStmt(s)
+		return l.forStmt(s, "")
 	case *syntax.BranchStmt:
-		if s.Label != nil {
-			c.errorf(s.Pos(), "labels are not supported in GPU code")
-			return nil
-		}
 		switch s.Tok {
 		case syntax.Break, syntax.Continue:
-			if l.loops == 0 {
-				c.errorf(s.Pos(), "%s outside a for loop is not supported in GPU code", s.Tok)
-				return nil
+			if t := l.jumpTarget(s); t != nil {
+				return []Stmt{&jump{to: t, brk: s.Tok == syntax.Break}}
 			}
-			return []Stmt{&Branch{Break: s.Tok == syntax.Break}}
+			return nil
 		}
 		c.errorf(s.Pos(), "%s is not supported in GPU code", s.Tok)
 		return nil
 	case *syntax.ReturnStmt:
-		results := syntax.UnpackListExpr(s.Results)
-		r := &Return{}
-		if len(results) == 0 {
-			for _, v := range l.named {
-				r.Results = append(r.Results, &Ref{V: v})
-			}
-		}
-		for _, x := range results {
-			r.Results = append(r.Results, l.expr(x))
-		}
-		return []Stmt{r}
+		return l.returnStmt(s)
 	case *syntax.CallStmt:
 		if s.Tok == syntax.Go {
 			c.errorf(s.Pos(), "goroutines are not supported in GPU code")
@@ -1247,10 +1261,15 @@ func (l *fn) stmt(s syntax.Stmt) []Stmt {
 		c.errorf(s.Pos(), "select is not supported in GPU code")
 		return nil
 	case *syntax.SwitchStmt:
-		c.errorf(s.Pos(), "switch is not supported in GPU code (use if)")
-		return nil
+		return l.switchStmt(s, "")
 	case *syntax.LabeledStmt:
-		c.errorf(s.Pos(), "labels are not supported in GPU code")
+		switch t := s.Stmt.(type) {
+		case *syntax.ForStmt:
+			return l.forStmt(t, s.Label.Value)
+		case *syntax.SwitchStmt:
+			return l.switchStmt(t, s.Label.Value)
+		}
+		c.errorf(s.Pos(), "GPU code can only label for and switch statements")
 		return nil
 	}
 	c.errorf(s.Pos(), "this statement is not supported in GPU code")
@@ -1349,16 +1368,20 @@ func (l *fn) assign(s *syntax.AssignStmt) []Stmt {
 	}
 	lhsList := syntax.UnpackListExpr(s.Lhs)
 	rhsList := syntax.UnpackListExpr(s.Rhs)
-	if len(lhsList) != len(rhsList) {
-		c.errorf(s.Pos(), "multiple-value calls are not supported in GPU code")
-		return nil
-	}
 	var rhs []Expr
-	for _, r := range rhsList {
-		rhs = append(rhs, l.expr(r))
-	}
 	var out []Stmt
-	if len(lhsList) > 1 {
+	if len(lhsList) > 1 && len(rhsList) == 1 {
+		// a, b = f(): results holds f's results in a variable.
+		out, rhs = l.results(rhsList[0], len(lhsList))
+		if rhs == nil {
+			return nil
+		}
+	} else {
+		for _, r := range rhsList {
+			rhs = append(rhs, l.expr(r))
+		}
+	}
+	if len(lhsList) > 1 && len(rhsList) > 1 {
 		// Evaluate every right-hand side first.
 		for i, r := range rhs {
 			if r == nil {
@@ -1396,11 +1419,12 @@ func (l *fn) assign(s *syntax.AssignStmt) []Stmt {
 	return out
 }
 
-func (l *fn) forStmt(s *syntax.ForStmt) []Stmt {
+func (l *fn) forStmt(s *syntax.ForStmt, label string) []Stmt {
 	c := l.c
 	var out []Stmt
 	loop := &Loop{}
 	c.pos[loop] = s.Pos()
+	loop.target = &jumpTarget{label: label, loop: loop, loops: l.loops + 1, pos: s.Pos(), what: "for loop"}
 	if rc, ok := s.Init.(*syntax.RangeClause); ok {
 		xt := rc.X.GetTypeInfo().Type
 		if b, ok := types2.Unalias(xt).Underlying().(*types2.Basic); !ok || b.Info()&types2.IsInteger == 0 {
@@ -1450,7 +1474,9 @@ func (l *fn) forStmt(s *syntax.ForStmt) []Stmt {
 		}
 	}
 	l.loops++
+	l.targets = append(l.targets, loop.target)
 	loop.Body = l.block(s.Body.List)
+	l.targets = l.targets[:len(l.targets)-1]
 	l.loops--
 	out = append(out, loop)
 	return []Stmt{&Block{Body: out}}
@@ -1952,6 +1978,10 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 		}
 	}
 	for _, a := range x.ArgList {
+		if _, ok := a.GetTypeInfo().Type.(*types2.Tuple); ok {
+			c.errorf(a.Pos(), "GPU code cannot pass the results of a call with several results as arguments; assign them to variables first")
+			return nil
+		}
 		e := l.expr(a)
 		if e == nil {
 			return nil

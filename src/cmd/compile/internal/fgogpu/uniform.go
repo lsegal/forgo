@@ -129,7 +129,11 @@ func (u *uniformity) stmt(s Stmt, cf *reason) (*reason, behaviors) {
 	case *If:
 		v := cf
 		if r := u.expr(s.Cond, cf); r != nil && cf == nil {
-			v = &reason{kind: "if", pos: u.c.pos[s], cond: r}
+			kind := s.kind
+			if kind == "" {
+				kind = "if"
+			}
+			v = &reason{kind: kind, pos: u.c.pos[s], cond: r}
 		}
 		cf1, b1 := u.stmts(s.Then, v)
 		cf2, b2 := u.stmts(s.Else, v)
