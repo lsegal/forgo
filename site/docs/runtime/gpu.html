@@ -120,6 +120,31 @@ func bounce(x, v float32) float32 {
 <span style="color:var(--color-neutral-600)">// On the host:</span>
 err := gpu.Launch3(gpu.Default(), gpu.Threads(len(ps)), step, ps, 0.25, 4)</pre>
 
+  <h2 id="gpu-libraries">Generic helpers and helpers of other packages</h2>
+  <p>A generic helper is specialized for each list of type arguments it is called with, so one function can take any number or vector type:</p>
+  <pre>func sq[T gpu.Scalar](x T) T { return x * x }</pre>
+  <p>GPU code can also call the exported functions and value-receiver methods of other packages, of its own module or of another one, and use their constants and struct types. That is how a library of noise, color or lighting functions is shared. A package that imports <code>fgo/gpu</code> (or a package of such functions) lowers its exported functions to GPU code when it is compiled and puts that code in its export data, so the packages that call them only need the export data. Changing a library rebuilds the packages whose GPU code uses it.</p>
+  <pre>package noise
+
+import "fgo/gpu"
+
+func Hash(x float32) float32 { return gpu.Sin(x * 78.233) }
+
+func Lerp[T gpu.Float](a, b, t T) T { return a + (b-a)*t }
+
+<span style="color:var(--color-neutral-600)">// In another package:</span>
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:fragment</span>
+func frag(v Vary) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{X: noise.Hash(v.X), Y: noise.Lerp(0, 1, v.X), W: 1}
+}</pre>
+  <ul>
+    <li>A function of another package that cannot run on a GPU is a compile error at the call, which names the line of that function that cannot run: <code>GPU code cannot call noise.Bad: noise.fgo:7:2: maps are not supported in GPU code</code>.</li>
+    <li>Functions of other packages cannot take <code>gpu.Buffer</code> parameters, since they are not specialized for the caller’s buffers, and only a kernel can call one that calls <code>gpu.Barrier</code>.</li>
+    <li>A generic function of another package is lowered for every list of type arguments its constraints allow, so each type parameter needs a constraint with a finite type set, such as <code>gpu.Scalar</code> or <code>gpu.Float</code>.</li>
+    <li>Functions of two packages with the same name do not collide: each gets a name of its own in the generated code.</li>
+    <li>The standard library is not GPU code: <code>math</code> works in <code>float64</code>, so use the functions of <code>fgo/gpu</code> instead.</li>
+  </ul>
+
   <h2 id="gpu-shared">Workgroup shared memory — <code>gpu.Shared</code></h2>
   <p>A kernel can declare variables of type <code>gpu.Shared[T]</code>: every invocation of a workgroup sees the same <code>.V</code>, which makes it the place to exchange data between invocations around <code>gpu.Barrier()</code> — reductions, tiling, and so on. <code>Barrier</code> waits until every invocation of the workgroup reaches it and makes their earlier writes, to buffers and to Shared variables, visible to each other.</p>
   <pre><span style="color:var(--color-neutral-600)">// partialSums writes the sum of each block of 256 elements of in to</span>
@@ -222,16 +247,16 @@ func draw(dev *gpu.Device) error {
   <p>OpenCL, OpenGL and WebGL are code-generation targets only: forgo has no device that runs OpenCL C, GLSL or GLSL ES itself yet.</p>
 
   <h2 id="gpu-subset">The GPU subset — what a kernel or shader may use</h2>
-  <p>Entry points, and the functions of their package they call, may use:</p>
+  <p>Entry points, and the functions they call, may use:</p>
   <ul>
     <li><code>bool</code>, <code>int32</code>, <code>uint32</code> and <code>float32</code> (<code>int</code> and <code>uint</code> are 32 bits wide in GPU code); <code>gpu.Vec2</code>, <code>Vec3</code>, <code>Vec4</code> and <code>gpu.Mat4</code>; arrays, and structs of those.</li>
     <li>Local variables, <code>if</code>, <code>for</code> (including <code>range</code> over an int), <code>break</code>, <code>continue</code> and <code>return</code>; arithmetic, comparison and logical operators, conversions between numeric types, field selection and indexing. Package constants are folded in. Integer operators give Go’s results on every backend: <code>%</code> takes the sign of its left operand, and a shift by 32 or more gives 0 (or -1 for <code>&gt;&gt;</code> of a negative number).</li>
-    <li>Plain functions and value-receiver methods of the package, Vec and Mat methods (<code>Add</code>, <code>Scale</code>, <code>Dot</code>, <code>MulVec</code>, …) and the functions of <code>fgo/gpu</code>: the usual shader math (<code>Sqrt</code>, <code>InverseSqrt</code>, <code>Abs</code>, <code>Sign</code>, <code>Min</code>, <code>Max</code>, <code>Clamp</code>, <code>Floor</code>, <code>Ceil</code>, <code>Trunc</code>, <code>Round</code>, <code>Fract</code>, <code>Mod</code>, <code>Step</code>, <code>Smoothstep</code>, <code>Mix</code>, <code>Sin</code>, <code>Cos</code>, <code>Tan</code>, <code>Asin</code>, <code>Acos</code>, <code>Atan</code>, <code>Atan2</code>, <code>Sinh</code>, <code>Cosh</code>, <code>Tanh</code>, <code>Exp</code>, <code>Exp2</code>, <code>Log</code>, <code>Log2</code>, <code>Pow</code>, <code>Float32bits</code>, <code>Float32frombits</code>), which also work component by component on float32 vectors (<code>Abs</code>, <code>Min</code>, <code>Max</code> and <code>Clamp</code> on integer vectors too, and <code>Mix</code> takes a float32 <code>t</code> for vectors); <code>Length</code>, <code>Distance</code>, <code>Normalize</code>, <code>Reflect</code> and <code>Cross</code> for vectors; and <code>AtomicAdd</code>, <code>Barrier</code> and <code>Sample</code>. They compute the same values when called on the CPU, so helpers that use them can be tested there.</li>
+    <li>Plain and generic functions and value-receiver methods of the package, exported ones of other packages (see <a href="#gpu-libraries">above</a>), Vec and Mat methods (<code>Add</code>, <code>Scale</code>, <code>Dot</code>, <code>MulVec</code>, …) and the functions of <code>fgo/gpu</code>: the usual shader math (<code>Sqrt</code>, <code>InverseSqrt</code>, <code>Abs</code>, <code>Sign</code>, <code>Min</code>, <code>Max</code>, <code>Clamp</code>, <code>Floor</code>, <code>Ceil</code>, <code>Trunc</code>, <code>Round</code>, <code>Fract</code>, <code>Mod</code>, <code>Step</code>, <code>Smoothstep</code>, <code>Mix</code>, <code>Sin</code>, <code>Cos</code>, <code>Tan</code>, <code>Asin</code>, <code>Acos</code>, <code>Atan</code>, <code>Atan2</code>, <code>Sinh</code>, <code>Cosh</code>, <code>Tanh</code>, <code>Exp</code>, <code>Exp2</code>, <code>Log</code>, <code>Log2</code>, <code>Pow</code>, <code>Float32bits</code>, <code>Float32frombits</code>), which also work component by component on float32 vectors (<code>Abs</code>, <code>Min</code>, <code>Max</code> and <code>Clamp</code> on integer vectors too, and <code>Mix</code> takes a float32 <code>t</code> for vectors); <code>Length</code>, <code>Distance</code>, <code>Normalize</code>, <code>Reflect</code> and <code>Cross</code> for vectors; and <code>AtomicAdd</code>, <code>Barrier</code> and <code>Sample</code>. They compute the same values when called on the CPU, so helpers that use them can be tested there.</li>
     <li>The built-in inputs <code>GlobalInvocationID</code>, <code>LocalInvocationID</code>, <code>WorkgroupID</code>, <code>VertexIndex</code> and <code>FragCoord</code>.</li>
   </ul>
   <p>Anything that needs the Go runtime is a <strong>compile error at the line that uses it</strong>:</p>
   <ul>
-    <li>allocation (<code>make</code>, <code>new</code>, <code>append</code>, <code>&amp;x</code>, slices other than <code>Buffer</code>), goroutines, channels, <code>select</code>, <code>defer</code>, maps, strings, interfaces, func values and closures, pointers, recursion, panics, package variables, <code>switch</code>, 64-bit and narrow numeric types, and calls to other packages;</li>
+    <li>allocation (<code>make</code>, <code>new</code>, <code>append</code>, <code>&amp;x</code>, slices other than <code>Buffer</code>), goroutines, channels, <code>select</code>, <code>defer</code>, maps, strings, interfaces, func values and closures, pointers, recursion, panics, package variables, <code>switch</code>, 64-bit and narrow numeric types, and calls to the standard library;</li>
     <li>textures or samplers anywhere but an entry point’s own parameters, and Buffer arguments to helpers that are not passed straight through from a Buffer parameter;</li>
     <li>a <code>workgroup(...)</code> size outside the limits every backend supports: each dimension at least 1, x and y at most 1024, z at most 64, and at most 1024 invocations in total.</li>
   </ul>

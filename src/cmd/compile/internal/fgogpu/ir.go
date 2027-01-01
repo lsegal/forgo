@@ -7,7 +7,9 @@
 //
 // Lowering checks a type-checked function against the subset of Go that
 // runs on a GPU and translates it, with every same-package function it
-// calls, into one GPU IR (this file). Each backend (SPIR-V, MSL, GLSL,
+// calls, into one GPU IR (this file). Functions of other packages come
+// from their export data, lowered once by the package that declares
+// them (see library.go). Each backend (SPIR-V, MSL, GLSL,
 // WGSL) is generated from that IR alone, so all of them see the same
 // checked program.
 package fgogpu
@@ -43,6 +45,7 @@ type Type struct {
 	N      int
 	Name   string // struct: the emitted name
 	GoName string // struct: the Go name, for messages
+	Key    string // struct: the fully qualified Go type, the same in every package
 	Fields []*Field
 }
 
@@ -157,6 +160,8 @@ type Input struct {
 type Func struct {
 	Name   string // the emitted name
 	GoName string
+	key    string // identifies the Go function (and type arguments) across packages
+	pkg    string // the name of the Go function's package
 	Params []*Var // helpers only
 	Result *Type  // nil: no result
 	Body   []Stmt
