@@ -327,6 +327,71 @@ func main() {}
 `)
 	})
 
+	t.Run("sample uniformity", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `package main
+
+import "fgo/gpu"
+
+type Vary struct{ UV gpu.Vec2[float32] }
+
+type Uni struct{ On uint32 }
+
+// far returns a value as non-uniform as its argument.
+func far(uv gpu.Vec2[float32]) bool { return uv.X > .9 }
+
+//fgo:fragment
+func frag(v Vary, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	if v.UV.X > .5 {
+		return gpu.Sample(t, s, v.UV) // ERROR "gpu.Sample must be called in uniform control flow, where neighboring fragments run it too to pick the texture's mip level, but it is in non-uniform control flow: the if at line 14 depends on the fragment shader's varyings; call gpu.Sample before the condition and use its result there"
+	}
+	return gpu.Vec4[float32]{}
+}
+
+//fgo:fragment
+func fragEarly(v Vary, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	uv := v.UV.Scale(2)
+	if uv.Y < 0 {
+		return gpu.Vec4[float32]{}
+	}
+	return gpu.Sample(t, s, v.UV) // ERROR "the if at line 23 depends on the fragment shader's varyings"
+}
+
+//fgo:fragment
+func fragTexel(v Vary, t gpu.Texture2D, s gpu.Sampler, b gpu.Buffer[float32]) gpu.Vec4[float32] {
+	c := gpu.Sample(t, s, v.UV)
+	for i := float32(0); i < c.X; i++ {
+		c = gpu.Sample(t, s, v.UV) // ERROR "the for loop at line 32 depends on a texel read with gpu.Sample"
+	}
+	if b[0] > 0 {
+		c = gpu.Sample(t, s, v.UV) // ERROR "the if at line 35 depends on data read from a gpu.Buffer"
+	}
+	if gpu.FragCoord.X > 4 {
+		c = gpu.Sample(t, s, v.UV) // ERROR "the if at line 38 depends on gpu.FragCoord"
+	}
+	if far(v.UV) {
+		c = gpu.Sample(t, s, v.UV) // ERROR "the if at line 41 depends on the fragment shader's varyings"
+	}
+	return c
+}
+
+//fgo:fragment
+func fragOK(v Vary, u Uni, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	c := gpu.Sample(t, s, v.UV) // ok: before the condition
+	d := gpu.Sample(t, s, gpu.Vec2[float32]{v.UV.Y, v.UV.X})
+	if u.On != 0 {
+		c = gpu.Sample(t, s, gpu.Vec2[float32]{d.X, d.Y}) // ok: a uniform struct is uniform
+	}
+	if v.UV.X > .5 || far(v.UV) {
+		c = d // ok: uses a result sampled before the condition
+	}
+	return c
+}
+
+func main() {}
+`)
+	})
+
 	t.Run("host", func(t *testing.T) {
 		t.Parallel()
 		expectErrors(t, `package main
@@ -531,16 +596,16 @@ func fragCond(v V, u U, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 		a += gpu.Dpdx(v.T) // ok: a uniform block is uniform
 	}
 	if v.T > .5 {
-		a += gpu.Dpdx(v.UV.X) // ERROR "gpu.Dpdx takes a derivative from neighboring invocations, so it must be in uniform control flow, but it is not: the if at line 22 depends on the varyings"
+		a += gpu.Dpdx(v.UV.X) // ERROR "gpu.Dpdx takes a derivative from neighboring invocations, so it must be in uniform control flow, but it is not: the if at line 22 depends on the fragment shader's varyings; take the derivative before the condition and use its result there"
 	}
 	if gpu.FragCoord.X > 3 {
 		a += slope(a)
 	}
 	for k := float32(0); k < v.T; k++ {
-		a += gpu.Dpdy(a) // ERROR "the for loop at line 28 depends on the varyings"
+		a += gpu.Dpdy(a) // ERROR "the for loop at line 28 depends on the fragment shader's varyings"
 	}
 	if gpu.Sample(tex, samp, v.UV).X > 0 {
-		a += gpu.Dpdy(a) // ERROR "the if at line 31 depends on gpu.Sample's result"
+		a += gpu.Dpdy(a) // ERROR "the if at line 31 depends on a texel read with gpu.Sample"
 	}
 	return gpu.Vec4[float32]{X: a}
 }
@@ -555,7 +620,7 @@ func fragKill(v V, u U) gpu.Vec4[float32] {
 	if v.T < 0 {
 		gpu.Discard()
 	}
-	d += gpu.Fwidth(v.T) // ERROR "the gpu.Discard at line 45 may have stopped other invocations, because the if at line 44 depends on the varyings"
+	d += gpu.Fwidth(v.T) // ERROR "the gpu.Discard at line 45 may have stopped other invocations, because the if at line 44 depends on the fragment shader's varyings"
 	return gpu.Vec4[float32]{X: d}
 }
 
@@ -1063,6 +1128,24 @@ func marked(v Vary, marks gpu.Buffer[uint32]) gpu.Vec4[float32] {
 	return gpu.Vec4[float32]{X: v.UV.Y}
 }
 
+// Cond is a uniform block of fragCond.
+type Cond struct{ Detail uint32 }
+
+// fragCond samples under a condition on a uniform struct, and before a
+// condition on the varyings, which WGSL's uniformity rules allow.
+//
+//fgo:fragment
+func fragCond(v Varying, u Cond, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	c := gpu.Sample(tex, samp, v.UV)
+	if u.Detail != 0 {
+		c = c.Add(gpu.Sample(tex, samp, v.UV.Scale(4)))
+	}
+	if v.UV.X > .5 || gpu.FragCoord.Y < 2 {
+		return c.Mul(v.Color)
+	}
+	return c
+}
+
 func check(cond bool, format string, args ...any) {
 	if !cond {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -1210,6 +1293,9 @@ func main() {
 		pl, err := gpu.NewPipeline(vert, frag)
 		check(err == nil, "NewPipeline: %v", err)
 		check(pl.Compile(dev) == nil, "%s: compiling the pipeline: %v", name, pl.Compile(dev))
+		pc, err := gpu.NewPipeline(vert, fragCond)
+		check(err == nil, "NewPipeline: %v", err)
+		check(pc.Compile(dev) == nil, "%s: compiling fragCond: %v", name, pc.Compile(dev))
 
 		for i := range mints {
 			mints[i] = gpu.Vec4[int32]{int32(i), -1, 2, 3}
@@ -1277,6 +1363,7 @@ func main() {
 	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
+	dump("fragCond", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(fragCond, b) })
 	dump("cutout", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(cutout, b) })
 	dump("marked", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(marked, b) })
 	// On the CPU, derivatives are 0 and Discard panics with gpu.Discarded.
@@ -1330,7 +1417,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("CUDA did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"cutout", "frag"}, {"marked", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"fragCond", "frag"}, {"cutout", "frag"}, {"marked", "frag"}}
 	// Metal may let writes after discard_fragment through, so marked
 	// skips them itself.
 	if msl, err := os.ReadFile(filepath.Join(dir, "marked.metal")); err != nil || bytes.Count(msl, []byte("if (!fgo_discarded) {")) != 2 || !bytes.Contains(msl, []byte("(fgo_discarded ? void() : void(")) {

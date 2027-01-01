@@ -1715,7 +1715,14 @@ func main() {
   `LocalInvocationID`, data read from a `Buffer` or `Shared`, or values
   derived from them), also through helper functions. It follows WGSL's
   uniformity rules, which WebGPU enforces and which on other backends
-  avoid hangs and wrong results.
+  avoid hangs and wrong results. `gpu.Sample` follows the same rule in a
+  fragment shader, because it picks the texture's mip level from
+  neighboring fragments: sampling under a condition on the varyings,
+  `FragCoord`, or data read from a buffer or texture is a compile error
+  (conditions on uniform structs are fine), so sample before the `if`.
+  The derivatives `gpu.Dpdx`, `gpu.Dpdy` and `gpu.Fwidth` follow it too,
+  and `gpu.Discard` drops a fragment; take derivatives before a
+  discard that depends on the pixel.
 - **Shaders.** A vertex shader's scalar and vector parameters are its
   attributes. Its struct parameters are uniform blocks, and its `Buffer`,
   `Texture2D` and `Sampler` parameters are resources. It returns the clip

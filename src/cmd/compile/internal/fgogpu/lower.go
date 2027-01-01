@@ -650,19 +650,6 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	if len(c.errs) > before {
 		return e
 	}
-	if f.Stage == Fragment {
-		walkFunc(f, func(x Expr) {
-			if in, ok := x.(*Intrinsic); ok && fragmentOnly[in.Name] && in.Name != "Discard" {
-				derivs = true
-			}
-		})
-		if derivs {
-			c.checkUniformity(f)
-			if len(c.errs) > before {
-				return e
-			}
-		}
-	}
 	if f.Stage == Kernel {
 		// A helper lowered for an earlier kernel is reused without
 		// lowering it again, so look for barriers in every helper.
@@ -674,6 +661,23 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 			})
 		}
 		if f.Barrier {
+			c.checkUniformity(f)
+			if len(c.errs) > before {
+				return e
+			}
+		}
+	}
+	if f.Stage == Fragment {
+		// gpu.Sample computes the texture's mip level from derivatives,
+		// and derivatives are only defined in uniform control flow. Only
+		// an entry point has textures, so only it can call gpu.Sample;
+		// derivatives can also be taken in helpers (see above).
+		walkFunc(f, func(x Expr) {
+			if in, ok := x.(*Intrinsic); ok && (in.Name == "Sample" || fragmentOnly[in.Name] && in.Name != "Discard") {
+				derivs = true
+			}
+		})
+		if derivs {
 			c.checkUniformity(f)
 			if len(c.errs) > before {
 				return e

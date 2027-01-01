@@ -14,20 +14,21 @@ import (
 // Uniformity analysis.
 //
 // Every invocation of a workgroup must reach the same gpu.Barrier, and
-// the derivatives a fragment shader takes (gpu.Dpdx, gpu.Dpdy,
-// gpu.Fwidth) come from neighboring invocations, which must all compute
-// them. WGSL checks both statically with its uniformity analysis, and
-// WebGPU rejects a shader that breaks the rule; on the other backends
-// such a barrier or derivative is undefined behavior. checkUniformity
+// gpu.Sample and the derivatives (gpu.Dpdx, gpu.Dpdy, gpu.Fwidth) need
+// their neighboring fragments to run them too: gpu.Sample computes the
+// texture's mip level from derivatives, which come from the neighbors. WGSL checks both statically
+// with its uniformity analysis, and WebGPU rejects a shader that breaks
+// the rules; on the other backends such a barrier is undefined behavior
+// and such a sample or derivative reads undefined values. checkUniformity
 // follows the WGSL rules over the IR, so that every kernel and fragment
 // shader it accepts also passes Tint's and naga's checks:
 //
 //   - Values are uniform unless they derive from a per-invocation
 //     source: gpu.GlobalInvocationID, gpu.LocalInvocationID,
 //     gpu.FragCoord, a fragment shader's varyings, data read from a
-//     gpu.Buffer or gpu.Shared, gpu.AtomicAdd's result, or gpu.Sample's
-//     result. Kernel value parameters, uniform blocks, buffer lengths,
-//     gpu.WorkgroupID and constants are uniform. A variable assigned in non-uniform control flow becomes
+//     gpu.Buffer or gpu.Shared, gpu.AtomicAdd's result, or a texel read
+//     with gpu.Sample. Kernel value parameters, uniform structs, buffer
+//     lengths, gpu.WorkgroupID and constants are uniform. A variable assigned in non-uniform control flow becomes
 //     non-uniform. Variables are tracked flow-insensitively: once
 //     non-uniform, always non-uniform.
 //   - Control flow becomes non-uniform inside an if or a for loop whose
@@ -89,14 +90,13 @@ type uniformCall struct {
 	pos syntax.Pos
 }
 
-// checkUniformity reports every gpu.Barrier the kernel f, or every
-// derivative the fragment shader f, can reach in non-uniform control
-// flow.
+// checkUniformity reports every gpu.Barrier, gpu.Sample or derivative
+// the entry point f can reach in non-uniform control flow.
 func (c *compiler) checkUniformity(f *Func) {
 	u := &uniformity{c: c, taint: map[*Var]*reason{}}
 	for _, in := range f.Inputs {
-		if in.Kind == InVarying || in.Kind == InAttribute {
-			u.taint[in.Var] = &reason{what: "the varyings"}
+		if in.Kind == InVarying {
+			u.taint[in.Var] = &reason{what: "the fragment shader's varyings"}
 		}
 	}
 	u.stmts(f.Body, nil)
@@ -274,6 +274,11 @@ func (u *uniformity) expr(e Expr, cf *reason) *reason {
 				u.report(e, cf)
 			}
 			return nil
+		case "Sample":
+			if cf != nil {
+				u.report(e, cf)
+			}
+			return &reason{what: "a texel read with gpu.Sample"}
 		case "Dpdx", "Dpdy", "Fwidth":
 			if cf != nil {
 				u.report(e, cf)
@@ -286,8 +291,6 @@ func (u *uniformity) expr(e Expr, cf *reason) *reason {
 			return nil
 		case "AtomicAdd":
 			return &reason{what: "gpu.AtomicAdd's result"}
-		case "Sample":
-			return &reason{what: "gpu.Sample's result"}
 		}
 		return r
 	case *Call:
@@ -321,16 +324,24 @@ func (u *uniformity) call(e *Call, args []*reason, cf *reason) *reason {
 	return r
 }
 
+// report reports the gpu.Barrier, gpu.Sample or derivative call in, in
+// non-uniform control flow cf.
 func (u *uniformity) report(in *Intrinsic, cf *reason) {
 	pos := u.c.pos[in]
 	msg := "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow"
-	if in.Name != "Barrier" {
+	hint := ""
+	switch {
+	case in.Name == "Sample":
+		msg = "gpu.Sample must be called in uniform control flow, where neighboring fragments run it too to pick the texture's mip level, but it is in non-uniform control flow"
+		hint = "; call gpu.Sample before the condition and use its result there"
+	case in.Name != "Barrier":
 		msg = "gpu." + in.Name + " takes a derivative from neighboring invocations, so it must be in uniform control flow, but it is not"
+		hint = "; take the derivative before the condition and use its result there"
 	}
 	for i := len(u.calls) - 1; i >= 0; i-- {
 		msg += fmt.Sprintf(" (in %s, called at %s)", u.calls[i].fn.GoName, where(u.calls[i].pos, pos))
 	}
-	u.c.errorf(pos, "%s: %s", msg, explain(cf, pos, 0))
+	u.c.errorf(pos, "%s: %s%s", msg, explain(cf, pos, 0), hint)
 }
 
 // explain explains cf, a non-uniform control flow, in a message about
