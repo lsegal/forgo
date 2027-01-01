@@ -17,8 +17,8 @@ import (
 // textureProgram uses every texture type other than Texture2D: it
 // writes the generated code of its shaders, among them the example of
 // issue #252, to the current directory as NAME.spv, NAME.metal,
-// NAME.EXT.glsl and NAME.wgsl, then draws with each texture type on the
-// Metal device and checks the colors drawn.
+// NAME.EXT.glsl, NAME_es.EXT.glsl and NAME.wgsl, then draws with each
+// texture type on the Metal device and checks the colors drawn.
 const textureProgram = `package main
 
 import (
@@ -128,7 +128,7 @@ func check(cond bool, format string, args ...any) {
 }
 
 func dump(name, ext string, source func(gpu.Backend) (string, error)) {
-	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
+	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.GLSLES: name + "_es." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
 	for b, file := range files {
 		src, err := source(b)
 		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
@@ -264,6 +264,7 @@ func TestGPUTextures(t *testing.T) {
 	} {
 		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
 		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
+		validate(t, dir, "glslangValidator", n.name+"_es."+n.stage+".glsl")
 		validate(t, dir, "naga", n.name+".wgsl")
 		if runtime.GOOS == "darwin" {
 			validate(t, dir, "xcrun", "-sdk", "macosx", "metal", "-c", n.name+".metal", "-o", os.DevNull)

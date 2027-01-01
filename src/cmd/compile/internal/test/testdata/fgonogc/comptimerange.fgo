@@ -1,0 +1,39 @@
+// A comptime function, which is nogc when called at run time, ranges
+// over a slice of structs and reads a string field. Building this for
+// js/wasm or wasip1/wasm once failed with "bad live variable at entry":
+// the nogc pass zeroed its shadow slots without marking them defined,
+// and wasm stores only take the slot's address, which liveness counts
+// as a use (#277).
+package main
+
+import "fmt"
+
+type val struct {
+	a []string
+	s string
+}
+
+//fgo:comptime
+func f(vs []val) string {
+	out := ""
+	for _, v := range vs {
+		out += v.s
+	}
+	return out
+}
+
+//fgo:comptime
+func g(vs []val) string {
+	out := ""
+	for i := range vs {
+		out += vs[i].s
+	}
+	return out
+}
+
+func main() {
+	vs := []val{{s: "a"}, {a: []string{"x"}, s: "b"}}
+	if got := fmt.Sprintf("%d %s %s", len(f(nil)), f(vs), g(vs)); got != "0 ab ab" {
+		panic(got)
+	}
+}

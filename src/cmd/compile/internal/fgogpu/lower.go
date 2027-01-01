@@ -136,31 +136,12 @@ func checkWorkgroup(wg [3]int) error {
 // directive returns a function declaration's directive text, or "".
 // It returns an Entry for every such function, with Func and Desc set
 // only when there were no errors.
-func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, directive func(*syntax.FuncDecl) string) ([]*Entry, []Error) {
-	c := &compiler{
-		info:    info,
-		sizes:   sizes,
-		decls:   map[*types2.Func]*syntax.FuncDecl{},
-		helpers: map[helperKey]*Func{},
-		types:   map[string]*Type{},
-		names:   map[string]int{},
-		seenErr: map[syntax.Pos]bool{},
-		goTypes: map[*Var]types2.Type{},
-		params:  map[*Func][]*Var{},
-		pos:     map[any]syntax.Pos{},
-	}
+//
+// libraries returns the GPU library (see ExportLibrary) in the export
+// data of the package with the given path, or "". It may be nil.
+func Compile(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, files []*syntax.File, directive func(*syntax.FuncDecl) string, libraries func(path string) string) ([]*Entry, []Error) {
+	c := newCompiler(pkg, info, sizes, files, libraries)
 	var entries []*Entry
-	for _, f := range files {
-		for _, d := range f.DeclList {
-			fd, ok := d.(*syntax.FuncDecl)
-			if !ok {
-				continue
-			}
-			if obj, _ := info.Defs[fd.Name].(*types2.Func); obj != nil {
-				c.decls[obj] = fd
-			}
-		}
-	}
 	for _, f := range files {
 		for _, d := range f.DeclList {
 			fd, ok := d.(*syntax.FuncDecl)
@@ -196,7 +177,45 @@ func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, direct
 	return entries, nil
 }
 
+// newCompiler returns a compiler for the functions of pkg in files.
+func newCompiler(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, files []*syntax.File, libraries func(string) string) *compiler {
+	c := &compiler{
+		pkg:       pkg,
+		info:      info,
+		sizes:     sizes,
+		decls:     map[*types2.Func]*syntax.FuncDecl{},
+		helpers:   map[helperKey]*Func{},
+		types:     map[string]*Type{},
+		names:     map[string]int{},
+		seenErr:   map[syntax.Pos]bool{},
+		goTypes:   map[*Var]types2.Type{},
+		params:    map[*Func][]*Var{},
+		pos:       map[any]syntax.Pos{},
+		libraries: libraries,
+		libs:      map[string]*library{},
+		imported:  map[string]*Func{},
+		bases:     map[string]*syntax.PosBase{},
+		tctxt:     types2.NewContext(),
+	}
+	for _, name := range intOpNames {
+		c.names[name] = 1 // emitted by the text backends; see intops.go
+	}
+	for _, f := range files {
+		for _, d := range f.DeclList {
+			fd, ok := d.(*syntax.FuncDecl)
+			if !ok {
+				continue
+			}
+			if obj, _ := info.Defs[fd.Name].(*types2.Func); obj != nil {
+				c.decls[obj] = fd
+			}
+		}
+	}
+	return c
+}
+
 type compiler struct {
+	pkg       *types2.Package
 	info      *types2.Info
 	sizes     types2.Sizes
 	decls     map[*types2.Func]*syntax.FuncDecl
@@ -214,6 +233,17 @@ type compiler struct {
 	// reports about: Ifs, Loops, && and || Binaries, Calls and Barrier
 	// Intrinsics.
 	pos map[any]syntax.Pos
+
+	// subst maps the type parameters of the generic function being
+	// lowered to its type arguments.
+	subst map[*types2.TypeParam]types2.Type
+	tctxt *types2.Context
+
+	// Functions of other packages (see library.go).
+	libraries func(path string) string
+	libs      map[string]*library // decoded, by package path
+	imported  map[string]*Func    // by key
+	bases     map[string]*syntax.PosBase
 }
 
 // entryParams returns an entry point's parameters, in order.
@@ -250,7 +280,7 @@ func gpuNamed(t types2.Type) (*types2.Named, string) {
 // typeOf converts a Go type to a GPU type. It returns nil, with a reason,
 // for types GPU code cannot use.
 func (c *compiler) typeOf(t types2.Type) (*Type, string) {
-	t = types2.Unalias(t)
+	t = c.concrete(types2.Unalias(t))
 	if n, name := gpuNamed(t); n != nil {
 		switch name {
 		case "Vec2", "Vec3", "Vec4":
@@ -292,6 +322,9 @@ func (c *compiler) typeOf(t types2.Type) (*Type, string) {
 		case "Shared":
 			return nil, sharedOnly
 		}
+	}
+	if tp, ok := t.(*types2.TypeParam); ok {
+		return nil, fmt.Sprintf("type parameter %s is not supported in GPU code", tp.Obj().Name())
 	}
 	switch u := t.Underlying().(type) {
 	case *types2.Basic:
@@ -382,7 +415,7 @@ func (c *compiler) structType(t types2.Type, u *types2.Struct) (*Type, string) {
 	if n, ok := t.(*types2.Named); ok {
 		base = n.Obj().Name()
 	}
-	st := &Type{Kind: KStruct, GoName: goName, Name: c.uniqueName("fgo_" + sanitize(base))}
+	st := &Type{Kind: KStruct, GoName: goName, Key: types2.TypeString(t, nil), Name: c.uniqueName("fgo_" + sanitize(base))}
 	c.types[key] = st
 	for i := 0; i < u.NumFields(); i++ {
 		f := u.Field(i)
@@ -831,8 +864,9 @@ func (c *compiler) segments(goT types2.Type, t *Type, goOff, gpuOff int, out [][
 // helper with gpu.Buffer parameters, the entry point buffers they are
 // bound to.
 type helperKey struct {
-	obj  *types2.Func
-	bufs string
+	obj   *types2.Func
+	bufs  string
+	targs string
 }
 
 // helper lowers the same-package function obj, called from GPU code.
@@ -845,8 +879,12 @@ type helperKey struct {
 // pointers to storage buffers as function parameters, and GLSL and WGSL
 // buffers are globals, so this lets every backend use the buffer the
 // way the entry point does.
-func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []*Var) *Func {
-	key := helperKey{obj: obj}
+//
+// A generic function is lowered for each list of type arguments targs
+// (for a method of a generic type, the type's).
+func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, targs []types2.Type, entry *Func, bufs []*Var) *Func {
+	obj = obj.Origin()
+	key := helperKey{obj: obj, targs: typeArgsString(targs)}
 	if len(bufs) > 0 {
 		var b strings.Builder
 		for _, v := range bufs {
@@ -876,8 +914,12 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []
 		return nil
 	}
 	sig := obj.Type().(*types2.Signature)
-	if sig.TypeParams().Len() > 0 || sig.RecvTypeParams().Len() > 0 {
-		c.errorf(pos, "GPU code cannot call the generic function %s", obj.Name())
+	tparams := sig.TypeParams()
+	if sig.RecvTypeParams().Len() > 0 {
+		tparams = sig.RecvTypeParams()
+	}
+	if tparams.Len() != len(targs) {
+		c.errorf(pos, "GPU code cannot call the generic function %s without its type arguments", obj.Name())
 		return nil
 	}
 	if sig.Variadic() {
@@ -886,6 +928,15 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []
 	}
 	c.lowering[obj] = true
 	defer delete(c.lowering, obj)
+	outer := c.subst
+	defer func() { c.subst = outer }()
+	c.subst = nil
+	if len(targs) > 0 {
+		c.subst = map[*types2.TypeParam]types2.Type{}
+		for i, t := range targs {
+			c.subst[tparams.At(i)] = t
+		}
+	}
 
 	name := "fgo_f_" + sanitize(obj.Name())
 	if sig.Recv() != nil {
@@ -898,7 +949,12 @@ func (c *compiler) helper(pos syntax.Pos, obj *types2.Func, entry *Func, bufs []
 			name = "fgo_m_" + sanitize(n.Obj().Name()) + "_" + sanitize(obj.Name())
 		}
 	}
-	h := &Func{Name: c.uniqueName(name), GoName: obj.Name()}
+	goName := obj.Name()
+	if len(targs) > 0 {
+		goName += "[" + typeArgsString(targs) + "]"
+		name += "_" + sanitize(typeArgsString(targs))
+	}
+	h := &Func{Name: c.uniqueName(name), GoName: goName, key: funcKey(obj, targs), pkg: obj.Pkg().Name()}
 	l := &fn{c: c, f: h, entry: entry, vars: map[*types2.Var]*Var{}, shared: map[*types2.Var]*Var{}, names: map[string]int{}}
 	var params []*types2.Var
 	var pnodes []syntax.Pos
@@ -1431,7 +1487,7 @@ func (l *fn) forStmt(s *syntax.ForStmt) []Stmt {
 	loop := &Loop{}
 	c.pos[loop] = s.Pos()
 	if rc, ok := s.Init.(*syntax.RangeClause); ok {
-		xt := rc.X.GetTypeInfo().Type
+		xt := c.concrete(rc.X.GetTypeInfo().Type)
 		if b, ok := types2.Unalias(xt).Underlying().(*types2.Basic); !ok || b.Info()&types2.IsInteger == 0 {
 			c.errorf(rc.X.Pos(), "GPU code can only range over integers")
 			return nil
@@ -1757,7 +1813,7 @@ func (l *fn) index(x *syntax.IndexExpr) Expr {
 	c := l.c
 	// m.Cols[i] indexes a matrix's columns.
 	if sel, ok := syntax.Unparen(x.X).(*syntax.SelectorExpr); ok && sel.Sel.Value == "Cols" {
-		if n, name := gpuNamed(sel.X.GetTypeInfo().Type); n != nil && name == "Mat4" {
+		if n, name := gpuNamed(c.concrete(sel.X.GetTypeInfo().Type)); n != nil && name == "Mat4" {
 			m := l.expr(sel.X)
 			i := l.expr(x.Index)
 			if m == nil || i == nil {
@@ -1808,7 +1864,7 @@ func nameOf(x syntax.Expr) *syntax.Name {
 
 func (l *fn) composite(x *syntax.CompositeLit) Expr {
 	c := l.c
-	gt := x.GetTypeInfo().Type
+	gt := c.concrete(x.GetTypeInfo().Type)
 	t := c.posType(x.Pos(), gt)
 	if t == nil {
 		return nil
@@ -1998,7 +2054,7 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 	if fobj.Pkg() != nil && fobj.Pkg().Path() == GPUPkg {
 		name := fobj.Name()
 		if recv != nil {
-			if n, tn := gpuNamed(derefRecv(recv.GetTypeInfo().Type)); n != nil {
+			if n, tn := gpuNamed(derefRecv(c.concrete(recv.GetTypeInfo().Type))); n != nil {
 				switch tn {
 				case "Vec2", "Vec3", "Vec4":
 					name = "Vec." + name
@@ -2028,9 +2084,24 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 		}
 		return e
 	}
-	if fobj.Pkg() != c.pkgOf() {
-		c.errorf(x.Pos(), "calls to package %s are not supported in GPU code", fobj.Pkg().Name())
-		return nil
+	targs := l.typeArgs(fun, recv)
+	if fobj.Pkg() != c.pkg {
+		h := c.importedCall(x.Pos(), fobj, targs, l.entry)
+		if h == nil {
+			return nil
+		}
+		for _, a := range args {
+			if a.Type().Kind == KBuffer {
+				c.errorf(x.Pos(), "a gpu.Buffer cannot be passed to %s.%s, a function of another package", fobj.Pkg().Name(), fobj.Name())
+				return nil
+			}
+		}
+		if len(args) != len(h.Params) {
+			return nil
+		}
+		call := &Call{Fn: h, Args: args}
+		c.pos[call] = x.Pos()
+		return call
 	}
 	// gpu.Buffer arguments select the helper's specialization rather
 	// than being passed; see helper.
@@ -2048,7 +2119,7 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 		}
 		bufs = append(bufs, r.V)
 	}
-	h := c.helper(x.Pos(), fobj, l.entry, bufs)
+	h := c.helper(x.Pos(), fobj, targs, l.entry, bufs)
 	if h == nil {
 		return nil
 	}
@@ -2139,12 +2210,90 @@ func derefRecv(t types2.Type) types2.Type {
 	return t
 }
 
-// pkgOf returns the package being compiled.
-func (c *compiler) pkgOf() *types2.Package {
-	for obj := range c.decls {
-		return obj.Pkg()
+// typeArgs returns the type arguments of a call of fun: those of a
+// generic function, or of the generic type of a method's receiver recv.
+func (l *fn) typeArgs(fun, recv syntax.Expr) []types2.Type {
+	c := l.c
+	var list *types2.TypeList
+	if recv != nil {
+		if n, ok := derefRecv(c.concrete(recv.GetTypeInfo().Type)).(*types2.Named); ok {
+			list = n.TypeArgs()
+		}
+	} else {
+		var id *syntax.Name
+		switch f := fun.(type) {
+		case *syntax.Name:
+			id = f
+		case *syntax.SelectorExpr:
+			id = f.Sel
+		}
+		if inst, ok := c.info.Instances[id]; ok {
+			list = inst.TypeArgs
+		}
 	}
-	return nil
+	var targs []types2.Type
+	for i := range list.Len() {
+		targs = append(targs, c.concrete(list.At(i)))
+	}
+	return targs
+}
+
+// concrete returns t with the type arguments of the function being
+// lowered in place of its type parameters.
+func (c *compiler) concrete(t types2.Type) types2.Type {
+	if len(c.subst) == 0 || t == nil {
+		return t
+	}
+	switch u := types2.Unalias(t).(type) {
+	case *types2.TypeParam:
+		if s := c.subst[u]; s != nil {
+			return s
+		}
+	case *types2.Named:
+		targs := u.TypeArgs()
+		if targs.Len() == 0 {
+			break
+		}
+		args := make([]types2.Type, targs.Len())
+		changed := false
+		for i := range args {
+			args[i] = c.concrete(targs.At(i))
+			changed = changed || args[i] != targs.At(i)
+		}
+		if changed {
+			if inst, err := types2.Instantiate(c.tctxt, u.Origin(), args, false); err == nil {
+				return inst
+			}
+		}
+	case *types2.Array:
+		if e := c.concrete(u.Elem()); e != u.Elem() {
+			return types2.NewArray(e, u.Len())
+		}
+	case *types2.Struct:
+		var fields []*types2.Var
+		var tags []string
+		changed := false
+		for i := range u.NumFields() {
+			f := u.Field(i)
+			ft := c.concrete(f.Type())
+			changed = changed || ft != f.Type()
+			fields = append(fields, types2.NewField(f.Pos(), f.Pkg(), f.Name(), ft, f.Embedded()))
+			tags = append(tags, u.Tag(i))
+		}
+		if changed {
+			return types2.NewStruct(fields, tags)
+		}
+	}
+	return t
+}
+
+// typeArgsString returns the Go text of a list of type arguments.
+func typeArgsString(targs []types2.Type) string {
+	var parts []string
+	for _, t := range targs {
+		parts = append(parts, types2.TypeString(t, nil))
+	}
+	return strings.Join(parts, ",")
 }
 
 func (l *fn) intrinsic(x *syntax.CallExpr, name string, args []Expr, goResult types2.Type) Expr {
@@ -2401,6 +2550,11 @@ func describe(f *Func, c *compiler) string {
 	put("spirv", string(SPIRV(f)))
 	put("msl", MSL(f))
 	put("glsl", GLSL(f))
+	if src, err := GLSLES(f); err != nil {
+		put("glsles.err", err.Error())
+	} else {
+		put("glsles", src)
+	}
 	put("wgsl", WGSL(f))
 	if f.Stage == Kernel {
 		put("opencl", OpenCL(f))

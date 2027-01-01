@@ -757,6 +757,34 @@ func misc(out gpu.Buffer[gpu.Vec4[float32]], ints gpu.Buffer[gpu.Vec4[int32]]) {
 	out[i] = gpu.Vec4[float32]{n.X, n.Y, n.Z + float32(d%5), f + float32(^u&7)}
 }
 
+// intops covers the integer operators whose results Go defines and GPU
+// languages may not: % and %= with negative operands, and shifts by 32
+// or more. Each invocation takes one value and one shift count.
+//
+//fgo:kernel workgroup(16)
+func intops(out gpu.Buffer[int32], uout gpu.Buffer[uint32], a gpu.Buffer[int32], n gpu.Buffer[uint32]) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(a)) {
+		return
+	}
+	x, c := a[i], n[i]
+	r := x
+	r %= -3
+	out[6*i] = x % 5
+	out[6*i+1] = r
+	out[6*i+2] = x % (int32(c) - 20)
+	out[6*i+3] = x << c
+	out[6*i+4] = x >> c
+	s := x
+	s >>= c
+	out[6*i+5] = s ^ x<<31 ^ x>>31
+	uout[3*i] = uint32(x) << c
+	uout[3*i+1] = uint32(x) >> c
+	u := uint32(x)
+	u <<= c
+	uout[3*i+2] = u ^ uint32(x)%7
+}
+
 type pair struct {
 	A, B gpu.Vec2[float32]
 }
@@ -945,6 +973,13 @@ func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	return c
 }
 
+// bufFrag reads a Buffer, which GLSL ES 3.00 has no storage for.
+//
+//fgo:fragment
+func bufFrag(v Varying, lut gpu.Buffer[float32]) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{lut[0], v.UV.X, 0, 1}
+}
+
 // Cond is a uniform block of fragCond.
 type Cond struct{ Detail uint32 }
 
@@ -974,9 +1009,12 @@ func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
 	if ext == "comp" {
 		files[gpu.OpenCL] = name + ".cl"
+		src, err := source(gpu.GLSLES)
+		check(err != nil && src == "" && strings.Contains(err.Error(), "GLSL ES 3.00 has no compute shaders"), "%s: GLSL ES source of a kernel: %q, %v", name, src, err)
 	} else {
 		_, err := source(gpu.OpenCL)
 		check(err != nil && strings.Contains(err.Error(), "OpenCL runs only kernels"), "%s: OpenCL source of a shader: %v", name, err)
+		files[gpu.GLSLES] = name + "_es." + ext + ".glsl"
 	}
 	for b, file := range files {
 		src, err := source(b)
@@ -1071,9 +1109,27 @@ func main() {
 	rout, rflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
 	check(gpu.Launch2(gpu.CPU(), gpu.Threads(16), regs, rout, rflags) == nil, "cpu: regs")
 
+	// Every sign of value with shift counts 0, 31, 32 and 40.
+	ia, in_ := gpu.NewBuffer[int32](16), gpu.NewBuffer[uint32](16)
+	for i := range ia {
+		ia[i] = []int32{-42, -7, 7, 42}[i/4]
+		in_[i] = []uint32{0, 31, 32, 40}[i%4]
+	}
+	iout, iuout := gpu.NewBuffer[int32](6*16), gpu.NewBuffer[uint32](3*16)
+	check(gpu.Launch4(gpu.CPU(), gpu.Threads(16), intops, iout, iuout, ia, in_) == nil, "cpu: intops")
+	check(iout[0] == -2 && iout[1] == 0 && iout[6*4+1] == -1 && iout[6*1+3] == 0 && iout[6*1+4] == -1 && iout[6*13+4] == 0, "cpu: intops = %v", iout)
+
 	names, devs := gpuDevices()
 	for d, dev := range devs {
 		name := names[d]
+		giout, giuout := gpu.NewBuffer[int32](6*16), gpu.NewBuffer[uint32](3*16)
+		check(gpu.Launch4(dev, gpu.Threads(16), intops, giout, giuout, ia, in_) == nil, "%s: intops", name)
+		for i := range iout {
+			check(giout[i] == iout[i], "%s: intops out[%d] (a = %d, n = %d) = %d, cpu %d", name, i, ia[i/6], in_[i/6], giout[i], iout[i])
+		}
+		for i := range iuout {
+			check(giuout[i] == iuout[i], "%s: intops uout[%d] (a = %d, n = %d) = %d, cpu %d", name, i, ia[i/3], in_[i/3], giuout[i], iuout[i])
+		}
 		gout2, gflags := gpu.NewBuffer[float32](16), gpu.NewBuffer[uint32](16)
 		check(gpu.Launch2(dev, gpu.Threads(16), regs, gout2, gflags) == nil, "%s: regs", name)
 		for i := range rout {
@@ -1177,10 +1233,26 @@ func main() {
 	dump("mix", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(mix, b) })
 	dump("misc", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(misc, b) })
 	dump("regs", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(regs, b) })
+	dump("intops", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(intops, b) })
 	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
 	dump("fragCond", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(fragCond, b) })
+	src, err := gpu.Source(bufFrag, gpu.GLSLES)
+	check(err != nil && src == "" && err.Error() == "gpu: bufFrag is a fragment shader with a gpu.Buffer parameter; GLSL ES 3.00 has no storage buffers", "GLSL ES source of a shader with a Buffer: %q, %v", src, err)
+	for _, b := range []gpu.Backend{gpu.SPIRV, gpu.MSL, gpu.GLSL, gpu.WGSL} {
+		src, err := gpu.Source(bufFrag, b)
+		check(err == nil && src != "", "bufFrag: no %s source: %v", b, err)
+	}
+	es, _ := gpu.Source(vert, gpu.GLSLES)
+	for _, want := range []string{"#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n", "layout(std140) uniform fgo_vs_uniform0 {", "layout(location = 2) in vec2 fgo_attr2;", "\nout vec4 fgo_vary0;", "gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;"} {
+		check(strings.Contains(es, want), "GLSL ES vertex shader lacks %q:\n%s", want, es)
+	}
+	es, _ = gpu.Source(frag, gpu.GLSLES)
+	for _, want := range []string{"uniform sampler2D fgo_fs_tex0;", "\nin vec4 fgo_vary0;", "texture(fgo_fs_tex0, "} {
+		check(strings.Contains(es, want), "GLSL ES fragment shader lacks %q:\n%s", want, es)
+	}
+	check(!strings.Contains(es, "binding") && !strings.Contains(es, "buffer"), "GLSL ES fragment shader has bindings or buffers:\n%s", es)
 	entry, _ := gpu.EntryPoint(mix)
 	check(entry == "fgo_mix", "entry point %q", entry)
 	wx, wy, wz, _ := gpu.WorkgroupSize(mix)
@@ -1222,7 +1294,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("CUDA did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"fragCond", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"intops", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"fragCond", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {
@@ -1233,6 +1305,9 @@ func TestGPURun(t *testing.T) {
 		}
 		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
 		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
+		if n.stage != "comp" {
+			validate(t, dir, "glslangValidator", n.name+"_es."+n.stage+".glsl")
+		}
 		validate(t, dir, "naga", n.name+".wgsl")
 		if n.stage == "comp" {
 			validateOpenCL(t, dir, n.name+".cl")

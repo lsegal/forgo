@@ -155,6 +155,7 @@ var forgoExport forgoExported
 
 type forgoExported struct {
 	data string          // encoded libraries; "" if there are none
+	gpu  string          // GPU code of functions GPU code can call (see forgoGPU); "" if none
 	refs map[string]bool // all their Refs
 }
 
