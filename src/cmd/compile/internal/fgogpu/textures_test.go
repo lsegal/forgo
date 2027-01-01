@@ -306,6 +306,19 @@ func shadowed(d gpu.DepthTexture2D, cs gpu.ComparisonSampler) gpu.Vec4[float32] 
 	return gpu.Vec4[float32]{c, c, c, 1}
 }
 
+type V struct{ X float32 }
+
+//fgo:fragment
+func cond(v V, sky gpu.TextureCube, d gpu.DepthTexture2D, s gpu.Sampler, cs gpu.ComparisonSampler) gpu.Vec4[float32] {
+	c := gpu.Vec4[float32]{}
+	if v.X > 0 {
+		c = gpu.SampleCube(sky, s, gpu.Vec3[float32]{1, 0, 0}) // ERROR "this texture read picks its mip level from neighboring fragments, so it must be called in uniform control flow"
+		c.X = d.SampleCompareLevel(cs, gpu.Vec2[float32]{0, 0}, 0.5) // ok
+		c.Y = gpu.SampleCompare(d, cs, gpu.Vec2[float32]{0, 0}, 0.5) // ERROR "or read an explicit level with SampleLevel or SampleCompareLevel"
+	}
+	return c
+}
+
 //fgo:kernel
 func kern(out gpu.Buffer[float32], fog gpu.Texture3D) { // ERROR "parameter fog: textures and samplers are only supported in shaders"
 }
