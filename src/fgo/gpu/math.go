@@ -47,26 +47,27 @@ func lanes[E, V any](p *V) []E {
 
 // map1 applies f to each component of x.
 func map1[V FloatOrVec](x V, f func(float32) float32) V {
-	for i, c := range lanes[float32](&x) {
-		lanes[float32](&x)[i] = f(c)
+	xs := lanes[float32](&x)
+	for i, c := range xs {
+		xs[i] = f(c)
 	}
 	return x
 }
 
 // map2 applies f to the components of x and y pairwise.
 func map2[V FloatOrVec](x, y V, f func(a, b float32) float32) V {
-	ys := lanes[float32](&y)
-	for i, c := range lanes[float32](&x) {
-		lanes[float32](&x)[i] = f(c, ys[i])
+	xs, ys := lanes[float32](&x), lanes[float32](&y)
+	for i, c := range xs {
+		xs[i] = f(c, ys[i])
 	}
 	return x
 }
 
 // map3 applies f to the components of x, y and z.
 func map3[V FloatOrVec](x, y, z V, f func(a, b, c float32) float32) V {
-	ys, zs := lanes[float32](&y), lanes[float32](&z)
-	for i, c := range lanes[float32](&x) {
-		lanes[float32](&x)[i] = f(c, ys[i], zs[i])
+	xs, ys, zs := lanes[float32](&x), lanes[float32](&y), lanes[float32](&z)
+	for i, c := range xs {
+		xs[i] = f(c, ys[i], zs[i])
 	}
 	return x
 }
