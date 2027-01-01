@@ -950,7 +950,9 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   backend negates the vertex position's y (`spv.flipY`) rather than the
   Vulkan device flipping its viewport. A shader's descriptor
   carries an `args` record per parameter with its Metal slot
-  (`fgogpu.shaderArgs`, `mslSlots`); vertex attribute `i` is read from
+  (`fgogpu.shaderArgs`, `mslSlots`) and a `bind` record with its SPIR-V
+  and WGSL binding (`fgogpu.shaderBindings`), which Vulkan and WebGPU
+  use; vertex attribute `i` is read from
   Metal vertex buffer 30-`i`. The Metal device calls objc_msgSend through
   `runtime/sys_darwin.go`'s `fgo_gpu_syscalln`, the way
   `crypto/x509/internal/macos` does. The
