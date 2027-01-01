@@ -948,6 +948,24 @@ func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	return c
 }
 
+// Cond is a uniform block of fragCond.
+type Cond struct{ Detail uint32 }
+
+// fragCond samples under a condition on a uniform struct, and before a
+// condition on the varyings, which WGSL's uniformity rules allow.
+//
+//fgo:fragment
+func fragCond(v Varying, u Cond, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	c := gpu.Sample(tex, samp, v.UV)
+	if u.Detail != 0 {
+		c = c.Add(gpu.Sample(tex, samp, v.UV.Scale(4)))
+	}
+	if v.UV.X > .5 || gpu.FragCoord.Y < 2 {
+		return c.Mul(v.Color)
+	}
+	return c
+}
+
 func check(cond bool, format string, args ...any) {
 	if !cond {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -1095,6 +1113,9 @@ func main() {
 		pl, err := gpu.NewPipeline(vert, frag)
 		check(err == nil, "NewPipeline: %v", err)
 		check(pl.Compile(dev) == nil, "%s: compiling the pipeline: %v", name, pl.Compile(dev))
+		pc, err := gpu.NewPipeline(vert, fragCond)
+		check(err == nil, "NewPipeline: %v", err)
+		check(pc.Compile(dev) == nil, "%s: compiling fragCond: %v", name, pc.Compile(dev))
 
 		for i := range mints {
 			mints[i] = gpu.Vec4[int32]{int32(i), -1, 2, 3}
@@ -1162,6 +1183,7 @@ func main() {
 	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
+	dump("fragCond", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(fragCond, b) })
 	entry, _ := gpu.EntryPoint(mix)
 	check(entry == "fgo_mix", "entry point %q", entry)
 	wx, wy, wz, _ := gpu.WorkgroupSize(mix)
@@ -1203,7 +1225,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("CUDA did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"fragCond", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {
