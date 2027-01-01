@@ -110,3 +110,35 @@ func TestTargetAndTexture(t *testing.T) {
 		t.Errorf("VertexArgs of a plain function succeeded")
 	}
 }
+
+func TestDepth(t *testing.T) {
+	tg := NewTarget(2, 2)
+	if tg.Depth != nil {
+		t.Errorf("NewTarget has a depth buffer")
+	}
+	tg.ClearDepth(1)
+	if want := []float32{1, 1, 1, 1}; !reflect.DeepEqual(tg.Depth, want) {
+		t.Errorf("Depth = %v, want %v", tg.Depth, want)
+	}
+	depth := tg.Depth
+	tg.ClearDepth(0.5)
+	if &tg.Depth[0] != &depth[0] || tg.Depth[3] != 0.5 {
+		t.Errorf("ClearDepth(0.5) = %v, reallocated: %v", tg.Depth, &tg.Depth[0] != &depth[0])
+	}
+	for _, tc := range []struct {
+		d       Depth
+		on      bool
+		compare Compare
+	}{
+		{Depth{}, false, Always},
+		{Depth{Test: true}, true, Less},
+		{Depth{Test: true, Compare: GreaterEqual}, true, GreaterEqual},
+		{Depth{Test: true, Compare: Never}, true, Never},
+		{Depth{Compare: Greater, Write: true}, true, Always},
+		{Depth{Test: true, Compare: Compare(99)}, true, Always},
+	} {
+		if on, c := tc.d.on(), tc.d.compare(); on != tc.on || c != tc.compare {
+			t.Errorf("%+v: on, compare = %v, %v, want %v, %v", tc.d, on, c, tc.on, tc.compare)
+		}
+	}
+}

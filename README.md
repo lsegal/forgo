@@ -1737,6 +1737,13 @@ func main() {
   take a value of exactly their parameter's type. Successive draws into
   one target accumulate. Drawing runs on the Metal device; the CPU
   device can't run shaders.
+- **Depth.** `target.ClearDepth(1)` gives a target a depth buffer
+  (`target.Depth`, one `float32` per pixel, 0 near and 1 far), and
+  `p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}` makes
+  the pipeline test and write it, so nearer triangles hide farther ones
+  whatever order they're drawn in. Depth is the clip-space z divided by
+  w, in [0, 1] on every device. Without a depth buffer, or with the zero
+  `gpu.Depth`, later triangles cover earlier ones.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,
