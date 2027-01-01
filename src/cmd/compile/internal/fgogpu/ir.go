@@ -27,7 +27,7 @@ const (
 	KUint         // 32-bit unsigned
 	KFloat        // 32-bit float
 	KVec          // Elem, N components
-	KMat          // 4x4 float, by columns
+	KMat          // N×N float, by columns: N columns of type Elem
 	KArray        // Elem, N elements
 	KStruct       // Fields
 	KBuffer       // storage buffer of Elem
@@ -77,7 +77,6 @@ var (
 	tInt   = &Type{Kind: KInt}
 	tUint  = &Type{Kind: KUint}
 	tFloat = &Type{Kind: KFloat}
-	tMat   = &Type{Kind: KMat}
 	tTex   = &Type{Kind: KTexture}
 	tSamp  = &Type{Kind: KSampler}
 )
@@ -305,7 +304,8 @@ func layout(t *Type) (size, align int) {
 		}
 		return 16, 16
 	case KMat:
-		return 64, 16
+		s, a := layout(t.Elem)
+		return t.N * roundUp(s, a), a
 	case KArray:
 		s, a := layout(t.Elem)
 		return t.N * roundUp(s, a), a

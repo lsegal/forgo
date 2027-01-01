@@ -95,6 +95,7 @@ const (
 	opUMod                 = 137
 	opSRem                 = 138
 	opVectorTimesScalar    = 142
+	opTranspose            = 84
 	opMatrixTimesVector    = 145
 	opMatrixTimesMatrix    = 146
 	opDot                  = 148
@@ -154,29 +155,31 @@ const (
 	scFunction        = 7
 	scStorageBuffer   = 12
 
-	glslFAbs      = 4
-	glslSAbs      = 5
-	glslFloor     = 8
-	glslCeil      = 9
-	glslSin       = 13
-	glslCos       = 14
-	glslPow       = 26
-	glslExp       = 27
-	glslLog       = 28
-	glslSqrt      = 31
-	glslFMin      = 37
-	glslUMin      = 38
-	glslSMin      = 39
-	glslFMax      = 40
-	glslUMax      = 41
-	glslSMax      = 42
-	glslFClamp    = 43
-	glslUClamp    = 44
-	glslSClamp    = 45
-	glslFMix      = 46
-	glslLength    = 66
-	glslCross     = 68
-	glslNormalize = 69
+	glslFAbs          = 4
+	glslSAbs          = 5
+	glslFloor         = 8
+	glslCeil          = 9
+	glslSin           = 13
+	glslCos           = 14
+	glslPow           = 26
+	glslExp           = 27
+	glslLog           = 28
+	glslSqrt          = 31
+	glslDeterminant   = 33
+	glslMatrixInverse = 34
+	glslFMin          = 37
+	glslUMin          = 38
+	glslSMin          = 39
+	glslFMax          = 40
+	glslUMax          = 41
+	glslSMax          = 42
+	glslFClamp        = 43
+	glslUClamp        = 44
+	glslSClamp        = 45
+	glslFMix          = 46
+	glslLength        = 66
+	glslCross         = 68
+	glslNormalize     = 69
 )
 
 type spv struct {
@@ -271,8 +274,8 @@ func (s *spv) typeOf(t *Type, laid bool) uint32 {
 		elem := s.typ(t.Elem)
 		return s.typeOnce(typeKey(t), func(id uint32) { emit(&s.types, opTypeVector, id, elem, uint32(t.N)) })
 	case KMat:
-		col := s.typ(&Type{Kind: KVec, Elem: tFloat, N: 4})
-		return s.typeOnce("mat4", func(id uint32) { emit(&s.types, opTypeMatrix, id, col, 4) })
+		col := s.typ(t.Elem)
+		return s.typeOnce(typeKey(t), func(id uint32) { emit(&s.types, opTypeMatrix, id, col, uint32(t.N)) })
 	case KArray:
 		elem := s.typeOf(t.Elem, laid)
 		n := s.constUint(uint32(t.N))
@@ -323,7 +326,7 @@ func (s *spv) memberLayout(st, i uint32, off int, t *Type) {
 	}
 	if inner.Kind == KMat {
 		emit(&s.annot, opMemberDecorate, st, i, decColMajor)
-		emit(&s.annot, opMemberDecorate, st, i, decMatrixStride, 16)
+		emit(&s.annot, opMemberDecorate, st, i, decMatrixStride, uint32(stride(inner.Elem)))
 	}
 }
 
@@ -1168,10 +1171,16 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 			}
 		}
 		return sum
-	case "Mat4.MulVec":
+	case "Mat.MulVec":
 		return s.op(opMatrixTimesVector, t, args...)
-	case "Mat4.Mul":
+	case "Mat.Mul":
 		return s.op(opMatrixTimesMatrix, t, args...)
+	case "Transpose":
+		return s.op(opTranspose, t, args...)
+	case "Determinant":
+		return s.ext(t, glslDeterminant, args...)
+	case "Inverse":
+		return s.ext(t, glslMatrixInverse, args...)
 	}
 	panic("fgogpu: no SPIR-V for intrinsic " + e.Name)
 }

@@ -63,8 +63,21 @@ type Vec3[T Scalar] struct{ X, Y, Z T }
 // Vec4 is a four-component vector.
 type Vec4[T Scalar] struct{ X, Y, Z, W T }
 
+// Mat2 is a 2x2 float32 matrix, stored by columns.
+type Mat2 struct{ Cols [2]Vec2[float32] }
+
+// Mat3 is a 3x3 float32 matrix, stored by columns. On the GPU each column
+// starts at a multiple of 16 bytes, so a Mat3 takes 48 bytes there but 36
+// in Go. Uniform blocks and kernel parameters are copied column by
+// column, which hides the difference; a gpu.Buffer of Mat3, or of a
+// struct holding one, is a compile error.
+type Mat3 struct{ Cols [3]Vec3[float32] }
+
 // Mat4 is a 4x4 float32 matrix, stored by columns.
 type Mat4 struct{ Cols [4]Vec4[float32] }
+
+// Mat is the set of matrix types.
+type Mat interface{ Mat2 | Mat3 | Mat4 }
 
 // Texture2D is a two-dimensional texture of RGBA texels, sampled with
 // Sample, which reads them as float32 components. It can only be a
@@ -171,6 +184,136 @@ func (m Mat4) Mul(n Mat4) Mat4 {
 		r.Cols[i] = m.MulVec(n.Cols[i])
 	}
 	return r
+}
+
+// MulVec returns the product of m and the column vector v.
+func (m Mat2) MulVec(v Vec2[float32]) Vec2[float32] {
+	return m.Cols[0].Scale(v.X).Add(m.Cols[1].Scale(v.Y))
+}
+
+// Mul returns the matrix product m*n.
+func (m Mat2) Mul(n Mat2) Mat2 {
+	var r Mat2
+	for i := range 2 {
+		r.Cols[i] = m.MulVec(n.Cols[i])
+	}
+	return r
+}
+
+// MulVec returns the product of m and the column vector v.
+func (m Mat3) MulVec(v Vec3[float32]) Vec3[float32] {
+	return m.Cols[0].Scale(v.X).Add(m.Cols[1].Scale(v.Y)).Add(m.Cols[2].Scale(v.Z))
+}
+
+// Mul returns the matrix product m*n.
+func (m Mat3) Mul(n Mat3) Mat3 {
+	var r Mat3
+	for i := range 3 {
+		r.Cols[i] = m.MulVec(n.Cols[i])
+	}
+	return r
+}
+
+// matrix is a matrix of any size as a slice of columns: a[c][r] is the
+// element in column c and row r.
+type matrix [][]float32
+
+func toMatrix[M Mat](m M) matrix {
+	switch m := any(m).(type) {
+	case Mat2:
+		return matrix{{m.Cols[0].X, m.Cols[0].Y}, {m.Cols[1].X, m.Cols[1].Y}}
+	case Mat3:
+		var a matrix
+		for _, c := range m.Cols {
+			a = append(a, []float32{c.X, c.Y, c.Z})
+		}
+		return a
+	case Mat4:
+		var a matrix
+		for _, c := range m.Cols {
+			a = append(a, []float32{c.X, c.Y, c.Z, c.W})
+		}
+		return a
+	}
+	return nil
+}
+
+func fromMatrix[M Mat](a matrix) M {
+	var m M
+	switch p := any(&m).(type) {
+	case *Mat2:
+		for i := range p.Cols {
+			p.Cols[i] = Vec2[float32]{a[i][0], a[i][1]}
+		}
+	case *Mat3:
+		for i := range p.Cols {
+			p.Cols[i] = Vec3[float32]{a[i][0], a[i][1], a[i][2]}
+		}
+	case *Mat4:
+		for i := range p.Cols {
+			p.Cols[i] = Vec4[float32]{a[i][0], a[i][1], a[i][2], a[i][3]}
+		}
+	}
+	return m
+}
+
+// Transpose returns the transpose of m.
+func Transpose[M Mat](m M) M {
+	a := toMatrix(m)
+	t := make(matrix, len(a))
+	for c := range a {
+		t[c] = make([]float32, len(a))
+		for r := range a {
+			t[c][r] = a[r][c]
+		}
+	}
+	return fromMatrix[M](t)
+}
+
+// minor returns the determinant of a with the rows and columns in the
+// bit sets rows and cols left out, expanding along its first remaining
+// column.
+func (a matrix) minor(rows, cols uint) float32 {
+	c := 0
+	for cols&(1<<c) != 0 {
+		c++
+	}
+	if c == len(a) {
+		return 1
+	}
+	var det float32
+	sign := float32(1)
+	for r := range a {
+		if rows&(1<<r) != 0 {
+			continue
+		}
+		det += sign * a[c][r] * a.minor(rows|1<<r, cols|1<<c)
+		sign = -sign
+	}
+	return det
+}
+
+// Determinant returns the determinant of m.
+func Determinant[M Mat](m M) float32 { return toMatrix(m).minor(0, 0) }
+
+// Inverse returns the inverse of m. The result for a matrix without an
+// inverse, whose determinant is 0, is not defined.
+func Inverse[M Mat](m M) M {
+	a := toMatrix(m)
+	inv := 1 / a.minor(0, 0)
+	r := make(matrix, len(a))
+	for c := range a {
+		r[c] = make([]float32, len(a))
+		for row := range a {
+			// The adjugate is the transpose of the cofactor matrix.
+			cof := a.minor(1<<c, 1<<row)
+			if (row+c)%2 != 0 {
+				cof = -cof
+			}
+			r[c][row] = cof * inv
+		}
+	}
+	return fromMatrix[M](r)
 }
 
 // Length returns the Euclidean length of v.

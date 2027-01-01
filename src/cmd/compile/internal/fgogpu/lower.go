@@ -149,6 +149,13 @@ func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, direct
 		params:  map[*Func][]*Var{},
 		pos:     map[any]syntax.Pos{},
 	}
+	// Names the backends give the matrix types and functions they write
+	// out (see matNames), which must not be a struct's or helper's.
+	for n := 2; n <= 4; n++ {
+		for _, name := range matNames(n) {
+			c.names[name] = 1
+		}
+	}
 	var entries []*Entry
 	for _, f := range files {
 		for _, d := range f.DeclList {
@@ -262,8 +269,8 @@ func (c *compiler) typeOf(t types2.Type) (*Type, string) {
 				return nil, fmt.Sprintf("gpu.%s of %s is not supported", name, elem.Kind)
 			}
 			return c.intern(&Type{Kind: KVec, Elem: elem, N: int(name[3] - '0')}), ""
-		case "Mat4":
-			return tMat, ""
+		case "Mat2", "Mat3", "Mat4":
+			return c.matType(int(name[3] - '0')), ""
 		case "Buffer":
 			elem, why := c.typeOf(n.TypeArgs().At(0))
 			if elem == nil {
@@ -346,8 +353,16 @@ func (c *compiler) intern(t *Type) *Type {
 	return t
 }
 
+// matType returns the type of an n×n matrix.
+func (c *compiler) matType(n int) *Type {
+	col := c.intern(&Type{Kind: KVec, Elem: tFloat, N: n})
+	return c.intern(&Type{Kind: KMat, Elem: col, N: n})
+}
+
 func typeKey(t *Type) string {
 	switch t.Kind {
+	case KMat:
+		return fmt.Sprintf("mat%d", t.N)
 	case KVec:
 		return fmt.Sprintf("vec%d<%s>", t.N, typeKey(t.Elem))
 	case KArray:
@@ -723,6 +738,9 @@ func (c *compiler) sameLayout(goT types2.Type, t *Type) string {
 	if t.Kind == KVec && t.N == 3 {
 		return "a Vec3 takes 16 bytes in a GPU array but 12 in Go; use a Vec4, or a struct holding the Vec3 and a 4-byte field"
 	}
+	if t.Kind == KMat && t.N == 3 {
+		return "a Mat3 takes 48 bytes on the GPU but 36 in Go, because each of its columns starts at a multiple of 16 bytes; use a Mat4, or pass the Mat3 in a uniform or kernel parameter struct"
+	}
 	switch t.Kind {
 	case KStruct:
 		st := types2.Unalias(goT).Underlying().(*types2.Struct)
@@ -775,8 +793,10 @@ func (c *compiler) segments(goT types2.Type, t *Type, goOff, gpuOff int, out [][
 			out = c.segments(nil, t.Elem, goOff+4*i, gpuOff+4*i, out)
 		}
 	case KMat:
-		for i := range 16 {
-			out = c.segments(nil, tFloat, goOff+4*i, gpuOff+4*i, out)
+		// Go packs a Mat3's columns in 12 bytes each; the GPU starts
+		// each one at a multiple of 16.
+		for i := range t.N {
+			out = c.segments(nil, t.Elem, goOff+i*4*t.N, gpuOff+i*stride(t.Elem), out)
 		}
 	case KArray:
 		at := types2.Unalias(goT).Underlying().(*types2.Array)
@@ -1578,7 +1598,7 @@ func (l *fn) selector(x *syntax.SelectorExpr) Expr {
 				case KStruct:
 					e = &FieldOf{X: e, I: i, T: et.Fields[i].Type}
 				case KMat:
-					c.errorf(x.Pos(), "a gpu.Mat4's Cols can only be indexed in GPU code")
+					c.errorf(x.Pos(), "a gpu.Mat%d's Cols can only be indexed in GPU code", et.N)
 					return nil
 				default:
 					c.errorf(x.Pos(), "selecting a field of %s is not supported in GPU code", types2.TypeString(t, nil))
@@ -1728,13 +1748,13 @@ func (l *fn) index(x *syntax.IndexExpr) Expr {
 	c := l.c
 	// m.Cols[i] indexes a matrix's columns.
 	if sel, ok := syntax.Unparen(x.X).(*syntax.SelectorExpr); ok && sel.Sel.Value == "Cols" {
-		if n, name := gpuNamed(sel.X.GetTypeInfo().Type); n != nil && name == "Mat4" {
+		if n, name := gpuNamed(sel.X.GetTypeInfo().Type); n != nil && (name == "Mat2" || name == "Mat3" || name == "Mat4") {
 			m := l.expr(sel.X)
 			i := l.expr(x.Index)
 			if m == nil || i == nil {
 				return nil
 			}
-			return &Index{X: m, I: l.indexValue(i), T: c.intern(&Type{Kind: KVec, Elem: tFloat, N: 4})}
+			return &Index{X: m, I: l.indexValue(i), T: m.Type().Elem}
 		}
 	}
 	if _, ok := c.info.Instances[nameOf(x.X)]; ok {
@@ -1789,7 +1809,7 @@ func (l *fn) composite(x *syntax.CompositeLit) Expr {
 	case KVec:
 		n = t.N
 	case KMat:
-		return l.matLiteral(x)
+		return l.matLiteral(x, t)
 	case KArray:
 		n = t.N
 	case KStruct:
@@ -1857,12 +1877,11 @@ func fieldIndex(st *types2.Struct, name string) int {
 	return -1
 }
 
-func (l *fn) matLiteral(x *syntax.CompositeLit) Expr {
+func (l *fn) matLiteral(x *syntax.CompositeLit, t *Type) Expr {
 	c := l.c
-	vec4 := c.intern(&Type{Kind: KVec, Elem: tFloat, N: 4})
-	cols := make([]Expr, 4)
+	cols := make([]Expr, t.N)
 	for i := range cols {
-		cols[i] = &Zero{T: vec4}
+		cols[i] = &Zero{T: t.Elem}
 	}
 	for _, el := range x.ElemList {
 		v := el
@@ -1875,7 +1894,7 @@ func (l *fn) matLiteral(x *syntax.CompositeLit) Expr {
 			if e == nil {
 				return nil
 			}
-			c.errorf(v.Pos(), "a gpu.Mat4 literal in GPU code must list its columns: gpu.Mat4{Cols: [4]gpu.Vec4[float32]{...}}")
+			c.errorf(v.Pos(), "a gpu.Mat%[1]d literal in GPU code must list its columns: gpu.Mat%[1]d{Cols: [%[1]d]gpu.Vec%[1]d[float32]{...}}", t.N)
 			return nil
 		}
 		a := l.composite(arr)
@@ -1888,7 +1907,7 @@ func (l *fn) matLiteral(x *syntax.CompositeLit) Expr {
 		}
 		cols = ca.Elems
 	}
-	return &Composite{T: tMat, Elems: cols}
+	return &Composite{T: t, Elems: cols}
 }
 
 // intrinsics maps gpu package functions and Vec and Mat methods to their
@@ -1901,7 +1920,8 @@ var intrinsics = map[string]int{
 	"AtomicAdd": 3, "Barrier": 0, "Sample": 3,
 	// methods
 	"Vec.Add": 2, "Vec.Sub": 2, "Vec.Mul": 2, "Vec.Div": 2, "Vec.Scale": 2, "Vec.Dot": 2,
-	"Mat4.MulVec": 2, "Mat4.Mul": 2,
+	"Mat.MulVec": 2, "Mat.Mul": 2,
+	"Transpose": 1, "Determinant": 1, "Inverse": 1,
 }
 
 func (l *fn) call(x *syntax.CallExpr) Expr {
@@ -1966,6 +1986,8 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 				switch tn {
 				case "Vec2", "Vec3", "Vec4":
 					name = "Vec." + name
+				case "Mat2", "Mat3", "Mat4":
+					name = "Mat." + name
 				default:
 					name = tn + "." + name
 				}
