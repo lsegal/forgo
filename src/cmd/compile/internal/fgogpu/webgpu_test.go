@@ -233,11 +233,116 @@ func findChrome() string {
 // Chrome or the browser offers no WebGPU adapter, unless
 // FORGO_GPU_REQUIRE_WEBGPU is set.
 func TestGPURunWebGPU(t *testing.T) {
+	res, skip := runInChrome(t, runProgram, "FORGO_GPU_REQUIRE_WEBGPU")
+	if !strings.Contains(res.Out, "webgpu: ok") || !strings.Contains(res.Out, "webgpu: shared ok") {
+		for _, line := range strings.Split(res.Out, "\n") {
+			if strings.HasPrefix(line, "webgpu: ") {
+				skip("WebGPU did not run: %s", line)
+			}
+		}
+		t.Fatalf("WebGPU did not run")
+	}
+}
+
+// webgl2Program compiles and links the GLSL ES 3.00 code of a vertex and
+// a fragment shader with a uniform struct, a texture and varyings in a
+// WebGL 2 context, and finds their resources by the names gpu.Source
+// documents.
+const webgl2Program = `package main
+
+import (
+	"fmt"
+	"os"
+	"syscall/js"
+
+	"fgo/gpu"
+)
+
+type Params struct{ Tint gpu.Vec4[float32] }
+
+type Vary struct {
+	UV    gpu.Vec2[float32]
+	Shade float32
+}
+
+//fgo:vertex
+func vert(pos gpu.Vec2[float32], p Params) (gpu.Vec4[float32], Vary) {
+	return gpu.Vec4[float32]{X: pos.X, Y: pos.Y, W: p.Tint.W}, Vary{UV: pos, Shade: p.Tint.X}
+}
+
+//fgo:fragment
+func frag(v Vary, p Params, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, v.UV).Mul(p.Tint).Scale(v.Shade)
+}
+
+func check(cond bool, format string, args ...any) {
+	if !cond {
+		fmt.Printf(format+"\n", args...)
+		os.Exit(1)
+	}
+}
+
+func main() {
+	canvas := js.Global().Get("document").Call("createElement", "canvas")
+	gl := canvas.Call("getContext", "webgl2")
+	if gl.IsNull() {
+		fmt.Println("webgl2: no WebGL 2 context")
+		return
+	}
+	compile := func(kind string, fn any) js.Value {
+		src, err := gpu.Source(fn, gpu.GLSLES)
+		check(err == nil, "%s: %v", kind, err)
+		sh := gl.Call("createShader", gl.Get(kind))
+		gl.Call("shaderSource", sh, src)
+		gl.Call("compileShader", sh)
+		check(gl.Call("getShaderParameter", sh, gl.Get("COMPILE_STATUS")).Bool(), "%s does not compile: %s\n%s", kind, gl.Call("getShaderInfoLog", sh).String(), src)
+		return sh
+	}
+	prog := gl.Call("createProgram")
+	gl.Call("attachShader", prog, compile("VERTEX_SHADER", vert))
+	gl.Call("attachShader", prog, compile("FRAGMENT_SHADER", frag))
+	gl.Call("linkProgram", prog)
+	check(gl.Call("getProgramParameter", prog, gl.Get("LINK_STATUS")).Bool(), "the program does not link: %s", gl.Call("getProgramInfoLog", prog).String())
+
+	invalid := gl.Get("INVALID_INDEX").Int()
+	for _, name := range []string{"fgo_vs_uniform0", "fgo_fs_uniform0"} {
+		i := gl.Call("getUniformBlockIndex", prog, name).Int()
+		check(i != invalid, "no uniform block %s", name)
+		size := gl.Call("getActiveUniformBlockParameter", prog, i, gl.Get("UNIFORM_BLOCK_DATA_SIZE")).Int()
+		check(size == 16, "uniform block %s is %d bytes, want 16", name, size)
+	}
+	check(!gl.Call("getUniformLocation", prog, "fgo_fs_tex1").IsNull(), "no sampler2D fgo_fs_tex1")
+	check(gl.Call("getAttribLocation", prog, "fgo_attr0").Int() == 0, "fgo_attr0 is not at location 0")
+	fmt.Println("webgl2: ok")
+}
+`
+
+// TestGPUWebGL2 builds webgl2Program for js/wasm and runs it in a
+// headless Chrome, so the GLSL ES 3.00 code of its shaders compiles and
+// links in WebGL 2. It skips when there is no Chrome or the browser
+// offers no WebGL 2 context, unless FORGO_GPU_REQUIRE_WEBGL is set.
+func TestGPUWebGL2(t *testing.T) {
+	res, skip := runInChrome(t, webgl2Program, "FORGO_GPU_REQUIRE_WEBGL")
+	if !strings.Contains(res.Out, "webgl2: ok") {
+		for _, line := range strings.Split(res.Out, "\n") {
+			if strings.HasPrefix(line, "webgl2: ") {
+				skip("WebGL 2 did not run: %s", line)
+			}
+		}
+		t.Fatalf("WebGL 2 did not run")
+	}
+}
+
+// runInChrome builds program for js/wasm and runs it in a headless
+// Chrome with WebGPU enabled, failing the test when the program fails.
+// It skips, or fails when the environment variable require is set, when
+// there is no Chrome; skip does the same for the caller.
+func runInChrome(t *testing.T, program, require string) (res pageResult, skip func(format string, args ...any)) {
 	testenv.MustHaveGoBuild(t)
-	require := os.Getenv("FORGO_GPU_REQUIRE_WEBGPU") != ""
-	skip := func(format string, args ...any) {
+	required := os.Getenv(require) != ""
+	skip = func(format string, args ...any) {
 		t.Helper()
-		if require {
+		if required {
 			t.Fatalf(format, args...)
 		}
 		t.Skipf(format, args...)
@@ -252,7 +357,7 @@ func TestGPURunWebGPU(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gpurun\n\ngo 1.27\n"), 0o666); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(runProgram), 0o666); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(program), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	cmd := testenv.Command(t, testenv.GoToolPath(t), "build", "-o", "main.wasm", ".")
@@ -306,14 +411,7 @@ func TestGPURunWebGPU(t *testing.T) {
 	if res.Code != 0 {
 		t.Fatalf("the program failed in the browser; browser output:\n%s", log)
 	}
-	if !strings.Contains(res.Out, "webgpu: ok") || !strings.Contains(res.Out, "webgpu: shared ok") {
-		for _, line := range strings.Split(res.Out, "\n") {
-			if strings.HasPrefix(line, "webgpu: ") {
-				skip("WebGPU did not run: %s", line)
-			}
-		}
-		t.Fatalf("WebGPU did not run")
-	}
+	return res, skip
 }
 
 // TestPageRunner checks which browser failures pageRunner recovers from,
