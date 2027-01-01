@@ -37,8 +37,8 @@
 // arithmetic, comparison and logical operators, conversions between
 // numeric types, field selection and indexing; Vec and Mat methods; the
 // functions of this package (Sqrt, Min, Smoothstep, Transpose, Inverse,
-// Barrier, AtomicAdd, Sample, ...), whose math functions also work
-// component by component on vectors; and the
+// Barrier, AtomicAdd, Sample, Discard, Dpdx, Fwidth, ...), whose math
+// functions also work component by component on vectors; and the
 // built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
 // VertexIndex, InstanceIndex, FragCoord and FrontFacing. Package
 // constants are folded in.
@@ -100,8 +100,9 @@
 // returns the color, a Vec4[float32], or a struct of outputs: each
 // Vec4[float32] field is a color output (locations 0, 1, ... in field
 // order), and one float32 field tagged gpu:"depth" replaces the
-// fragment's depth. A Target has one color and no depth, so Draw keeps
-// the first color output and drops the others and the depth.
+// fragment's depth, which the pipeline's Depth test and write then use.
+// A Target has one color, so Draw keeps the first color output and drops
+// the others.
 //
 // NewPipeline pairs a vertex shader with a fragment shader. The compiler
 // checks the pair: the fragment shader's varyings must be exactly the
@@ -124,6 +125,16 @@
 // DrawInstances draws the vertices several times, and the vertex shader
 // reads which instance it is drawing in InstanceIndex. Drawing runs on
 // the Metal, Vulkan and WebGPU devices.
+//
+// Target.ClearDepth gives a target a depth buffer, and a Pipeline's
+// Depth settings test and write it, so nearer triangles hide farther
+// ones whatever order they are drawn in:
+//
+//	target.ClearDepth(1)
+//	p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}
+//
+// Depth is the clip-space z divided by w, from 0 (near) to 1 (far) on
+// every device.
 //
 // # Devices
 //
