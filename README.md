@@ -1721,6 +1721,9 @@ func main() {
   neighboring fragments: sampling under a condition on the varyings,
   `FragCoord`, or data read from a buffer or texture is a compile error
   (conditions on uniform structs are fine), so sample before the `if`.
+  The derivatives `gpu.Dpdx`, `gpu.Dpdy` and `gpu.Fwidth` follow it too,
+  and `gpu.Discard` drops a fragment; take derivatives before a
+  discard that depends on the pixel.
 - **Shaders.** A vertex shader's scalar and vector parameters are its
   attributes. Its struct parameters are uniform blocks, and its `Buffer`,
   `Texture2D` and `Sampler` parameters are resources. It returns the clip
