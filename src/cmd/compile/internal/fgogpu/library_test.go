@@ -261,6 +261,10 @@ type T struct{ X float32 }
 func (t *T) Ptr() float32 { return t.X }
 
 func Any[T any](x T) T { return x }
+
+func Tex(t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.SampleLevel(t, s, gpu.Vec2[float32]{}, 0)
+}
 `,
 		"main.fgo": `package main
 
@@ -274,7 +278,7 @@ import (
 type Vary struct{ X float32 }
 
 //fgo:fragment
-func frag(v Vary) gpu.Vec4[float32] {
+func frag(v Vary, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	a := lib.Lookup(v.X) // ERROR "GPU code cannot call lib.Lookup: LIB:6:COL: maps are not supported in GPU code"
 	b := lib.Sync(v.X) // ERROR "GPU code cannot call lib.Sync in a fragment: it calls gpu.Barrier"
 	c := lib.Deeper(v.X) // ERROR "GPU code cannot call lib.Deeper: LIB:18:COL: strings are not supported in GPU code"
@@ -282,7 +286,8 @@ func frag(v Vary) gpu.Vec4[float32] {
 	d := t.Ptr() // ERROR "GPU code cannot call Ptr, which has a pointer receiver"
 	e := lib.Any(v.X) // ERROR "GPU code cannot call lib.Any: LIB:27:COL: Any is generic"
 	f := float32(math.Float32bits(v.X)) // ERROR "calls to package math are not supported in GPU code"
-	return gpu.Vec4[float32]{X: a + b + c + d + e + f}
+	g := lib.Tex(tex, samp) // ERROR "GPU code cannot call lib.Tex: LIB:29:COL: parameter t of Tex, called from GPU code: functions of other packages cannot take gpu.Texture2D parameters"
+	return gpu.Vec4[float32]{X: a + b + c + d + e + f + g.X}
 }
 
 func main() { _, _ = gpu.Source(frag, gpu.WGSL) }
