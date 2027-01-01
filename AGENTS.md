@@ -573,16 +573,24 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   `gpu.Source`, `gpu.EntryPoint` and `gpu.WorkgroupSize`.
 - GPU code is a restricted subset: `bool`/`int32`/`uint32`/`float32`
   (plus `int`/`uint` as 32-bit), `gpu.Vec2/3/4`, `gpu.Mat4`, arrays and
-  structs of those, `if`, `for`, and plain same-package helper functions
-  with at most one result. Helpers can take `gpu.Buffer[T]` parameters
-  that the entry point passes through. Vector math goes through methods (`v.Add(w)`,
+  structs of those, `if`, `for`, and helper functions with at most one
+  result: plain or generic functions of the same package, and exported
+  functions and value-receiver methods of other packages that import
+  `fgo/gpu` (their constants and struct types work too). Same-package
+  helpers can take `gpu.Buffer[T]` parameters that the entry point
+  passes through; helpers of other packages cannot. A generic helper of
+  another package needs constraints with finite type sets
+  (`gpu.Scalar`, `gpu.Float`). Put shared noise/color/lighting helpers
+  in a library package instead of copying them. Vector math goes through methods (`v.Add(w)`,
   `v.Scale(s)`, `m.MulVec(v)`), because Go has no operator overloading.
   The `gpu` math functions (`gpu.Sin`, `gpu.Fract`, `gpu.Smoothstep`, `gpu.Mix`,
   ...) take float32 vectors as well as float32 and work component by component,
   so write `gpu.Floor(uv)` rather than one call per component.
   Allocation, goroutines, channels, `defer`, maps, strings, interfaces,
   closures, func values, pointers, recursion, `panic`, `switch`, package
-  variables and calls into other packages are compile errors. The
+  variables and calls into the standard library (`math`) are compile
+  errors; a helper of another package that breaks a rule is an error at
+  the call that names the helper's line. The
   built-in inputs (`gpu.GlobalInvocationID`, ...) can only be read in the
   entry point itself, so pass them to helpers.
 - Integer `%` and shifts match Go on every backend (sign of the left

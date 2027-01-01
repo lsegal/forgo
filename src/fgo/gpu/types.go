@@ -100,8 +100,8 @@ var (
 	VertexIndex uint32
 	// InstanceIndex is the index of the instance a vertex shader is
 	// processing (see Pipeline.DrawInstances). In SPIR-V, MSL and WGSL
-	// it counts from the draw's first instance; in GLSL it is
-	// gl_InstanceID, which counts from 0 whatever the first instance.
+	// it counts from the draw's first instance; in GLSL and GLSL ES it
+	// is gl_InstanceID, which counts from 0 whatever the first instance.
 	// Pipeline.Draw and DrawInstances always start at instance 0, so
 	// the two agree.
 	InstanceIndex uint32

@@ -1094,6 +1094,13 @@ func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	return c
 }
 
+// bufFrag reads a Buffer, which GLSL ES 3.00 has no storage for.
+//
+//fgo:fragment
+func bufFrag(v Varying, lut gpu.Buffer[float32]) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{lut[0], v.UV.X, 0, 1}
+}
+
 // Cond is a uniform block of fragCond.
 type Cond struct{ Detail uint32 }
 
@@ -1137,6 +1144,14 @@ func ivert(places gpu.Buffer[gpu.Vec4[float32]]) (gpu.Vec4[float32], IVary) {
 	return gpu.Vec4[float32]{X: at.X + c.X, Y: at.Y + c.Y, Z: at.Z, W: 1}, IVary{Kind: gpu.InstanceIndex % 4, Cell: gpu.Vec2[int32]{int32(gpu.VertexIndex), -1}}
 }
 
+// ivertES is ivert without a gpu.Buffer, which GLSL ES 3.00 lacks.
+//
+//fgo:vertex
+func ivertES() (gpu.Vec4[float32], IVary) {
+	c := corner(gpu.VertexIndex)
+	return gpu.Vec4[float32]{X: c.X + float32(gpu.InstanceIndex), Y: c.Y, W: 1}, IVary{Kind: gpu.InstanceIndex % 4, Cell: gpu.Vec2[int32]{int32(gpu.VertexIndex), -1}}
+}
+
 //fgo:fragment
 func ifrag(v IVary) IOut {
 	n := v.Normal
@@ -1161,9 +1176,16 @@ func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
 	if ext == "comp" {
 		files[gpu.OpenCL] = name + ".cl"
+		src, err := source(gpu.GLSLES)
+		check(err != nil && src == "" && strings.Contains(err.Error(), "GLSL ES 3.00 has no compute shaders"), "%s: GLSL ES source of a kernel: %q, %v", name, src, err)
 	} else {
 		_, err := source(gpu.OpenCL)
 		check(err != nil && strings.Contains(err.Error(), "OpenCL runs only kernels"), "%s: OpenCL source of a shader: %v", name, err)
+		if src, err := source(gpu.GLSLES); err == nil || !strings.Contains(err.Error(), "GLSL ES 3.00 has no storage buffers") {
+			files[gpu.GLSLES] = name + "_es." + ext + ".glsl"
+		} else {
+			check(src == "", "%s: GLSL ES source with an error: %q", name, src)
+		}
 	}
 	for b, file := range files {
 		src, err := source(b)
@@ -1253,6 +1275,8 @@ func main() {
 	check(err == nil, "NewPipeline: %v", err)
 	_, err = gpu.NewPipeline(ivert, ifrag)
 	check(err == nil, "NewPipeline: %v", err)
+	_, err = gpu.NewPipeline(ivertES, ifrag)
+	check(err == nil, "NewPipeline: %v", err)
 	mout, mints := gpu.NewBuffer[gpu.Vec4[float32]](16), gpu.NewBuffer[gpu.Vec4[int32]](16)
 	err = gpu.Launch2(gpu.CPU(), gpu.Size{4, 4, 1}, misc, mout, mints)
 	check(err != nil && err.Error() == "gpu: the CPU device cannot run misc, which calls Barrier", "CPU misc: %v", err)
@@ -1317,6 +1341,9 @@ func main() {
 		pl, err := gpu.NewPipeline(vert, frag)
 		check(err == nil, "NewPipeline: %v", err)
 		check(pl.Compile(dev) == nil, "%s: compiling the pipeline: %v", name, pl.Compile(dev))
+		pi, err := gpu.NewPipeline(ivert, ifrag)
+		check(err == nil, "NewPipeline: %v", err)
+		check(pi.Compile(dev) == nil, "%s: compiling ivert and ifrag: %v", name, pi.Compile(dev))
 		pc, err := gpu.NewPipeline(vert, fragCond)
 		check(err == nil, "NewPipeline: %v", err)
 		check(pc.Compile(dev) == nil, "%s: compiling fragCond: %v", name, pc.Compile(dev))
@@ -1389,8 +1416,24 @@ func main() {
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
 	dump("ivert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(ivert, b) })
+	dump("ivertES", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(ivertES, b) })
 	dump("ifrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(ifrag, b) })
 	dump("fragCond", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(fragCond, b) })
+	src, err := gpu.Source(bufFrag, gpu.GLSLES)
+	check(err != nil && src == "" && err.Error() == "gpu: bufFrag is a fragment shader with a gpu.Buffer parameter; GLSL ES 3.00 has no storage buffers", "GLSL ES source of a shader with a Buffer: %q, %v", src, err)
+	for _, b := range []gpu.Backend{gpu.SPIRV, gpu.MSL, gpu.GLSL, gpu.WGSL} {
+		src, err := gpu.Source(bufFrag, b)
+		check(err == nil && src != "", "bufFrag: no %s source: %v", b, err)
+	}
+	es, _ := gpu.Source(vert, gpu.GLSLES)
+	for _, want := range []string{"#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n", "layout(std140) uniform fgo_vs_uniform0 {", "layout(location = 2) in vec2 fgo_attr2;", "\nout vec4 fgo_vary0;", "gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;"} {
+		check(strings.Contains(es, want), "GLSL ES vertex shader lacks %q:\n%s", want, es)
+	}
+	es, _ = gpu.Source(frag, gpu.GLSLES)
+	for _, want := range []string{"uniform sampler2D fgo_fs_tex0;", "\nin vec4 fgo_vary0;", "texture(fgo_fs_tex0, "} {
+		check(strings.Contains(es, want), "GLSL ES fragment shader lacks %q:\n%s", want, es)
+	}
+	check(!strings.Contains(es, "binding") && !strings.Contains(es, "buffer"), "GLSL ES fragment shader has bindings or buffers:\n%s", es)
 	entry, _ := gpu.EntryPoint(mix)
 	check(entry == "fgo_mix", "entry point %q", entry)
 	wx, wy, wz, _ := gpu.WorkgroupSize(mix)
@@ -1432,7 +1475,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("CUDA did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"intops", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"fragCond", "frag"}, {"ivert", "vert"}, {"ifrag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"intops", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"fragCond", "frag"}, {"ivert", "vert"}, {"ivertES", "vert"}, {"ifrag", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {
@@ -1443,6 +1486,9 @@ func TestGPURun(t *testing.T) {
 		}
 		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
 		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
+		if n.stage != "comp" && n.name != "ivert" { // ivert reads a gpu.Buffer, which GLSL ES lacks
+			validate(t, dir, "glslangValidator", n.name+"_es."+n.stage+".glsl")
+		}
 		validate(t, dir, "naga", n.name+".wgsl")
 		if n.stage == "comp" {
 			validateOpenCL(t, dir, n.name+".cl")
