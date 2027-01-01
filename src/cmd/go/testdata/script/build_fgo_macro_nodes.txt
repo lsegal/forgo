@@ -23,6 +23,14 @@ go run ./schema
 stdout '^x y$'
 go vet ./schema
 
+# A macro can keep one block of a function and make the next one anew. The
+# made statement has the position of the macro call, which is before the
+# kept block, and the build with debug info still works.
+go build -o rebuild.exe ./rebuild
+exec ./rebuild.exe
+stderr '^1 3$'
+go vet ./rebuild
+
 # The output only depends on the source.
 go build -a -trimpath -o a.exe ./record
 go build -a -trimpath -o b.exe ./record
@@ -432,6 +440,32 @@ func row(v Node) Node {
 }
 
 func main() { fmt.Println(row("x").name, row("y").name) }
+-- rebuild/main.go --
+package main
+
+import "comptime/ast"
+
+// again returns f with its second statement, an if, made anew.
+//
+//fgo:macro
+func again(f ast.Node) ast.Node {
+	s := f.Children()[1].Children()
+	c := s[1].Children()
+	return ast.FuncLit(f.Children()[0], ast.Block(s[0], ast.If(c[0], c[1], c[2], c[3]), s[2]))
+}
+
+var f = again(func(x int) int {
+	if x == 0 {
+		y := x + 1
+		return y
+	}
+	if x == 1 {
+		return 3
+	}
+	return x
+})
+
+func main() { println(f(0), f(1)) }
 -- badtype/main.go --
 package main
 
