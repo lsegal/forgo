@@ -153,6 +153,15 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline) (*wgpuRender, error) {
 		rpd.Set("vertex", vertex)
 		rpd.Set("fragment", fragment)
 		rpd.Set("primitive", prim)
+		if p.fragment.depth {
+			// WebGPU only lets a fragment shader write the depth into a
+			// depth attachment; draw sets a scratch one up.
+			ds := jsObject()
+			ds.Set("format", "depth32float")
+			ds.Set("depthWriteEnabled", true)
+			ds.Set("depthCompare", "always")
+			rpd.Set("depthStencil", ds)
+		}
 		pipe, err := awaitJS(w.dev.Call("createRenderPipelineAsync", rpd))
 		if err != nil {
 			return err
@@ -228,6 +237,22 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 		ca.Set("storeOp", "store")
 		rpd := jsObject()
 		rpd.Set("colorAttachments", js.Global().Get("Array").New(ca))
+		if dc.pipe.fragment.depth {
+			// A Target has no depth, so the depth the fragment shader
+			// writes goes to a scratch attachment that is thrown away.
+			d := jsObject()
+			d.Set("size", js.Global().Get("Array").New(t.W, t.H))
+			d.Set("format", "depth32float")
+			d.Set("usage", wgpuTextureRenderAttachment)
+			depth := w.dev.Call("createTexture", d)
+			made = append(made, depth)
+			da := jsObject()
+			da.Set("view", depth.Call("createView"))
+			da.Set("depthClearValue", 1)
+			da.Set("depthLoadOp", "clear")
+			da.Set("depthStoreOp", "discard")
+			rpd.Set("depthStencilAttachment", da)
+		}
 		pass := enc.Call("beginRenderPass", rpd)
 		pass.Call("setPipeline", r.pipeline)
 		slot := 0
