@@ -14,11 +14,12 @@ import (
 // Uniformity analysis.
 //
 // Every invocation of a workgroup must reach the same gpu.Barrier, and
-// gpu.Sample needs its neighboring fragments to run it too, to compute
-// the texture's mip level from derivatives. WGSL checks both statically
+// gpu.Sample and the derivatives (gpu.Dpdx, gpu.Dpdy, gpu.Fwidth) need
+// their neighboring fragments to run them too: gpu.Sample computes the
+// texture's mip level from derivatives, which come from the neighbors. WGSL checks both statically
 // with its uniformity analysis, and WebGPU rejects a shader that breaks
 // the rules; on the other backends such a barrier is undefined behavior
-// and such a sample reads an undefined mip level. checkUniformity
+// and such a sample or derivative reads undefined values. checkUniformity
 // follows the WGSL rules over the IR, so that every kernel and fragment
 // shader it accepts also passes Tint's and naga's checks:
 //
@@ -38,6 +39,10 @@ import (
 //     flow is as non-uniform as the loop's body ever ends (a non-uniform
 //     break or continue makes the next iteration non-uniform). After the
 //     loop it is uniform again unless the body can return.
+//   - Unlike in WGSL, where discard makes an invocation a helper
+//     invocation that goes on, control flow is non-uniform after a
+//     gpu.Discard in non-uniform control flow, because Vulkan's OpKill
+//     and OpenGL's discard stop the invocation.
 //   - A helper is analyzed at each call, with its parameters as uniform
 //     as the arguments and the caller's control flow; its result is
 //     non-uniform when it returns a non-uniform value or returns from
@@ -75,6 +80,7 @@ type uniformity struct {
 	c       *compiler
 	taint   map[*Var]*reason // the current function's non-uniform variables
 	ret     *reason          // why the current helper's result is non-uniform
+	killed  *reason          // a gpu.Discard reached in non-uniform control flow
 	changes int              // taint transitions in the current function
 	calls   []uniformCall    // the helper calls being analyzed, outermost first
 }
@@ -84,8 +90,8 @@ type uniformCall struct {
 	pos syntax.Pos
 }
 
-// checkUniformity reports every gpu.Barrier or gpu.Sample the entry
-// point f can reach in non-uniform control flow.
+// checkUniformity reports every gpu.Barrier, gpu.Sample or derivative
+// the entry point f can reach in non-uniform control flow.
 func (c *compiler) checkUniformity(f *Func) {
 	u := &uniformity{c: c, taint: map[*Var]*reason{}}
 	for _, in := range f.Inputs {
@@ -110,6 +116,9 @@ func (u *uniformity) stmts(list []Stmt, cf *reason) (*reason, behaviors) {
 	for _, s := range list {
 		var b behaviors
 		cf, b = u.stmt(s, cf)
+		// After a gpu.Discard in non-uniform control flow, only some
+		// invocations go on on the backends where it stops them.
+		cf = join(cf, u.killed)
 		if beh&bNext != 0 {
 			beh = beh&^bNext | b
 		}
@@ -274,6 +283,16 @@ func (u *uniformity) expr(e Expr, cf *reason) *reason {
 				u.report(e, cf)
 			}
 			return &reason{what: "a texel read with gpu.Sample"}
+		case "Dpdx", "Dpdy", "Fwidth":
+			if cf != nil {
+				u.report(e, cf)
+			}
+		case "Discard":
+			if cf != nil && u.killed == nil {
+				u.killed = &reason{kind: "gpu.Discard", pos: u.c.pos[e], cond: cf}
+				u.changes++
+			}
+			return nil
 		case "AtomicAdd":
 			return &reason{what: "gpu.AtomicAdd's result"}
 		}
@@ -309,15 +328,19 @@ func (u *uniformity) call(e *Call, args []*reason, cf *reason) *reason {
 	return r
 }
 
-// report reports the gpu.Barrier or gpu.Sample call in at pos, in
+// report reports the gpu.Barrier, gpu.Sample or derivative call in, in
 // non-uniform control flow cf.
 func (u *uniformity) report(in *Intrinsic, cf *reason) {
 	pos := u.c.pos[in]
 	msg := "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow"
 	hint := ""
-	if in.Name == "Sample" {
+	switch {
+	case in.Name == "Sample":
 		msg = "gpu.Sample must be called in uniform control flow, where neighboring fragments run it too to pick the texture's mip level, but it is in non-uniform control flow"
 		hint = "; call gpu.Sample before the condition and use its result there"
+	case in.Name != "Barrier":
+		msg = "gpu." + in.Name + " takes a derivative from neighboring invocations, so it must be in uniform control flow, but it is not"
+		hint = "; take the derivative before the condition and use its result there"
 	}
 	for i := len(u.calls) - 1; i >= 0; i-- {
 		msg += fmt.Sprintf(" (in %s, called at %s)", u.calls[i].fn.GoName, where(u.calls[i].pos, pos))
@@ -328,6 +351,9 @@ func (u *uniformity) report(in *Intrinsic, cf *reason) {
 // explain explains cf, a non-uniform control flow, in a message about
 // something at rel.
 func explain(cf *reason, rel syntax.Pos, depth int) string {
+	if cf.kind == "gpu.Discard" {
+		return fmt.Sprintf("the gpu.Discard at %s may have stopped other invocations, because %s", where(cf.pos, rel), explain(cf.cond, rel, depth+1))
+	}
 	s := fmt.Sprintf("the %s at %s depends on ", cf.kind, where(cf.pos, rel))
 	switch {
 	case cf.cond.kind == "":
