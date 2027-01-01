@@ -127,11 +127,34 @@ const (
 // Resource is something an entry point binds: a buffer, a uniform block,
 // a texture or a sampler.
 type Resource struct {
-	Kind    ResKind
-	Binding int
-	Var     *Var  // the parameter (nil for RParams)
-	Type    *Type // RBuffer: element type; RUniform, RParams: block struct
-	Index   int   // RBuffer: its index among the buffers, for its length
+	Kind ResKind
+	// Group and Binding are the descriptor set (bind group) and binding
+	// number of the resource in SPIR-V and WGSL; GLSL uses Binding.
+	Group, Binding int
+	// Explicit reports whether the directive chose the binding, so
+	// GLSL does not move a fragment shader's binding up by 8.
+	Explicit bool
+	// Slot is the resource's position among its entry point's
+	// bindings, which the Metal argument table follows.
+	Slot  int
+	Var   *Var  // the parameter (nil for RParams)
+	Type  *Type // RBuffer: element type; RUniform, RParams: block struct
+	Index int   // RBuffer: its index among the buffers, for its length
+	// Large marks a uniform struct too big for a uniform buffer
+	// (maxUniformBlock), which is bound as a read-only storage buffer
+	// with the std430 layout instead.
+	Large bool
+}
+
+// Std140 reports whether r is a uniform buffer with the std140 layout.
+func (r *Resource) Std140() bool { return r.Kind == RUniform && !r.Large }
+
+// Rules returns the layout rules of r's contents.
+func (r *Resource) Rules() Rules {
+	if r.Std140() {
+		return Std140
+	}
+	return Std430
 }
 
 // InKind is the kind of an Input.
@@ -174,6 +197,19 @@ type Func struct {
 	Helpers   []*Func   // every helper it reaches, callees first
 	Structs   []*Type   // every struct type it uses, dependencies first
 	Builtins  map[string]bool
+
+	// UNames names what the WGSL and MSL backends declare for the
+	// std140 uniform buffers: the struct types with the std140
+	// layout, by the struct they mirror, and the 16-byte wrappers
+	// holding the elements of arrays whose stride is smaller.
+	UNames map[*Type]UName
+}
+
+// UName names the std140 form of a type in a uniform buffer.
+type UName struct {
+	Struct string // a struct: its std140 form
+	Load   string // a struct: the function converting that to the struct
+	Wrap   string // an array element: the struct wrapping it
 }
 
 // Stmt is a statement.
@@ -289,10 +325,27 @@ func (e *Intrinsic) Type() *Type { return e.T }
 func (e *Composite) Type() *Type { return e.T }
 func (e *Zero) Type() *Type      { return e.T }
 
-// layout returns the size and alignment of t in GPU memory (std430
-// rules, which SPIR-V, GLSL and WGSL storage buffers share and the MSL
-// backend reproduces with packed types and explicit padding).
-func layout(t *Type) (size, align int) {
+// Rules is a set of rules for laying out values in GPU memory.
+type Rules int
+
+const (
+	// Std430 is the layout of storage buffers: std430 in SPIR-V and
+	// GLSL, the storage address space in WGSL. The MSL backend
+	// reproduces it with packed types and explicit padding.
+	Std430 Rules = iota
+	// Std140 is the layout of uniform buffers: std140 in SPIR-V and
+	// GLSL, the uniform address space in WGSL. Array elements and
+	// structs start at multiples of 16 bytes.
+	Std140
+)
+
+// layout returns the size and alignment of t in GPU memory under the
+// std430 rules.
+func layout(t *Type) (size, align int) { return layoutOf(t, Std430) }
+
+// layoutOf returns the size and alignment of t in GPU memory under the
+// rules r.
+func layoutOf(t *Type, r Rules) (size, align int) {
 	switch t.Kind {
 	case KBool, KInt, KUint, KFloat:
 		return 4, 4
@@ -307,12 +360,19 @@ func layout(t *Type) (size, align int) {
 	case KMat:
 		return 64, 16
 	case KArray:
-		s, a := layout(t.Elem)
-		return t.N * roundUp(s, a), a
+		st := strideOf(t.Elem, r)
+		_, a := layoutOf(t.Elem, r)
+		if r == Std140 {
+			a = roundUp(a, 16)
+		}
+		return t.N * st, a
 	case KStruct:
 		off, al := 0, 4
+		if r == Std140 {
+			al = 16
+		}
 		for _, f := range t.Fields {
-			s, a := layout(f.Type)
+			s, a := layoutOf(f.Type, r)
 			off = roundUp(off, a) + s
 			al = max(al, a)
 		}
@@ -321,12 +381,15 @@ func layout(t *Type) (size, align int) {
 	return 0, 4
 }
 
-// fieldOffsets returns the GPU memory offsets of t's fields.
-func fieldOffsets(t *Type) []int {
+// fieldOffsets returns the std430 offsets of t's fields.
+func fieldOffsets(t *Type) []int { return fieldOffsetsOf(t, Std430) }
+
+// fieldOffsetsOf returns the offsets of t's fields under the rules r.
+func fieldOffsetsOf(t *Type, r Rules) []int {
 	var offs []int
 	off := 0
 	for _, f := range t.Fields {
-		s, a := layout(f.Type)
+		s, a := layoutOf(f.Type, r)
 		off = roundUp(off, a)
 		offs = append(offs, off)
 		off += s
@@ -335,10 +398,18 @@ func fieldOffsets(t *Type) []int {
 }
 
 // stride returns the distance between consecutive elements of type t in
-// an array or buffer.
-func stride(t *Type) int {
-	s, a := layout(t)
-	return roundUp(s, a)
+// an array or buffer, under the std430 rules.
+func stride(t *Type) int { return strideOf(t, Std430) }
+
+// strideOf returns the distance between consecutive elements of type t
+// in an array under the rules r.
+func strideOf(t *Type, r Rules) int {
+	s, a := layoutOf(t, r)
+	s = roundUp(s, a)
+	if r == Std140 {
+		s = roundUp(s, 16)
+	}
+	return s
 }
 
 func roundUp(n, a int) int { return (n + a - 1) / a * a }

@@ -116,6 +116,7 @@ package gpu
 
 import (
 	"errors"
+	"internal/abi"
 	"strconv"
 	"strings"
 	"sync"
@@ -165,8 +166,9 @@ type program struct {
 	barrier   bool
 	shared    bool // uses workgroup-shared memory
 	args      []argLayout
-	params    int // size of the parameter block, 0 if there is none
-	paramsAt  int // its binding index
+	params_   []*abi.Type // the function's parameter types
+	params    int         // size of the parameter block, 0 if there is none
+	paramsAt  int         // its binding index
 }
 
 // argLayout says how a kernel or shader argument reaches the device.
@@ -197,6 +199,7 @@ func Register(fn any, desc string) bool {
 	if err != nil {
 		panic("gpu: bad program for " + p.name + ": " + err.Error())
 	}
+	p.params_ = paramTypes(fn)
 	progMu.Lock()
 	progs[funcPC(fn)] = p
 	progMu.Unlock()
