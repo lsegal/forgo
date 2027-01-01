@@ -79,6 +79,56 @@ type wgpuRender struct {
 
 func jsObject() js.Value { return js.Global().Get("Object").New() }
 
+// textureLayoutEntry makes the bind group layout entry e that of a
+// Texture2D (kind 't') or a Sampler (kind 'm').
+func textureLayoutEntry(e js.Value, kind byte) {
+	res := jsObject()
+	if kind == 't' {
+		res.Set("sampleType", "float")
+		e.Set("texture", res)
+		return
+	}
+	res.Set("type", "filtering")
+	e.Set("sampler", res)
+}
+
+// newTexture returns a new tw×th RGBA8 texture for usage holding the
+// texels pix. The caller destroys it.
+func (w *webgpuDevice) newTexture(tw, th, usage int, pix []byte) js.Value {
+	d := jsObject()
+	d.Set("size", js.Global().Get("Array").New(tw, th))
+	d.Set("format", "rgba8unorm")
+	d.Set("usage", usage|wgpuTextureCopyDst)
+	tex := w.dev.Call("createTexture", d)
+	dst := jsObject()
+	dst.Set("texture", tex)
+	layout := jsObject()
+	layout.Set("bytesPerRow", 4*tw)
+	layout.Set("rowsPerImage", th)
+	u8 := js.Global().Get("Uint8Array").New(len(pix))
+	js.CopyBytesToJS(u8, pix)
+	w.queue.Call("writeTexture", dst, u8, layout, js.Global().Get("Array").New(tw, th))
+	return tex
+}
+
+// newSampler returns a GPUSampler filtering and addressing as smp says.
+func (w *webgpuDevice) newSampler(smp Sampler) js.Value {
+	filter := "nearest"
+	if smp.Filter == Linear {
+		filter = "linear"
+	}
+	addr := wgpuAddressModes[ClampToEdge]
+	if smp.Address >= 0 && int(smp.Address) < len(wgpuAddressModes) {
+		addr = wgpuAddressModes[smp.Address]
+	}
+	d := jsObject()
+	d.Set("magFilter", filter)
+	d.Set("minFilter", filter)
+	d.Set("addressModeU", addr)
+	d.Set("addressModeV", addr)
+	return w.dev.Call("createSampler", d)
+}
+
 // wgpuVertexFormat returns the GPUVertexFormat of a vertex attribute.
 func wgpuVertexFormat(l argLayout) string {
 	f := "float32"
@@ -184,12 +234,8 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 				case 'c':
 					res.Set("type", "read-only-storage")
 					e.Set("buffer", res)
-				case 't':
-					res.Set("sampleType", "float")
-					e.Set("texture", res)
-				case 'm':
-					res.Set("type", "filtering")
-					e.Set("sampler", res)
+				case 't', 'm':
+					textureLayoutEntry(e, l.kind)
 				default:
 					continue
 				}
@@ -296,20 +342,8 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 			return b
 		}
 		newTexture := func(tw, th, usage int, pix []byte) js.Value {
-			d := jsObject()
-			d.Set("size", js.Global().Get("Array").New(tw, th))
-			d.Set("format", "rgba8unorm")
-			d.Set("usage", usage|wgpuTextureCopyDst)
-			tex := w.dev.Call("createTexture", d)
+			tex := w.newTexture(tw, th, usage, pix)
 			made = append(made, tex)
-			dst := jsObject()
-			dst.Set("texture", tex)
-			layout := jsObject()
-			layout.Set("bytesPerRow", 4*tw)
-			layout.Set("rowsPerImage", th)
-			u8 := js.Global().Get("Uint8Array").New(len(pix))
-			js.CopyBytesToJS(u8, pix)
-			w.queue.Call("writeTexture", dst, u8, layout, js.Global().Get("Array").New(tw, th))
 			return tex
 		}
 
@@ -387,21 +421,7 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 					tex := val.(Texture2D).tex
 					res = newTexture(tex.w, tex.h, wgpuTextureBinding, tex.pix).Call("createView")
 				case 'm':
-					smp := val.(Sampler)
-					filter := "nearest"
-					if smp.Filter == Linear {
-						filter = "linear"
-					}
-					addr := wgpuAddressModes[ClampToEdge]
-					if smp.Address >= 0 && int(smp.Address) < len(wgpuAddressModes) {
-						addr = wgpuAddressModes[smp.Address]
-					}
-					d := jsObject()
-					d.Set("magFilter", filter)
-					d.Set("minFilter", filter)
-					d.Set("addressModeU", addr)
-					d.Set("addressModeV", addr)
-					res = w.dev.Call("createSampler", d)
+					res = w.newSampler(val.(Sampler))
 				default:
 					continue
 				}

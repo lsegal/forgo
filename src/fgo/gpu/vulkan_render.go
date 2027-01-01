@@ -298,6 +298,82 @@ func (v *vulkanDevice) renderPass(depth bool) (uintptr, error) {
 	return *h, nil
 }
 
+// vkTexture is a Texture2D on its way to a shader: a staging buffer
+// holding its texels and the sampled image they are copied into.
+type vkTexture struct {
+	buf  *vkBuffer
+	img  *vkImage
+	w, h int
+}
+
+// newTexture returns the staging buffer and the sampled image of tex.
+// The caller frees both, whatever the error, when they are not nil.
+func (v *vulkanDevice) newTexture(tex *texture, m *cmem) (vkTexture, error) {
+	if tex == nil {
+		return vkTexture{}, errors.New("gpu: a Texture2D argument needs a texture made by NewTexture2D")
+	}
+	tu := vkTexture{w: tex.w, h: tex.h}
+	b, err := v.newBuffer(len(tex.pix), vkBufferTransferSrc, m)
+	if err != nil {
+		return tu, err
+	}
+	tu.buf = b
+	copy(unsafe.Slice((*byte)(b.data), len(tex.pix)), tex.pix)
+	tu.img, err = v.newImage(tex.w, tex.h, vkImageUsageSampled|vkImageUsageTransferDst, m)
+	return tu, err
+}
+
+// info returns the VkDescriptorImageInfo of the texture's image.
+func (tu vkTexture) info(m *cmem) unsafe.Pointer {
+	info := m.alloc(24)
+	put64(info, 8, uint64(tu.img.view))
+	put32(info, 16, vkLayoutShaderReadOnly)
+	return info
+}
+
+// uploadTextures records the copy of each texture's texels into its
+// image and the transition of the image to the layout shaders read,
+// before the shader stages dstStage.
+func (v *vulkanDevice) uploadTextures(cb uintptr, textures []vkTexture, dstStage uint32, m *cmem) {
+	for _, tu := range textures {
+		v.imageBarrier(cb, tu.img.img, m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
+		vkCall(v.f.cmdCopyBufferToImage, cb, tu.buf.buf, tu.img.img, vkLayoutTransferDst, 1, uintptr(copyRegion(tu.w, tu.h, m)))
+		v.imageBarrier(cb, tu.img.img, m, vkPipeStageTransfer, dstStage, vkAccessTransferWrite, vkAccessShaderRead, vkLayoutTransferDst, vkLayoutShaderReadOnly)
+	}
+}
+
+// newSampler returns a new VkSampler filtering and addressing as smp
+// says. The caller destroys it.
+func (v *vulkanDevice) newSampler(smp Sampler, m *cmem) (uintptr, error) {
+	filter := uint32(0)
+	if smp.Filter == Linear {
+		filter = 1
+	}
+	addr := vkAddressModes[ClampToEdge]
+	if smp.Address >= 0 && int(smp.Address) < len(vkAddressModes) {
+		addr = vkAddressModes[smp.Address]
+	}
+	sci := m.alloc(80)
+	put32(sci, 0, stSamplerCreateInfo)
+	put32(sci, 20, filter)
+	put32(sci, 24, filter)
+	put32(sci, 32, addr)
+	put32(sci, 36, addr)
+	put32(sci, 40, addr)
+	h := (*uintptr)(m.alloc(8))
+	if r := vkCall(v.f.createSampler, v.dev, uintptr(sci), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
+		return 0, vkError("vkCreateSampler", r)
+	}
+	return *h, nil
+}
+
+// samplerInfo returns the VkDescriptorImageInfo of the sampler s.
+func samplerInfo(s uintptr, m *cmem) unsafe.Pointer {
+	info := m.alloc(24)
+	put64(info, 0, uint64(s))
+	return info
+}
+
 // vkDescType returns the descriptor type of a shader argument, or -1
 // for one that is not a resource.
 func vkDescType(kind byte) int {
@@ -588,13 +664,8 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 	fb = *h
 
 	// The resources of both stages, and the descriptor writes for them.
-	type texUpload struct {
-		buf  *vkBuffer
-		img  *vkImage
-		w, h int
-	}
 	var (
-		textures []texUpload
+		textures []vkTexture
 		vertex   []uintptr // vertex buffers, in binding order
 		counts   = map[int]int{}
 		writes   [2][]func(set uintptr) unsafe.Pointer
@@ -642,43 +713,25 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 				put64(bufInfo, 0, uint64(b.buf))
 				put64(bufInfo, 16, uint64(vkWholeSize))
 			case 't':
-				tex := val.(Texture2D).tex
-				b, err := upload(tex.pix, vkBufferTransferSrc)
+				tu, err := v.newTexture(val.(Texture2D).tex, &m)
+				if tu.buf != nil {
+					bufs = append(bufs, tu.buf)
+				}
+				if tu.img != nil {
+					imgs = append(imgs, tu.img)
+				}
 				if err != nil {
 					return err
 				}
-				im, err := v.newImage(tex.w, tex.h, vkImageUsageSampled|vkImageUsageTransferDst, &m)
-				if err != nil {
-					return err
-				}
-				imgs = append(imgs, im)
-				textures = append(textures, texUpload{b, im, tex.w, tex.h})
-				imgInfo = m.alloc(24)
-				put64(imgInfo, 8, uint64(im.view))
-				put32(imgInfo, 16, vkLayoutShaderReadOnly)
+				textures = append(textures, tu)
+				imgInfo = tu.info(&m)
 			case 'm':
-				smp := val.(Sampler)
-				filter := uint32(0)
-				if smp.Filter == Linear {
-					filter = 1
+				s, err := v.newSampler(val.(Sampler), &m)
+				if err != nil {
+					return err
 				}
-				addr := vkAddressModes[ClampToEdge]
-				if smp.Address >= 0 && int(smp.Address) < len(vkAddressModes) {
-					addr = vkAddressModes[smp.Address]
-				}
-				sci := m.alloc(80)
-				put32(sci, 0, stSamplerCreateInfo)
-				put32(sci, 20, filter)
-				put32(sci, 24, filter)
-				put32(sci, 32, addr)
-				put32(sci, 36, addr)
-				put32(sci, 40, addr)
-				if r := vkCall(f.createSampler, v.dev, uintptr(sci), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
-					return vkError("vkCreateSampler", r)
-				}
-				samplers = append(samplers, *h)
-				imgInfo = m.alloc(24)
-				put64(imgInfo, 0, uint64(*h))
+				samplers = append(samplers, s)
+				imgInfo = samplerInfo(s, &m)
 			default:
 				continue
 			}
@@ -746,11 +799,7 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 	if err != nil {
 		return err
 	}
-	for _, tu := range textures {
-		v.imageBarrier(cb, tu.img.img, &m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
-		vkCall(f.cmdCopyBufferToImage, cb, tu.buf.buf, tu.img.img, vkLayoutTransferDst, 1, uintptr(copyRegion(tu.w, tu.h, &m)))
-		v.imageBarrier(cb, tu.img.img, &m, vkPipeStageTransfer, vkPipeStageVertexShader|vkPipeStageFragmentShader, vkAccessTransferWrite, vkAccessShaderRead, vkLayoutTransferDst, vkLayoutShaderReadOnly)
-	}
+	v.uploadTextures(cb, textures, vkPipeStageVertexShader|vkPipeStageFragmentShader, &m)
 	v.imageBarrier(cb, target.img, &m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
 	vkCall(f.cmdCopyBufferToImage, cb, stage.buf, target.img, vkLayoutTransferDst, 1, uintptr(copyRegion(t.W, t.H, &m)))
 	v.imageBarrier(cb, target.img, &m, vkPipeStageTransfer, vkPipeStageColorOutput, vkAccessTransferWrite, vkAccessColorRead|vkAccessColorWrite, vkLayoutTransferDst, vkLayoutColorAttachment)
