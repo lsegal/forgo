@@ -37,8 +37,8 @@
 // arithmetic, comparison and logical operators, conversions between
 // numeric types, field selection and indexing; Vec and Mat methods; the
 // functions of this package (Sqrt, Min, Smoothstep, Transpose, Inverse,
-// Barrier, AtomicAdd, Sample, ...), whose math functions also work
-// component by component on vectors; and the
+// Barrier, AtomicAdd, Sample, Discard, Dpdx, Fwidth, ...), whose math
+// functions also work component by component on vectors; and the
 // built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
 // VertexIndex and FragCoord. Package constants are folded in.
 //
@@ -143,6 +143,16 @@
 // Texture2D (made by NewTexture2D) or Sampler parameter takes a value of
 // exactly its type. A fragment shader's varyings take no argument.
 // Drawing runs on the Metal, Vulkan and WebGPU devices.
+//
+// Target.ClearDepth gives a target a depth buffer, and a Pipeline's
+// Depth settings test and write it, so nearer triangles hide farther
+// ones whatever order they are drawn in:
+//
+//	target.ClearDepth(1)
+//	p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}
+//
+// Depth is the clip-space z divided by w, from 0 (near) to 1 (far) on
+// every device.
 //
 // # Devices
 //

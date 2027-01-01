@@ -620,7 +620,10 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   condition, or after a `return`, that depends on the varyings,
   `FragCoord`, or data read from a `Buffer` or with `Sample`. Uniform
   struct parameters are uniform. Sample before the `if` and use the
-  result inside it.
+  result inside it. The same goes for the derivatives `gpu.Dpdx`,
+  `gpu.Dpdy` and `gpu.Fwidth`, also in helpers, and for both after a
+  `gpu.Discard` under such a condition: take them first, then discard.
+  `Discard` and the derivatives are fragment-shader only.
 - Use `gpu.CPU()` in tests: it runs kernels as plain Go on any machine.
   It refuses kernels that call `gpu.Barrier` or use `gpu.Shared`, so test
   those on Metal.
@@ -633,6 +636,9 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   attribute of type `T` takes a `gpu.Buffer[T]`, every other parameter a
   value of exactly its type (`gpu.NewTexture2D`, `gpu.Sampler{...}`,
   uniform structs), and the fragment shader's varyings take nothing.
+  For depth, give the target a buffer with `target.ClearDepth(1)` and set
+  `p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}`;
+  clip-space z/w runs from 0 (near) to 1 (far).
 - Uniform structs are real uniform buffers (WGSL `var<uniform>`, GLSL
   `std140`, SPIR-V `Uniform`, MSL `constant`) with the std140 layout:
   array elements and nested structs start at 16-byte multiples. Go
@@ -961,8 +967,8 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   WGSL then use the global resource; MSL, OpenCL C and PTX pass each
   buffer (and the params block, or in PTX the buffer's length, for
   `len`) that a helper uses as an extra parameter. `uniform.go` checks
-  that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` a
-  fragment shader reaches, directly or through helpers, is in uniform
+  that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` or
+  derivative a fragment shader reaches, directly or through helpers, is in uniform
   control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in
   `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
@@ -974,7 +980,8 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   implementations, `Register`/`Source`, the descriptor parser,
   `LaunchN`, the CPU device, the Metal device
   (`metal_darwin_arm64.go`), the Vulkan device (`vulkan.go`) and the
-  CUDA device (`cuda.go`). `render.go` holds `Target`,
+  CUDA device (`cuda.go`). `render.go` holds `Target` (with its
+  optional `Depth` buffer), `Depth`/`Compare`,
   `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`;
   `metal_render_darwin_arm64.go`, `vulkan_render.go` and
   `webgpu_render_js.go` draw on Metal, Vulkan and WebGPU. Each uploads
