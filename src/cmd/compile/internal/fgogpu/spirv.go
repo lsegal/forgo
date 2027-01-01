@@ -144,6 +144,10 @@ const (
 	opLabel                = 248
 	opBranch               = 249
 	opBranchConditional    = 250
+	opDPdx                 = 207
+	opDPdy                 = 208
+	opFwidth               = 209
+	opKill                 = 252
 	opReturn               = 253
 	opReturnValue          = 254
 	opUnreachable          = 255
@@ -1136,6 +1140,15 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		w := s.constUint(2)
 		emit(&s.body, opControlBarrier, w, w, s.constUint(0x148))
 		return 0
+	}
+	if e.Name == "Discard" {
+		// OpKill ends the invocation; the code after it is unreachable.
+		emit(&s.body, opKill)
+		s.terminated = true
+		return 0
+	}
+	if op, ok := map[string]int{"Dpdx": opDPdx, "Dpdy": opDPdy, "Fwidth": opFwidth}[e.Name]; ok {
+		return s.op(op, s.typ(e.T), s.expr(e.Args[0]))
 	}
 	if e.Name == "AtomicAdd" {
 		buf := e.Args[0].(*Ref).V
