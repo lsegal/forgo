@@ -33,12 +33,14 @@
 // GPU functions, and the functions of their package they call, may use:
 // bool, int32, uint32 and float32 (int and uint are 32 bits wide in GPU
 // code), Vec2, Vec3, Vec4 and Mat4, arrays, and structs of those; local
-// variables, if, for, break, continue and return; arithmetic, comparison
-// and logical operators, conversions between numeric types, field
-// selection and indexing; Vec and Mat methods; the functions of this
-// package (Sqrt, Min, Dot, Barrier, AtomicAdd, Sample, ...); and the
-// built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
-// VertexIndex and FragCoord. Package constants are folded in.
+// variables, if, for, switch (without fallthrough), break and continue
+// (also with a label) and return; functions with several results;
+// arithmetic, comparison and logical operators, conversions between
+// numeric types, field selection and indexing; Vec and Mat methods; the
+// functions of this package (Sqrt, Min, Dot, Barrier, AtomicAdd, Sample,
+// ...); and the built-in inputs GlobalInvocationID, LocalInvocationID,
+// WorkgroupID, VertexIndex and FragCoord. Package constants are folded
+// in.
 //
 // Anything that needs the Go runtime is a compile error at the line that
 // uses it: allocation (make, new, append, &x, slices other than Buffer),
