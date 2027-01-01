@@ -91,6 +91,11 @@ func Spin(m gpu.Mat3, v gpu.Vec3[float32]) float32 {
 }
 
 func Host() string { return "not GPU code" }
+
+// Swirl and Mix3 use the vector operators and a swizzle.
+func Swirl(v gpu.Vec2[float32]) gpu.Vec2[float32] { return v.YX()*2 - v + 0.5 }
+
+func Mix3(p gpu.Vec3[uint32]) gpu.Vec3[uint32] { return p ^ p>>3 }
 `,
 	"probe/main.fgo": `package main
 
@@ -126,8 +131,10 @@ func kern(out gpu.Buffer[float32], ns gpu.Buffer[int32]) {
 	}
 	x := float32(i) / 16
 	m := gpu.Mat3{Cols: [3]gpu.Vec3[float32]{{2, 0, 0}, {0, 4, 0}, {x, 0, 1}}}
-	out[i] = noise.Hash(x) + other.Hash(x) + noise.Both(x) + sq(x) + noise.Spin(m, gpu.Vec3[float32]{1, 2, 3})
-	ns[i] = noise.Twice(ns[i]) + sq(ns[i])
+	s := noise.Swirl(gpu.Vec2[float32]{x, 1})
+	out[i] = noise.Hash(x) + other.Hash(x) + noise.Both(x) + sq(x) + noise.Spin(m, gpu.Vec3[float32]{1, 2, 3}) + s.X - s.Y
+	h := noise.Mix3(gpu.Vec3[uint32]{i, 7, 9})
+	ns[i] = noise.Twice(ns[i]) + sq(ns[i]) + int32(h.X&1)
 }
 
 func check(cond bool, format string, args ...any) {
@@ -164,7 +171,7 @@ func main() {
 	cpuOut, cpuNs := run(gpu.CPU())
 	for i, n := range cpuNs {
 		m := int32(i) - 9
-		check(n == 2*m+m*m, "cpu: ns[%d] = %d", i, n)
+		check(n == 2*m+m*m+int32((uint32(i)^uint32(i)>>3)&1), "cpu: ns[%d] = %d", i, n)
 	}
 	// The kernel on each GPU device there is computes what it does on
 	// the CPU, where it runs as Go.
@@ -261,6 +268,10 @@ type T struct{ X float32 }
 func (t *T) Ptr() float32 { return t.X }
 
 func Any[T any](x T) T { return x }
+
+func Tex(t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.SampleLevel(t, s, gpu.Vec2[float32]{}, 0)
+}
 `,
 		"main.fgo": `package main
 
@@ -274,7 +285,7 @@ import (
 type Vary struct{ X float32 }
 
 //fgo:fragment
-func frag(v Vary) gpu.Vec4[float32] {
+func frag(v Vary, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	a := lib.Lookup(v.X) // ERROR "GPU code cannot call lib.Lookup: LIB:6:COL: maps are not supported in GPU code"
 	b := lib.Sync(v.X) // ERROR "GPU code cannot call lib.Sync in a fragment: it calls gpu.Barrier"
 	c := lib.Deeper(v.X) // ERROR "GPU code cannot call lib.Deeper: LIB:18:COL: strings are not supported in GPU code"
@@ -282,7 +293,8 @@ func frag(v Vary) gpu.Vec4[float32] {
 	d := t.Ptr() // ERROR "GPU code cannot call Ptr, which has a pointer receiver"
 	e := lib.Any(v.X) // ERROR "GPU code cannot call lib.Any: LIB:27:COL: Any is generic"
 	f := float32(math.Float32bits(v.X)) // ERROR "calls to package math are not supported in GPU code"
-	return gpu.Vec4[float32]{X: a + b + c + d + e + f}
+	g := lib.Tex(tex, samp) // ERROR "GPU code cannot call lib.Tex: LIB:29:COL: parameter t of Tex, called from GPU code: functions of other packages cannot take gpu.Texture2D parameters"
+	return gpu.Vec4[float32]{X: a + b + c + d + e + f + g.X}
 }
 
 func main() { _, _ = gpu.Source(frag, gpu.WGSL) }

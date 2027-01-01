@@ -52,7 +52,22 @@ func NewBuffer[T any](n int) Buffer[T] { return make(Buffer[T], n) }
 // device refuses kernels that use shared memory.
 type Shared[T any] struct{ V T }
 
+//go:generate go run mkswizzle.go
+
 // Vec2 is a two-component vector.
+//
+// In ForGo code, vectors have operators as well as methods: + - * / work
+// on two vectors of the same type component by component, and on a
+// vector and a number of its element type in either order (v*2 is
+// v.Scale(2)); % & | ^ &^ << >> work the same way on vectors of an
+// integer element type, whose shift counts can also be any integer; and
+// unary - negates a vector and unary ^ complements an integer one.
+// Operands of different vector sizes or element types are a compile
+// error. Swizzle methods such as v.YX() read components as a new vector,
+// Convert2, Convert3 and Convert4 convert the element type, and Splat2,
+// Splat3 and Splat4 make a vector from one number. GPU code lowers all of
+// them to the shading languages' own vector operations; elsewhere they
+// work part by part, with Go's usual arithmetic.
 type Vec2[T Scalar] struct{ X, Y T }
 
 // Vec3 is a three-component vector.
@@ -62,6 +77,10 @@ type Vec3[T Scalar] struct{ X, Y, Z T }
 type Vec4[T Scalar] struct{ X, Y, Z, W T }
 
 // Mat2 is a 2x2 float32 matrix, stored by columns.
+//
+// In ForGo code, m * v is m.MulVec(v) for a matrix and a float32 vector
+// of its size, and m * n is m.Mul(n) for two matrices of the same size;
+// v * m is a compile error. The same holds for Mat3 and Mat4.
 type Mat2 struct{ Cols [2]Vec2[float32] }
 
 // Mat3 is a 3x3 float32 matrix, stored by columns. On the GPU each column
@@ -180,6 +199,29 @@ func (v Vec4[T]) Scale(s T) Vec4[T] { return Vec4[T]{v.X * s, v.Y * s, v.Z * s, 
 
 // Dot returns the dot product of v and w.
 func (v Vec4[T]) Dot(w Vec4[T]) T { return v.X*w.X + v.Y*w.Y + v.Z*w.Z + v.W*w.W }
+
+// Convert2 converts each component of v to T, as the Go conversion
+// T(x) does: gpu.Convert2[float32](v) turns a Vec2[uint32] into a
+// Vec2[float32].
+func Convert2[T, U Scalar](v Vec2[U]) Vec2[T] { return Vec2[T]{T(v.X), T(v.Y)} }
+
+// Convert3 converts each component of v to T, as the Go conversion
+// T(x) does.
+func Convert3[T, U Scalar](v Vec3[U]) Vec3[T] { return Vec3[T]{T(v.X), T(v.Y), T(v.Z)} }
+
+// Convert4 converts each component of v to T, as the Go conversion
+// T(x) does.
+func Convert4[T, U Scalar](v Vec4[U]) Vec4[T] { return Vec4[T]{T(v.X), T(v.Y), T(v.Z), T(v.W)} }
+
+// Splat2 returns the vector whose components are all s:
+// gpu.Splat2[float32](1) is Vec2[float32]{1, 1}.
+func Splat2[T Scalar](s T) Vec2[T] { return Vec2[T]{s, s} }
+
+// Splat3 returns the vector whose components are all s.
+func Splat3[T Scalar](s T) Vec3[T] { return Vec3[T]{s, s, s} }
+
+// Splat4 returns the vector whose components are all s.
+func Splat4[T Scalar](s T) Vec4[T] { return Vec4[T]{s, s, s, s} }
 
 // MulVec returns the product of m and the column vector v.
 func (m Mat4) MulVec(v Vec4[float32]) Vec4[float32] {
@@ -342,18 +384,6 @@ func AtomicAdd[T ~int32 | ~uint32](b Buffer[T], i uint32, v T) T {
 // following WGSL's uniformity rules. The CPU device runs
 // invocations one at a time and refuses kernels that call it.
 func Barrier() {}
-
-// Sample returns the texel of t at the normalized coordinates uv,
-// filtered as s says. Only fragment shaders can call it. It picks the
-// mip level from how uv changes between neighboring fragments, so call
-// it only where control flow is uniform: not after a return, or inside
-// an if or a loop, that depends on the varyings, FragCoord, or data read
-// from a Buffer or with Sample. Uniform structs and constants are
-// uniform. The compiler reports a Sample, called directly or through
-// helpers, that is not in uniform control flow, following WGSL's
-// uniformity rules; sample before the condition and use the result in
-// it instead.
-func Sample(t Texture2D, s Sampler, uv Vec2[float32]) Vec4[float32] { return Vec4[float32]{} }
 
 // Discarded is the value Discard panics with when GPU code runs as plain
 // Go, on the CPU or in a test, so that a test can see that a fragment

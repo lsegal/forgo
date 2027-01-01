@@ -168,6 +168,10 @@ func (check *Checker) unary(T *target, x *operand, e *ast.UnaryExpr) {
 		op = token.XOR
 	}
 
+	if check.forgoVecUnary(x, e, op) { // forgo: gpu vector operators
+		return
+	}
+
 	if !check.op(unaryOpPredicates, x, op) {
 		x.invalidate()
 		return
@@ -829,6 +833,10 @@ checked:
 	if !y.isValid() {
 		x.invalidate()
 		x.expr = y.expr
+		return
+	}
+
+	if check.forgoVecBinary(x, &y, e, lhs, rhs, op) { // forgo: gpu vector operators
 		return
 	}
 

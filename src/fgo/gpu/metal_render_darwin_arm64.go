@@ -156,6 +156,30 @@ func (m *metalDevice) newTexture(format uintptr, w, h int, pix unsafe.Pointer, u
 	return tex, nil
 }
 
+// samplerState returns a new Metal sampler state for smp, which the
+// caller must release.
+func (m *metalDevice) samplerState(smp Sampler) (uintptr, error) {
+	desc := msg(class("MTLSamplerDescriptor"), "new")
+	filter := uintptr(0)
+	if smp.Filter == Linear {
+		filter = 1
+	}
+	addr := uintptr(0)
+	if smp.Address >= 0 && int(smp.Address) < len(mtlAddressModes) {
+		addr = mtlAddressModes[smp.Address]
+	}
+	msg(desc, "setMinFilter:", filter)
+	msg(desc, "setMagFilter:", filter)
+	msg(desc, "setSAddressMode:", addr)
+	msg(desc, "setTAddressMode:", addr)
+	ss := msg(m.dev, "newSamplerStateWithDescriptor:", desc)
+	msg(desc, "release")
+	if ss == 0 {
+		return 0, errors.New("gpu: cannot create a Metal sampler")
+	}
+	return ss, nil
+}
+
 func (m *metalDevice) draw(dc *drawCall) error {
 	depthOn := dc.depth.on()
 	ps, err := m.renderPipeline(dc.pipe, depthOn)
@@ -290,24 +314,9 @@ func (m *metalDevice) bindStage(enc uintptr, stage string, s *program, vals []an
 			*release = append(*release, mt)
 			msg(enc, "set"+stage+"Texture:atIndex:", mt, uintptr(l.binding))
 		case 'm':
-			smp := v.(Sampler)
-			desc := msg(class("MTLSamplerDescriptor"), "new")
-			filter := uintptr(0)
-			if smp.Filter == Linear {
-				filter = 1
-			}
-			addr := uintptr(0)
-			if smp.Address >= 0 && int(smp.Address) < len(mtlAddressModes) {
-				addr = mtlAddressModes[smp.Address]
-			}
-			msg(desc, "setMinFilter:", filter)
-			msg(desc, "setMagFilter:", filter)
-			msg(desc, "setSAddressMode:", addr)
-			msg(desc, "setTAddressMode:", addr)
-			ss := msg(m.dev, "newSamplerStateWithDescriptor:", desc)
-			msg(desc, "release")
-			if ss == 0 {
-				return errors.New("gpu: cannot create a Metal sampler")
+			ss, err := m.samplerState(v.(Sampler))
+			if err != nil {
+				return err
 			}
 			*release = append(*release, ss)
 			msg(enc, "set"+stage+"SamplerState:atIndex:", ss, uintptr(l.binding))
