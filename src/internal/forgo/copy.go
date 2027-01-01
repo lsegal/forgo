@@ -29,7 +29,7 @@ type Expansion struct {
 	//
 	// Nodes copied from the source, including macro arguments, keep their
 	// positions. Nodes that come from a macro's own code have the position
-	// of the macro call in the source.
+	// of the macro call in the source, or the one ast.At gave them.
 	Files []*ast.File
 
 	// Macros are the package's macros by name, which are not in Files, and
