@@ -66,9 +66,15 @@ func arrayFrag(layers gpu.Texture2DArray, s gpu.Sampler) gpu.Vec4[float32] {
 	return gpu.Vec4[float32]{a.X, b.Z, c.Y + float32(d.X*10+d.Y+n)/255, 1}
 }
 
+// skyColor reads a cube map in a helper, which the shader passes its
+// texture and sampler to.
+func skyColor(sky gpu.TextureCube, s gpu.Sampler, dir gpu.Vec3[float32]) gpu.Vec4[float32] {
+	return gpu.SampleCube(sky, s, dir)
+}
+
 //fgo:fragment
 func cubeFrag(sky gpu.TextureCube, s gpu.Sampler) gpu.Vec4[float32] {
-	x := gpu.SampleCube(sky, s, gpu.Vec3[float32]{0, 0, 1})
+	x := skyColor(sky, s, gpu.Vec3[float32]{0, 0, 1})
 	y := sky.SampleLevel(s, gpu.Vec3[float32]{-1, 0, 0}, 0)
 	d := sky.Dimensions(0)
 	return gpu.Vec4[float32]{x.X, y.X, x.Z + float32(d.X)/255, 1}
@@ -305,6 +311,15 @@ func vert(pos gpu.Vec2[float32], layers gpu.Texture2DArray, sky gpu.TextureCube,
 	return a.Add(b)
 }
 
+func cubeHelper(sky gpu.TextureCube, s gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.SampleCube(sky, s, gpu.Vec3[float32]{1, 0, 0}) // ERROR "gpu.SampleCube is only available in a fragment shader"
+}
+
+//fgo:vertex
+func vertHelper(pos gpu.Vec2[float32], sky gpu.TextureCube, s gpu.Sampler) gpu.Vec4[float32] {
+	return cubeHelper(sky, s)
+}
+
 //fgo:vertex
 func vertShadow(pos gpu.Vec2[float32], d gpu.DepthTexture2D, cs gpu.ComparisonSampler) gpu.Vec4[float32] {
 	c := gpu.SampleCompare(d, cs, pos, 0.5) // ERROR "gpu.SampleCompare is only available in a fragment shader"
@@ -338,7 +353,7 @@ func cond(v V, sky gpu.TextureCube, d gpu.DepthTexture2D, s gpu.Sampler, cs gpu.
 }
 
 //fgo:kernel
-func kern(out gpu.Buffer[float32], fog gpu.Texture3D) { // ERROR "parameter fog: textures and samplers are only supported in shaders"
+func kern(out gpu.Buffer[float32], fog gpu.Texture3D) { // ERROR "parameter fog: a kernel can take a gpu.Texture2D and a gpu.Sampler, but not a gpu.Texture3D yet"
 }
 
 func main() {

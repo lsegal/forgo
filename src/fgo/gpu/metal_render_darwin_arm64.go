@@ -199,6 +199,47 @@ func (m *metalDevice) readTexture(tex *texture) (uintptr, error) {
 	return mt, nil
 }
 
+// samplerState returns a new Metal sampler state for smp, a Sampler or
+// a ComparisonSampler, which the caller must release.
+func (m *metalDevice) samplerState(smp any) (uintptr, error) {
+	var filter Filter
+	var address AddressMode
+	compare := -1
+	switch smp := smp.(type) {
+	case Sampler:
+		filter, address = smp.Filter, smp.Address
+	case ComparisonSampler:
+		filter, address = smp.Filter, smp.Address
+		compare = int(Less)
+		if smp.Compare >= 0 && int(smp.Compare) < len(compareOps) {
+			compare = int(smp.Compare)
+		}
+	}
+	desc := msg(class("MTLSamplerDescriptor"), "new")
+	mtlFilter := uintptr(0)
+	if filter == Linear {
+		mtlFilter = 1
+	}
+	addr := uintptr(0)
+	if address >= 0 && int(address) < len(mtlAddressModes) {
+		addr = mtlAddressModes[address]
+	}
+	msg(desc, "setMinFilter:", mtlFilter)
+	msg(desc, "setMagFilter:", mtlFilter)
+	msg(desc, "setSAddressMode:", addr)
+	msg(desc, "setTAddressMode:", addr)
+	msg(desc, "setRAddressMode:", addr)
+	if compare >= 0 {
+		msg(desc, "setCompareFunction:", compareOps[compare])
+	}
+	ss := msg(m.dev, "newSamplerStateWithDescriptor:", desc)
+	msg(desc, "release")
+	if ss == 0 {
+		return 0, errors.New("gpu: cannot create a Metal sampler")
+	}
+	return ss, nil
+}
+
 func (m *metalDevice) draw(dc *drawCall) error {
 	depthOn := dc.depth.on()
 	ps, err := m.renderPipeline(dc.pipe, depthOn)
@@ -313,40 +354,9 @@ func (m *metalDevice) bindStage(enc uintptr, stage string, s *program, vals []an
 			*release = append(*release, mt)
 			msg(enc, "set"+stage+"Texture:atIndex:", mt, uintptr(l.binding))
 		case 'm':
-			var filter Filter
-			var address AddressMode
-			compare := -1
-			switch smp := v.(type) {
-			case Sampler:
-				filter, address = smp.Filter, smp.Address
-			case ComparisonSampler:
-				filter, address = smp.Filter, smp.Address
-				compare = int(Less)
-				if smp.Compare >= 0 && int(smp.Compare) < len(compareOps) {
-					compare = int(smp.Compare)
-				}
-			}
-			desc := msg(class("MTLSamplerDescriptor"), "new")
-			mtlFilter := uintptr(0)
-			if filter == Linear {
-				mtlFilter = 1
-			}
-			addr := uintptr(0)
-			if address >= 0 && int(address) < len(mtlAddressModes) {
-				addr = mtlAddressModes[address]
-			}
-			msg(desc, "setMinFilter:", mtlFilter)
-			msg(desc, "setMagFilter:", mtlFilter)
-			msg(desc, "setSAddressMode:", addr)
-			msg(desc, "setTAddressMode:", addr)
-			msg(desc, "setRAddressMode:", addr)
-			if compare >= 0 {
-				msg(desc, "setCompareFunction:", compareOps[compare])
-			}
-			ss := msg(m.dev, "newSamplerStateWithDescriptor:", desc)
-			msg(desc, "release")
-			if ss == 0 {
-				return errors.New("gpu: cannot create a Metal sampler")
+			ss, err := m.samplerState(v)
+			if err != nil {
+				return err
 			}
 			*release = append(*release, ss)
 			msg(enc, "set"+stage+"SamplerState:atIndex:", ss, uintptr(l.binding))

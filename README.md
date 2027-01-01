@@ -1779,6 +1779,12 @@ func main() {
   whatever order they're drawn in. Depth is the clip-space z divided by
   w, in [0, 1] on every device. Without a depth buffer, or with the zero
   `gpu.Depth`, later triangles cover earlier ones.
+- **Textures.** Helpers can take `Texture2D` and `Sampler` parameters
+  passed through from the entry point. `gpu.Sample` works in fragment
+  shaders; `gpu.SampleLevel`, `SampleGrad`, `Load` and `TextureSize`
+  work everywhere, kernels included (on the Metal and CPU devices), and
+  on `gpu.CPU()` they read the texture's texels with the sampler's
+  filter and address mode.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,

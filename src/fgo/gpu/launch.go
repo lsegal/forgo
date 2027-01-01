@@ -24,6 +24,10 @@ type Device struct {
 	run     func(p *program, groups Size, args []arg, call func()) error
 	compile func(p *program) error // nil: the device cannot run shaders
 	draw    func(dc *drawCall) error
+
+	// textures reports whether the device runs kernels that take
+	// textures or samplers.
+	textures bool
 }
 
 // String returns the device's name.
@@ -43,7 +47,7 @@ func argOf[T any](v *T) arg { return arg{unsafe.Pointer(v), unsafe.Sizeof(*v)} }
 // Barrier or use Shared memory.
 func CPU() *Device { return cpuDevice }
 
-var cpuDevice = &Device{name: "cpu", run: runCPU}
+var cpuDevice = &Device{name: "cpu", run: runCPU, textures: true}
 
 var cpuMu sync.Mutex // the built-in inputs are package variables
 
@@ -103,6 +107,9 @@ func launch(d *Device, threads Size, k any, args []arg, call func()) error {
 	}
 	if len(args) != len(p.args) {
 		return errors.New("gpu: wrong argument count for " + p.name)
+	}
+	if p.textures && !d.textures {
+		return errors.New("gpu: cannot run " + p.name + " on " + d.name + ": kernels that take textures or samplers run only on the Metal and CPU devices")
 	}
 	ceil := func(n, d uint32) uint32 { return (n + d - 1) / d }
 	groups := Size{ceil(max(threads.X, 1), p.workgroup[0]), ceil(max(threads.Y, 1), p.workgroup[1]), ceil(max(threads.Z, 1), p.workgroup[2])}
