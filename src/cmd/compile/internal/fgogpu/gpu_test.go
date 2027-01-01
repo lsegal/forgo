@@ -367,7 +367,7 @@ type VaryingA struct{ Color gpu.Vec4[float32] }
 
 type VaryingB struct{ UV gpu.Vec2[float32] }
 
-type Bad struct{ N uint32 }
+type Bad struct{ N bool }
 
 //fgo:vertex
 func vertA(pos gpu.Vec3[float32]) (gpu.Vec4[float32], VaryingA) {
@@ -380,7 +380,7 @@ func vertNone(pos gpu.Vec3[float32]) gpu.Vec4[float32] {
 }
 
 //fgo:vertex
-func vertBad(pos gpu.Vec3[float32]) (gpu.Vec4[float32], Bad) { // ERROR "varying N must be a float32 or float32 vector"
+func vertBad(pos gpu.Vec3[float32]) (gpu.Vec4[float32], Bad) { // ERROR "varying N must be a float32, int32 or uint32, or a vector of them"
 	return gpu.Vec4[float32]{}, Bad{}
 }
 
@@ -442,6 +442,127 @@ func main() {
 }
 `)
 	})
+}
+
+// TestGPUStageIOErrors checks flat varyings, the InstanceIndex and
+// FrontFacing built-ins and the struct results of fragment shaders.
+func TestGPUStageIOErrors(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+	// The source uses ' for the backquotes of struct tags.
+	expectErrors(t, strings.ReplaceAll(`package main
+
+import "fgo/gpu"
+
+type Vary struct {
+	N uint32
+	K gpu.Vec2[int32]
+	C gpu.Vec4[float32] 'gpu:"flat"'
+	S gpu.Vec4[float32]
+}
+
+//fgo:vertex
+func vert() (gpu.Vec4[float32], Vary) {
+	return gpu.Vec4[float32]{}, Vary{N: gpu.InstanceIndex}
+}
+
+//fgo:fragment
+func frag(v Vary) gpu.Vec4[float32] {
+	return v.C
+}
+
+//fgo:vertex
+func vertFlat() (gpu.Vec4[float32], struct{ C gpu.Vec4[float32] 'gpu:"flat"' }) {
+	return gpu.Vec4[float32]{}, struct{ C gpu.Vec4[float32] 'gpu:"flat"' }{}
+}
+
+//fgo:fragment
+func fragSmooth(v struct{ C gpu.Vec4[float32] }) gpu.Vec4[float32] {
+	return v.C
+}
+
+type BadTag struct {
+	C gpu.Vec4[float32] 'gpu:"smooth"'
+}
+
+//fgo:fragment
+func fragBadTag(v BadTag) gpu.Vec4[float32] { // ERROR "varying C has tag gpu:"smooth"; the only tag a varying takes is gpu:"flat""
+	return v.C
+}
+
+type Out struct {
+	Color  gpu.Vec4[float32]
+	Normal gpu.Vec4[float32]
+	Depth  float32 'gpu:"depth"'
+}
+
+//fgo:fragment
+func fragOut(v Vary) Out {
+	if gpu.FrontFacing {
+		return Out{Color: v.C, Depth: gpu.FragCoord.Z}
+	}
+	return Out{}
+}
+
+type TwoDepths struct {
+	C gpu.Vec4[float32]
+	A float32 'gpu:"depth"'
+	B float32 'gpu:"depth"'
+}
+
+//fgo:fragment
+func fragTwoDepths() TwoDepths { // ERROR "fragment outputs A and B are both the depth; a fragment has one depth"
+	return TwoDepths{}
+}
+
+type IntDepth struct {
+	C gpu.Vec4[float32]
+	D uint32 'gpu:"depth"'
+}
+
+//fgo:fragment
+func fragIntDepth() IntDepth { // ERROR "fragment output D is the depth, so it must be a float32, not uint32"
+	return IntDepth{}
+}
+
+type Loose struct {
+	C gpu.Vec4[float32]
+	F float32
+}
+
+//fgo:fragment
+func fragLoose() Loose { // ERROR "fragment output F must be a color, a gpu.Vec4[float32], or the depth, a float32 tagged gpu:"depth""
+	return Loose{}
+}
+
+type BadOutTag struct {
+	C gpu.Vec4[float32] 'gpu:"flat"'
+}
+
+//fgo:fragment
+func fragBadOutTag() BadOutTag { // ERROR "fragment output C has tag gpu:"flat"; the only tag a fragment output takes is gpu:"depth""
+	return BadOutTag{}
+}
+
+//fgo:fragment
+func fragInstance() gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{X: float32(gpu.InstanceIndex)} // ERROR "gpu.InstanceIndex is only available in a vertex"
+}
+
+//fgo:vertex
+func vertFacing() gpu.Vec4[float32] {
+	if gpu.FrontFacing { // ERROR "gpu.FrontFacing is only available in a fragment"
+		return gpu.Vec4[float32]{}
+	}
+	return gpu.Vec4[float32]{W: 1}
+}
+
+func main() {
+	_, _ = gpu.NewPipeline(vert, frag) // ok
+	_, _ = gpu.NewPipeline(vert, fragOut) // ok
+	_, _ = gpu.NewPipeline(vertFlat, fragSmooth) // ERROR "varying C is flat in vertex shader vertFlat but interpolated in fragment shader fragSmooth; tag it gpu:"flat" in both"
+}
+`, "'", "`"))
 }
 
 // TestGPUSharedErrors checks that gpu.Shared is a compile error outside
@@ -880,6 +1001,44 @@ func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	return c
 }
 
+// The example of issue #254: flat integer varyings, the instance index,
+// facing, and a fragment shader with two colors and a depth.
+type IVary struct {
+	Normal gpu.Vec3[float32]
+	Kind   uint32
+	Cell   gpu.Vec2[int32]
+}
+
+type IOut struct {
+	Color  gpu.Vec4[float32]
+	Normal gpu.Vec4[float32]
+	Depth  float32 ` + "`gpu:\"depth\"`" + `
+}
+
+func corner(i uint32) gpu.Vec2[float32] {
+	return gpu.Vec2[float32]{X: float32(i & 1), Y: float32(i >> 1)}
+}
+
+//fgo:vertex
+func ivert(places gpu.Buffer[gpu.Vec4[float32]]) (gpu.Vec4[float32], IVary) {
+	at := places[gpu.InstanceIndex]
+	c := corner(gpu.VertexIndex)
+	return gpu.Vec4[float32]{X: at.X + c.X, Y: at.Y + c.Y, Z: at.Z, W: 1}, IVary{Kind: gpu.InstanceIndex % 4, Cell: gpu.Vec2[int32]{int32(gpu.VertexIndex), -1}}
+}
+
+//fgo:fragment
+func ifrag(v IVary) IOut {
+	n := v.Normal
+	if !gpu.FrontFacing {
+		n = n.Scale(-1)
+	}
+	return IOut{
+		Color:  gpu.Vec4[float32]{X: float32(v.Kind) / 3, Y: float32(v.Cell.X), W: 1},
+		Normal: gpu.Vec4[float32]{X: n.X, Y: n.Y, Z: n.Z},
+		Depth:  gpu.FragCoord.Z / 2,
+	}
+}
+
 func check(cond bool, format string, args ...any) {
 	if !cond {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -980,6 +1139,8 @@ func main() {
 	}
 	check(bcounts[0] == over, "cpu: bufhelp counts[0] = %d, want %d", bcounts[0], over)
 	_, err := gpu.NewPipeline(vert, frag)
+	check(err == nil, "NewPipeline: %v", err)
+	_, err = gpu.NewPipeline(ivert, ifrag)
 	check(err == nil, "NewPipeline: %v", err)
 	mout, mints := gpu.NewBuffer[gpu.Vec4[float32]](16), gpu.NewBuffer[gpu.Vec4[int32]](16)
 	err = gpu.Launch2(gpu.CPU(), gpu.Size{4, 4, 1}, misc, mout, mints)
@@ -1094,6 +1255,8 @@ func main() {
 	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
+	dump("ivert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(ivert, b) })
+	dump("ifrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(ifrag, b) })
 	entry, _ := gpu.EntryPoint(mix)
 	check(entry == "fgo_mix", "entry point %q", entry)
 	wx, wy, wz, _ := gpu.WorkgroupSize(mix)
@@ -1135,7 +1298,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("CUDA did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"ivert", "vert"}, {"ifrag", "frag"}}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {
@@ -1252,6 +1415,42 @@ func texVert(pos gpu.Vec2[float32], uv gpu.Vec2[float32], xf Transform) (gpu.Vec
 //fgo:fragment
 func texFrag(v Textured, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	return gpu.Sample(tex, samp, v.UV)
+}
+
+type Numbered struct {
+	N uint32
+	F float32 ` + "`gpu:\"flat\"`" + `
+}
+
+type NumberedOut struct {
+	Color gpu.Vec4[float32]
+	Extra gpu.Vec4[float32]
+	Depth float32 ` + "`gpu:\"depth\"`" + `
+}
+
+// numVert draws instance 0 into the left half of the target and
+// instance 1, mirrored so its triangles face away, into the right half.
+//
+//fgo:vertex
+func numVert(pos gpu.Vec2[float32]) (gpu.Vec4[float32], Numbered) {
+	x := pos.X - 1
+	if gpu.InstanceIndex == 1 {
+		x = 1 - pos.X
+	}
+	return gpu.Vec4[float32]{x, 2*pos.Y - 1, 0, 1}, Numbered{N: gpu.VertexIndex + 10*gpu.InstanceIndex, F: 2 * float32(gpu.VertexIndex)}
+}
+
+//fgo:fragment
+func numFrag(v Numbered) NumberedOut {
+	facing := float32(0)
+	if gpu.FrontFacing {
+		facing = 1
+	}
+	return NumberedOut{
+		Color: gpu.Vec4[float32]{float32(v.N) / 255, v.F / 255, facing, 1},
+		Extra: gpu.Vec4[float32]{1, 1, 1, 1},
+		Depth: 0.5,
+	}
 }
 
 const size = 32
@@ -1394,6 +1593,36 @@ func main() {
 	check(err != nil && err.Error() == "gpu: vertex attribute buffer 0 of shadedVert holds 6 elements, fewer than the 9 vertices drawn", "short draw: %v", err)
 	err = textured.Draw(dev, target, 6, gpu.VertexArgs(texVert, square, uvs, right), gpu.FragmentArgs(texFrag, gpu.Texture2D{}, gpu.Sampler{}))
 	check(err != nil && err.Error() == "gpu: parameter 1 of texFrag needs a texture made by NewTexture2D", "draw without a texture: %v", err)
+
+	// Flat varyings keep the values of each triangle's first vertex,
+	// with no blend between its vertices: the two triangles of each
+	// half are numbered 0 and 3, plus 10 times the instance.
+	numbered, err := gpu.NewPipeline(numVert, numFrag)
+	check(err == nil, "NewPipeline: %v", err)
+	target = gpu.NewTarget(size, size)
+	err = numbered.DrawInstances(dev, target, len(square), 2, gpu.VertexArgs(numVert, square), gpu.FragmentArgs(numFrag))
+	check(err == nil, "metal: drawing numbered triangles: %v", err)
+	for y := range size {
+		for x := range size {
+			inst, u := 0, (float64(x)+0.5)/(size/2)
+			if x >= size/2 {
+				inst, u = 1, 1-(float64(x-size/2)+0.5)/(size/2)
+			}
+			v := 1 - (float64(y)+0.5)/size
+			if d := u - v; d > -0.05 && d < 0.05 {
+				continue // on the shared edge
+			}
+			first := 3
+			if v < u {
+				first = 0
+			}
+			want := [4]byte{byte(first + 10*inst), byte(2 * first), byte(255 * (1 - inst)), 255}
+			got := [4]byte(target.Pix[4*(y*size+x):][:4])
+			check(got == want, "metal: numbered pixel (%d, %d) = %v, want %v", x, y, got, want)
+		}
+	}
+	err = numbered.DrawInstances(dev, target, len(square), -1, gpu.VertexArgs(numVert, square), gpu.FragmentArgs(numFrag))
+	check(err != nil && err.Error() == "gpu: negative instance count", "negative instances: %v", err)
 	fmt.Println("render: ok")
 }
 `

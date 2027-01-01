@@ -38,7 +38,8 @@
 // selection and indexing; Vec and Mat methods; the functions of this
 // package (Sqrt, Min, Dot, Barrier, AtomicAdd, Sample, ...); and the
 // built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
-// VertexIndex and FragCoord. Package constants are folded in.
+// VertexIndex, InstanceIndex, FragCoord and FrontFacing. Package
+// constants are folded in.
 //
 // Anything that needs the Go runtime is a compile error at the line that
 // uses it: allocation (make, new, append, &x, slices other than Buffer),
@@ -68,17 +69,24 @@
 // attributes (locations 0, 1, ... in order); its struct parameters are
 // uniform blocks; Buffer, Texture2D and Sampler parameters are resources.
 // It returns the clip-space position, a Vec4[float32], and optionally a
-// struct of float32 and float32 vector fields, the varyings handed to the
-// fragment shader (locations 0, 1, ... in field order).
+// struct of float32, int32 and uint32 fields and vectors of them, the
+// varyings handed to the fragment shader (locations 0, 1, ... in field
+// order). Integer varyings are flat: they are not interpolated, and every
+// fragment of a triangle gets the value of the triangle's first vertex.
+// A float varying whose field is tagged gpu:"flat" is flat as well.
 //
 // A fragment shader whose first parameter is a struct receives the
 // varyings in it; its other struct parameters are uniform blocks. It
-// returns the color, a Vec4[float32].
+// returns the color, a Vec4[float32], or a struct of outputs: each
+// Vec4[float32] field is a color output (locations 0, 1, ... in field
+// order), and one float32 field tagged gpu:"depth" replaces the
+// fragment's depth. A Target has one color and no depth, so Draw keeps
+// the first color output and drops the others and the depth.
 //
 // NewPipeline pairs a vertex shader with a fragment shader. The compiler
 // checks the pair: the fragment shader's varyings must be exactly the
-// vertex shader's, so a mismatch is a compile error rather than a
-// pipeline creation failure at run time.
+// vertex shader's, flat in both or in neither, so a mismatch is a compile
+// error rather than a pipeline creation failure at run time.
 //
 // Pipeline.Draw draws triangles into a Target, an offscreen RGBA image
 // in Go memory:
@@ -93,7 +101,9 @@
 // a Buffer[T] holding one T per vertex, and a uniform struct, Buffer,
 // Texture2D (made by NewTexture2D) or Sampler parameter takes a value of
 // exactly its type. A fragment shader's varyings take no argument.
-// Drawing runs on the Metal device.
+// DrawInstances draws the vertices several times, and the vertex shader
+// reads which instance it is drawing in InstanceIndex. Drawing runs on
+// the Metal device.
 //
 // # Devices
 //

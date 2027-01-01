@@ -351,3 +351,15 @@ func stride(t *Type) int {
 }
 
 func roundUp(n, a int) int { return (n + a - 1) / a * a }
+
+// colorLocation returns the color output location of field i of f's
+// Output struct, or -1 for its depth field.
+func (f *Func) colorLocation(i int) int {
+	if i == f.Depth {
+		return -1
+	}
+	if f.Depth >= 0 && i > f.Depth {
+		return i - 1
+	}
+	return i
+}
