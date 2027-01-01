@@ -26,9 +26,6 @@ const (
 	mtlVertexFormatUInt         = 36 // likewise
 )
 
-// mtlCompares maps Compare to MTLCompareFunction.
-var mtlCompares = [...]uintptr{Never: 0, Less: 1, Equal: 2, LessEqual: 3, Greater: 4, NotEqual: 5, GreaterEqual: 6, Always: 7}
-
 // mtlAddressModes maps AddressMode to MTLSamplerAddressMode.
 var mtlAddressModes = [...]uintptr{ClampToEdge: 0, Repeat: 2, MirrorRepeat: 3}
 
@@ -117,7 +114,7 @@ func (m *metalDevice) depthState(d Depth) (uintptr, error) {
 	}
 	desc := msg(class("MTLDepthStencilDescriptor"), "new")
 	defer msg(desc, "release")
-	msg(desc, "setDepthCompareFunction:", mtlCompares[d.compare()])
+	msg(desc, "setDepthCompareFunction:", compareOps[d.compare()])
 	write := uintptr(0)
 	if d.Write {
 		write = 1

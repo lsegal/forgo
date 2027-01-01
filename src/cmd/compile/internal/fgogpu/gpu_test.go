@@ -1456,17 +1456,20 @@ func TestGPURender(t *testing.T) {
 }
 
 // depthProgram draws a near quad over the left half of a 16×16 target
-// and a far quad over all of it, in both orders, on the Metal device. It
+// and a far quad over all of it, in both orders, on every device that
+// draws (Metal, Vulkan and WebGPU). It
 // checks that with a depth buffer and a depth test the near quad hides
 // the far one whatever the order, and that without a depth buffer, or
 // with depth off, the later quad covers the earlier one as before. It
 // also checks the depth values written, and a test without writes and
-// writes without a test.
+// writes without a test. It prints "<device>: depth ok" for each device
+// that drew.
 const depthProgram = `package main
 
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"fgo/gpu"
 )
@@ -1510,11 +1513,24 @@ var (
 )
 
 func main() {
-	dev, err := gpu.Metal()
-	if err != nil {
-		fmt.Println("metal:", err)
-		return
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}} {
+		dev, err := d.open()
+		if err != nil {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		if !depthOn(d.name, dev) {
+			continue
+		}
+		fmt.Printf("%s: depth ok\n", d.name)
 	}
+}
+
+// depthOn runs the checks on dev, reporting false if it cannot draw.
+func depthOn(devName string, dev *gpu.Device) bool {
 	p, err := gpu.NewPipeline(depthVert, depthFrag)
 	check(err == nil, "NewPipeline: %v", err)
 	nearPos, nearColors := quad(-1, 0, 0.25, gpu.Vec3[float32]{1, 0, 0})
@@ -1524,6 +1540,10 @@ func main() {
 	}
 	far := func(t *gpu.Target) error {
 		return p.Draw(dev, t, 6, gpu.VertexArgs(depthVert, farPos, farColors), gpu.FragmentArgs(depthFrag))
+	}
+	if err := near(gpu.NewTarget(1, 1)); err != nil && strings.HasSuffix(err.Error(), "cannot run shaders") {
+		fmt.Printf("%s: %v\n", devName, err)
+		return false
 	}
 	// draw draws the quads in the given order into a new target, with a
 	// depth buffer cleared to clear unless clear is negative.
@@ -1535,7 +1555,7 @@ func main() {
 		}
 		for _, f := range order {
 			err := f(t)
-			check(err == nil, "%s: %v", name, err)
+			check(err == nil, "%s: %s: %v", devName, name, err)
 		}
 		return t
 	}
@@ -1550,10 +1570,10 @@ func main() {
 				}
 				i := y*size + x
 				got := [4]byte(t.Pix[4*i:][:4])
-				check(got == want, "%s: pixel (%d, %d) = %v, want %v", name, x, y, got, want)
+				check(got == want, "%s: %s: pixel (%d, %d) = %v, want %v", devName, name, x, y, got, want)
 				if t.Depth != nil {
 					d := t.Depth[i] - wantDepth
-					check(d > -1e-6 && d < 1e-6, "%s: depth (%d, %d) = %v, want %v", name, x, y, t.Depth[i], wantDepth)
+					check(d > -1e-6 && d < 1e-6, "%s: %s: depth (%d, %d) = %v, want %v", devName, name, x, y, t.Depth[i], wantDepth)
 				}
 			}
 		}
@@ -1580,13 +1600,16 @@ func main() {
 	t := gpu.NewTarget(size, size)
 	t.Depth = make([]float32, 3)
 	err = near(t)
-	check(err != nil && err.Error() == "gpu: Draw needs a target whose Depth is nil or holds W*H values", "short depth buffer: %v", err)
-	fmt.Println("depth: ok")
+	check(err != nil && err.Error() == "gpu: Draw needs a target whose Depth is nil or holds W*H values", "%s: short depth buffer: %v", devName, err)
+	return true
 }
 `
 
 // TestGPUDepth builds and runs depthProgram, which draws with a depth
-// buffer and depth settings on the Metal device.
+// buffer and depth settings on each of the Metal and Vulkan devices there
+// are. FORGO_GPU_REQUIRE_METAL (on darwin/arm64) and
+// FORGO_GPU_REQUIRE_VULKAN make a device that did not draw an error.
+// TestGPUDepthWebGPU runs it on WebGPU.
 func TestGPUDepth(t *testing.T) {
 	testenv.MustHaveGoRun(t)
 	t.Parallel()
@@ -1604,10 +1627,13 @@ func TestGPUDepth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(out, []byte("depth: ok")) {
-		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
-			t.Errorf("Metal did not draw")
-		}
-		t.Skipf("no Metal device: %s", out)
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" && !bytes.Contains(out, []byte("metal: depth ok")) {
+		t.Errorf("Metal did not draw with depth")
+	}
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && !bytes.Contains(out, []byte("vulkan: depth ok")) {
+		t.Errorf("Vulkan did not draw with depth")
+	}
+	if !bytes.Contains(out, []byte("depth ok")) {
+		t.Skipf("no device draws: %s", out)
 	}
 }

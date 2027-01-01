@@ -87,6 +87,20 @@ type Depth struct {
 	Write bool
 }
 
+// compareOps maps Compare to Metal's MTLCompareFunction and Vulkan's
+// VkCompareOp, which number the comparisons the same way.
+var compareOps = [...]uintptr{Never: 0, Less: 1, Equal: 2, LessEqual: 3, Greater: 4, NotEqual: 5, GreaterEqual: 6, Always: 7}
+
+// key returns d reduced to what a device's depth state depends on: the
+// zero Depth if d is off, or else a test with d's comparison (Always for
+// no test) and d's write setting.
+func (d Depth) key() Depth {
+	if !d.on() {
+		return Depth{}
+	}
+	return Depth{Test: true, Compare: d.compare(), Write: d.Write}
+}
+
 // on reports whether d uses the depth buffer at all.
 func (d Depth) on() bool { return d.Test || d.Write }
 

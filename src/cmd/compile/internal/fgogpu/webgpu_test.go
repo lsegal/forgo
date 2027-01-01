@@ -251,6 +251,16 @@ func TestGPURenderWebGPU(t *testing.T) {
 	}
 }
 
+// TestGPUDepthWebGPU runs depthProgram the same way, so it draws with a
+// depth buffer on the WebGPU device.
+func TestGPUDepthWebGPU(t *testing.T) {
+	out := runWebGPU(t, depthProgram)
+	if !strings.Contains(out, "webgpu: depth ok") {
+		skipWebGPU(t, out)
+		t.Fatalf("WebGPU did not draw with depth")
+	}
+}
+
 // requireWebGPU reports whether the WebGPU tests must run rather than
 // skip.
 func requireWebGPU() bool { return os.Getenv("FORGO_GPU_REQUIRE_WEBGPU") != "" }
@@ -260,7 +270,7 @@ func requireWebGPU() bool { return os.Getenv("FORGO_GPU_REQUIRE_WEBGPU") != "" }
 func skipWebGPU(t *testing.T, out string) {
 	t.Helper()
 	for _, line := range strings.Split(out, "\n") {
-		if strings.HasPrefix(line, "webgpu: ") && !strings.HasPrefix(line, "webgpu: ok") && !strings.HasPrefix(line, "webgpu: shared ok") && !strings.HasPrefix(line, "webgpu: render ok") {
+		if strings.HasPrefix(line, "webgpu: ") && !strings.HasPrefix(line, "webgpu: ok") && !strings.HasPrefix(line, "webgpu: shared ok") && !strings.HasPrefix(line, "webgpu: render ok") && !strings.HasPrefix(line, "webgpu: depth ok") {
 			if requireWebGPU() {
 				t.Fatalf("WebGPU did not run: %s", line)
 			}
