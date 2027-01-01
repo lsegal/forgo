@@ -435,6 +435,7 @@ func (t *text) emit() string {
 		}
 	}
 	t.mathHelpers()
+	t.intOps()
 	for _, h := range f.Helpers {
 		t.function(h)
 	}
@@ -976,6 +977,9 @@ func (t *text) expr(e Expr) string {
 		op := map[syntax.Operator]string{syntax.Sub: "-", syntax.Not: "!", syntax.Xor: "~"}[e.Op]
 		return "(" + op + t.expr(e.X) + ")"
 	case *Binary:
+		if name := t.intOpName(e); name != "" {
+			return t.intOp(name, e)
+		}
 		x, y := t.expr(e.X), t.expr(e.Y)
 		if e.Op == syntax.AndNot {
 			return fmt.Sprintf("(%s & ~%s)", x, y)

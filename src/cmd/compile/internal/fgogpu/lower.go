@@ -149,6 +149,9 @@ func Compile(info *types2.Info, sizes types2.Sizes, files []*syntax.File, direct
 		params:  map[*Func][]*Var{},
 		pos:     map[any]syntax.Pos{},
 	}
+	for _, name := range intOpNames {
+		c.names[name] = 1 // emitted by the text backends; see intops.go
+	}
 	// Names the backends give the matrix types and functions they write
 	// out (see matNames), which must not be a struct's or helper's.
 	for n := 2; n <= 4; n++ {

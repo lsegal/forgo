@@ -175,7 +175,8 @@ func TestForgoNogcRun(t *testing.T) {
 }
 
 // TestForgoNogcCross builds each program in testdata/fgonogc for other
-// architectures, whose lowering the nogc pass must also leave schedulable.
+// architectures, whose lowering the nogc pass must also leave schedulable
+// and whose liveness analysis it must satisfy.
 func TestForgoNogcCross(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
 	if testing.Short() {
@@ -186,8 +187,9 @@ func TestForgoNogcCross(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, arch := range []string{"amd64", "arm64", "386", "arm", "riscv64"} {
-		t.Run(arch, func(t *testing.T) {
+	for _, target := range []string{"linux/amd64", "linux/arm64", "linux/386", "linux/arm", "linux/riscv64", "js/wasm", "wasip1/wasm"} {
+		goos, goarch, _ := strings.Cut(target, "/")
+		t.Run(goos+"_"+goarch, func(t *testing.T) {
 			t.Parallel()
 			for _, file := range files {
 				src, err := os.ReadFile(file)
@@ -203,7 +205,7 @@ func TestForgoNogcCross(t *testing.T) {
 				}
 				cmd := testenv.Command(t, testenv.GoToolPath(t), "build", "-o", os.DevNull, ".")
 				cmd.Dir = dir
-				cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch)
+				cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch)
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Errorf("%s: %v\n%s", filepath.Base(file), err, out)
 				}
