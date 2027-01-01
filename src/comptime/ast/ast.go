@@ -506,6 +506,18 @@ func None() Node { panic(notInMacro) }
 // a template that is a declaration.
 func Declare(decls ...Node) { panic(notInMacro) }
 
+// At returns n with the nodes that the macro made at the start of pos, which
+// is often a node of the macro call's arguments. Made nodes are otherwise
+// where the macro is called: the compiled code is on the line of the call,
+// and errors in them are reported in the macro. Nodes from the arguments in n
+// keep their positions.
+//
+// A macro that makes a statement anew out of one of its arguments can put it
+// where that statement was, so that a debugger stops on its line:
+//
+//	ast.At(s, ast.If(c[0], c[1], c[2], c[3]))
+func At(pos, n Node) Node { panic(notInMacro) }
+
 // Expressions.
 
 // Ident returns an identifier that is the macro's own: see Names in the
