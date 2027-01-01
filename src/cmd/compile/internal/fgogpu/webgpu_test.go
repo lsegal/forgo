@@ -289,9 +289,11 @@ func main() {
 		fmt.Println("webgl2: no WebGL 2 context")
 		return
 	}
-	compile := func(kind string, fn any) js.Value {
-		src, err := gpu.Source(fn, gpu.GLSLES)
-		check(err == nil, "%s: %v", kind, err)
+	vs, err := gpu.Source(vert, gpu.GLSLES)
+	check(err == nil, "vertex shader: %v", err)
+	fs, err := gpu.Source(frag, gpu.GLSLES)
+	check(err == nil, "fragment shader: %v", err)
+	compile := func(kind, src string) js.Value {
 		sh := gl.Call("createShader", gl.Get(kind))
 		gl.Call("shaderSource", sh, src)
 		gl.Call("compileShader", sh)
@@ -299,8 +301,8 @@ func main() {
 		return sh
 	}
 	prog := gl.Call("createProgram")
-	gl.Call("attachShader", prog, compile("VERTEX_SHADER", vert))
-	gl.Call("attachShader", prog, compile("FRAGMENT_SHADER", frag))
+	gl.Call("attachShader", prog, compile("VERTEX_SHADER", vs))
+	gl.Call("attachShader", prog, compile("FRAGMENT_SHADER", fs))
 	gl.Call("linkProgram", prog)
 	check(gl.Call("getProgramParameter", prog, gl.Get("LINK_STATUS")).Bool(), "the program does not link: %s", gl.Call("getProgramInfoLog", prog).String())
 
