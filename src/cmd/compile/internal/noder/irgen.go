@@ -12,6 +12,7 @@ import (
 	"sort"
 
 	"cmd/compile/internal/base"
+	"cmd/compile/internal/fgogpu"
 	"cmd/compile/internal/midway"
 	"cmd/compile/internal/rangefunc"
 	"cmd/compile/internal/syntax"
@@ -264,8 +265,9 @@ recheck:
 	if !didVecOps {
 		didVecOps = true
 		// forgo: rewrite the operators on fgo/gpu vectors, which the GPU
-		// functions were compiled from, into ordinary Go.
-		if forgoLowerVecOps(m, info, files) {
+		// functions were compiled from, into ordinary Go. Only packages
+		// that can reach fgo/gpu have vectors (see midway above).
+		if importer.packages[fgogpu.GPUPkg] != nil && forgoLowerVecOps(m, info, files) {
 			for _, p := range types.PkgMap() {
 				p.Direct = false
 			}

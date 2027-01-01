@@ -70,10 +70,11 @@ func (check *Checker) forgoVecBinary(x, y *operand, e, lhs, rhs ast.Expr, op tok
 		return false
 	}
 	fail := func(format string, args ...any) bool {
+		why := check.sprintf(format, args...)
 		if e != nil {
-			check.errorf(e, MismatchedTypes, invalidOp+"%s ("+format+")", append([]any{e}, args...)...)
+			check.errorf(e, MismatchedTypes, invalidOp+"%s (%s)", e, why)
 		} else {
-			check.errorf(x, MismatchedTypes, invalidOp+"%s %s= %s ("+format+")", append([]any{lhs, op, rhs}, args...)...)
+			check.errorf(x, MismatchedTypes, invalidOp+"%s %s= %s (%s)", lhs, op, rhs, why)
 		}
 		x.invalidate()
 		return true
