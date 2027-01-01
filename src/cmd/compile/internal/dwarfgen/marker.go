@@ -17,26 +17,34 @@ type ScopeMarker struct {
 	marks   []ir.Mark
 }
 
-// checkPos validates the given position and returns the current scope.
-func (m *ScopeMarker) checkPos(pos src.XPos) ir.ScopeID {
+// checkPos validates the given position and returns it, with the current
+// scope.
+//
+// forgo: a macro can keep some statements of a function as they are and
+// make others anew, and those have the position of the macro call, which
+// can be before a kept block with its own scope. Such a position is moved
+// to the previous scope position, so the marks stay in order and a
+// macro-made statement is in the scope that the statements before it are
+// in. Go code itself always has its scopes in the order of their positions.
+func (m *ScopeMarker) checkPos(pos src.XPos) (src.XPos, ir.ScopeID) {
 	if !pos.IsKnown() {
 		base.Fatalf("unknown scope position, pos=%v", pos)
 	}
 
 	if len(m.marks) == 0 {
-		return 0
+		return pos, 0
 	}
 
 	last := &m.marks[len(m.marks)-1]
 	if xposBefore(pos, last.Pos) {
-		base.FatalfAt(pos, "non-monotonic scope positions\n\t%v: previous scope position", base.FmtPos(last.Pos))
+		pos = last.Pos
 	}
-	return last.Scope
+	return pos, last.Scope
 }
 
 // Push records a transition to a new child scope of the current scope.
 func (m *ScopeMarker) Push(pos src.XPos) {
-	current := m.checkPos(pos)
+	pos, current := m.checkPos(pos)
 
 	m.parents = append(m.parents, current)
 	child := ir.ScopeID(len(m.parents))
@@ -46,7 +54,7 @@ func (m *ScopeMarker) Push(pos src.XPos) {
 
 // Pop records a transition back to the current scope's parent.
 func (m *ScopeMarker) Pop(pos src.XPos) {
-	current := m.checkPos(pos)
+	pos, current := m.checkPos(pos)
 
 	parent := m.parents[current-1]
 
