@@ -1677,8 +1677,10 @@ func main() {
   `float32` (`int` and `uint` are 32 bits on the GPU), `gpu.Vec2/3/4`,
   `gpu.Mat2/3/4`, arrays and structs of those, `if`, `for` (including
   `range` over an integer), `break`, `continue`, the arithmetic, bitwise
-  and logical operators, numeric conversions, the `Vec`/`Mat` methods
-  (`Add`, `Scale`, `Dot`, `MulVec`, ...), the `gpu` intrinsics (`Sqrt`,
+  and logical operators, numeric conversions, the vector and matrix
+  operators (`v*2 - w`, `m * v`, `p ^ p>>16`, which also work outside GPU
+  code), swizzles (`v.ZYX()`), the `Vec`/`Mat` methods (`Dot`, `MulVec`,
+  ...), `gpu.Convert3` and `gpu.Splat4`, the `gpu` intrinsics (`Sqrt`,
   `Min`, `Clamp`, `Length`, `Cross`, `Transpose`, `Inverse`,
   `Determinant`, `AtomicAdd`, `Barrier`, `Sample`, ...)
   and plain functions and value-receiver methods of its package. Those

@@ -91,6 +91,11 @@ func Spin(m gpu.Mat3, v gpu.Vec3[float32]) float32 {
 }
 
 func Host() string { return "not GPU code" }
+
+// Swirl and Mix3 use the vector operators and a swizzle.
+func Swirl(v gpu.Vec2[float32]) gpu.Vec2[float32] { return v.YX()*2 - v + 0.5 }
+
+func Mix3(p gpu.Vec3[uint32]) gpu.Vec3[uint32] { return p ^ p>>3 }
 `,
 	"probe/main.fgo": `package main
 
@@ -126,8 +131,10 @@ func kern(out gpu.Buffer[float32], ns gpu.Buffer[int32]) {
 	}
 	x := float32(i) / 16
 	m := gpu.Mat3{Cols: [3]gpu.Vec3[float32]{{2, 0, 0}, {0, 4, 0}, {x, 0, 1}}}
-	out[i] = noise.Hash(x) + other.Hash(x) + noise.Both(x) + sq(x) + noise.Spin(m, gpu.Vec3[float32]{1, 2, 3})
-	ns[i] = noise.Twice(ns[i]) + sq(ns[i])
+	s := noise.Swirl(gpu.Vec2[float32]{x, 1})
+	out[i] = noise.Hash(x) + other.Hash(x) + noise.Both(x) + sq(x) + noise.Spin(m, gpu.Vec3[float32]{1, 2, 3}) + s.X - s.Y
+	h := noise.Mix3(gpu.Vec3[uint32]{i, 7, 9})
+	ns[i] = noise.Twice(ns[i]) + sq(ns[i]) + int32(h.X&1)
 }
 
 func check(cond bool, format string, args ...any) {
@@ -164,7 +171,7 @@ func main() {
 	cpuOut, cpuNs := run(gpu.CPU())
 	for i, n := range cpuNs {
 		m := int32(i) - 9
-		check(n == 2*m+m*m, "cpu: ns[%d] = %d", i, n)
+		check(n == 2*m+m*m+int32((uint32(i)^uint32(i)>>3)&1), "cpu: ns[%d] = %d", i, n)
 	}
 	// The kernel on each GPU device there is computes what it does on
 	// the CPU, where it runs as Go.

@@ -584,8 +584,15 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   `gpu.SampleGrad`, `gpu.Load` and `gpu.TextureSize`. A generic helper of
   another package needs constraints with finite type sets
   (`gpu.Scalar`, `gpu.Float`). Put shared noise/color/lighting helpers
-  in a library package instead of copying them. Vector math goes through methods (`v.Add(w)`,
-  `v.Scale(s)`, `m.MulVec(v)`), because Go has no operator overloading.
+  in a library package instead of copying them. Write vector math with operators,
+  as in a shading language: `v*2 - w`, `0.5 * v`, `m * v` (`Mat4 * Vec4`),
+  `p ^ p>>16` on integer vectors, and `p += d`. They work part by part on
+  vectors of the same type, or a vector and a number of its element type;
+  mixed sizes or element types are compile errors. Swizzles are methods
+  (`v.XY()`, `v.ZYX()`), `gpu.Convert3[float32](u)` changes the element
+  type and `gpu.Splat4[float32](1)` makes a vector from one number. The
+  operators work outside GPU code too, so CPU helpers and `gpu.CPU()`
+  kernels use the same code.
   The `gpu` math functions (`gpu.Sin`, `gpu.Fract`, `gpu.Smoothstep`, `gpu.Mix`,
   ...) take float32 vectors as well as float32 and work component by component,
   so write `gpu.Floor(uv)` rather than one call per component.

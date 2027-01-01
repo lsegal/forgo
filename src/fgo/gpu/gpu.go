@@ -35,10 +35,12 @@
 // code), Vec2, Vec3, Vec4, Mat2, Mat3 and Mat4, arrays, and structs of
 // those; local variables, if, for, break, continue and return;
 // arithmetic, comparison and logical operators, conversions between
-// numeric types, field selection and indexing; Vec and Mat methods; the
-// functions of this package (Sqrt, Min, Smoothstep, Transpose, Inverse,
-// Barrier, AtomicAdd, Sample, Discard, Dpdx, Fwidth, ...), whose math
-// functions also work component by component on vectors; and the
+// numeric types, field selection and indexing; the vector and matrix
+// operators (v*2 - w, m * v, p ^ p>>16; see Vec2), swizzles (v.ZYX())
+// and Vec and Mat methods; the functions of this package (Sqrt, Min,
+// Smoothstep, Transpose, Inverse, Convert3, Splat4, Barrier, AtomicAdd,
+// Sample, Discard, Dpdx, Fwidth, ...), whose math functions also work
+// component by component on vectors; and the
 // built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
 // VertexIndex and FragCoord. Package constants are folded in.
 //

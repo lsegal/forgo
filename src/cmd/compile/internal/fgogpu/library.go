@@ -538,6 +538,12 @@ func (enc *encoder) expr(e Expr) *libNode {
 		return &libNode{K: "conv", T: enc.typeIdx(e.T) + 1, X: []*libNode{enc.expr(e.X)}}
 	case *FieldOf:
 		return &libNode{K: "field", N: e.I, T: enc.typeIdx(e.T) + 1, X: []*libNode{enc.expr(e.X)}}
+	case *Swizzle:
+		var parts strings.Builder
+		for _, i := range e.Parts {
+			parts.WriteByte(byte('0' + i))
+		}
+		return &libNode{K: "swizzle", S: parts.String(), T: enc.typeIdx(e.T) + 1, X: []*libNode{enc.expr(e.X)}}
 	case *Index:
 		return &libNode{K: "index", T: enc.typeIdx(e.T) + 1, X: []*libNode{enc.expr(e.X), enc.expr(e.I)}}
 	case *Call:
@@ -777,6 +783,12 @@ func (d *decoder) expr(n *libNode) Expr {
 		return &Conv{T: d.typeOpt(n.T), X: d.expr(n.X[0])}
 	case "field":
 		return &FieldOf{X: d.expr(n.X[0]), I: n.N, T: d.typeOpt(n.T)}
+	case "swizzle":
+		var parts []int
+		for _, c := range n.S {
+			parts = append(parts, int(c-'0'))
+		}
+		return &Swizzle{X: d.expr(n.X[0]), Parts: parts, T: d.typeOpt(n.T)}
 	case "index":
 		return &Index{X: d.expr(n.X[0]), I: d.expr(n.X[1]), T: d.typeOpt(n.T)}
 	case "call":
