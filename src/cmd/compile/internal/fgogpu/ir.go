@@ -169,11 +169,19 @@ type Func struct {
 	Resources []*Resource
 	Params_   *Resource // RParams, or nil
 	Varying   *Type     // vertex: varyings it returns; fragment: varyings it reads
+	Flat      []bool    // for each field of Varying, whether it is not interpolated
 	Barrier   bool      // calls gpu.Barrier
 	Shared    []*Var    // kernels: its workgroup-shared variables
 	Helpers   []*Func   // every helper it reaches, callees first
 	Structs   []*Type   // every struct type it uses, dependencies first
 	Builtins  map[string]bool
+
+	// Output is the struct a fragment shader returns, or nil when it
+	// returns one color. Its gpu.Vec4[float32] fields are color outputs,
+	// at locations 0, 1, ... in field order, and the field Depth, when
+	// not -1, is the fragment's depth.
+	Output *Type
+	Depth  int
 }
 
 // Stmt is a statement.
@@ -203,7 +211,8 @@ type (
 	Block  struct{ Body []Stmt }
 	Branch struct{ Break bool }
 	// Return returns from the function. Vertex entry points return the
-	// position and, when they have varyings, the varyings.
+	// position and, when they have varyings, the varyings. Fragment
+	// entry points return the color or their Output struct.
 	Return struct{ Results []Expr }
 )
 
@@ -226,7 +235,7 @@ type (
 	}
 	Ref     struct{ V *Var }
 	Builtin struct {
-		Name string // GlobalInvocationID, LocalInvocationID, WorkgroupID, VertexIndex, FragCoord
+		Name string // GlobalInvocationID, LocalInvocationID, WorkgroupID, VertexIndex, InstanceIndex, FragCoord, FrontFacing
 		T    *Type
 	}
 	Unary struct {

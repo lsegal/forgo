@@ -141,6 +141,7 @@ const (
 	decArrayStride   = 6
 	decMatrixStride  = 7
 	decBuiltIn       = 11
+	decFlat          = 14
 	decNonWritable   = 24
 	decLocation      = 30
 	decBinding       = 33
@@ -197,7 +198,8 @@ type spv struct {
 	varyVars []uint32
 	posVar   uint32
 	colorVar uint32
-	params   uint32 // the params block variable
+	outVars  []uint32 // the fragment Output's fields
+	params   uint32   // the params block variable
 	shared   map[*Var]uint32
 
 	// The function being emitted.
@@ -472,6 +474,9 @@ func (s *spv) module() []uint32 {
 			for i, fl := range f.Varying.Fields {
 				v := s.global(scInput, s.typ(fl.Type))
 				emit(&s.annot, opDecorate, v, decLocation, uint32(i))
+				if f.Flat[i] {
+					emit(&s.annot, opDecorate, v, decFlat)
+				}
 				s.varyVars = append(s.varyVars, v)
 			}
 		}
@@ -488,12 +493,27 @@ func (s *spv) module() []uint32 {
 			for i, fl := range f.Varying.Fields {
 				v := s.global(scOutput, s.typ(fl.Type))
 				emit(&s.annot, opDecorate, v, decLocation, uint32(i))
+				if f.Flat[i] {
+					emit(&s.annot, opDecorate, v, decFlat)
+				}
 				s.varyVars = append(s.varyVars, v)
 			}
 		}
 	case Fragment:
-		s.colorVar = s.global(scOutput, vec4)
-		emit(&s.annot, opDecorate, s.colorVar, decLocation, 0)
+		if f.Output == nil {
+			s.colorVar = s.global(scOutput, vec4)
+			emit(&s.annot, opDecorate, s.colorVar, decLocation, 0)
+			break
+		}
+		for i, fl := range f.Output.Fields {
+			v := s.global(scOutput, s.typ(fl.Type))
+			if n := f.colorLocation(i); n >= 0 {
+				emit(&s.annot, opDecorate, v, decLocation, uint32(n))
+			} else {
+				emit(&s.annot, opDecorate, v, decBuiltIn, 22) // FragDepth
+			}
+			s.outVars = append(s.outVars, v)
+		}
 	}
 
 	// Function ids first, so calls can refer to them.
@@ -518,6 +538,9 @@ func (s *spv) module() []uint32 {
 		emit(&head, opExecutionMode, s.funcIDs[f], 17, uint32(f.Workgroup[0]), uint32(f.Workgroup[1]), uint32(f.Workgroup[2]))
 	case Fragment:
 		emit(&head, opExecutionMode, s.funcIDs[f], 7) // OriginUpperLeft
+		if f.Depth >= 0 {
+			emit(&head, opExecutionMode, s.funcIDs[f], 12) // DepthReplacing
+		}
 	}
 	words := []uint32{0x07230203, 0x00010300, 0, s.next, 0}
 	words = append(words, head...)
@@ -808,6 +831,12 @@ func (s *spv) ret(st *Return) {
 			}
 		}
 		emit(&s.body, opReturn)
+	case g.Stage == Fragment && g.Output != nil:
+		out := s.expr(st.Results[0])
+		for i, fl := range g.Output.Fields {
+			emit(&s.body, opStore, s.outVars[i], s.op(opCompositeExtract, s.typ(fl.Type), out, uint32(i)))
+		}
+		emit(&s.body, opReturn)
 	case g.Stage == Fragment:
 		emit(&s.body, opStore, s.colorVar, s.expr(st.Results[0]))
 		emit(&s.body, opReturn)
@@ -935,13 +964,13 @@ func (s *spv) loadLvalue(e Expr) uint32 {
 func (s *spv) builtin(e *Builtin) uint32 {
 	t := s.typ(e.T)
 	vt := t
-	if e.Name == "VertexIndex" {
+	if e.Name == "VertexIndex" || e.Name == "InstanceIndex" {
 		vt = s.typ(tInt)
 	}
 	v, ok := s.builtins[e.Name]
 	if !ok {
 		v = s.global(scInput, vt)
-		b := map[string]uint32{"GlobalInvocationID": 28, "LocalInvocationID": 27, "WorkgroupID": 26, "VertexIndex": 42, "FragCoord": 15}[e.Name]
+		b := map[string]uint32{"GlobalInvocationID": 28, "LocalInvocationID": 27, "WorkgroupID": 26, "VertexIndex": 42, "InstanceIndex": 43, "FragCoord": 15, "FrontFacing": 17}[e.Name]
 		emit(&s.annot, opDecorate, v, decBuiltIn, b)
 		s.builtins[e.Name] = v
 	}

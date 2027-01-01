@@ -148,6 +148,10 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 				case f.VaryingGo != nil && v.VaryingGo == nil:
 					errorAt(call.Pos(), "fragment shader %s reads varyings %s, but vertex shader %s writes none", f.Obj.Name(), types2.TypeString(f.VaryingGo, qual), v.Obj.Name())
 				case f.VaryingGo != nil && !types2.Identical(f.VaryingGo, v.VaryingGo):
+					if name, flatIn, other, ok := flatMismatch(v, f); ok && types2.IdenticalIgnoreTags(f.VaryingGo, v.VaryingGo) {
+						errorAt(call.Pos(), "varying %s is flat in %s shader %s but interpolated in %s shader %s; tag it gpu:\"flat\" in both", name, flatIn.Stage, flatIn.Obj.Name(), other.Stage, other.Obj.Name())
+						break
+					}
 					errorAt(call.Pos(), "vertex shader %s writes varyings %s, but fragment shader %s reads %s", v.Obj.Name(), types2.TypeString(v.VaryingGo, qual), f.Obj.Name(), types2.TypeString(f.VaryingGo, qual))
 				}
 			}
@@ -332,4 +336,24 @@ func forgoGPUFile(files []*syntax.File, fd *syntax.FuncDecl) (*syntax.File, stri
 		}
 	}
 	return nil, ""
+}
+
+// flatMismatch finds a varying that is flat in one of the shaders v and
+// f and interpolated in the other. It returns its name, the shader it is
+// flat in, and the other shader, or ok=false.
+func flatMismatch(v, f *fgogpu.Entry) (name string, flatIn, other *fgogpu.Entry, ok bool) {
+	if v.Func == nil || f.Func == nil || len(v.Func.Flat) != len(f.Func.Flat) {
+		return "", nil, nil, false
+	}
+	for i := range v.Func.Flat {
+		if v.Func.Flat[i] == f.Func.Flat[i] {
+			continue
+		}
+		name = v.VaryingGo.Underlying().(*types2.Struct).Field(i).Name()
+		if v.Func.Flat[i] {
+			return name, v, f, true
+		}
+		return name, f, v, true
+	}
+	return "", nil, nil, false
 }

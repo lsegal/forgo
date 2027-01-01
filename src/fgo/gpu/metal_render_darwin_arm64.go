@@ -19,6 +19,7 @@ const (
 	mtlLoadActionLoad           = 1
 	mtlStoreActionStore         = 1
 	mtlPrimitiveTypeTriangle    = 3
+	mtlWindingCounterClockwise  = 1
 	mtlVertexStepFunctionVertex = 1
 	mtlVertexFormatFloat        = 28 // Float2, Float3, Float4 follow
 	mtlVertexFormatInt          = 32 // likewise
@@ -138,12 +139,15 @@ func (m *metalDevice) draw(dc *drawCall) error {
 	cb := msg(m.queue, "commandBuffer")
 	enc := msg(cb, "renderCommandEncoderWithDescriptor:", rpd)
 	msg(enc, "setRenderPipelineState:", ps)
+	// Counterclockwise triangles face the viewer, as in Vulkan, OpenGL
+	// and WebGPU; Metal's default is clockwise.
+	msg(enc, "setFrontFacingWinding:", mtlWindingCounterClockwise)
 	bindErr := m.bindStage(enc, "Vertex", dc.pipe.vertex, dc.vertex, &release)
 	if bindErr == nil {
 		bindErr = m.bindStage(enc, "Fragment", dc.pipe.fragment, dc.fragment, &release)
 	}
 	if bindErr == nil {
-		msg(enc, "drawPrimitives:vertexStart:vertexCount:", mtlPrimitiveTypeTriangle, 0, uintptr(dc.vertices))
+		msg(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", mtlPrimitiveTypeTriangle, 0, uintptr(dc.vertices), uintptr(dc.instances))
 	}
 	msg(enc, "endEncoding")
 	if bindErr != nil {
