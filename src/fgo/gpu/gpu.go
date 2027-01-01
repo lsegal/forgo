@@ -56,6 +56,14 @@
 // such argument must be one of the entry point's parameters (or a
 // parameter of the calling helper), passed through unchanged.
 //
+// Integer operators give Go's results on every backend: % takes the sign
+// of its left operand, and a shift by 32 or more gives 0 (or -1 for >>
+// of a negative number). Integer division or remainder by zero, and
+// math.MinInt32 / -1, cannot panic on a GPU: their results depend on the
+// backend and are best treated as garbage (WebGPU gives x / 0 = x and
+// x % 0 = 0; the others leave them undefined). The CPU device runs
+// kernels as Go, so there they panic.
+//
 // # Kernels
 //
 // A kernel takes Buffer parameters, bound in order, and value parameters
