@@ -1067,7 +1067,14 @@ func (t *text) intrinsic(e *Intrinsic) string {
 		return fmt.Sprintf("(%s + %s)", a[0], a[1])
 	case "Vec.Sub":
 		return fmt.Sprintf("(%s - %s)", a[0], a[1])
-	case "Vec.Mul", "Vec.Scale", "Mat.MulVec", "Mat.Mul":
+	case "Mat.MulVec":
+		if t.lang == langMSL {
+			// A Vec3 struct field is a packed_float3, which MSL does
+			// not multiply by a matrix.
+			a[1] = t.typ(e.Args[1].Type()) + "(" + a[1] + ")"
+		}
+		return fmt.Sprintf("(%s * %s)", a[0], a[1])
+	case "Vec.Mul", "Vec.Scale", "Mat.Mul":
 		return fmt.Sprintf("(%s * %s)", a[0], a[1])
 	case "Vec.Div":
 		return fmt.Sprintf("(%s / %s)", a[0], a[1])
