@@ -28,8 +28,9 @@ import (
 // there are not too many of them.
 //
 // Lowering is not specialized for the calling entry point, so functions
-// of other packages cannot take gpu.Buffer parameters, and whether they
-// can call gpu.Barrier is checked at the call.
+// of other packages cannot take gpu.Buffer, gpu.Texture2D or gpu.Sampler
+// parameters, and whether they can call gpu.Barrier is checked at the
+// call.
 
 // maxInstances is the most instances of a generic function a library
 // exports.

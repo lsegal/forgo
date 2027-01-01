@@ -577,8 +577,11 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   result: plain or generic functions of the same package, and exported
   functions and value-receiver methods of other packages that import
   `fgo/gpu` (their constants and struct types work too). Same-package
-  helpers can take `gpu.Buffer[T]` parameters that the entry point
-  passes through; helpers of other packages cannot. A generic helper of
+  helpers can take `gpu.Buffer[T]`, `gpu.Texture2D` and `gpu.Sampler`
+  parameters that the entry point passes through; helpers of other
+  packages cannot. `gpu.Sample` works only in fragment shaders (also
+  through helpers); elsewhere read textures with `gpu.SampleLevel`,
+  `gpu.SampleGrad`, `gpu.Load` and `gpu.TextureSize`. A generic helper of
   another package needs constraints with finite type sets
   (`gpu.Scalar`, `gpu.Float`). Put shared noise/color/lighting helpers
   in a library package instead of copying them. Vector math goes through methods (`v.Add(w)`,
@@ -951,12 +954,16 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   (PTX for CUDA, kernels only: every value is held as scalar registers,
   variables holding arrays or matrices live in local memory, helpers are
   `.func` with `.param` byte-array arguments). A helper
-  with `gpu.Buffer` parameters is lowered once per set of entry point
-  buffers it is called with (`helperKey`), its buffer parameters bound
-  to those buffers, so the IR has no buffer parameters. SPIR-V, GLSL and
-  WGSL then use the global resource; MSL, OpenCL C and PTX pass each
-  buffer (and the params block, or in PTX the buffer's length, for
-  `len`) that a helper uses as an extra parameter. `uniform.go` checks
+  with `gpu.Buffer`, `gpu.Texture2D` or `gpu.Sampler` parameters is
+  lowered once per set of entry point resources it is called with
+  (`helperKey`), its resource parameters bound to those resources, so
+  the IR has no resource parameters. SPIR-V, GLSL and WGSL then use the
+  global resource; MSL, OpenCL C and PTX pass each buffer (and the
+  params block, or in PTX the buffer's length, for `len`), and MSL each
+  texture and sampler, that a helper uses as an extra parameter. Kernels
+  that take textures get no OpenCL C or PTX (`textures` in the
+  descriptor), and only the Metal and CPU devices run them
+  (`Device.textures`). `uniform.go` checks
   that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` or
   derivative a fragment shader reaches, directly or through helpers, is in uniform
   control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in

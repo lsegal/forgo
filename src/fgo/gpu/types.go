@@ -332,18 +332,6 @@ func AtomicAdd[T ~int32 | ~uint32](b Buffer[T], i uint32, v T) T {
 // invocations one at a time and refuses kernels that call it.
 func Barrier() {}
 
-// Sample returns the texel of t at the normalized coordinates uv,
-// filtered as s says. Only fragment shaders can call it. It picks the
-// mip level from how uv changes between neighboring fragments, so call
-// it only where control flow is uniform: not after a return, or inside
-// an if or a loop, that depends on the varyings, FragCoord, or data read
-// from a Buffer or with Sample. Uniform structs and constants are
-// uniform. The compiler reports a Sample, called directly or through
-// helpers, that is not in uniform control flow, following WGSL's
-// uniformity rules; sample before the condition and use the result in
-// it instead.
-func Sample(t Texture2D, s Sampler, uv Vec2[float32]) Vec4[float32] { return Vec4[float32]{} }
-
 // Discarded is the value Discard panics with when GPU code runs as plain
 // Go, on the CPU or in a test, so that a test can see that a fragment
 // shader dropped its fragment:
