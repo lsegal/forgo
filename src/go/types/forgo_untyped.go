@@ -5,7 +5,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-package types2
+package types
 
 // forgoUntypedDefault returns the type argument inferred for the type
 // parameter tpar from untyped constant arguments of type typ, whose
