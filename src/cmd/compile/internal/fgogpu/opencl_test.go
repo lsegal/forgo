@@ -15,8 +15,9 @@ import (
 
 // TestOpenCLLayout checks that the OpenCL C structs have the std430
 // layout the host packs buffers and parameter blocks in, including a
-// Vec3 followed by a scalar, a Mat4, an array and a nested struct, by
-// compiling offset checks with clang.
+// Vec3 followed by a scalar, matrices of each size followed by a
+// scalar, an array and a nested struct, by compiling offset checks with
+// clang.
 func TestOpenCLLayout(t *testing.T) {
 	clang, err := exec.LookPath("clang")
 	if err != nil {
@@ -24,6 +25,10 @@ func TestOpenCLLayout(t *testing.T) {
 	}
 	vec3 := &Type{Kind: KVec, Elem: tFloat, N: 3}
 	vec2 := &Type{Kind: KVec, Elem: tFloat, N: 2}
+	vec4 := &Type{Kind: KVec, Elem: tFloat, N: 4}
+	mat2 := &Type{Kind: KMat, Elem: vec2, N: 2}
+	mat3 := &Type{Kind: KMat, Elem: vec3, N: 3}
+	mat4 := &Type{Kind: KMat, Elem: vec4, N: 4}
 	arr := &Type{Kind: KArray, Elem: tInt, N: 3}
 	inner := &Type{Kind: KStruct, Name: "fgo_Inner", Fields: []*Field{
 		{Name: "f0_P", Type: vec3},
@@ -39,8 +44,12 @@ func TestOpenCLLayout(t *testing.T) {
 		{Name: "len0", Type: tUint},
 		{Name: "p_off1", Type: vec3},
 		{Name: "p_n2", Type: tInt},
-		{Name: "p_m3", Type: tMat},
+		{Name: "p_m3", Type: mat4},
 		{Name: "p_u4", Type: tUint},
+		{Name: "p_a5", Type: mat3},
+		{Name: "p_b6", Type: tFloat},
+		{Name: "p_c7", Type: mat2},
+		{Name: "p_d8", Type: tFloat},
 	}}
 	buf := &Var{Name: "v_items", Type: &Type{Kind: KBuffer, Elem: item}}
 	res := &Resource{Kind: RBuffer, Binding: 0, Var: buf, Type: item}
