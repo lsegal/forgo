@@ -666,6 +666,14 @@ func (t *text) stmt(s Stmt) {
 	case *Assign:
 		t.line("%s;", t.assign(s))
 	case *ExprStmt:
+		if in, ok := s.X.(*Intrinsic); ok && in.Name == "Discard" {
+			if t.lang == langMSL {
+				t.line("discard_fragment();")
+			} else {
+				t.line("discard;")
+			}
+			return
+		}
 		if in, ok := s.X.(*Intrinsic); ok && in.Name == "Barrier" {
 			switch t.lang {
 			case langMSL:
@@ -1086,6 +1094,17 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			return fmt.Sprintf("atomicAdd(%s.data[%s], %s)", buf, a[1], a[2])
 		}
 		return fmt.Sprintf("atomicAdd(&%s[%s], %s)", buf, a[1], a[2])
+	case "Dpdx", "Dpdy", "Fwidth":
+		fn := map[lang][3]string{
+			langMSL:  {"dfdx", "dfdy", "fwidth"},
+			langGLSL: {"dFdx", "dFdy", "fwidth"},
+			langWGSL: {"dpdx", "dpdy", "fwidth"},
+		}[t.lang][map[string]int{"Dpdx": 0, "Dpdy": 1, "Fwidth": 2}[e.Name]]
+		if e.Name == "Dpdy" && t.lang == langGLSL {
+			// OpenGL's window y axis points up; the others' points down.
+			return fmt.Sprintf("(-%s(%s))", fn, a[0])
+		}
+		return fmt.Sprintf("%s(%s)", fn, a[0])
 	case "Sample":
 		tex := resName(e.Args[0].(*Ref).V)
 		samp := resName(e.Args[1].(*Ref).V)

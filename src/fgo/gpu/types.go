@@ -270,3 +270,69 @@ func Barrier() {}
 // Sample returns the texel of t at the normalized coordinates uv,
 // filtered as s says. Only fragment shaders can call it.
 func Sample(t Texture2D, s Sampler, uv Vec2[float32]) Vec4[float32] { return Vec4[float32]{} }
+
+// Discarded is the value Discard panics with when GPU code runs as plain
+// Go, on the CPU or in a test, so that a test can see that a fragment
+// shader dropped its fragment:
+//
+//	defer func() {
+//		if _, ok := recover().(gpu.Discarded); ok { ... }
+//	}()
+type Discarded struct{}
+
+func (Discarded) Error() string { return "gpu: fragment discarded" }
+
+// Discard drops the fragment a fragment shader is shading: it writes no
+// color and no depth. Only fragment shaders, and the functions they call,
+// can call it.
+//
+// Discard is not a return. Whether code after it runs depends on the
+// backend: on WebGPU and Metal the invocation goes on as a helper
+// invocation, so derivatives its neighbors take stay defined, and on
+// Vulkan and OpenGL it stops. Either way, nothing it writes after Discard
+// takes effect, so write no buffers after it and do not rely on the code
+// after it running. The function still needs its return statements.
+//
+// On the Vulkan and OpenGL backends the invocations that discard stop, so
+// a Discard in non-uniform control flow makes the control flow after it
+// non-uniform for the compiler's check of derivatives (see Dpdx).
+//
+// In Go code, on the CPU, Discard panics with a Discarded value.
+func Discard() { panic(Discarded{}) }
+
+// Dpdx returns the partial derivative of x with respect to the window's
+// x coordinate: how much x changes from this fragment to the next one to
+// the right, computed from neighboring invocations of the fragment
+// shader. Dpdy is the same along y, and Fwidth returns
+// Abs(Dpdx(x)) + Abs(Dpdy(x)), component-wise for vectors.
+//
+// They can only be called from fragment shaders, and the functions they
+// call, and only in uniform control flow: not inside an if or a for
+// loop, or after a return or a Discard, whose condition depends on the
+// varyings, FragCoord, data read from a Buffer, a Sample, or anything
+// computed from them. The compiler checks this, through helper functions
+// too, with WGSL's uniformity rules, which WebGPU enforces and which on
+// other backends keep the neighbors' values defined.
+//
+// The window's y axis points down, as in FragCoord, on every backend: the
+// GLSL backend negates OpenGL's dFdy, whose y axis points up.
+//
+// In Go code, on the CPU, they return 0.
+func Dpdx[T float32 | Vec2[float32] | Vec3[float32] | Vec4[float32]](x T) T {
+	var zero T
+	return zero
+}
+
+// Dpdy returns the partial derivative of x with respect to the window's
+// y coordinate, which points down. See Dpdx.
+func Dpdy[T float32 | Vec2[float32] | Vec3[float32] | Vec4[float32]](x T) T {
+	var zero T
+	return zero
+}
+
+// Fwidth returns Abs(Dpdx(x)) + Abs(Dpdy(x)), component-wise: roughly how
+// much x changes from one pixel to the next. See Dpdx.
+func Fwidth[T float32 | Vec2[float32] | Vec3[float32] | Vec4[float32]](x T) T {
+	var zero T
+	return zero
+}

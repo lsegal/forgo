@@ -631,6 +631,38 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	}
 	f.Helpers = c.reach(f)
 	f.Structs = structsOf(f)
+	// A helper lowered for an earlier entry point is reused without
+	// lowering it again, so check the stage of the fragment shader
+	// functions every helper calls here.
+	derivs := false
+	for _, h := range f.Helpers {
+		walkFunc(h, func(x Expr) {
+			in, ok := x.(*Intrinsic)
+			if !ok || !fragmentOnly[in.Name] {
+				return
+			}
+			if f.Stage != Fragment {
+				c.errorf(c.pos[in], "gpu.%s is only available in a fragment shader, but %s %s reaches it through %s", in.Name, stageNoun[f.Stage], obj.Name(), h.GoName)
+			}
+			derivs = derivs || in.Name != "Discard"
+		})
+	}
+	if len(c.errs) > before {
+		return e
+	}
+	if f.Stage == Fragment {
+		walkFunc(f, func(x Expr) {
+			if in, ok := x.(*Intrinsic); ok && fragmentOnly[in.Name] && in.Name != "Discard" {
+				derivs = true
+			}
+		})
+		if derivs {
+			c.checkUniformity(f)
+			if len(c.errs) > before {
+				return e
+			}
+		}
+	}
 	if f.Stage == Kernel {
 		// A helper lowered for an earlier kernel is reused without
 		// lowering it again, so look for barriers in every helper.
@@ -1322,7 +1354,7 @@ func sideEffect(e Expr) Expr {
 	case *Call:
 		return e
 	case *Intrinsic:
-		if e.Name == "AtomicAdd" || e.Name == "Barrier" {
+		if e.Name == "AtomicAdd" || e.Name == "Barrier" || e.Name == "Discard" {
 			return e
 		}
 	}
@@ -1891,6 +1923,11 @@ func (l *fn) matLiteral(x *syntax.CompositeLit) Expr {
 	return &Composite{T: tMat, Elems: cols}
 }
 
+var stageNoun = map[Stage]string{Kernel: "kernel", Vertex: "vertex shader", Fragment: "fragment shader"}
+
+// fragmentOnly holds the intrinsics only fragment shaders can call.
+var fragmentOnly = map[string]bool{"Discard": true, "Dpdx": true, "Dpdy": true, "Fwidth": true}
+
 // intrinsics maps gpu package functions and Vec and Mat methods to their
 // number of arguments (counting the receiver). Each backend implements
 // every name in this one table.
@@ -1899,6 +1936,7 @@ var intrinsics = map[string]int{
 	"Pow": 2, "Min": 2, "Max": 2, "Clamp": 3, "Mix": 3,
 	"Length": 1, "Normalize": 1, "Cross": 2,
 	"AtomicAdd": 3, "Barrier": 0, "Sample": 3,
+	"Discard": 0, "Dpdx": 1, "Dpdy": 1, "Fwidth": 1,
 	// methods
 	"Vec.Add": 2, "Vec.Sub": 2, "Vec.Mul": 2, "Vec.Div": 2, "Vec.Scale": 2, "Vec.Dot": 2,
 	"Mat4.MulVec": 2, "Mat4.Mul": 2,
@@ -2046,6 +2084,11 @@ func (l *fn) intrinsic(x *syntax.CallExpr, name string, args []Expr, goResult ty
 			return nil
 		}
 		if _, ok := args[1].(*Ref); !ok {
+			return nil
+		}
+	case "Discard", "Dpdx", "Dpdy", "Fwidth":
+		if l.entry.Stage != Fragment {
+			c.errorf(x.Pos(), "gpu.%s is only available in a fragment shader", name)
 			return nil
 		}
 	case "Barrier":

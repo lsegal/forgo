@@ -72,6 +72,7 @@ type uniformity struct {
 	c       *compiler
 	taint   map[*Var]*reason // the current function's non-uniform variables
 	ret     *reason          // why the current helper's result is non-uniform
+	killed  *reason          // a gpu.Discard reached in non-uniform control flow
 	changes int              // taint transitions in the current function
 	calls   []uniformCall    // the helper calls being analyzed, outermost first
 }
@@ -85,6 +86,11 @@ type uniformCall struct {
 // non-uniform control flow.
 func (c *compiler) checkUniformity(f *Func) {
 	u := &uniformity{c: c, taint: map[*Var]*reason{}}
+	for _, in := range f.Inputs {
+		if in.Kind == InVarying || in.Kind == InAttribute {
+			u.taint[in.Var] = &reason{what: "the varyings"}
+		}
+	}
 	u.stmts(f.Body, nil)
 }
 
@@ -102,6 +108,10 @@ func (u *uniformity) stmts(list []Stmt, cf *reason) (*reason, behaviors) {
 	for _, s := range list {
 		var b behaviors
 		cf, b = u.stmt(s, cf)
+		// On the backends where gpu.Discard stops the invocation, the
+		// invocations that go on after a non-uniform one are not all of
+		// them.
+		cf = join(cf, u.killed)
 		if beh&bNext != 0 {
 			beh = beh&^bNext | b
 		}
@@ -252,13 +262,23 @@ func (u *uniformity) expr(e Expr, cf *reason) *reason {
 			r = join(r, u.expr(x, cf))
 		}
 		switch e.Name {
-		case "Barrier":
+		case "Barrier", "Dpdx", "Dpdy", "Fwidth":
 			if cf != nil {
 				u.report(e, cf)
+			}
+		case "Discard":
+			if cf != nil && u.killed == nil {
+				u.killed = &reason{kind: "gpu.Discard", pos: u.c.pos[e], cond: cf}
+				u.changes++
 			}
 			return nil
 		case "AtomicAdd":
 			return &reason{what: "gpu.AtomicAdd's result"}
+		case "Sample":
+			return &reason{what: "gpu.Sample's result"}
+		}
+		if e.Name == "Barrier" {
+			return nil
 		}
 		return r
 	case *Call:
@@ -292,9 +312,12 @@ func (u *uniformity) call(e *Call, args []*reason, cf *reason) *reason {
 	return r
 }
 
-func (u *uniformity) report(barrier *Intrinsic, cf *reason) {
-	pos := u.c.pos[barrier]
+func (u *uniformity) report(in *Intrinsic, cf *reason) {
+	pos := u.c.pos[in]
 	msg := "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow"
+	if in.Name != "Barrier" {
+		msg = "gpu." + in.Name + " takes a derivative from neighboring invocations, so it must be in uniform control flow, but it is not"
+	}
 	for i := len(u.calls) - 1; i >= 0; i-- {
 		msg += fmt.Sprintf(" (in %s, called at %s)", u.calls[i].fn.GoName, where(u.calls[i].pos, pos))
 	}
@@ -304,6 +327,9 @@ func (u *uniformity) report(barrier *Intrinsic, cf *reason) {
 // explain explains cf, a non-uniform control flow, in a message about
 // something at rel.
 func explain(cf *reason, rel syntax.Pos, depth int) string {
+	if cf.kind == "gpu.Discard" {
+		return fmt.Sprintf("the gpu.Discard at %s may have stopped other invocations, because %s", where(cf.pos, rel), explain(cf.cond, rel, depth+1))
+	}
 	s := fmt.Sprintf("the %s at %s depends on ", cf.kind, where(cf.pos, rel))
 	switch {
 	case cf.cond.kind == "":
