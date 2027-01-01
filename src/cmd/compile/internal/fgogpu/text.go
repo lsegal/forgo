@@ -300,13 +300,13 @@ func (t *text) typ(ty *Type) string {
 	case KMat:
 		switch t.lang {
 		case langMSL:
-			return "float4x4"
+			return fmt.Sprintf("float%[1]dx%[1]d", ty.N)
 		case langCL:
-			return "fgo_mat4"
+			return matNames(ty.N)[0]
 		case langGLSL, langGLSLES:
-			return "mat4"
+			return fmt.Sprintf("mat%d", ty.N)
 		}
-		return "mat4x4<f32>"
+		return fmt.Sprintf("mat%[1]dx%[1]d<f32>", ty.N)
 	case KArray:
 		if t.lang == langCL {
 			return t.clArrayName(ty)
@@ -574,6 +574,9 @@ func (t *text) emit() string {
 	} else {
 		t.structs()
 		t.globals()
+		if !t.isGLSL() {
+			t.matDecls()
+		}
 	}
 	t.mathHelpers()
 	t.intOps()
@@ -1229,10 +1232,9 @@ func (t *text) intrinsic(e *Intrinsic) string {
 				return a[0]
 			}
 			return fmt.Sprintf("as_%s(abs(%s))", t.typ(e.T), a[0])
-		case "Mat4.MulVec":
-			return fmt.Sprintf("fgo_mat4_mulvec(%s, %s)", a[0], a[1])
-		case "Mat4.Mul":
-			return fmt.Sprintf("fgo_mat4_mul(%s, %s)", a[0], a[1])
+		case "Mat.MulVec", "Mat.Mul", "Transpose", "Determinant", "Inverse":
+			i := map[string]int{"Mat.MulVec": 1, "Mat.Mul": 2, "Transpose": 3, "Determinant": 4, "Inverse": 5}[e.Name]
+			return fmt.Sprintf("%s(%s)", matNames(e.Args[0].Type().N)[i], strings.Join(a, ", "))
 		case "AtomicAdd":
 			return fmt.Sprintf("atomic_add(&%s[%s], %s)", resName(e.Args[0].(*Ref).V), a[1], a[2])
 		}
@@ -1287,13 +1289,25 @@ func (t *text) intrinsic(e *Intrinsic) string {
 	switch e.Name {
 	case "Sqrt", "Abs", "Floor", "Ceil", "Trunc", "Fract", "Sign", "Sin", "Cos", "Tan", "Asin", "Acos", "Atan",
 		"Atan2", "Sinh", "Cosh", "Tanh", "Exp", "Exp2", "Log", "Log2", "Pow", "Mod", "Step", "Min", "Max",
-		"Clamp", "Mix", "Length", "Normalize", "Cross", "Distance", "Reflect":
+		"Clamp", "Mix", "Length", "Normalize", "Cross", "Distance", "Reflect", "Transpose", "Determinant":
 		return fmt.Sprintf("%s(%s)", strings.ToLower(e.Name), strings.Join(a, ", "))
+	case "Inverse":
+		if t.isGLSL() {
+			return fmt.Sprintf("inverse(%s)", a[0])
+		}
+		return fmt.Sprintf("%s(%s)", matNames(e.T.N)[5], a[0])
 	case "Vec.Add":
 		return fmt.Sprintf("(%s + %s)", a[0], a[1])
 	case "Vec.Sub":
 		return fmt.Sprintf("(%s - %s)", a[0], a[1])
-	case "Vec.Mul", "Vec.Scale", "Mat4.MulVec", "Mat4.Mul":
+	case "Mat.MulVec":
+		if t.lang == langMSL {
+			// A Vec3 struct field is a packed_float3, which MSL does
+			// not multiply by a matrix.
+			a[1] = t.typ(e.Args[1].Type()) + "(" + a[1] + ")"
+		}
+		return fmt.Sprintf("(%s * %s)", a[0], a[1])
+	case "Vec.Mul", "Vec.Scale", "Mat.Mul":
 		return fmt.Sprintf("(%s * %s)", a[0], a[1])
 	case "Vec.Div":
 		return fmt.Sprintf("(%s / %s)", a[0], a[1])
