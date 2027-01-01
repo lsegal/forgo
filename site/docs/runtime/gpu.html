@@ -205,6 +205,30 @@ func draw(dev *gpu.Device) error {
     <li>Drawing runs on the Metal device only, today.</li>
   </ul>
 
+  <h2 id="gpu-discard">Discard and derivatives in fragment shaders</h2>
+  <p><code>gpu.Discard()</code> drops the fragment: it writes no color and no depth. <code>gpu.Dpdx</code>, <code>gpu.Dpdy</code> and <code>gpu.Fwidth</code> take a <code>float32</code> or a float32 vector and return how fast it changes from one pixel to the next, along the window’s x axis, its y axis, and both (<code>Abs(Dpdx(x)) + Abs(Dpdy(x))</code>). Together they give cutouts, dissolves, even-width lines and smooth edges of procedural shapes:</p>
+  <pre><span style="color:var(--color-neutral-600)">// disk is 1 inside of a circle, with an edge one pixel wide.</span>
+func disk(uv gpu.Vec2[float32]) float32 {
+	d := gpu.Length(uv) - .5
+	return gpu.Clamp(.5-d/gpu.Fwidth(d), 0, 1)
+}
+
+<span style="color:var(--color-accent-2-700);font-weight:600">//fgo:fragment</span>
+func frag(v Vary) gpu.Vec4[float32] {
+	a := disk(v.UV)
+	if a == 0 {
+		gpu.Discard()
+	}
+	return gpu.Vec4[float32]{X: a, W: a}
+}</pre>
+  <ul>
+    <li>Only fragment shaders, and the functions they call, can use them. A vertex shader or a kernel that reaches one, directly or through a helper, is a compile error at the call.</li>
+    <li><code>Discard</code> is not a <code>return</code>: the function still needs one. Whether the code after it runs depends on the backend: WebGPU and Metal go on as a helper invocation, Vulkan (<code>OpKill</code>) and OpenGL stop. Nothing written to a <code>Buffer</code> after a <code>Discard</code> takes effect on any of them; on Metal the compiler skips those writes itself. Do not rely on the code after it running.</li>
+    <li>Derivatives come from the neighboring invocations, so, as WGSL requires, they must be in uniform control flow: not inside an <code>if</code> or <code>for</code>, or after a <code>return</code> or a <code>Discard</code>, whose condition depends on the varyings, <code>FragCoord</code>, data read from a Buffer, a <code>Sample</code>, or anything computed from them. Uniform blocks and constants are fine. The compiler checks this, also through helper functions, the way it checks <code>Barrier</code>. Take the derivatives first and discard after them.</li>
+    <li>The window’s y axis points down, as in <code>FragCoord</code>, on every backend, so <code>Dpdy</code> has the same sign everywhere: the GLSL backend negates OpenGL’s <code>dFdy</code>, whose y axis points up.</li>
+    <li>Run as plain Go, on the CPU or in a test, the derivatives return 0 and <code>Discard</code> panics with a <code>gpu.Discarded</code> value, which a test can <code>recover</code>.</li>
+  </ul>
+
   <h2 id="gpu-backends">Devices and backends</h2>
   <p>Two separate things: the <strong>backends</strong> the compiler generates code in, and the <strong>devices</strong> that can run it from a forgo program.</p>
   <ul>

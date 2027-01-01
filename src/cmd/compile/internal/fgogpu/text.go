@@ -48,6 +48,13 @@ type text struct {
 	atomic map[*Var]bool // WGSL: buffers used atomically
 	tmp    int
 
+	// MSL: the fragment shader can discard and write buffers. Metal may
+	// run the code after discard_fragment and let its writes through, so
+	// the shader tracks whether it discarded in fgo_discarded, which it
+	// passes to every helper, and skips buffer writes after a discard,
+	// as WebGPU requires of its backends.
+	guard bool
+
 	// MSL and OpenCL C: the entry point resources each helper uses, directly or
 	// through its callees, which it takes as extra parameters because
 	// MSL resources are entry point arguments rather than globals.
@@ -68,6 +75,22 @@ func newText(l lang, f *Func) *text {
 				t.atomic[in.Args[0].(*Ref).V] = true
 			}
 		})
+	}
+	if l == langMSL && f.Stage == Fragment {
+		discards, stores := false, false
+		for _, g := range append(append([]*Func(nil), f.Helpers...), f) {
+			walkFunc(g, func(e Expr) {
+				if in, ok := e.(*Intrinsic); ok && in.Name == "Discard" {
+					discards = true
+				}
+			})
+			walkStmts(g.Body, func(s Stmt) {
+				if a, ok := s.(*Assign); ok && storesBuffer(a) {
+					stores = true
+				}
+			})
+		}
+		t.guard = discards && stores
 	}
 	// Helpers come callees first, so each callee's set is complete
 	// before its callers use it.
@@ -131,7 +154,32 @@ func (t *text) resArgs(g *Func, decl bool) []string {
 			out = append(out, "fgo_params")
 		}
 	}
+	if t.guard {
+		if decl {
+			out = append(out, "thread bool& fgo_discarded")
+		} else {
+			out = append(out, "fgo_discarded")
+		}
+	}
 	return out
+}
+
+// storesBuffer reports whether a stores to a buffer parameter.
+func storesBuffer(a *Assign) bool {
+	x := a.LHS
+	for {
+		switch e := x.(type) {
+		case *FieldOf:
+			x = e.X
+			continue
+		case *Index:
+			x = e.X
+			continue
+		case *Ref:
+			return e.V.Res != nil && e.V.Res.Kind == RBuffer
+		}
+		return false
+	}
 }
 
 func (t *text) line(format string, args ...any) {
@@ -464,6 +512,9 @@ func (t *text) function(g *Func) {
 	default:
 		t.entryHeader(g)
 		t.indent++
+		if t.guard {
+			t.line("bool fgo_discarded = false;")
+		}
 		switch t.lang {
 		case langMSL, langCL:
 			// MSL and OpenCL C declare workgroup memory in the kernel's
@@ -664,10 +715,17 @@ func (t *text) stmt(s Stmt) {
 		}
 		t.decl(s.V, init)
 	case *Assign:
+		if t.guard && storesBuffer(s) {
+			t.line("if (!fgo_discarded) { %s; }", t.assign(s))
+			return
+		}
 		t.line("%s;", t.assign(s))
 	case *ExprStmt:
 		if in, ok := s.X.(*Intrinsic); ok && in.Name == "Discard" {
 			if t.lang == langMSL {
+				if t.guard {
+					t.line("fgo_discarded = true;")
+				}
 				t.line("discard_fragment();")
 			} else {
 				t.line("discard;")
@@ -740,7 +798,11 @@ func (t *text) stmt(s Stmt) {
 		}
 		var post []string
 		for _, p := range s.Post {
-			post = append(post, t.assign(p.(*Assign)))
+			a := t.assign(p.(*Assign))
+			if t.guard && storesBuffer(p.(*Assign)) {
+				a = fmt.Sprintf("(fgo_discarded ? void() : void(%s))", a)
+			}
+			post = append(post, a)
 		}
 		t.line("for (; %s; %s) {", cond, strings.Join(post, ", "))
 		t.indent++

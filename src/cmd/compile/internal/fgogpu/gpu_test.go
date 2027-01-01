@@ -442,6 +442,143 @@ func main() {
 }
 `)
 	})
+
+	t.Run("fragment-only", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `package main
+
+import "fgo/gpu"
+
+type V struct{ T float32 }
+
+// edge is lowered for fragOK first, then reused for vertEdge and
+// kernEdge.
+func edge(x float32) float32 { return gpu.Fwidth(x) } // ERROR "gpu.Fwidth is only available in a fragment shader"
+
+func drop() {
+	gpu.Discard() // ERROR "gpu.Discard is only available in a fragment shader"
+}
+
+func vertOnly(x float32) float32 {
+	return gpu.Dpdy(x) // ERROR "gpu.Dpdy is only available in a fragment shader"
+}
+
+//fgo:fragment
+func fragOK(v V) gpu.Vec4[float32] {
+	if v.T < 0 {
+		drop()
+	}
+	return gpu.Vec4[float32]{X: edge(v.T)}
+}
+
+//fgo:vertex
+func vertEdge(pos gpu.Vec2[float32]) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{X: pos.X + vertOnly(pos.Y)}
+}
+
+//fgo:vertex
+func vertDirect(pos gpu.Vec2[float32]) gpu.Vec4[float32] {
+	if pos.X < 0 {
+		gpu.Discard() // ERROR "gpu.Discard is only available in a fragment shader"
+	}
+	return gpu.Vec4[float32]{X: gpu.Fwidth(pos.X)} // ERROR "gpu.Fwidth is only available in a fragment shader"
+}
+
+//fgo:vertex
+func vertHelper(pos gpu.Vec2[float32]) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{X: edge(pos.X)}
+}
+
+//fgo:kernel
+func kernEdge(out gpu.Buffer[float32]) {
+	i := gpu.GlobalInvocationID.X
+	out[i] = edge(out[i])
+	drop()
+}
+
+//fgo:kernel
+func kernDirect(out gpu.Buffer[float32]) {
+	out[0] = gpu.Dpdx(out[0]) // ERROR "gpu.Dpdx is only available in a fragment shader"
+	gpu.Discard() // ERROR "gpu.Discard is only available in a fragment shader"
+}
+
+func main() {}
+`)
+	})
+
+	t.Run("derivative-uniformity", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `package main
+
+import "fgo/gpu"
+
+type V struct {
+	UV gpu.Vec2[float32]
+	T  float32
+}
+
+type U struct{ K float32 }
+
+func slope(x float32) float32 {
+	return gpu.Fwidth(x) // ERROR "gpu.Fwidth takes a derivative from neighboring invocations, so it must be in uniform control flow, but it is not (in slope, called at line 26): the if at line 25 depends on gpu.FragCoord"
+}
+
+//fgo:fragment
+func fragCond(v V, u U, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	a := gpu.Fwidth(v.T) // ok: uniform control flow
+	if u.K > 0 {
+		a += gpu.Dpdx(v.T) // ok: a uniform block is uniform
+	}
+	if v.T > .5 {
+		a += gpu.Dpdx(v.UV.X) // ERROR "gpu.Dpdx takes a derivative from neighboring invocations, so it must be in uniform control flow, but it is not: the if at line 22 depends on the varyings"
+	}
+	if gpu.FragCoord.X > 3 {
+		a += slope(a)
+	}
+	for k := float32(0); k < v.T; k++ {
+		a += gpu.Dpdy(a) // ERROR "the for loop at line 28 depends on the varyings"
+	}
+	if gpu.Sample(tex, samp, v.UV).X > 0 {
+		a += gpu.Dpdy(a) // ERROR "the if at line 31 depends on gpu.Sample's result"
+	}
+	return gpu.Vec4[float32]{X: a}
+}
+
+//fgo:fragment
+func fragKill(v V, u U) gpu.Vec4[float32] {
+	d := gpu.Dpdy(v.T) // ok: before the discard
+	if u.K < 0 {
+		gpu.Discard() // ok: a uniform discard
+	}
+	d += gpu.Dpdy(v.T)
+	if v.T < 0 {
+		gpu.Discard()
+	}
+	d += gpu.Fwidth(v.T) // ERROR "the gpu.Discard at line 45 may have stopped other invocations, because the if at line 44 depends on the varyings"
+	return gpu.Vec4[float32]{X: d}
+}
+
+func main() {}
+`)
+	})
+
+	t.Run("discard-is-not-return", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		src := "package main\n\nimport \"fgo/gpu\"\n\ntype V struct{ T float32 }\n\n//fgo:fragment\nfunc frag(v V) gpu.Vec4[float32] {\n\tgpu.Discard()\n}\n\nfunc main() {}\n"
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module errs\n\ngo 1.27\n"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(src), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		cmd := testenv.Command(t, testenv.GoToolPath(t), "build", "-o", os.DevNull, ".")
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte("main.fgo:10:1: missing return")) {
+			t.Errorf("build: %v, want a missing return error:\n%s", err, out)
+		}
+	})
 }
 
 // TestGPUSharedErrors checks that gpu.Shared is a compile error outside
@@ -880,6 +1017,51 @@ func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	return c
 }
 
+type Vary struct{ UV gpu.Vec2[float32] }
+
+// disk is 1 inside of a circle, with an edge one pixel wide.
+func disk(uv gpu.Vec2[float32]) float32 {
+	d := gpu.Length(uv) - .5
+	return gpu.Clamp(.5-d/gpu.Fwidth(d), 0, 1)
+}
+
+// cut discards the fragment when a is 0, from a helper.
+func cut(a float32) {
+	if a == 0 {
+		gpu.Discard()
+	}
+}
+
+//fgo:fragment
+func cutout(v Vary) gpu.Vec4[float32] {
+	a := disk(v.UV)
+	slope := gpu.Dpdx(v.UV.X) + gpu.Dpdy(v.UV.Y)
+	w := gpu.Fwidth(v.UV).Add(gpu.Dpdx(gpu.Vec2[float32]{a, slope}))
+	w3 := gpu.Dpdy(gpu.Vec3[float32]{a, 1, 2})
+	w4 := gpu.Fwidth(gpu.Vec4[float32]{a, 1, 2, 3})
+	if a == 0 {
+		gpu.Discard()
+	}
+	cut(a - w.X)
+	return gpu.Vec4[float32]{X: a, Y: slope + w.Y + w3.Z + w4.W, W: a}
+}
+
+func mark(marks gpu.Buffer[uint32], i uint32) { marks[i] = 1 }
+
+// marked writes buffers after it may have discarded, which no backend
+// lets through.
+//
+//fgo:fragment
+func marked(v Vary, marks gpu.Buffer[uint32]) gpu.Vec4[float32] {
+	cut(v.UV.X)
+	marks[0] = 2
+	mark(marks, 1)
+	for i := uint32(2); i < 4; marks[i] = 3 {
+		i++
+	}
+	return gpu.Vec4[float32]{X: v.UV.Y}
+}
+
 func check(cond bool, format string, args ...any) {
 	if !cond {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -1094,6 +1276,18 @@ func main() {
 	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
+	dump("cutout", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(cutout, b) })
+	dump("marked", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(marked, b) })
+	// On the CPU, derivatives are 0 and Discard panics with gpu.Discarded.
+	check(gpu.Dpdx(float32(3)) == 0 && gpu.Fwidth(gpu.Vec2[float32]{1, 2}) == gpu.Vec2[float32]{}, "cpu: derivatives are not 0")
+	func() {
+		defer func() {
+			_, ok := recover().(gpu.Discarded)
+			check(ok, "cpu: gpu.Discard did not panic with gpu.Discarded")
+		}()
+		cut(0)
+		check(false, "cpu: gpu.Discard returned")
+	}()
 	entry, _ := gpu.EntryPoint(mix)
 	check(entry == "fgo_mix", "entry point %q", entry)
 	wx, wy, wz, _ := gpu.WorkgroupSize(mix)
@@ -1135,7 +1329,12 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("CUDA did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"cutout", "frag"}, {"marked", "frag"}}
+	// Metal may let writes after discard_fragment through, so marked
+	// skips them itself.
+	if msl, err := os.ReadFile(filepath.Join(dir, "marked.metal")); err != nil || bytes.Count(msl, []byte("if (!fgo_discarded) {")) != 2 || !bytes.Contains(msl, []byte("(fgo_discarded ? void() : void(")) {
+		t.Errorf("marked.metal does not skip buffer writes after a discard: %v\n%s", err, msl)
+	}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
 		if err != nil {
@@ -1211,6 +1410,7 @@ const renderProgram = `package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"sync"
@@ -1252,6 +1452,28 @@ func texVert(pos gpu.Vec2[float32], uv gpu.Vec2[float32], xf Transform) (gpu.Vec
 //fgo:fragment
 func texFrag(v Textured, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	return gpu.Sample(tex, samp, v.UV)
+}
+
+type Disk struct{ UV gpu.Vec2[float32] }
+
+//fgo:vertex
+func diskVert(pos gpu.Vec2[float32], xf Transform) (gpu.Vec4[float32], Disk) {
+	return place(pos, xf), Disk{pos.Sub(gpu.Vec2[float32]{0.5, 0.5})}
+}
+
+// diskFrag draws a disk of radius 0.4 and discards the fragments outside
+// of it. Its color holds the derivatives of the UV, scaled so that one
+// pixel's change is 0.25 around 0.5.
+//
+//fgo:fragment
+func diskFrag(v Disk) gpu.Vec4[float32] {
+	dx := gpu.Dpdx(v.UV.X) * size / 4
+	dy := gpu.Dpdy(v.UV.Y) * size / 4
+	w := gpu.Fwidth(v.UV.X) * size / 4
+	if gpu.Length(v.UV) > 0.4 {
+		gpu.Discard()
+	}
+	return gpu.Vec4[float32]{0.5 + dx, 0.5 + dy, w, 1}
 }
 
 const size = 32
@@ -1385,6 +1607,40 @@ func main() {
 	for f := range failures {
 		check(false, "metal: concurrent draw: %s", f)
 	}
+
+	// A round cutout: the pixels outside the disk keep the target's
+	// color. The quad's v grows upward, and the window's y axis points
+	// down, so Dpdy of v is negative.
+	cutout, err := gpu.NewPipeline(diskVert, diskFrag)
+	check(err == nil, "NewPipeline: %v", err)
+	disk := gpu.NewTarget(size, size)
+	disk.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
+	err = cutout.Draw(dev, disk, len(square),
+		gpu.VertexArgs(diskVert, square, Transform{Scale: gpu.Vec2[float32]{2, 2}, Offset: gpu.Vec2[float32]{-1, -1}}),
+		gpu.FragmentArgs(diskFrag))
+	check(err == nil, "metal: drawing the disk: %v", err)
+	inside, outside := 0, 0
+	for y := range size {
+		for x := range size {
+			u, v := (float64(x)+0.5)/size-0.5, 0.5-(float64(y)+0.5)/size
+			got := disk.Pix[4*(y*size+x):][:4]
+			want := [4]byte{0, 0, 255, 255}
+			switch r := math.Hypot(u, v); {
+			case r < 0.38:
+				want = [4]byte{unorm(0.75), unorm(0.25), unorm(0.25), 255}
+				inside++
+			case r > 0.42:
+				outside++
+			default:
+				continue // the edge
+			}
+			for c := range 4 {
+				d := int(got[c]) - int(want[c])
+				check(d >= -2 && d <= 2, "metal: disk pixel (%d, %d) = %v, want %v", x, y, got, want)
+			}
+		}
+	}
+	check(inside > 300 && outside > 300, "metal: disk: %d pixels inside, %d outside", inside, outside)
 
 	err = shaded.Draw(gpu.CPU(), target, 3, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
 	check(err != nil && err.Error() == "gpu: cpu cannot run shaders", "CPU draw: %v", err)

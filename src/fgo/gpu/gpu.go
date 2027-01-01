@@ -36,9 +36,10 @@
 // variables, if, for, break, continue and return; arithmetic, comparison
 // and logical operators, conversions between numeric types, field
 // selection and indexing; Vec and Mat methods; the functions of this
-// package (Sqrt, Min, Dot, Barrier, AtomicAdd, Sample, ...); and the
-// built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
-// VertexIndex and FragCoord. Package constants are folded in.
+// package (Sqrt, Min, Dot, Barrier, AtomicAdd, Sample, Discard, Dpdx,
+// Fwidth, ...); and the built-in inputs GlobalInvocationID,
+// LocalInvocationID, WorkgroupID, VertexIndex and FragCoord. Package
+// constants are folded in.
 //
 // Anything that needs the Go runtime is a compile error at the line that
 // uses it: allocation (make, new, append, &x, slices other than Buffer),
