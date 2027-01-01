@@ -1715,7 +1715,11 @@ func main() {
   `LocalInvocationID`, data read from a `Buffer` or `Shared`, or values
   derived from them), also through helper functions. It follows WGSL's
   uniformity rules, which WebGPU enforces and which on other backends
-  avoid hangs and wrong results.
+  avoid hangs and wrong results. `gpu.Sample` follows the same rule in a
+  fragment shader, because it picks the texture's mip level from
+  neighboring fragments: sampling under a condition on the varyings,
+  `FragCoord`, `FrontFacing`, or data read from a buffer or texture is a compile error
+  (conditions on uniform structs are fine), so sample before the `if`.
 - **Shaders.** A vertex shader's scalar and vector parameters are its
   attributes. Its struct parameters are uniform blocks, and its `Buffer`,
   `Texture2D` and `Sampler` parameters are resources. It returns the clip
@@ -1726,6 +1730,15 @@ func main() {
   shader's, that's a compile error, not a pipeline creation failure.
   `Pipeline.Compile(dev)` compiles both shaders with the device's own
   compiler.
+- **Shader inputs and outputs.** Varyings can be `float32`, `int32`,
+  `uint32` and vectors of them. Integer varyings are flat: every fragment
+  of a triangle gets its first vertex's value. A float varying tagged
+  `gpu:"flat"` is flat too, and it must be flat in both shaders of a
+  pipeline. Vertex shaders read `gpu.VertexIndex` and `gpu.InstanceIndex`,
+  fragment shaders `gpu.FragCoord` and `gpu.FrontFacing`. A fragment
+  shader returns its color, or a struct whose `gpu.Vec4[float32]` fields
+  are color outputs (locations 0, 1, ...) and whose one `float32` field
+  tagged `gpu:"depth"` replaces the fragment's depth.
 - **Drawing.** `p.Draw(dev, target, n, gpu.VertexArgs(vert, ...),
   gpu.FragmentArgs(frag, ...))` draws `n` vertices as triangles into a
   `gpu.Target`, an offscreen RGBA8 image in Go memory (`gpu.NewTarget(w,
@@ -1735,8 +1748,10 @@ func main() {
   vertex, and uniform structs, buffers, textures (`gpu.NewTexture2D`)
   and samplers (`gpu.Sampler{Filter: gpu.Linear, Address: gpu.Repeat}`)
   take a value of exactly their parameter's type. Successive draws into
-  one target accumulate. Drawing runs on the Metal device; the CPU
-  device can't run shaders.
+  one target accumulate. `p.DrawInstances(dev, target, n, instances,
+  ...)` draws the vertices `instances` times. Drawing runs on the Metal
+  device; the CPU device can't run shaders. A target has one color and
+  no depth, so only color output 0 reaches it.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,

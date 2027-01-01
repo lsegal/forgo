@@ -597,6 +597,12 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   `WorkgroupID` and constants are uniform. The compiler checks this
   (WGSL's rules), also through helpers: put the barrier before an early
   `return`, as in `if i >= n { return }`.
+- `gpu.Sample` in a fragment shader must be in uniform control flow too
+  (its mip level comes from neighboring fragments): not under a
+  condition, or after a `return`, that depends on the varyings,
+  `FragCoord`, `FrontFacing`, or data read from a `Buffer` or with `Sample`. Uniform
+  struct parameters are uniform. Sample before the `if` and use the
+  result inside it.
 - Use `gpu.CPU()` in tests: it runs kernels as plain Go on any machine.
   It refuses kernels that call `gpu.Barrier` or use `gpu.Shared`, so test
   those on Metal.
@@ -609,6 +615,14 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   attribute of type `T` takes a `gpu.Buffer[T]`, every other parameter a
   value of exactly its type (`gpu.NewTexture2D`, `gpu.Sampler{...}`,
   uniform structs), and the fragment shader's varyings take nothing.
+- Varyings can be `float32`, `int32`, `uint32` and vectors of them.
+  Integer varyings are never interpolated (flat); tag a float field
+  `gpu:"flat"` to make it flat too, in both shaders. Vertex shaders read
+  `gpu.InstanceIndex` (draw instances with `p.DrawInstances(dev, target,
+  n, instances, ...)`), fragment shaders `gpu.FrontFacing`. A fragment
+  shader may return a struct: each `gpu.Vec4[float32]` field is a color
+  output (locations 0, 1, ... in field order) and one `float32` field
+  tagged `gpu:"depth"` is the depth.
 - Only reach for this for real data-parallel work. Plain Go stays the
   default for everything else.
 
@@ -928,9 +942,9 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   WGSL then use the global resource; MSL, OpenCL C and PTX pass each
   buffer (and the params block, or in PTX the buffer's length, for
   `len`) that a helper uses as an extra parameter. `uniform.go` checks
-  that every `gpu.Barrier` a kernel reaches, directly or through
-  helpers, is in uniform control flow, following WGSL's uniformity rules
-  over the IR (positions come from `compiler.pos`). Tests are in
+  that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` a
+  fragment shader reaches, directly or through helpers, is in uniform
+  control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in
   `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
   Metal, Vulkan and WebGPU devices and checks the output with `spirv-val`,
