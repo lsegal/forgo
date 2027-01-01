@@ -31,8 +31,19 @@ const (
 	KArray        // Elem, N elements
 	KStruct       // Fields
 	KBuffer       // storage buffer of Elem
-	KTexture      // 2D float4 texture
-	KSampler
+	KTexture      // N: its TexDim
+	KSampler      // N: 1 for a comparison sampler
+)
+
+// TexDim is the dimensionality of a texture type.
+type TexDim int
+
+const (
+	Tex2D      TexDim = iota // gpu.Texture2D
+	Tex2DArray               // gpu.Texture2DArray
+	TexCube                  // gpu.TextureCube
+	Tex3D                    // gpu.Texture3D
+	TexDepth2D               // gpu.DepthTexture2D
 )
 
 // Type is a GPU type. Types are interned: equal types are the same
@@ -78,9 +89,22 @@ var (
 	tUint  = &Type{Kind: KUint}
 	tFloat = &Type{Kind: KFloat}
 	tMat   = &Type{Kind: KMat}
-	tTex   = &Type{Kind: KTexture}
+	tTex   = &Type{Kind: KTexture, N: int(Tex2D)}
 	tSamp  = &Type{Kind: KSampler}
+	tCSamp = &Type{Kind: KSampler, N: 1}
+
+	// texTypes holds the texture type of each TexDim.
+	texTypes = [...]*Type{
+		Tex2D:      tTex,
+		Tex2DArray: {Kind: KTexture, N: int(Tex2DArray)},
+		TexCube:    {Kind: KTexture, N: int(TexCube)},
+		Tex3D:      {Kind: KTexture, N: int(Tex3D)},
+		TexDepth2D: {Kind: KTexture, N: int(TexDepth2D)},
+	}
 )
+
+// Dim returns the dimensionality of a texture type.
+func (t *Type) Dim() TexDim { return TexDim(t.N) }
 
 // Stage is the stage of a GPU entry point.
 type Stage int
@@ -132,6 +156,11 @@ type Resource struct {
 	Var     *Var  // the parameter (nil for RParams)
 	Type    *Type // RBuffer: element type; RUniform, RParams: block struct
 	Index   int   // RBuffer: its index among the buffers, for its length
+
+	// RTexture of a gpu.DepthTexture2D: whether the entry point compares
+	// its depths (SampleCompare) or reads them. GLSL declares it as a
+	// sampler2DShadow or a sampler2D accordingly, and it cannot be both.
+	Compare, Read bool
 }
 
 // InKind is the kind of an Input.

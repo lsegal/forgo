@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"go/constant"
 	"math"
+	"strings"
 
 	"cmd/compile/internal/syntax"
 )
@@ -76,6 +77,11 @@ const (
 	opCompositeExtract     = 81
 	opSampledImage         = 86
 	opImageSampleImplicit  = 87
+	opImageSampleExplicit  = 88
+	opImageSampleDrefImpl  = 89
+	opImageSampleDrefExpl  = 90
+	opImageFetch           = 95
+	opImageQuerySizeLod    = 103
 	opConvertFToU          = 109
 	opConvertFToS          = 110
 	opConvertSToF          = 111
@@ -186,6 +192,7 @@ type spv struct {
 	annot, types, funcs []uint32
 	iface               []uint32
 	glsl                uint32
+	imageQuery          bool // uses OpImageQuerySizeLod
 
 	typeIDs  map[string]uint32
 	constIDs map[string]uint32
@@ -305,9 +312,21 @@ func (s *spv) typeOf(t *Type, laid bool) uint32 {
 		})
 	case KTexture:
 		f := s.typ(tFloat)
-		return s.typeOnce("image2d", func(id uint32) {
-			// Sampled Type, Dim 2D, Depth 0, Arrayed 0, MS 0, Sampled 1, Format Unknown
-			emit(&s.types, opTypeImage, id, f, 1, 0, 0, 0, 1, 0)
+		// Dim 2D, 3D or Cube; Depth; Arrayed.
+		dim, depth, arrayed := uint32(1), uint32(0), uint32(0)
+		switch t.Dim() {
+		case Tex2DArray:
+			arrayed = 1
+		case TexCube:
+			dim = 3
+		case Tex3D:
+			dim = 2
+		case TexDepth2D:
+			depth = 1
+		}
+		return s.typeOnce(typeKey(t), func(id uint32) {
+			// Sampled Type, Dim, Depth, Arrayed, MS 0, Sampled 1, Format Unknown
+			emit(&s.types, opTypeImage, id, f, dim, depth, arrayed, 0, 1, 0)
 		})
 	case KSampler:
 		return s.typeOnce("sampler", func(id uint32) { emit(&s.types, opTypeSampler, id) })
@@ -508,6 +527,9 @@ func (s *spv) module() []uint32 {
 
 	var head []uint32
 	emit(&head, opCapability, 1) // Shader
+	if s.imageQuery {
+		emit(&head, opCapability, 50) // ImageQuery
+	}
 	emit(&head, opExtInstImport, append([]uint32{s.glsl}, strWords("GLSL.std.450")...)...)
 	emit(&head, opMemoryModel, 0, 1) // Logical GLSL450
 	model := map[Stage]uint32{Kernel: 5, Vertex: 0, Fragment: 4}[f.Stage]
@@ -1083,6 +1105,9 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		combined := s.op(opSampledImage, si, img, smp)
 		return s.op(opImageSampleImplicit, s.typ(e.T), combined, s.expr(e.Args[2]))
 	}
+	if strings.HasPrefix(e.Name, "Tex.") {
+		return s.texRead(e)
+	}
 	var args []uint32
 	for _, a := range e.Args {
 		args = append(args, s.expr(a))
@@ -1174,4 +1199,83 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		return s.op(opMatrixTimesMatrix, t, args...)
 	}
 	panic("fgogpu: no SPIR-V for intrinsic " + e.Name)
+}
+
+// texRead returns a read of a texture other than a Texture2D, the
+// intrinsic e.
+func (s *spv) texRead(e *Intrinsic) uint32 {
+	tt := e.Args[0].Type()
+	img := s.load(s.typ(tt), s.resVars[e.Args[0].(*Ref).V.Res])
+	op := strings.TrimPrefix(e.Name, "Tex.")
+	vec := func(n int, elem *Type) *Type { return &Type{Kind: KVec, Elem: elem, N: n} }
+	lodOperand := uint32(0x2) // ImageOperands Lod
+	switch op {
+	case "Dimensions", "Layers":
+		s.imageQuery = true
+		n := 2
+		if tt.Dim() == Tex3D || tt.Dim() == Tex2DArray {
+			n = 3
+		}
+		lod := s.constInt(0)
+		if op == "Dimensions" {
+			lod = s.expr(e.Args[1])
+		}
+		size := s.op(opImageQuerySizeLod, s.typ(vec(n, tInt)), img, lod)
+		switch {
+		case op == "Layers":
+			return s.op(opCompositeExtract, s.typ(tInt), size, 2)
+		case tt.Dim() == Tex2DArray:
+			x := s.op(opCompositeExtract, s.typ(tInt), size, 0)
+			y := s.op(opCompositeExtract, s.typ(tInt), size, 1)
+			return s.op(opCompositeConstruct, s.typ(e.T), x, y)
+		}
+		return size
+	case "Load":
+		coord := s.expr(e.Args[1])
+		level := s.expr(e.Args[len(e.Args)-1])
+		if tt.Dim() == Tex2DArray {
+			x := s.op(opCompositeExtract, s.typ(tInt), coord, 0)
+			y := s.op(opCompositeExtract, s.typ(tInt), coord, 1)
+			coord = s.op(opCompositeConstruct, s.typ(vec(3, tInt)), x, y, s.expr(e.Args[2]))
+		}
+		texel := s.op(opImageFetch, s.typ(vec(4, tFloat)), img, coord, lodOperand, level)
+		if tt.Dim() == TexDepth2D {
+			return s.op(opCompositeExtract, s.typ(tFloat), texel, 0)
+		}
+		return texel
+	}
+	// The sampling reads combine the image with its sampler.
+	smp := s.load(s.typ(e.Args[1].Type()), s.resVars[e.Args[1].(*Ref).V.Res])
+	imgType := s.typ(tt)
+	si := s.typeOnce("sampled "+typeKey(tt), func(id uint32) { emit(&s.types, opTypeSampledImage, id, imgType) })
+	combined := s.op(opSampledImage, si, img, smp)
+	coord := s.expr(e.Args[2])
+	if tt.Dim() == Tex2DArray {
+		// The layer is the last coordinate, as a float.
+		x := s.op(opCompositeExtract, s.typ(tFloat), coord, 0)
+		y := s.op(opCompositeExtract, s.typ(tFloat), coord, 1)
+		layer := s.op(opConvertSToF, s.typ(tFloat), s.expr(e.Args[3]))
+		coord = s.op(opCompositeConstruct, s.typ(vec(3, tFloat)), x, y, layer)
+	}
+	switch op {
+	case "SampleCompare":
+		return s.op(opImageSampleDrefImpl, s.typ(tFloat), combined, coord, s.expr(e.Args[3]))
+	case "SampleCompareLevel":
+		zero := s.constant(tFloat, constant.MakeFloat64(0))
+		return s.op(opImageSampleDrefExpl, s.typ(tFloat), combined, coord, s.expr(e.Args[3]), lodOperand, zero)
+	}
+	var texel uint32
+	if op == "SampleLevel" {
+		level := s.expr(e.Args[len(e.Args)-1])
+		if tt.Dim() == TexDepth2D {
+			level = s.op(opConvertSToF, s.typ(tFloat), level)
+		}
+		texel = s.op(opImageSampleExplicit, s.typ(vec(4, tFloat)), combined, coord, lodOperand, level)
+	} else {
+		texel = s.op(opImageSampleImplicit, s.typ(vec(4, tFloat)), combined, coord)
+	}
+	if tt.Dim() == TexDepth2D {
+		return s.op(opCompositeExtract, s.typ(tFloat), texel, 0)
+	}
+	return texel
 }
