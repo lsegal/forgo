@@ -2081,6 +2081,13 @@ func (l *fn) texRead(x *syntax.CallExpr, name, goName string, args []Expr, goRes
 		}
 	}
 	tex := args[0].(*Ref).V.Res
+	// texExpr returns the texture argument's syntax.
+	texExpr := func() syntax.Expr {
+		if sel, ok := syntax.Unparen(x.Fun).(*syntax.SelectorExpr); ok && strings.Contains(goName, ".") {
+			return sel.X
+		}
+		return x.ArgList[0]
+	}
 	switch name {
 	case "Tex.Sample", "Tex.SampleCompare":
 		if l.entry.Stage != Fragment {
@@ -2093,7 +2100,7 @@ func (l *fn) texRead(x *syntax.CallExpr, name, goName string, args []Expr, goRes
 		switch {
 		case name == "Tex.Dimensions":
 		case compare && tex.Read, !compare && tex.Compare:
-			c.errorf(x.Pos(), "%s: shader %s both compares and reads the depths of %s; OpenGL binds one kind of sampler to a texture, so pass the depth texture twice, as two parameters", call, l.entry.GoName, tex.Var.Name)
+			c.errorf(x.Pos(), "%s: shader %s both compares and reads the depths of %s; OpenGL binds one kind of sampler to a texture, so pass the depth texture twice, as two parameters", call, l.entry.GoName, syntax.String(texExpr()))
 			return nil
 		case compare:
 			tex.Compare = true

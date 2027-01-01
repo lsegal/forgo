@@ -127,26 +127,26 @@ func check(cond bool, format string, args ...any) {
 	}
 }
 
-func dump(name, ext string, fn any) {
+func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
 	for b, file := range files {
-		src, err := gpu.Source(fn, b)
+		src, err := source(b)
 		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
 		check(os.WriteFile(file, []byte(src), 0o666) == nil, "write %s", file)
 	}
 }
 
 func main() {
-	dump("exampleVert", "vert", exampleVert)
-	dump("frag", "frag", frag)
-	dump("cover", "vert", cover)
-	dump("arrayFrag", "frag", arrayFrag)
-	dump("cubeFrag", "frag", cubeFrag)
-	dump("volFrag", "frag", volFrag)
-	dump("shadowFrag", "frag", shadowFrag)
-	dump("depthFrag", "frag", depthFrag)
-	dump("probeVert", "vert", probeVert)
-	dump("probeFrag", "frag", probeFrag)
+	dump("exampleVert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(exampleVert, b) })
+	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
+	dump("cover", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(cover, b) })
+	dump("arrayFrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(arrayFrag, b) })
+	dump("cubeFrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(cubeFrag, b) })
+	dump("volFrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(volFrag, b) })
+	dump("shadowFrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(shadowFrag, b) })
+	dump("depthFrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(depthFrag, b) })
+	dump("probeVert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(probeVert, b) })
+	dump("probeFrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(probeFrag, b) })
 
 	var pix []byte
 	for l := range 3 {
@@ -215,21 +215,22 @@ func main() {
 			}
 		}
 	}
-	pipe := func(vert, frag any) *gpu.Pipeline {
-		p, err := gpu.NewPipeline(vert, frag)
+	pipe := func(p *gpu.Pipeline, err error) *gpu.Pipeline {
 		check(err == nil, "NewPipeline: %v", err)
 		return p
 	}
-	draw("arrayFrag", pipe(cover, arrayFrag), gpu.VertexArgs(cover, square), gpu.FragmentArgs(arrayFrag, layers, nearest), [4]byte{50, 60, 25, 255})
-	draw("cubeFrag", pipe(cover, cubeFrag), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, sky, nearest), [4]byte{160, 40, 8, 255})
-	draw("volFrag", pipe(cover, volFrag), gpu.VertexArgs(cover, square), gpu.FragmentArgs(volFrag, fog, nearest), [4]byte{120, 60, 66, 255})
-	draw("shadowFrag", pipe(cover, shadowFrag), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, cs), [4]byte{255, 0, 128, 255})
-	draw("depthFrag", pipe(cover, depthFrag), gpu.VertexArgs(cover, square), gpu.FragmentArgs(depthFrag, shadow, nearest), [4]byte{255, 128, 191, 128})
-	draw("probe", pipe(probeVert, probeFrag), gpu.VertexArgs(probeVert, square, layers, sky, fog, shadow, cs, nearest), gpu.FragmentArgs(probeFrag), [4]byte{90, 175, 120, 255})
+	// The example of issue #252 compiles with Metal's own compiler.
+	check(pipe(gpu.NewPipeline(exampleVert, frag)).Compile(dev) == nil, "metal: compiling exampleVert and frag")
+	draw("arrayFrag", pipe(gpu.NewPipeline(cover, arrayFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(arrayFrag, layers, nearest), [4]byte{50, 60, 25, 255})
+	draw("cubeFrag", pipe(gpu.NewPipeline(cover, cubeFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, sky, nearest), [4]byte{160, 40, 8, 255})
+	draw("volFrag", pipe(gpu.NewPipeline(cover, volFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(volFrag, fog, nearest), [4]byte{120, 60, 66, 255})
+	draw("shadowFrag", pipe(gpu.NewPipeline(cover, shadowFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, cs), [4]byte{255, 0, 128, 255})
+	draw("depthFrag", pipe(gpu.NewPipeline(cover, depthFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(depthFrag, shadow, nearest), [4]byte{255, 128, 191, 128})
+	draw("probe", pipe(gpu.NewPipeline(probeVert, probeFrag)), gpu.VertexArgs(probeVert, square, layers, sky, fog, shadow, cs, nearest), gpu.FragmentArgs(probeFrag), [4]byte{90, 175, 120, 255})
 	// Greater fails where LessEqual passed.
-	draw("shadowFrag Greater", pipe(cover, shadowFrag), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, gpu.ComparisonSampler{Compare: gpu.Greater}), [4]byte{0, 255, 0, 255})
+	draw("shadowFrag Greater", pipe(gpu.NewPipeline(cover, shadowFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, gpu.ComparisonSampler{Compare: gpu.Greater}), [4]byte{0, 255, 0, 255})
 
-	err = pipe(cover, cubeFrag).Draw(dev, gpu.NewTarget(2, 2), len(square), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, gpu.TextureCube{}, nearest))
+	err = pipe(gpu.NewPipeline(cover, cubeFrag)).Draw(dev, gpu.NewTarget(2, 2), len(square), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, gpu.TextureCube{}, nearest))
 	check(err != nil && err.Error() == "gpu: parameter 0 of cubeFrag needs a texture made by NewTextureCube", "draw without a cube map: %v", err)
 	fmt.Println("textures: ok")
 }
@@ -295,7 +296,7 @@ func vertShadow(pos gpu.Vec2[float32], d gpu.DepthTexture2D, cs gpu.ComparisonSa
 //fgo:fragment
 func both(d gpu.DepthTexture2D, s gpu.Sampler, cs gpu.ComparisonSampler) gpu.Vec4[float32] {
 	c := gpu.SampleCompare(d, cs, gpu.Vec2[float32]{0, 0}, 0.5)
-	r := d.Sample(s, gpu.Vec2[float32]{0, 0}) // ERROR "shader both both compares and reads the depths of d"
+	r := d.Sample(s, gpu.Vec2[float32]{0, 0}) // ERROR "the DepthTexture2D method Sample: shader both both compares and reads the depths of d;"
 	return gpu.Vec4[float32]{c, r, 0, 1}
 }
 
