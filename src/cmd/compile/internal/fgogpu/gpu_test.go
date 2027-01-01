@@ -1637,3 +1637,186 @@ func TestGPURender(t *testing.T) {
 		t.Skipf("no device draws: %s", out)
 	}
 }
+
+// depthProgram draws a near quad over the left half of a 16×16 target
+// and a far quad over all of it, in both orders, on every device that
+// draws (Metal, Vulkan and WebGPU). It
+// checks that with a depth buffer and a depth test the near quad hides
+// the far one whatever the order, and that without a depth buffer, or
+// with depth off, the later quad covers the earlier one as before. It
+// also checks the depth values written, and a test without writes and
+// writes without a test. It prints "<device>: depth ok" for each device
+// that drew.
+const depthProgram = `package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"fgo/gpu"
+)
+
+type Flat struct{ Color gpu.Vec3[float32] }
+
+//fgo:vertex
+func depthVert(pos gpu.Vec3[float32], color gpu.Vec3[float32]) (gpu.Vec4[float32], Flat) {
+	return gpu.Vec4[float32]{pos.X, pos.Y, pos.Z, 1}, Flat{color}
+}
+
+//fgo:fragment
+func depthFrag(v Flat) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{v.Color.X, v.Color.Y, v.Color.Z, 1}
+}
+
+const size = 16
+
+func check(cond bool, format string, args ...any) {
+	if !cond {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		os.Exit(1)
+	}
+}
+
+// quad returns the two triangles covering clip-space x from x0 to x1 and
+// all of y at depth z, and their color c.
+func quad(x0, x1, z float32, c gpu.Vec3[float32]) (gpu.Buffer[gpu.Vec3[float32]], gpu.Buffer[gpu.Vec3[float32]]) {
+	pos := gpu.Buffer[gpu.Vec3[float32]]{{x0, -1, z}, {x1, -1, z}, {x1, 1, z}, {x0, -1, z}, {x1, 1, z}, {x0, 1, z}}
+	colors := gpu.NewBuffer[gpu.Vec3[float32]](len(pos))
+	for i := range colors {
+		colors[i] = c
+	}
+	return pos, colors
+}
+
+var (
+	red   = [4]byte{255, 0, 0, 255}
+	green = [4]byte{0, 255, 0, 255}
+	blue  = [4]byte{0, 0, 255, 255}
+)
+
+func main() {
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}} {
+		dev, err := d.open()
+		if err != nil {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		if !depthOn(d.name, dev) {
+			continue
+		}
+		fmt.Printf("%s: depth ok\n", d.name)
+	}
+}
+
+// depthOn runs the checks on dev, reporting false if it cannot draw.
+func depthOn(devName string, dev *gpu.Device) bool {
+	p, err := gpu.NewPipeline(depthVert, depthFrag)
+	check(err == nil, "NewPipeline: %v", err)
+	nearPos, nearColors := quad(-1, 0, 0.25, gpu.Vec3[float32]{1, 0, 0})
+	farPos, farColors := quad(-1, 1, 0.75, gpu.Vec3[float32]{0, 1, 0})
+	near := func(t *gpu.Target) error {
+		return p.Draw(dev, t, 6, gpu.VertexArgs(depthVert, nearPos, nearColors), gpu.FragmentArgs(depthFrag))
+	}
+	far := func(t *gpu.Target) error {
+		return p.Draw(dev, t, 6, gpu.VertexArgs(depthVert, farPos, farColors), gpu.FragmentArgs(depthFrag))
+	}
+	if err := near(gpu.NewTarget(1, 1)); err != nil && strings.HasSuffix(err.Error(), "cannot run shaders") {
+		fmt.Printf("%s: %v\n", devName, err)
+		return false
+	}
+	// draw draws the quads in the given order into a new target, with a
+	// depth buffer cleared to clear unless clear is negative.
+	draw := func(name string, clear float32, order ...func(*gpu.Target) error) *gpu.Target {
+		t := gpu.NewTarget(size, size)
+		t.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
+		if clear >= 0 {
+			t.ClearDepth(clear)
+		}
+		for _, f := range order {
+			err := f(t)
+			check(err == nil, "%s: %s: %v", devName, name, err)
+		}
+		return t
+	}
+	// expect checks that the left half of t is left and the right half
+	// right, in color and, when t has a depth buffer, in depth.
+	expect := func(name string, t *gpu.Target, left, right [4]byte, leftDepth, rightDepth float32) {
+		for y := range size {
+			for x := range size {
+				want, wantDepth := left, leftDepth
+				if x >= size/2 {
+					want, wantDepth = right, rightDepth
+				}
+				i := y*size + x
+				got := [4]byte(t.Pix[4*i:][:4])
+				check(got == want, "%s: %s: pixel (%d, %d) = %v, want %v", devName, name, x, y, got, want)
+				if t.Depth != nil {
+					d := t.Depth[i] - wantDepth
+					check(d > -1e-6 && d < 1e-6, "%s: %s: depth (%d, %d) = %v, want %v", devName, name, x, y, t.Depth[i], wantDepth)
+				}
+			}
+		}
+	}
+
+	p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}
+	expect("near then far", draw("near then far", 1, near, far), red, green, 0.25, 0.75)
+	expect("far then near", draw("far then near", 1, far, near), red, green, 0.25, 0.75)
+	expect("no depth buffer, near then far", draw("no depth buffer", -1, near, far), green, green, 0, 0)
+	expect("no depth buffer, far then near", draw("no depth buffer", -1, far, near), red, green, 0, 0)
+	p.Depth.Compare = gpu.Greater
+	expect("greater, near then far", draw("greater", 0, near, far), green, green, 0.75, 0.75)
+	expect("greater, far then near", draw("greater", 0, far, near), green, green, 0.75, 0.75)
+	expect("greater than the far plane", draw("greater than 1", 1, near, far), blue, blue, 1, 1)
+	p.Depth.Compare = gpu.Less
+	p.Depth.Write = false
+	expect("test without write", draw("test without write", 0.5, near, far), red, blue, 0.5, 0.5)
+	p.Depth = gpu.Depth{Write: true}
+	expect("write without test", draw("write without test", 1, near, far), green, green, 0.75, 0.75)
+	p.Depth = gpu.Depth{}
+	expect("depth off", draw("depth off", 1, far, near), red, green, 1, 1)
+	expect("depth off", draw("depth off", 1, near, far), green, green, 1, 1)
+
+	t := gpu.NewTarget(size, size)
+	t.Depth = make([]float32, 3)
+	err = near(t)
+	check(err != nil && err.Error() == "gpu: Draw needs a target whose Depth is nil or holds W*H values", "%s: short depth buffer: %v", devName, err)
+	return true
+}
+`
+
+// TestGPUDepth builds and runs depthProgram, which draws with a depth
+// buffer and depth settings on each of the Metal and Vulkan devices there
+// are. FORGO_GPU_REQUIRE_METAL (on darwin/arm64) and
+// FORGO_GPU_REQUIRE_VULKAN make a device that did not draw an error.
+// TestGPUDepthWebGPU runs it on WebGPU.
+func TestGPUDepth(t *testing.T) {
+	testenv.MustHaveGoRun(t)
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gpudepth\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(depthProgram), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "run", ".")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" && !bytes.Contains(out, []byte("metal: depth ok")) {
+		t.Errorf("Metal did not draw with depth")
+	}
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && !bytes.Contains(out, []byte("vulkan: depth ok")) {
+		t.Errorf("Vulkan did not draw with depth")
+	}
+	if !bytes.Contains(out, []byte("depth ok")) {
+		t.Skipf("no device draws: %s", out)
+	}
+}
