@@ -572,19 +572,25 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   are `gpu.NewPipeline`, `gpu.VertexArgs`, `gpu.FragmentArgs`,
   `gpu.Source`, `gpu.EntryPoint` and `gpu.WorkgroupSize`.
 - GPU code is a restricted subset: `bool`/`int32`/`uint32`/`float32`
-  (plus `int`/`uint` as 32-bit), `gpu.Vec2/3/4`, `gpu.Mat4`, arrays and
+  (plus `int`/`uint` as 32-bit), `gpu.Vec2/3/4`, `gpu.Mat2/3/4`, arrays and
   structs of those, `if`, `for`, and plain same-package helper functions
   with at most one result. Helpers can take `gpu.Buffer[T]` parameters
   that the entry point passes through. Vector math goes through methods (`v.Add(w)`,
   `v.Scale(s)`, `m.MulVec(v)`), because Go has no operator overloading.
+  The `gpu` math functions (`gpu.Sin`, `gpu.Fract`, `gpu.Smoothstep`, `gpu.Mix`,
+  ...) take float32 vectors as well as float32 and work component by component,
+  so write `gpu.Floor(uv)` rather than one call per component.
+  Matrices have `gpu.Transpose`, `gpu.Inverse` and `gpu.Determinant`.
   Allocation, goroutines, channels, `defer`, maps, strings, interfaces,
   closures, func values, pointers, recursion, `panic`, `switch`, package
   variables and calls into other packages are compile errors. The
   built-in inputs (`gpu.GlobalInvocationID`, ...) can only be read in the
   entry point itself, so pass them to helpers.
 - Buffer element types must have the same layout in Go and on the GPU:
-  no `Vec3` elements, and pad structs so that every `Vec2`/`Vec4`/`Mat4`
-  field is naturally aligned. The compiler names the offending field.
+  no `Vec3` or `Mat3` elements or fields, and pad structs so that every
+  `Vec2`/`Vec4`/`Mat2`/`Mat4` field is naturally aligned. The compiler
+  names the offending field. Uniform and kernel parameter structs are
+  copied field by field, so a `Mat3` is fine there.
 - Workgroup-shared memory is `var tile gpu.Shared[[256]float32]`,
   declared with `var` and no initializer in the kernel's top-level block,
   and used only through `tile.V` (`tile.V[lid] = x`, then `gpu.Barrier()`).
@@ -597,6 +603,12 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   `WorkgroupID` and constants are uniform. The compiler checks this
   (WGSL's rules), also through helpers: put the barrier before an early
   `return`, as in `if i >= n { return }`.
+- `gpu.Sample` in a fragment shader must be in uniform control flow too
+  (its mip level comes from neighboring fragments): not under a
+  condition, or after a `return`, that depends on the varyings,
+  `FragCoord`, or data read from a `Buffer` or with `Sample`. Uniform
+  struct parameters are uniform. Sample before the `if` and use the
+  result inside it.
 - Use `gpu.CPU()` in tests: it runs kernels as plain Go on any machine.
   It refuses kernels that call `gpu.Barrier` or use `gpu.Shared`, so test
   those on Metal.
@@ -918,7 +930,7 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   structured control flow and separate laid-out types for storage),
   `text.go` (MSL, GLSL, WGSL and, with the helpers in `opencl.go`,
   OpenCL C for kernels: arrays wrapped in structs, packed Vec3 struct
-  fields and explicit padding, Mat4 as four float4 columns) and `ptx.go`
+  fields and explicit padding, matrices as structs of columns) and `ptx.go`
   (PTX for CUDA, kernels only: every value is held as scalar registers,
   variables holding arrays or matrices live in local memory, helpers are
   `.func` with `.param` byte-array arguments). A helper
@@ -928,9 +940,9 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   WGSL then use the global resource; MSL, OpenCL C and PTX pass each
   buffer (and the params block, or in PTX the buffer's length, for
   `len`) that a helper uses as an extra parameter. `uniform.go` checks
-  that every `gpu.Barrier` a kernel reaches, directly or through
-  helpers, is in uniform control flow, following WGSL's uniformity rules
-  over the IR (positions come from `compiler.pos`). Tests are in
+  that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` a
+  fragment shader reaches, directly or through helpers, is in uniform
+  control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in
   `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
   Metal, Vulkan and WebGPU devices and checks the output with `spirv-val`,
