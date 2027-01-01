@@ -2705,6 +2705,7 @@ func describe(f *Func, c *compiler) string {
 	} else {
 		put("args", shaderArgs(f, c))
 		put("layout", shaderLayout(f, c))
+		put("bind", shaderBindings(f, c))
 	}
 	put("bindings", bindings(f))
 	put("spirv", string(SPIRV(f)))
@@ -2791,8 +2792,8 @@ func shaderArgs(f *Func, c *compiler) string {
 // read-only storage buffer, b for a storage buffer, t for a texture and
 // m for a sampler; group and binding are the SPIR-V and WGSL bind group
 // and binding, glsl the GLSL binding, msl the Metal argument table
-// index, slot the N of the GLSL ES names (see GLSLES); size is a uniform block's size or a buffer's element stride;
-// fields are a uniform struct's fields (see fieldLayout), separated by
+// index, slot the N of the GLSL ES names (see GLSLES); size is a
+// uniform block's size or a buffer's element stride; fields are a uniform struct's fields (see fieldLayout), separated by
 // commas; and type is the parameter's Go type.
 func shaderLayout(f *Func, c *compiler) string {
 	slots := mslSlots(f)
@@ -2850,6 +2851,40 @@ func glslBinding(f *Func, r *Resource) int {
 		return r.Binding + 8
 	}
 	return r.Binding
+}
+
+// shaderBindings lists, separated by semicolons, the SPIR-V and WGSL
+// place of each parameter of the shader f that is a resource or a
+// uniform block, as group.binding (its descriptor set or bind group and
+// binding), followed by .s for a uniform struct too big for a uniform
+// buffer, which is a read-only storage buffer; and nothing for the
+// other parameters. Unlike shaderArgs' Metal slots, which count
+// buffers, textures and samplers separately, these are unique within
+// the shader.
+func shaderBindings(f *Func, c *compiler) string {
+	uniforms := map[*Var]*Resource{}
+	for _, in := range f.Inputs {
+		if in.Kind == InUniform {
+			uniforms[in.Var] = in.Res
+		}
+	}
+	var binds []string
+	for _, v := range c.entryParams(f) {
+		r := v.Res
+		if r == nil {
+			r = uniforms[v]
+		}
+		if r == nil {
+			binds = append(binds, "")
+			continue
+		}
+		b := strconv.Itoa(r.Group) + "." + strconv.Itoa(r.Binding)
+		if r.Kind == RUniform && r.Large {
+			b += ".s"
+		}
+		binds = append(binds, b)
+	}
+	return strings.Join(binds, ";")
 }
 
 // bindings describes f's resources for people.

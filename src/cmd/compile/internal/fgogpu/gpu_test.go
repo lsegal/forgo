@@ -1551,20 +1551,23 @@ func validate(t *testing.T, dir, tool string, args ...string) {
 	}
 }
 
-// renderProgram draws two quads into a 32×32 target on the Metal device,
-// each from the same unit-square vertex buffer moved by a vertex shader
-// uniform: on the left, vertex colors interpolated across the quad and
-// tinted by a fragment shader uniform; on the right, a 4×4 texture
-// sampled with a repeating, nearest-texel sampler. It compares every
-// pixel against a reference image computed on the host from the same
-// scene. It then draws the same scene from several goroutines at once,
-// which moves the drawing goroutines between OS threads.
+// renderProgram draws two quads into a 32×32 target on every device that
+// draws (Metal, Vulkan and WebGPU), each from the same unit-square vertex
+// buffer moved by a vertex shader uniform: on the left, vertex colors
+// interpolated across the quad and tinted by a fragment shader uniform;
+// on the right, a 4×4 texture sampled with a repeating, nearest-texel
+// sampler. It compares every pixel against a reference image computed
+// on the host from the same scene, so an image upside down on one
+// device fails. It then draws the same scene from several goroutines at
+// once, which moves the drawing goroutines between OS threads. It prints
+// "<device>: render ok" for each device that drew the image.
 const renderProgram = `package main
 
 import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 
 	"fgo/gpu"
@@ -1632,6 +1635,13 @@ func richFrag(v Shaded, r Rich) gpu.Vec4[float32] {
 	return gpu.Vec4[float32]{1, 0, 0, 1}
 }
 
+// clashFrag's uniform is in the place of shadedVert's.
+//
+//fgo:fragment group(0) binding(0)
+func clashFrag(v Shaded, t Tint) gpu.Vec4[float32] {
+	return t.Color
+}
+
 func richValue() Rich {
 	r := Rich{A: 1.5, C: gpu.Vec3[float32]{2, 3, 4}, D: 4.5}
 	for i := range r.W {
@@ -1686,11 +1696,6 @@ func reference(x, y int) [4]byte {
 }
 
 func main() {
-	dev, err := gpu.Metal()
-	if err != nil {
-		fmt.Println("metal:", err)
-		return
-	}
 	shaded, err := gpu.NewPipeline(shadedVert, shadedFrag)
 	check(err == nil, "NewPipeline: %v", err)
 	textured, err := gpu.NewPipeline(texVert, texFrag)
@@ -1716,21 +1721,21 @@ func main() {
 
 	left := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{-1, -1}}
 	right := Transform{Scale: gpu.Vec2[float32]{1, 2}, Offset: gpu.Vec2[float32]{0, -1}}
-	// scene draws both quads into a new target.
-	scene := func() (*gpu.Target, error) {
+	// scene draws both quads on dev into a new target.
+	scene := func(dev *gpu.Device) (*gpu.Target, error) {
 		target := gpu.NewTarget(size, size)
 		target.Fill(gpu.Vec4[float32]{0, 0, 1, 1})
 		err := shaded.Draw(dev, target, len(square),
 			gpu.VertexArgs(shadedVert, square, colors, left),
 			gpu.FragmentArgs(shadedFrag, Tint{gpu.Vec4[float32]{1, 0.5, 1, 1}}))
 		if err != nil {
-			return nil, fmt.Errorf("drawing the shaded quad: %v", err)
+			return nil, fmt.Errorf("drawing the shaded quad: %w", err)
 		}
 		err = textured.Draw(dev, target, len(square),
 			gpu.VertexArgs(texVert, square, uvs, right),
 			gpu.FragmentArgs(texFrag, tex, gpu.Sampler{Filter: gpu.Nearest, Address: gpu.Repeat}))
 		if err != nil {
-			return nil, fmt.Errorf("drawing the textured quad: %v", err)
+			return nil, fmt.Errorf("drawing the textured quad: %w", err)
 		}
 		return target, nil
 	}
@@ -1755,48 +1760,78 @@ func main() {
 		}
 		return bad
 	}
-	target, err := scene()
-	check(err == nil, "metal: %v", err)
-	bad := differing(target, true)
-	check(bad == 0, "metal: %d of %d pixels differ from the reference", bad, size*size)
 
-	// Each draw holds an Objective-C autorelease pool, which belongs to
-	// an OS thread. Draw from several goroutines at once, yielding
-	// between draws, so drawing goroutines move between threads.
-	var wg sync.WaitGroup
-	failures := make(chan string, 8)
-	for range 8 {
-		wg.Go(func() {
-			for range 25 {
-				target, err := scene()
-				if err != nil {
-					failures <- err.Error()
-					return
-				}
-				if bad := differing(target, false); bad != 0 {
-					failures <- fmt.Sprintf("%d of %d pixels differ from the reference", bad, size*size)
-					return
-				}
-				runtime.Gosched()
-			}
-		})
-	}
-	wg.Wait()
-	close(failures)
-	for f := range failures {
-		check(false, "metal: concurrent draw: %s", f)
-	}
-
-	// A uniform struct whose std140 layout pads its arrays and structs
-	// reaches the shader intact.
 	rich, err := gpu.NewPipeline(shadedVert, richFrag)
 	check(err == nil, "NewPipeline: %v", err)
-	richTarget := gpu.NewTarget(size, size)
-	err = rich.Draw(dev, richTarget, len(square), gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(richFrag, richValue()))
-	check(err == nil, "metal: drawing with the rich uniform: %v", err)
-	got := richTarget.Pix[4*(size/2*size+size/4):][:4]
-	check(got[0] == 0 && got[1] == 255 && got[2] == 0, "metal: the rich uniform reached the shader wrong: pixel %v", got)
+	_, err = gpu.NewPipeline(shadedVert, clashFrag)
+	check(err != nil && err.Error() == "gpu: vertex shader shadedVert and fragment shader clashFrag both bind group 0, binding 0", "NewPipeline with clashing bindings: %v", err)
 
+	var drew *gpu.Device
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}} {
+		dev, err := d.open()
+		if err != nil {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		target, err := scene(dev)
+		if err != nil && strings.HasSuffix(err.Error(), "cannot run shaders") {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		check(err == nil, "%s: %v", d.name, err)
+		bad := differing(target, true)
+		check(bad == 0, "%s: %d of %d pixels differ from the reference", d.name, bad, size*size)
+
+		// A uniform struct whose std140 layout pads its arrays, structs
+		// and Mat2 reaches the shader intact, in a fragment shader whose
+		// resources share bind group 0 with the vertex shader's.
+		richTarget := gpu.NewTarget(size, size)
+		err = rich.Draw(dev, richTarget, len(square), gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(richFrag, richValue()))
+		check(err == nil, "%s: drawing with the rich uniform: %v", d.name, err)
+		got := richTarget.Pix[4*(size/2*size+size/4):][:4]
+		check(got[0] == 0 && got[1] == 255 && got[2] == 0, "%s: the rich uniform reached the shader wrong: pixel %v", d.name, got)
+
+		// A Metal draw holds an Objective-C autorelease pool, which
+		// belongs to an OS thread. Draw from several goroutines at once,
+		// yielding between draws, so drawing goroutines move between
+		// threads, and so draws on every device contend for it.
+		var wg sync.WaitGroup
+		failures := make(chan string, 8)
+		for range 8 {
+			wg.Go(func() {
+				for range 25 {
+					target, err := scene(dev)
+					if err != nil {
+						failures <- err.Error()
+						return
+					}
+					if bad := differing(target, false); bad != 0 {
+						failures <- fmt.Sprintf("%d of %d pixels differ from the reference", bad, size*size)
+						return
+					}
+					runtime.Gosched()
+				}
+			})
+		}
+		wg.Wait()
+		close(failures)
+		for f := range failures {
+			check(false, "%s: concurrent draw: %s", d.name, f)
+		}
+		fmt.Printf("%s: render ok\n", d.name)
+		if drew == nil {
+			drew = dev
+		}
+	}
+	if drew == nil {
+		return
+	}
+
+	dev := drew
+	target := gpu.NewTarget(size, size)
 	err = shaded.Draw(gpu.CPU(), target, 3, gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(shadedFrag, Tint{}))
 	check(err != nil && err.Error() == "gpu: cpu cannot run shaders", "CPU draw: %v", err)
 	err = shaded.Draw(dev, target, 3, gpu.VertexArgs(texVert, square, uvs, left), gpu.FragmentArgs(shadedFrag, Tint{}))
@@ -1810,8 +1845,10 @@ func main() {
 `
 
 // TestGPURender builds and runs renderProgram, which draws with two
-// vertex/fragment pipelines on the Metal device and compares the image
-// against a reference.
+// vertex/fragment pipelines on each of the Metal and Vulkan devices there
+// are and compares the image against a reference. FORGO_GPU_REQUIRE_METAL
+// (on darwin/arm64) and FORGO_GPU_REQUIRE_VULKAN make a device that did
+// not draw an error. TestGPURenderWebGPU runs it on WebGPU.
 func TestGPURender(t *testing.T) {
 	testenv.MustHaveGoRun(t)
 	t.Parallel()
@@ -1829,10 +1866,13 @@ func TestGPURender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" && !bytes.Contains(out, []byte("metal: render ok")) {
+		t.Errorf("Metal did not render")
+	}
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && !bytes.Contains(out, []byte("vulkan: render ok")) {
+		t.Errorf("Vulkan did not render")
+	}
 	if !bytes.Contains(out, []byte("render: ok")) {
-		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
-			t.Errorf("Metal did not render")
-		}
-		t.Skipf("no Metal device: %s", out)
+		t.Skipf("no device draws: %s", out)
 	}
 }
