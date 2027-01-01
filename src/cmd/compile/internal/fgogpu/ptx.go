@@ -927,35 +927,35 @@ func (p *ptx) intrinsic(e *Intrinsic) []string {
 	}
 	at := e.Args[0].Type()
 	st := at.Scalar()
-	switch e.Name {
-	case "Sqrt", "Floor", "Ceil", "Sin", "Cos", "Exp", "Log":
-		return []string{p.unaryFloat(e.Name, args[0][0])}
-	case "Abs":
-		r := p.reg(classOf(st))
-		if st.Kind == KUint {
-			p.ins("mov.b32 %s, %s", r, args[0][0])
-		} else {
-			p.ins("abs.%s %s, %s", suffix(st), r, args[0][0])
+	if ptxComponentwise[e.Name] {
+		// Apply the scalar operation to each component, broadcasting
+		// scalar arguments (Mix's t).
+		var out []string
+		for i := range args[0] {
+			comp := func(j int) string {
+				if len(args[j]) == 1 {
+					return args[j][0]
+				}
+				return args[j][i]
+			}
+			out = append(out, p.scalarMath(e.Name, st, comp))
 		}
-		return []string{r}
-	case "Pow":
-		l := p.reg(ptxF32)
-		p.ins("lg2.approx.f32 %s, %s", l, args[0][0])
-		m := p.reg(ptxF32)
-		p.ins("mul.f32 %s, %s, %s", m, l, args[1][0])
-		r := p.reg(ptxF32)
-		p.ins("ex2.approx.f32 %s, %s", r, m)
-		return []string{r}
-	case "Min", "Max":
-		return []string{p.minMax(strings.ToLower(e.Name), st, args[0][0], args[1][0])}
-	case "Clamp":
-		return []string{p.minMax("min", st, p.minMax("max", st, args[0][0], args[1][0]), args[2][0])}
-	case "Mix": // x*(1-t) + y*t
-		one := p.scalarConst(tFloat, constant.MakeInt64(1))
-		u := p.arith(syntax.Sub, tFloat, one, args[2][0])
-		a := p.arith(syntax.Mul, tFloat, args[0][0], u)
-		b := p.arith(syntax.Mul, tFloat, args[1][0], args[2][0])
-		return []string{p.arith(syntax.Add, tFloat, a, b)}
+		return out
+	}
+	switch e.Name {
+	case "Distance":
+		var d []string
+		for i := range args[0] {
+			d = append(d, p.arith(syntax.Sub, tFloat, args[0][i], args[1][i]))
+		}
+		return []string{p.unaryFloat("Sqrt", p.dot(st, d, d))}
+	case "Reflect": // v - 2*dot(n, v)*n
+		d := p.arith(syntax.Mul, tFloat, p.dot(st, args[1], args[0]), ptxFloat(2))
+		var out []string
+		for i, v := range args[0] {
+			out = append(out, p.arith(syntax.Sub, tFloat, v, p.arith(syntax.Mul, tFloat, d, args[1][i])))
+		}
+		return out
 	case "Length":
 		return []string{p.unaryFloat("Sqrt", p.dot(st, args[0], args[0]))}
 	case "Normalize":
@@ -1002,6 +1002,124 @@ func (p *ptx) intrinsic(e *Intrinsic) []string {
 	panic("fgogpu: no PTX for intrinsic " + e.Name)
 }
 
+// ptxComponentwise are the intrinsics that apply a scalar operation to
+// each component of their arguments.
+var ptxComponentwise = map[string]bool{
+	"Sqrt": true, "InverseSqrt": true, "Abs": true, "Floor": true, "Ceil": true, "Trunc": true,
+	"Round": true, "Fract": true, "Sign": true, "Sin": true, "Cos": true, "Tan": true,
+	"Asin": true, "Acos": true, "Atan": true, "Sinh": true, "Cosh": true, "Tanh": true,
+	"Exp": true, "Exp2": true, "Log": true, "Log2": true, "Atan2": true, "Pow": true,
+	"Mod": true, "Step": true, "Min": true, "Max": true, "Clamp": true, "Mix": true,
+	"Smoothstep": true, "Float32bits": true, "Float32frombits": true,
+}
+
+// scalarMath computes the componentwise intrinsic name for one component
+// of scalar type t, whose arguments are arg(0), arg(1), ...
+func (p *ptx) scalarMath(name string, t *Type, arg func(int) string) string {
+	f := func(op syntax.Operator, x, y string) string { return p.arith(op, tFloat, x, y) }
+	switch name {
+	case "Abs":
+		r := p.reg(classOf(t))
+		if t.Kind == KUint {
+			p.ins("mov.b32 %s, %s", r, arg(0))
+		} else {
+			p.ins("abs.%s %s, %s", suffix(t), r, arg(0))
+		}
+		return r
+	case "Min", "Max":
+		return p.minMax(strings.ToLower(name), t, arg(0), arg(1))
+	case "Clamp":
+		return p.minMax("min", t, p.minMax("max", t, arg(0), arg(1)), arg(2))
+	case "Pow": // 2^(y*log2(x))
+		return p.unaryFloat("Exp2", f(syntax.Mul, p.unaryFloat("Log2", arg(0)), arg(1)))
+	case "Mix": // x*(1-t) + y*t
+		u := f(syntax.Sub, ptxFloat(1), arg(2))
+		return f(syntax.Add, f(syntax.Mul, arg(0), u), f(syntax.Mul, arg(1), arg(2)))
+	case "Mod": // x - y*floor(x/y)
+		return f(syntax.Sub, arg(0), f(syntax.Mul, arg(1), p.unaryFloat("Floor", f(syntax.Div, arg(0), arg(1)))))
+	case "Fract":
+		return f(syntax.Sub, arg(0), p.unaryFloat("Floor", arg(0)))
+	case "Sign": // keeps 0 and NaN
+		gt, lt := p.reg(ptxPred), p.reg(ptxPred)
+		p.ins("setp.gt.f32 %s, %s, 0f00000000", gt, arg(0))
+		p.ins("setp.lt.f32 %s, %s, 0f00000000", lt, arg(0))
+		u, r := p.reg(ptxF32), p.reg(ptxF32)
+		p.ins("selp.f32 %s, %s, %s, %s", u, ptxFloat(1), arg(0), gt)
+		p.ins("selp.f32 %s, %s, %s, %s", r, ptxFloat(-1), u, lt)
+		return r
+	case "Step":
+		lt, r := p.reg(ptxPred), p.reg(ptxF32)
+		p.ins("setp.lt.f32 %s, %s, %s", lt, arg(1), arg(0))
+		p.ins("selp.f32 %s, %s, %s, %s", r, ptxFloat(0), ptxFloat(1), lt)
+		return r
+	case "Smoothstep": // t = clamp((x-a)/(b-a), 0, 1); t*t*(3-2t)
+		q := f(syntax.Div, f(syntax.Sub, arg(2), arg(0)), f(syntax.Sub, arg(1), arg(0)))
+		u := p.minMax("min", tFloat, p.minMax("max", tFloat, q, ptxFloat(0)), ptxFloat(1))
+		return f(syntax.Mul, f(syntax.Mul, u, u), f(syntax.Sub, ptxFloat(3), f(syntax.Mul, ptxFloat(2), u)))
+	case "Tan":
+		return f(syntax.Div, p.unaryFloat("Sin", arg(0)), p.unaryFloat("Cos", arg(0)))
+	case "Sinh", "Cosh": // (e^x ∓ e^-x)/2
+		a := p.unaryFloat("Exp", arg(0))
+		b := f(syntax.Div, ptxFloat(1), a)
+		op := syntax.Sub
+		if name == "Cosh" {
+			op = syntax.Add
+		}
+		return f(syntax.Mul, f(op, a, b), ptxFloat(0.5))
+	case "Tanh": // 1 - 2/(e^2x + 1), which stays finite for large |x|
+		e := p.unaryFloat("Exp", f(syntax.Mul, arg(0), ptxFloat(2)))
+		return f(syntax.Sub, ptxFloat(1), f(syntax.Div, ptxFloat(2), f(syntax.Add, e, ptxFloat(1))))
+	case "Atan":
+		return p.atan2(arg(0), ptxFloat(1))
+	case "Atan2":
+		return p.atan2(arg(0), arg(1))
+	case "Asin": // atan2(x, sqrt(1-x*x))
+		return p.atan2(arg(0), p.unaryFloat("Sqrt", f(syntax.Sub, ptxFloat(1), f(syntax.Mul, arg(0), arg(0)))))
+	case "Acos": // atan2(sqrt(1-x*x), x)
+		return p.atan2(p.unaryFloat("Sqrt", f(syntax.Sub, ptxFloat(1), f(syntax.Mul, arg(0), arg(0)))), arg(0))
+	case "Float32bits", "Float32frombits":
+		c := ptxB32
+		if name == "Float32frombits" {
+			c = ptxF32
+		}
+		r := p.reg(c)
+		p.ins("mov.b32 %s, %s", r, arg(0))
+		return r
+	}
+	return p.unaryFloat(name, arg(0))
+}
+
+// atan2 returns the angle of the point (x, y), as math.Atan2 does, from a
+// polynomial approximation of atan on [0, 1] (Abramowitz and Stegun
+// 4.4.49, error below 1e-5).
+func (p *ptx) atan2(y, x string) string {
+	f := func(op syntax.Operator, a, b string) string { return p.arith(op, tFloat, a, b) }
+	ax, ay := p.reg(ptxF32), p.reg(ptxF32)
+	p.ins("abs.f32 %s, %s", ax, x)
+	p.ins("abs.f32 %s, %s", ay, y)
+	lo := p.minMax("min", tFloat, ax, ay)
+	hi := p.minMax("max", tFloat, ax, ay)
+	a := f(syntax.Div, lo, hi)
+	zero, a0 := p.reg(ptxPred), p.reg(ptxF32)
+	p.ins("setp.eq.f32 %s, %s, 0f00000000", zero, hi) // atan2(0, 0) = 0
+	p.ins("selp.f32 %s, 0f00000000, %s, %s", a0, a, zero)
+	s := f(syntax.Mul, a0, a0)
+	r := ptxFloat(0.0208351)
+	for _, c := range []float32{-0.0851330, 0.1801410, -0.3302995, 0.9998660} {
+		r = f(syntax.Add, f(syntax.Mul, r, s), ptxFloat(c))
+	}
+	r = f(syntax.Mul, r, a0)
+	steep, r1 := p.reg(ptxPred), p.reg(ptxF32)
+	p.ins("setp.gt.f32 %s, %s, %s", steep, ay, ax)
+	p.ins("selp.f32 %s, %s, %s, %s", r1, f(syntax.Sub, ptxFloat(math.Pi/2), r), r, steep)
+	neg, r2 := p.reg(ptxPred), p.reg(ptxF32)
+	p.ins("setp.lt.f32 %s, %s, 0f00000000", neg, x)
+	p.ins("selp.f32 %s, %s, %s, %s", r2, f(syntax.Sub, ptxFloat(math.Pi), r1), r1, neg)
+	out := p.reg(ptxF32)
+	p.ins("copysign.f32 %s, %s, %s", out, y, r2)
+	return out
+}
+
 func (p *ptx) unaryFloat(name, x string) string {
 	r := p.reg(ptxF32)
 	switch name {
@@ -1019,6 +1137,16 @@ func (p *ptx) unaryFloat(name, x string) string {
 		t := p.reg(ptxF32)
 		p.ins("mul.f32 %s, %s, %s", t, x, ptxFloat(float32(math.Log2E)))
 		p.ins("ex2.approx.f32 %s, %s", r, t)
+	case "InverseSqrt":
+		p.ins("rsqrt.approx.f32 %s, %s", r, x)
+	case "Trunc":
+		p.ins("cvt.rzi.f32.f32 %s, %s", r, x)
+	case "Round":
+		p.ins("cvt.rni.f32.f32 %s, %s", r, x)
+	case "Exp2":
+		p.ins("ex2.approx.f32 %s, %s", r, x)
+	case "Log2":
+		p.ins("lg2.approx.f32 %s, %s", r, x)
 	case "Log": // log2(x)*ln(2)
 		t := p.reg(ptxF32)
 		p.ins("lg2.approx.f32 %s, %s", t, x)

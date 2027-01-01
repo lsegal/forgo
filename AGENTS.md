@@ -577,6 +577,9 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   with at most one result. Helpers can take `gpu.Buffer[T]` parameters
   that the entry point passes through. Vector math goes through methods (`v.Add(w)`,
   `v.Scale(s)`, `m.MulVec(v)`), because Go has no operator overloading.
+  The `gpu` math functions (`gpu.Sin`, `gpu.Fract`, `gpu.Smoothstep`, `gpu.Mix`,
+  ...) take float32 vectors as well as float32 and work component by component,
+  so write `gpu.Floor(uv)` rather than one call per component.
   Allocation, goroutines, channels, `defer`, maps, strings, interfaces,
   closures, func values, pointers, recursion, `panic`, `switch`, package
   variables and calls into other packages are compile errors. The
