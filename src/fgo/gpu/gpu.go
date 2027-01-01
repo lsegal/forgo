@@ -37,8 +37,9 @@
 // and logical operators, conversions between numeric types, field
 // selection and indexing; the vector and matrix operators (v*2 - w,
 // m * v, p ^ p>>16; see Vec2), swizzles (v.ZYX()) and Vec and Mat
-// methods; the functions of this package (Sqrt, Min, Convert3, Splat4,
-// Barrier, AtomicAdd, Sample, ...); and the
+// methods; the functions of this package (Sqrt, Min, Smoothstep,
+// Convert3, Splat4, Barrier, AtomicAdd, Sample, ...), whose math
+// functions also work component by component on vectors; and the
 // built-in inputs GlobalInvocationID, LocalInvocationID, WorkgroupID,
 // VertexIndex and FragCoord. Package constants are folded in.
 //

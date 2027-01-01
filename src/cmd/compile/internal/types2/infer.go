@@ -352,7 +352,7 @@ func (check *Checker) infer(pos syntax.Pos, tparams []*TypeParam, targs []Type, 
 	// maxUntyped contains the maximum untyped type for each type parameter
 	// which doesn't have a type yet. Set the respective default types.
 	for tpar, typ := range maxUntyped {
-		d := Default(typ)
+		d := forgoUntypedDefault(tpar, typ, Default(typ)) // forgo: untyped constants fitting one basic type
 		assert(isTyped(d))
 		u.set(tpar, d)
 	}
