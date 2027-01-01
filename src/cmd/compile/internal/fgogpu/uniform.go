@@ -13,18 +13,21 @@ import (
 
 // Uniformity analysis.
 //
-// Every invocation of a workgroup must reach the same gpu.Barrier. WGSL
-// checks this statically with its uniformity analysis, and WebGPU
-// rejects a kernel that breaks the rule; on the other backends such a
-// barrier is undefined behavior. checkUniformity follows the WGSL rules
-// over the IR, so that every kernel it accepts also passes Tint's and
-// naga's checks:
+// Every invocation of a workgroup must reach the same gpu.Barrier, and
+// gpu.Sample needs its neighboring fragments to run it too, to compute
+// the texture's mip level from derivatives. WGSL checks both statically
+// with its uniformity analysis, and WebGPU rejects a shader that breaks
+// the rules; on the other backends such a barrier is undefined behavior
+// and such a sample reads an undefined mip level. checkUniformity
+// follows the WGSL rules over the IR, so that every kernel and fragment
+// shader it accepts also passes Tint's and naga's checks:
 //
 //   - Values are uniform unless they derive from a per-invocation
-//     source: gpu.GlobalInvocationID, gpu.LocalInvocationID, data read
-//     from a gpu.Buffer or gpu.Shared, or gpu.AtomicAdd's result. Kernel
-//     value parameters, buffer lengths, gpu.WorkgroupID and constants are
-//     uniform. A variable assigned in non-uniform control flow becomes
+//     source: gpu.GlobalInvocationID, gpu.LocalInvocationID,
+//     gpu.FragCoord, a fragment shader's varyings, data read from a
+//     gpu.Buffer or gpu.Shared, gpu.AtomicAdd's result, or a texel read
+//     with gpu.Sample. Kernel value parameters, uniform structs, buffer
+//     lengths, gpu.WorkgroupID and constants are uniform. A variable assigned in non-uniform control flow becomes
 //     non-uniform. Variables are tracked flow-insensitively: once
 //     non-uniform, always non-uniform.
 //   - Control flow becomes non-uniform inside an if or a for loop whose
@@ -81,10 +84,15 @@ type uniformCall struct {
 	pos syntax.Pos
 }
 
-// checkUniformity reports every gpu.Barrier the kernel f can reach in
-// non-uniform control flow.
+// checkUniformity reports every gpu.Barrier or gpu.Sample the entry
+// point f can reach in non-uniform control flow.
 func (c *compiler) checkUniformity(f *Func) {
 	u := &uniformity{c: c, taint: map[*Var]*reason{}}
+	for _, in := range f.Inputs {
+		if in.Kind == InVarying {
+			u.taint[in.Var] = &reason{what: "the fragment shader's varyings"}
+		}
+	}
 	u.stmts(f.Body, nil)
 }
 
@@ -261,6 +269,11 @@ func (u *uniformity) expr(e Expr, cf *reason) *reason {
 				u.report(e, cf)
 			}
 			return nil
+		case "Sample":
+			if cf != nil {
+				u.report(e, cf)
+			}
+			return &reason{what: "a texel read with gpu.Sample"}
 		case "AtomicAdd":
 			return &reason{what: "gpu.AtomicAdd's result"}
 		}
@@ -296,13 +309,20 @@ func (u *uniformity) call(e *Call, args []*reason, cf *reason) *reason {
 	return r
 }
 
-func (u *uniformity) report(barrier *Intrinsic, cf *reason) {
-	pos := u.c.pos[barrier]
+// report reports the gpu.Barrier or gpu.Sample call in at pos, in
+// non-uniform control flow cf.
+func (u *uniformity) report(in *Intrinsic, cf *reason) {
+	pos := u.c.pos[in]
 	msg := "gpu.Barrier must be reached by every invocation of the workgroup, but it is in non-uniform control flow"
+	hint := ""
+	if in.Name == "Sample" {
+		msg = "gpu.Sample must be called in uniform control flow, where neighboring fragments run it too to pick the texture's mip level, but it is in non-uniform control flow"
+		hint = "; call gpu.Sample before the condition and use its result there"
+	}
 	for i := len(u.calls) - 1; i >= 0; i-- {
 		msg += fmt.Sprintf(" (in %s, called at %s)", u.calls[i].fn.GoName, where(u.calls[i].pos, pos))
 	}
-	u.c.errorf(pos, "%s: %s", msg, explain(cf, pos, 0))
+	u.c.errorf(pos, "%s: %s%s", msg, explain(cf, pos, 0), hint)
 }
 
 // explain explains cf, a non-uniform control flow, in a message about
