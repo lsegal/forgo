@@ -463,6 +463,12 @@ func (s *spv) module() []uint32 {
 			emit(&s.annot, opDecorate, blk, decBlock)
 			s.memberLayout(blk, 0, 0, r.Type)
 			v := s.global(scStorageBuffer, blk)
+			if f.Stage == Vertex {
+				// Vertex shaders only read buffers, and Vulkan needs a
+				// device feature (vertexPipelineStoresAndAtomics) for a
+				// storage buffer in a vertex stage that is not NonWritable.
+				emit(&s.annot, opDecorate, v, decNonWritable)
+			}
 			bind(v, r.Binding)
 			s.resVars[r] = v
 		case RUniform:

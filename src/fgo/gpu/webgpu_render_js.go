@@ -89,7 +89,13 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline) (*wgpuRender, error) {
 				res := jsObject()
 				switch l.kind {
 				case 'b':
-					res.Set("type", "storage")
+					// A vertex shader's buffers are read-only in its WGSL,
+					// since WebGPU allows no writes in a vertex stage.
+					if i == 0 {
+						res.Set("type", "read-only-storage")
+					} else {
+						res.Set("type", "storage")
+					}
 					e.Set("buffer", res)
 				case 'c':
 					res.Set("type", "read-only-storage")
@@ -284,7 +290,7 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 			bgd.Set("entries", entries)
 			pass.Call("setBindGroup", i, w.dev.Call("createBindGroup", bgd))
 		}
-		pass.Call("draw", dc.vertices)
+		pass.Call("draw", dc.vertices, dc.instances)
 		pass.Call("end")
 
 		// Copy the target into a mappable buffer, whose rows are padded

@@ -1678,6 +1678,36 @@ func numFrag(v Numbered) NumberedOut {
 	}
 }
 
+type Inst struct{ N uint32 }
+
+// instVert draws a half-size unit square at the offset of its instance,
+// numbering it in a flat varying.
+//
+//fgo:vertex
+func instVert(pos gpu.Vec2[float32], offsets gpu.Buffer[gpu.Vec2[float32]]) (gpu.Vec4[float32], Inst) {
+	p := pos.Scale(0.5).Add(offsets[gpu.InstanceIndex])
+	return gpu.Vec4[float32]{p.X, p.Y, 0, 1}, Inst{gpu.InstanceIndex}
+}
+
+//fgo:fragment
+func instFrag(v Inst) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{float32(50*(v.N+1)) / 255, 0, 0, 1}
+}
+
+type Vary struct{ UV gpu.Vec2[float32] }
+
+// fullVert and fullFrag are the shaders of the program in issue #275: a
+// triangle covering the target, drawn in a .25 red.
+//
+//fgo:vertex
+func fullVert() (gpu.Vec4[float32], Vary) {
+	p := gpu.Vec2[float32]{X: float32(gpu.VertexIndex&1)*4 - 1, Y: float32(gpu.VertexIndex>>1)*4 - 1}
+	return gpu.Vec4[float32]{X: p.X, Y: p.Y, W: 1}, Vary{UV: p}
+}
+
+//fgo:fragment
+func fullFrag(v Vary) gpu.Vec4[float32] { return gpu.Vec4[float32]{X: .25, W: 1} }
+
 const size = 32
 
 func check(cond bool, format string, args ...any) {
@@ -1706,6 +1736,58 @@ func reference(x, y int) [4]byte {
 	u := 2 * (float64(x-size/2) + 0.5) / (size / 2)
 	v := (float64(y) + 0.5) / size
 	return texel(int(u*4)%4, int(v*4))
+}
+
+// instances draws four instances of a square, one in each quadrant of
+// the target, each placed by an offset read at InstanceIndex and
+// colored by it, and checks that every pixel holds the right instance.
+// It then draws two instances of the triangle of issue #275.
+func instances(dev *gpu.Device) error {
+	p, err := gpu.NewPipeline(instVert, instFrag)
+	if err != nil {
+		return err
+	}
+	square := gpu.Buffer[gpu.Vec2[float32]]{{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}}
+	// Top left, top right, bottom left, bottom right, with y up.
+	offsets := gpu.Buffer[gpu.Vec2[float32]]{{-0.75, 0.25}, {0.25, 0.25}, {-0.75, -0.75}, {0.25, -0.75}}
+	target := gpu.NewTarget(size, size)
+	if err := p.DrawInstances(dev, target, len(square), len(offsets), gpu.VertexArgs(instVert, square, offsets), gpu.FragmentArgs(instFrag)); err != nil {
+		return err
+	}
+	for y := range size {
+		for x := range size {
+			// The square of instance n covers the clip-space square from
+			// offsets[n] to offsets[n] + 0.5, which is 8×8 whole pixels.
+			cx := (float32(x)+0.5)/(size/2) - 1
+			cy := 1 - (float32(y)+0.5)/(size/2)
+			want := [4]byte{}
+			for n, o := range offsets {
+				if cx > o.X && cx < o.X+0.5 && cy > o.Y && cy < o.Y+0.5 {
+					want = [4]byte{byte(50 * (n + 1)), 0, 0, 255}
+				}
+			}
+			got := [4]byte(target.Pix[4*(y*size+x):][:4])
+			if got != want {
+				return fmt.Errorf("instance pixel (%d, %d) = %v, want %v", x, y, got, want)
+			}
+		}
+	}
+
+	// Without blending the second instance replaces the first.
+	full, err := gpu.NewPipeline(fullVert, fullFrag)
+	if err != nil {
+		return err
+	}
+	t := gpu.NewTarget(4, 4)
+	if err := full.DrawInstances(dev, t, 3, 2, gpu.VertexArgs(fullVert), gpu.FragmentArgs(fullFrag)); err != nil {
+		return err
+	}
+	for i := 0; i < len(t.Pix); i += 4 {
+		if got := [4]byte(t.Pix[i:][:4]); got != [4]byte{64, 0, 0, 255} {
+			return fmt.Errorf("two instances of the full triangle: pixel %d = %v, want [64 0 0 255]", i/4, got)
+		}
+	}
+	return nil
 }
 
 func main() {
@@ -1821,6 +1903,9 @@ func main() {
 			check(false, "%s: concurrent draw: %s", d.name, f)
 		}
 		fmt.Printf("%s: render ok\n", d.name)
+		err = instances(dev)
+		check(err == nil, "%s: instances: %v", d.name, err)
+		fmt.Printf("%s: instances ok\n", d.name)
 		if drew == nil {
 			drew = dev
 		}
@@ -1895,10 +1980,10 @@ func TestGPURender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" && !bytes.Contains(out, []byte("metal: render ok")) {
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" && (!bytes.Contains(out, []byte("metal: render ok")) || !bytes.Contains(out, []byte("metal: instances ok"))) {
 		t.Errorf("Metal did not render")
 	}
-	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && !bytes.Contains(out, []byte("vulkan: render ok")) {
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: render ok")) || !bytes.Contains(out, []byte("vulkan: instances ok"))) {
 		t.Errorf("Vulkan did not render")
 	}
 	if !bytes.Contains(out, []byte("render: ok")) {

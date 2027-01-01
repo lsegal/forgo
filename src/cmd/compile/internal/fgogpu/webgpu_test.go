@@ -240,7 +240,7 @@ func TestGPURunWebGPU(t *testing.T) {
 // in the same way, so its pipelines draw on the WebGPU device and the
 // image is compared with the reference.
 func TestGPURenderWebGPU(t *testing.T) {
-	runWebGPU(t, renderProgram, "webgpu: render ok")
+	runWebGPU(t, renderProgram, "webgpu: render ok", "webgpu: instances ok")
 }
 
 // TestGPUMathWebGPU runs mathProgram (see TestGPUMath) on WebGPU in the
