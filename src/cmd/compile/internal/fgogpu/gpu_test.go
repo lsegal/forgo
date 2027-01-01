@@ -945,12 +945,12 @@ func blurFrag(v TexVary, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
 }
 
 //fgo:vertex
-func heightVert(pos gpu.Vec2[float32], heights gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+func heightVert(pos gpu.Vec2[float32], heights gpu.Texture2D, s gpu.Sampler) (gpu.Vec4[float32], TexVary) {
 	h := gpu.SampleLevel(heights, s, pos, 0)
 	size := gpu.TextureSize(heights, 0)
 	n := gpu.Load(heights, gpu.Vec2[int32]{X: int32(gpu.VertexIndex) % size.X}, 0)
 	g := gpu.SampleGrad(heights, s, pos, gpu.Vec2[float32]{X: 1}, gpu.Vec2[float32]{Y: 1})
-	return gpu.Vec4[float32]{X: pos.X, Y: pos.Y + h.X + n.X + g.Y, W: 1}
+	return gpu.Vec4[float32]{X: pos.X, Y: pos.Y + h.X + n.X + g.Y, W: 1}, TexVary{pos}
 }
 
 // texel reads texel i of t, counting row by row.
@@ -1223,6 +1223,9 @@ func main() {
 			continue
 		}
 		check(err == nil, "%s: texk: %v", name, err)
+		tp, err := gpu.NewPipeline(heightVert, blurFrag)
+		check(err == nil, "NewPipeline: %v", err)
+		check(tp.Compile(dev) == nil, "%s: compiling heightVert and blurFrag: %v", name, tp.Compile(dev))
 		for i := range tout {
 			check(near(gout[i], tout[i]), "%s: texk[%d] = %v, cpu %v", name, i, gout[i], tout[i])
 		}
