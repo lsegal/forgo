@@ -1856,6 +1856,37 @@ func main() {
 		return bad
 	}
 
+	// numberedOK checks flat varyings on dev: each triangle keeps the
+	// values of its first vertex, with no blend between its vertices.
+	// The two triangles of each half are numbered 0 and 3, plus 10 times
+	// the instance; the right half's instance is mirrored to face away.
+	numbered, err := gpu.NewPipeline(numVert, numFrag)
+	check(err == nil, "NewPipeline: %v", err)
+	numberedOK := func(name string, dev *gpu.Device) {
+		target := gpu.NewTarget(size, size)
+		err := numbered.DrawInstances(dev, target, len(square), 2, gpu.VertexArgs(numVert, square), gpu.FragmentArgs(numFrag))
+		check(err == nil, "%s: drawing numbered triangles: %v", name, err)
+		for y := range size {
+			for x := range size {
+				inst, u := 0, (float64(x)+0.5)/(size/2)
+				if x >= size/2 {
+					inst, u = 1, 1-(float64(x-size/2)+0.5)/(size/2)
+				}
+				v := 1 - (float64(y)+0.5)/size
+				if d := u - v; d > -0.05 && d < 0.05 {
+					continue // on the shared edge
+				}
+				first := 3
+				if v < u {
+					first = 0
+				}
+				want := [4]byte{byte(first + 10*inst), byte(2 * first), byte(255 * (1 - inst)), 255}
+				got := [4]byte(target.Pix[4*(y*size+x):][:4])
+				check(got == want, "%s: numbered pixel (%d, %d) = %v, want %v", name, x, y, got, want)
+			}
+		}
+	}
+
 	var drew *gpu.Device
 	for _, d := range []struct {
 		name string
@@ -1902,6 +1933,7 @@ func main() {
 		for f := range failures {
 			check(false, "%s: concurrent draw: %s", d.name, f)
 		}
+		numberedOK(d.name, dev)
 		fmt.Printf("%s: render ok\n", d.name)
 		err = instances(dev)
 		check(err == nil, "%s: instances: %v", d.name, err)
@@ -1925,33 +1957,6 @@ func main() {
 	err = textured.Draw(dev, target, 6, gpu.VertexArgs(texVert, square, uvs, right), gpu.FragmentArgs(texFrag, gpu.Texture2D{}, gpu.Sampler{}))
 	check(err != nil && err.Error() == "gpu: parameter 1 of texFrag needs a texture made by NewTexture2D", "draw without a texture: %v", err)
 
-	// Flat varyings keep the values of each triangle's first vertex,
-	// with no blend between its vertices: the two triangles of each
-	// half are numbered 0 and 3, plus 10 times the instance.
-	numbered, err := gpu.NewPipeline(numVert, numFrag)
-	check(err == nil, "NewPipeline: %v", err)
-	target = gpu.NewTarget(size, size)
-	err = numbered.DrawInstances(dev, target, len(square), 2, gpu.VertexArgs(numVert, square), gpu.FragmentArgs(numFrag))
-	check(err == nil, "metal: drawing numbered triangles: %v", err)
-	for y := range size {
-		for x := range size {
-			inst, u := 0, (float64(x)+0.5)/(size/2)
-			if x >= size/2 {
-				inst, u = 1, 1-(float64(x-size/2)+0.5)/(size/2)
-			}
-			v := 1 - (float64(y)+0.5)/size
-			if d := u - v; d > -0.05 && d < 0.05 {
-				continue // on the shared edge
-			}
-			first := 3
-			if v < u {
-				first = 0
-			}
-			want := [4]byte{byte(first + 10*inst), byte(2 * first), byte(255 * (1 - inst)), 255}
-			got := [4]byte(target.Pix[4*(y*size+x):][:4])
-			check(got == want, "metal: numbered pixel (%d, %d) = %v, want %v", x, y, got, want)
-		}
-	}
 	err = numbered.DrawInstances(dev, target, len(square), -1, gpu.VertexArgs(numVert, square), gpu.FragmentArgs(numFrag))
 	check(err != nil && err.Error() == "gpu: negative instance count", "negative instances: %v", err)
 	fmt.Println("render: ok")

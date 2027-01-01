@@ -464,9 +464,9 @@ func (s *spv) module() []uint32 {
 			s.memberLayout(blk, 0, 0, r.Type)
 			v := s.global(scStorageBuffer, blk)
 			if f.Stage == Vertex {
-				// Vertex shaders only read buffers, and Vulkan needs a
-				// device feature (vertexPipelineStoresAndAtomics) for a
-				// storage buffer in a vertex stage that is not NonWritable.
+				// Vertex shaders only read buffers (see checkVertexStores),
+				// which Vulkan requires unless vertexPipelineStoresAndAtomics
+				// is enabled.
 				emit(&s.annot, opDecorate, v, decNonWritable)
 			}
 			bind(v, r.Binding)

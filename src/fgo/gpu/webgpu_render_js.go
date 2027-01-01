@@ -89,9 +89,8 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline) (*wgpuRender, error) {
 				res := jsObject()
 				switch l.kind {
 				case 'b':
-					// A vertex shader's buffers are read-only in its WGSL,
-					// since WebGPU allows no writes in a vertex stage.
 					if i == 0 {
+						// WebGPU only lets a vertex shader read buffers.
 						res.Set("type", "read-only-storage")
 					} else {
 						res.Set("type", "storage")
@@ -154,11 +153,11 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline) (*wgpuRender, error) {
 		rpd.Set("fragment", fragment)
 		rpd.Set("primitive", prim)
 		if p.fragment.depth {
-			// WebGPU only lets a fragment shader write the depth into a
+			// WebGPU only lets a fragment shader write the depth with a
 			// depth attachment; draw sets a scratch one up.
 			ds := jsObject()
 			ds.Set("format", "depth32float")
-			ds.Set("depthWriteEnabled", true)
+			ds.Set("depthWriteEnabled", false)
 			ds.Set("depthCompare", "always")
 			rpd.Set("depthStencil", ds)
 		}
