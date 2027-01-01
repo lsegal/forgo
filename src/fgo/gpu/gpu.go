@@ -87,6 +87,14 @@
 // value of the triangle's first vertex. A float varying whose field is
 // tagged gpu:"flat" is flat as well.
 //
+// Clip space is the same on every device: x runs from -1 on the left to
+// 1 on the right, y from -1 at the bottom to 1 at the top, and z from 0
+// to w. That is Metal's and WebGPU's clip space. Vulkan's y points down,
+// so the SPIR-V code negates the y of the position a vertex shader
+// returns; Vulkan code that loads it (Source(vert, SPIRV)) draws the
+// image the right way up with an ordinary viewport, and must not flip it
+// again with a viewport of negative height.
+//
 // A fragment shader whose first parameter is a struct receives the
 // varyings in it; its other struct parameters are uniform blocks. It
 // returns the color, a Vec4[float32], or a struct of outputs: each
@@ -115,7 +123,7 @@
 // exactly its type. A fragment shader's varyings take no argument.
 // DrawInstances draws the vertices several times, and the vertex shader
 // reads which instance it is drawing in InstanceIndex. Drawing runs on
-// the Metal device.
+// the Metal, Vulkan and WebGPU devices.
 //
 // # Devices
 //
@@ -127,7 +135,8 @@
 // Windows, loading the driver the first time it is called; on Linux it,
 // too, needs cgo. CPU runs them as plain
 // Go. Default picks Metal, then Vulkan, then WebGPU, then the CPU
-// device. Only Metal draws so far.
+// device. Metal, Vulkan and WebGPU draw as well; CUDA and CPU only run
+// kernels.
 //
 // WebGPU is asynchronous, so a launch on the WebGPU device waits for the
 // browser, letting the JavaScript event loop run meanwhile. Launching
@@ -198,7 +207,7 @@ type program struct {
 // argLayout says how a kernel or shader argument reaches the device.
 type argLayout struct {
 	buffer   bool
-	binding  int
+	binding  int // a kernel argument's binding; a shader resource's Metal slot
 	elemSize int
 	segs     [][3]int // value arguments: {host offset, block offset, size}
 
@@ -208,6 +217,7 @@ type argLayout struct {
 	scalar   byte // 'a': 'f', 'i' or 'u'
 	comps    int  // 'a': the number of components
 	size     int  // 'c': the size of the block
+	bind     int  // 'b', 'c', 't', 'm': the SPIR-V and WGSL binding in the stage's set
 }
 
 var (
@@ -371,6 +381,11 @@ func parseProgram(desc string) (p *program, err error) {
 	if s := p.fields["args"]; s != "" && p.stage != "kernel" {
 		for _, a := range strings.Split(s, ";") {
 			p.args = append(p.args, parseShaderArg(a))
+		}
+		for i, b := range strings.Split(p.fields["bind"], ";") {
+			if i < len(p.args) && b != "" {
+				p.args[i].bind, _ = strconv.Atoi(b)
+			}
 		}
 	} else if s != "" {
 		for _, a := range strings.Split(s, ";") {
