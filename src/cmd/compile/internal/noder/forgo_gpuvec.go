@@ -158,7 +158,7 @@ func (r *forgoVecRewriter) expr(e syntax.Expr) syntax.Expr {
 
 func forgoVecType(e syntax.Expr) (n int, ok bool) {
 	tv := e.GetTypeInfo()
-	if tv.Type == nil {
+	if tv.Type == nil || !tv.IsValue() { // not the union of a constraint, Vec2[T] | Vec3[T]
 		return 0, false
 	}
 	n, _, ok = types2.ForgoGPUVec(tv.Type)

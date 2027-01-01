@@ -295,7 +295,7 @@ func inputs() (fin gpu.Buffer[gpu.Vec4[float32]], iin gpu.Buffer[gpu.Vec4[int32]
 		// every device.
 		fin[i] = gpu.Vec4[float32]{s - 3.5, s * 1.25, 2 - s, s*s/4 + 1}
 		if i%2 == 1 {
-			fin[i] = gpu.Vec4[float32]{1 << (i % 4), 2, -4, .5}
+			fin[i] = gpu.Vec4[float32]{float32(int(1) << (i % 4)), 2, -4, .5}
 		}
 		iin[i] = gpu.Vec4[int32]{int32(i*37 - 100), int32(-i), int32(i * i * 1001), int32(5 - i)}
 		if i%2 == 1 {
@@ -408,7 +408,7 @@ func k(out gpu.Buffer[gpu.Vec4[float32]]) {
 	_ = a + b // ERROR "mismatched types gpu.Vec4[float32] and gpu.Vec3[float32]"
 	_ = a + i // ERROR "mismatched types gpu.Vec4[float32] and gpu.Vec4[int32]"
 	_ = a * int32(2) // ERROR "mismatched types gpu.Vec4[float32] and int32"
-	_ = i * 1.5 // ERROR "cannot use 1.5 (untyped float constant) as int32 value"
+	_ = i * 1.5 // ERROR "1.5 (untyped float constant) truncated to int32"
 	_ = a % a // ERROR "operator % not defined on gpu.Vec4[float32]: its elements are not integers"
 	_ = a << 1 // ERROR "operator << not defined on gpu.Vec4[float32]: its elements are not integers"
 	_ = ^a // ERROR "operator ^ not defined on a (variable of struct type gpu.Vec4[float32])"
@@ -417,7 +417,7 @@ func k(out gpu.Buffer[gpu.Vec4[float32]]) {
 	_ = m + m // ERROR "operator + not defined on gpu.Mat4; only * is"
 	_ = m * b // ERROR "mismatched types gpu.Mat4 and gpu.Vec3[float32]"
 	_ = m * i // ERROR "mismatched types gpu.Mat4 and gpu.Vec4[int32]"
-	_ = a < a // ERROR "operator < not defined on a"
+	_ = a < a // ERROR "operator < not defined on struct"
 	a += b // ERROR "mismatched types gpu.Vec4[float32] and gpu.Vec3[float32]"
 	a++ // ERROR "non-numeric type gpu.Vec4[float32]"
 	out[0] = a
