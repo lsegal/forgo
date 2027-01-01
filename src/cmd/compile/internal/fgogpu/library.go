@@ -105,11 +105,11 @@ func ExportLibrary(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, f
 	for _, f := range files {
 		for _, d := range f.DeclList {
 			fd, ok := d.(*syntax.FuncDecl)
-			if !ok || fd.Body == nil || !fd.Name.IsExported() {
+			if !ok || fd.Body == nil {
 				continue
 			}
 			obj, _ := info.Defs[fd.Name].(*types2.Func)
-			if obj == nil {
+			if obj == nil || !obj.Exported() {
 				continue
 			}
 			sig := obj.Type().(*types2.Signature)
@@ -124,23 +124,12 @@ func ExportLibrary(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, f
 			for _, targs := range instances(tparams) {
 				c := newCompiler(pkg, info, sizes, files, libraries)
 				c.libs = base.libs
-				entry := &Func{Entry: true, Stage: Kernel, Builtins: map[string]bool{}}
-				h := c.helper(fd.Pos(), obj, targs, entry, nil)
 				key := libKey(c, obj, targs)
 				if key == "" || seen[key] {
 					continue
 				}
 				seen[key] = true
-				e := &libEntry{Key: key}
-				if len(c.errs) > 0 || h == nil {
-					e.Err = "this function cannot run on a GPU"
-					if len(c.errs) > 0 {
-						e.Err = pos(c.errs[0].Pos) + ": " + c.errs[0].Msg
-					}
-				} else {
-					encodeEntry(e, c, h, pos)
-				}
-				entries = append(entries, e)
+				entries = append(entries, exportFunc(c, key, fd, obj, targs, pos))
 			}
 			if tparams.Len() > 0 && len(instances(tparams)) == 0 {
 				key := libName(obj)
@@ -159,6 +148,32 @@ func ExportLibrary(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, f
 		panic(err)
 	}
 	return string(data)
+}
+
+// exportFunc lowers obj, declared by fd, with type arguments targs, for
+// its package's library.
+func exportFunc(c *compiler, key string, fd *syntax.FuncDecl, obj *types2.Func, targs []types2.Type, pos func(syntax.Pos) string) (e *libEntry) {
+	e = &libEntry{Key: key}
+	defer func() {
+		// Lowering was written for GPU code, but this lowers every
+		// exported function of the package: if host code trips it up,
+		// the function just cannot be called from GPU code.
+		if r := recover(); r != nil {
+			e = &libEntry{Key: key, Err: fmt.Sprintf("%s: %s cannot be lowered to GPU code", pos(fd.Pos()), obj.Name())}
+		}
+	}()
+	entry := &Func{Entry: true, Stage: Kernel, Builtins: map[string]bool{}}
+	h := c.helper(fd.Pos(), obj, targs, entry, nil)
+	if len(c.errs) > 0 {
+		e.Err = pos(c.errs[0].Pos) + ": " + c.errs[0].Msg
+		return e
+	}
+	if h == nil {
+		e.Err = fmt.Sprintf("%s: %s cannot run on a GPU", pos(fd.Pos()), obj.Name())
+		return e
+	}
+	encodeEntry(e, c, h, pos)
+	return e
 }
 
 // instances returns the lists of type arguments to lower a function with
