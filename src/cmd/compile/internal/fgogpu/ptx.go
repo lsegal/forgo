@@ -802,6 +802,8 @@ func (p *ptx) arith(op syntax.Operator, t *Type, x, y string) string {
 		// Counts of 32 or more give 0, as in Go.
 		p.ins("shl.b32 %s, %s, %s", r, x, y)
 	case syntax.Shr:
+		// Counts of 32 or more give 0, or -1 for a negative signed x, as
+		// in Go. rem above takes the sign of x, as in Go, too.
 		p.ins("shr.%s %s, %s, %s", s, r, x, y)
 	default:
 		panic(fmt.Sprintf("fgogpu: unexpected operator %v", op))
