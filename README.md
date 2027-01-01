@@ -1735,8 +1735,13 @@ func main() {
   vertex, and uniform structs, buffers, textures (`gpu.NewTexture2D`)
   and samplers (`gpu.Sampler{Filter: gpu.Linear, Address: gpu.Repeat}`)
   take a value of exactly their parameter's type. Successive draws into
-  one target accumulate. Drawing runs on the Metal device; the CPU
-  device can't run shaders.
+  one target accumulate. Drawing runs on the Metal, Vulkan and WebGPU
+  devices; the CPU device can't run shaders.
+- **Clip space.** It is the same on every device: y points up and z
+  runs from 0 to w, as in Metal and WebGPU. Vulkan's y points down, so
+  the SPIR-V negates the y of the position a vertex shader returns;
+  Vulkan code that loads the SPIR-V itself uses an ordinary viewport,
+  not one of negative height.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,
