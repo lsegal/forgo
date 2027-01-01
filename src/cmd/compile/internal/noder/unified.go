@@ -816,8 +816,11 @@ func writeUnifiedExport(out io.Writer) {
 		}
 
 		w.Sync(pkgbits.SyncEOF)
-		if forgoExport.data != "" {
+		if forgoExport.data != "" || forgoExport.gpu != "" {
 			w.String(forgoExport.data) // forgo: see pkgbits.PkgDecoder.ForgoLibraries
+		}
+		if forgoExport.gpu != "" {
+			w.String(forgoExport.gpu) // forgo: see pkgbits.PkgDecoder.ForgoGPU
 		}
 		w.Flush()
 	}

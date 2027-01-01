@@ -211,6 +211,8 @@ func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 	if ext == "comp" {
 		files[gpu.OpenCL] = name + ".cl"
 		files[gpu.PTX] = name + ".ptx"
+	} else {
+		files[gpu.GLSLES] = name + "_es." + ext + ".glsl"
 	}
 	for b, file := range files {
 		src, err := source(b)
@@ -283,6 +285,9 @@ func TestGPUMatrices(t *testing.T) {
 		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
 		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
 		validate(t, dir, "naga", n.name+".wgsl")
+		if n.stage != "comp" {
+			validate(t, dir, "glslangValidator", n.name+"_es."+n.stage+".glsl")
+		}
 		if n.stage == "comp" {
 			validateOpenCL(t, dir, n.name+".cl")
 			validate(t, dir, "ptxas", "-arch=sm_75", "-o", os.DevNull, n.name+".ptx")

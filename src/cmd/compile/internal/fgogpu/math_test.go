@@ -224,6 +224,9 @@ func main() {
 		ext = strings.Replace(ext, "comp", "frag", 1)
 		check(os.WriteFile("pattern"+ext, []byte(src), 0o666) == nil, "write")
 	}
+	src, err := gpu.Source(pattern, gpu.GLSLES)
+	check(err == nil && src != "", "pattern: no GLSL ES source: %v", err)
+	check(os.WriteFile("pattern_es.frag.glsl", []byte(src), 0o666) == nil, "write")
 	fmt.Println("ok")
 }
 `
@@ -260,6 +263,9 @@ func TestGPUMath(t *testing.T) {
 		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
 		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
 		validate(t, dir, "naga", n.name+".wgsl")
+		if n.stage != "comp" {
+			validate(t, dir, "glslangValidator", n.name+"_es."+n.stage+".glsl")
+		}
 		if n.stage == "comp" {
 			validateOpenCL(t, dir, n.name+".cl")
 			validate(t, dir, "ptxas", "-arch=sm_75", "-o", os.DevNull, n.name+".ptx")
