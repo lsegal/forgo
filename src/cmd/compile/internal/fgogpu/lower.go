@@ -1918,9 +1918,13 @@ func (l *fn) matLiteral(x *syntax.CompositeLit) Expr {
 // number of arguments (counting the receiver). Each backend implements
 // every name in this one table.
 var intrinsics = map[string]int{
-	"Sqrt": 1, "Abs": 1, "Floor": 1, "Ceil": 1, "Sin": 1, "Cos": 1, "Exp": 1, "Log": 1,
-	"Pow": 2, "Min": 2, "Max": 2, "Clamp": 3, "Mix": 3,
-	"Length": 1, "Normalize": 1, "Cross": 2,
+	"Sqrt": 1, "InverseSqrt": 1, "Abs": 1, "Floor": 1, "Ceil": 1, "Trunc": 1, "Round": 1,
+	"Fract": 1, "Sign": 1, "Sin": 1, "Cos": 1, "Tan": 1, "Asin": 1, "Acos": 1, "Atan": 1,
+	"Sinh": 1, "Cosh": 1, "Tanh": 1, "Exp": 1, "Exp2": 1, "Log": 1, "Log2": 1,
+	"Atan2": 2, "Pow": 2, "Mod": 2, "Step": 2, "Min": 2, "Max": 2,
+	"Clamp": 3, "Mix": 3, "Smoothstep": 3,
+	"Length": 1, "Normalize": 1, "Cross": 2, "Distance": 2, "Reflect": 2,
+	"Float32bits": 1, "Float32frombits": 1,
 	"AtomicAdd": 3, "Barrier": 0, "Sample": 3,
 	"SampleLevel": 4, "SampleGrad": 5, "Load": 3, "TextureSize": 2,
 	// methods
