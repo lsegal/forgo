@@ -174,6 +174,7 @@ type program struct {
 	workgroup [3]uint32
 	barrier   bool
 	shared    bool // uses workgroup-shared memory
+	depth     bool // a fragment shader that writes the depth
 	args      []argLayout
 	params    int // size of the parameter block, 0 if there is none
 	paramsAt  int // its binding index
@@ -312,6 +313,7 @@ func parseProgram(desc string) (p *program, err error) {
 	p.entry = p.fields["entry"]
 	p.barrier = p.fields["barrier"] == "1"
 	p.shared = p.fields["shared"] != ""
+	p.depth = p.fields["depth"] == "1"
 	if wg := p.fields["workgroup"]; wg != "" {
 		for i, s := range strings.Split(wg, ",") {
 			if i < 3 {

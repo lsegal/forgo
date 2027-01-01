@@ -2333,6 +2333,9 @@ func describe(f *Func, c *compiler) string {
 	if len(f.Shared) > 0 {
 		put("shared", "1")
 	}
+	if f.Depth >= 0 {
+		put("depth", "1")
+	}
 	if f.Stage == Kernel {
 		var args []string
 		var offs []int

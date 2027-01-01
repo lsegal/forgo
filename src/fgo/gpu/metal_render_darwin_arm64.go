@@ -13,6 +13,10 @@ import (
 // Metal constants used for drawing.
 const (
 	mtlPixelFormatRGBA8Unorm    = 70
+	mtlPixelFormatDepth32Float  = 252
+	mtlStorageModePrivate       = 2
+	mtlLoadActionClear          = 2
+	mtlStoreActionDontCare      = 0
 	mtlTextureUsageShaderRead   = 1
 	mtlTextureUsageRenderTarget = 4
 	mtlStorageModeShared        = 0
@@ -59,6 +63,11 @@ func (m *metalDevice) renderPipeline(p *Pipeline) (uintptr, error) {
 	msg(desc, "setFragmentFunction:", ffn)
 	ca := msg(msg(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
 	msg(ca, "setPixelFormat:", mtlPixelFormatRGBA8Unorm)
+	if p.fragment.depth {
+		// Metal only lets a fragment shader write the depth into a
+		// depth attachment; draw sets a scratch one up.
+		msg(desc, "setDepthAttachmentPixelFormat:", mtlPixelFormatDepth32Float)
+	}
 	var vd uintptr
 	for _, l := range p.vertex.args {
 		if l.kind != 'a' {
@@ -135,6 +144,22 @@ func (m *metalDevice) draw(dc *drawCall) error {
 	msg(ca, "setTexture:", target)
 	msg(ca, "setLoadAction:", mtlLoadActionLoad)
 	msg(ca, "setStoreAction:", mtlStoreActionStore)
+	if dc.pipe.fragment.depth {
+		// A Target has no depth, so the depth the fragment shader
+		// writes goes to a scratch attachment that is thrown away.
+		td := msg(class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", mtlPixelFormatDepth32Float, uintptr(t.W), uintptr(t.H), 0)
+		msg(td, "setUsage:", mtlTextureUsageRenderTarget)
+		msg(td, "setStorageMode:", mtlStorageModePrivate)
+		depth := msg(m.dev, "newTextureWithDescriptor:", td)
+		if depth == 0 {
+			return errors.New("gpu: cannot allocate a " + strconv.Itoa(t.W) + "×" + strconv.Itoa(t.H) + " Metal depth texture")
+		}
+		release = append(release, depth)
+		da := msg(rpd, "depthAttachment")
+		msg(da, "setTexture:", depth)
+		msg(da, "setLoadAction:", mtlLoadActionClear)
+		msg(da, "setStoreAction:", mtlStoreActionDontCare)
+	}
 
 	cb := msg(m.queue, "commandBuffer")
 	enc := msg(cb, "renderCommandEncoderWithDescriptor:", rpd)
