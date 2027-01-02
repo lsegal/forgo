@@ -46,55 +46,45 @@ func (t *text) inFlat(e Expr) bool {
 
 // flatPlace returns the flattened array e indexes into and the offset,
 // in leaves, of e's first leaf; e is an Index for which inFlat holds.
-// The offset is a sum of int terms, or "" for 0.
-func (t *text) flatPlace(e *Index) (base, off string) {
+// The offset is the sum of the int terms and c.
+func (t *text) flatPlace(e *Index) (base string, terms []string, c int64) {
 	if x, ok := e.X.(*Index); ok && t.inFlat(x) {
-		base, off = t.flatPlace(x)
+		base, terms, c = t.flatPlace(x)
 	} else {
 		base = t.expr(e.X)
 	}
 	stride, _ := arrayLeaves(e.T)
-	var term string
-	if c, ok := e.I.(*Const); ok {
-		i, _ := constant.Int64Val(constant.ToInt(c.Val))
-		if i == 0 {
-			return base, off
-		}
-		term = strconv.FormatInt(i*int64(stride), 10)
-	} else {
-		// GLSL ES converts nothing implicitly, and an index may be a
-		// uint, so the terms are ints.
-		term = "int(" + t.expr(e.I) + ")"
-		if stride != 1 {
-			term += " * " + strconv.Itoa(stride)
-		}
+	if k, ok := e.I.(*Const); ok {
+		i, _ := constant.Int64Val(constant.ToInt(k.Val))
+		return base, terms, c + i*int64(stride)
 	}
-	if off == "" {
-		return base, term
+	// GLSL ES converts nothing implicitly, and an index may be a uint,
+	// so the terms are ints.
+	term := "int(" + t.expr(e.I) + ")"
+	if stride != 1 {
+		term += " * " + strconv.Itoa(stride)
 	}
-	return base, off + " + " + term
+	return base, append(terms, term), c
 }
 
-// flatLeaf returns leaf k of the flattened array e indexes into.
-func (t *text) flatLeaf(base, off string, k int) string {
-	switch {
-	case off == "":
-		return fmt.Sprintf("%s[%d]", base, k)
-	case k == 0:
-		return fmt.Sprintf("%s[%s]", base, off)
+// flatLeaf returns the element of the flattened array base at the
+// offset terms + c.
+func flatLeaf(base string, terms []string, c int64) string {
+	if len(terms) == 0 {
+		return fmt.Sprintf("%s[%d]", base, c)
 	}
-	return fmt.Sprintf("%s[%s + %d]", base, off, k)
+	off := strings.Join(terms, " + ")
+	if c != 0 {
+		off += " + " + strconv.FormatInt(c, 10)
+	}
+	return base + "[" + off + "]"
 }
 
 // flatIndex returns e, an Index for which inFlat holds: a leaf of the
 // flattened array, or, for a partial index, an array of its leaves.
 func (t *text) flatIndex(e *Index) string {
 	if e.T.Kind != KArray {
-		base, off := t.flatPlace(e)
-		if off == "" {
-			off = "0"
-		}
-		return fmt.Sprintf("%s[%s]", base, off)
+		return flatLeaf(t.flatPlace(e))
 	}
 	return t.typ(e.T) + "(" + strings.Join(t.flatElems(e), ", ") + ")"
 }
@@ -121,9 +111,9 @@ func (t *text) flatElems(e Expr) []string {
 		return out
 	case *Index:
 		if t.inFlat(e) {
-			base, off := t.flatPlace(e)
+			base, terms, c := t.flatPlace(e)
 			for k := range n {
-				out = append(out, t.flatLeaf(base, off, k))
+				out = append(out, flatLeaf(base, terms, c+int64(k)))
 			}
 			return out
 		}
@@ -138,10 +128,10 @@ func (t *text) flatElems(e Expr) []string {
 // flatAssign stores RHS through s.LHS, a partial index into a flattened
 // array, one leaf at a time.
 func (t *text) flatAssign(s *Assign) string {
-	base, off := t.flatPlace(s.LHS.(*Index))
+	base, terms, c := t.flatPlace(s.LHS.(*Index))
 	var out []string
 	for k, v := range t.flatElems(s.RHS) {
-		out = append(out, t.flatLeaf(base, off, k)+" = "+v)
+		out = append(out, flatLeaf(base, terms, c+int64(k))+" = "+v)
 	}
 	return strings.Join(out, ", ")
 }

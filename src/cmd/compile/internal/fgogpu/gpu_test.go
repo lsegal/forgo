@@ -1417,7 +1417,7 @@ func ufrag(v Varying, r Rich, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[floa
 // Grid has nested arrays, which GLSL ES flattens.
 type Grid struct {
 	G [2][3]uint32
-	H [2][2]gpu.Vec3[float32]
+	H [2][2]gpu.Vec4[float32]
 	S float32
 }
 
@@ -2002,7 +2002,7 @@ func main() {
 	checkBindings()
 	dump("nestVert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(nestVert, b) })
 	es, _ := gpu.Source(nestVert, gpu.GLSLES)
-	check(strings.Contains(es, "uint G[6];") && strings.Contains(es, "vec3 H[4];") && !strings.Contains(es, "]["), "GLSL ES does not flatten nested arrays:\n%s", es)
+	check(strings.Contains(es, "uint[6] f0_G;") && strings.Contains(es, "vec4[4] f1_H;") && strings.Contains(es, "v_a[int(v_i) * 3 + 2] = v_b[int((1u - v_i)) * 3 + 2];") && !strings.Contains(es, "]["), "GLSL ES does not flatten nested arrays:\n%s", es)
 	dump("ivert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(ivert, b) })
 	dump("ivertES", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(ivertES, b) })
 	dump("ifrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(ifrag, b) })
