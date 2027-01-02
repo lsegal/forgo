@@ -2426,7 +2426,8 @@ func reference(x, y int) [4]byte {
 // instances draws four instances of a square, one in each quadrant of
 // the target, each placed by an offset read at InstanceIndex and
 // colored by it, and checks that every pixel holds the right instance.
-// It then draws two instances of the triangle of issue #275.
+// It then draws two instances of the triangle of issue #275, without
+// blending and then with additive blending.
 func instances(dev *gpu.Device) error {
 	p, err := gpu.NewPipeline(instVert, instFrag)
 	if err != nil {
@@ -2470,6 +2471,18 @@ func instances(dev *gpu.Device) error {
 	for i := 0; i < len(t.Pix); i += 4 {
 		if got := [4]byte(t.Pix[i:][:4]); got != [4]byte{64, 0, 0, 255} {
 			return fmt.Errorf("two instances of the full triangle: pixel %d = %v, want [64 0 0 255]", i/4, got)
+		}
+	}
+	// With additive blending the two instances of .25 add up to .5, the
+	// 128 of issue #275; alpha 1 + 1 clamps to 1.
+	full.Blend = gpu.BlendAdd
+	t = gpu.NewTarget(4, 4)
+	if err := full.DrawInstances(dev, t, 3, 2, gpu.VertexArgs(fullVert), gpu.FragmentArgs(fullFrag)); err != nil {
+		return err
+	}
+	for i := 0; i < len(t.Pix); i += 4 {
+		if got := [4]byte(t.Pix[i:][:4]); got != [4]byte{128, 0, 0, 255} {
+			return fmt.Errorf("two additive instances of the full triangle: pixel %d = %v, want [128 0 0 255]", i/4, got)
 		}
 	}
 	return nil
