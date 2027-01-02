@@ -25,7 +25,7 @@ import (
 //
 //   - Values are uniform unless they derive from a per-invocation
 //     source: gpu.GlobalInvocationID, gpu.LocalInvocationID,
-//     gpu.FragCoord, a fragment shader's varyings, data read from a
+//     gpu.FragCoord, gpu.FrontFacing, a fragment shader's varyings, data read from a
 //     gpu.Buffer or gpu.Shared, gpu.AtomicAdd's result, or a texel read
 //     with gpu.Sample. Kernel value parameters, uniform structs, buffer
 //     lengths, gpu.WorkgroupID and constants are uniform. A variable assigned in non-uniform control flow becomes

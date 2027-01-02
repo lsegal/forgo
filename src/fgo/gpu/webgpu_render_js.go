@@ -270,7 +270,12 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 				res := jsObject()
 				switch l.kind {
 				case 'b':
-					res.Set("type", "storage")
+					if i == 0 {
+						// WebGPU only lets a vertex shader read buffers.
+						res.Set("type", "read-only-storage")
+					} else {
+						res.Set("type", "storage")
+					}
 					e.Set("buffer", res)
 				case 'c':
 					res.Set("type", "read-only-storage")
@@ -326,6 +331,11 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 		rpd.Set("primitive", prim)
 		if depth.on() {
 			rpd.Set("depthStencil", depthStencil(depth.Write, depth.compare()))
+		} else if p.fragment.depth {
+			// WebGPU only lets a fragment shader write the depth with a
+			// depth attachment; without a depth buffer, draw sets a
+			// scratch one up.
+			rpd.Set("depthStencil", depthStencil(false, Always))
 		}
 		pipe, err := awaitJS(w.dev.Call("createRenderPipelineAsync", rpd))
 		if err != nil {
@@ -483,6 +493,22 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 			da.Set("depthLoadOp", "clear")
 			da.Set("depthStoreOp", "store")
 			rpd.Set("depthStencilAttachment", da)
+		} else if dc.pipe.fragment.depth {
+			// The target has no depth buffer, so the depth the fragment
+			// shader writes goes to a scratch attachment that is thrown
+			// away.
+			d := jsObject()
+			d.Set("size", js.Global().Get("Array").New(t.W, t.H))
+			d.Set("format", "depth32float")
+			d.Set("usage", wgpuTextureRenderAttachment)
+			depth := w.dev.Call("createTexture", d)
+			made = append(made, depth)
+			da := jsObject()
+			da.Set("view", depth.Call("createView"))
+			da.Set("depthClearValue", 1)
+			da.Set("depthLoadOp", "clear")
+			da.Set("depthStoreOp", "discard")
+			rpd.Set("depthStencilAttachment", da)
 		}
 		pass := enc.Call("beginRenderPass", rpd)
 		if depthOn {
@@ -534,7 +560,7 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 			bgd.Set("entries", entries)
 			pass.Call("setBindGroup", i, w.dev.Call("createBindGroup", bgd))
 		}
-		pass.Call("draw", dc.vertices)
+		pass.Call("draw", dc.vertices, dc.instances)
 		pass.Call("end")
 
 		// Copy the target into a mappable buffer, whose rows are padded
