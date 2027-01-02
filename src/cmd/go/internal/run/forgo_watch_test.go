@@ -500,3 +500,25 @@ func TestSnapshotTreeSkipsDotDirs(t *testing.T) {
 		t.Errorf("editing main.go did not change the watched snapshot")
 	}
 }
+
+// TestChangesProgram checks which hot-link manifests the watcher delivers: one
+// that changes nothing in the running program is not mapped, so saves without
+// effect do not use up the reserved region (lsegal/forgo#304).
+func TestChangesProgram(t *testing.T) {
+	for _, tc := range []struct {
+		manifest string
+		want     bool
+	}{
+		{"", false},
+		{"moduledata 1000\n", false},
+		{"moduledata 1000\nnote a new variable needs code to run\n", false},
+		{"moduledata 1000\npatch 10 20 # main.render\n", true},
+		{"moduledata 1000\nslot 10 20 r # go:itab.main.T,main.I\n", true},
+		{"moduledata 1000\nmethodoff 10 20 text r # main.T.M\n", true},
+		{"moduledata 1000\nnewpkg example.com/m/newdep\n", true},
+	} {
+		if got := changesProgram(tc.manifest); got != tc.want {
+			t.Errorf("changesProgram(%q) = %v, want %v", tc.manifest, got, tc.want)
+		}
+	}
+}

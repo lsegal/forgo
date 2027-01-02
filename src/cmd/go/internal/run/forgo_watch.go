@@ -470,6 +470,16 @@ func (w *watcher) reload() {
 			notes = append(notes, n)
 		}
 	}
+	if !changesProgram(string(linked)) {
+		// Nothing in the running program would point at the new image, so
+		// mapping it would only use up the reserved region. The current
+		// record still describes the running program.
+		fmt.Fprintf(os.Stderr, "forgo: nothing to reload (%v)\n", time.Since(start).Round(time.Millisecond))
+		for _, n := range notes {
+			fmt.Fprintf(os.Stderr, "forgo: note: %s\n", n)
+		}
+		return
+	}
 	if err := w.deliver(gen, image, req.String()); err != nil {
 		fmt.Fprintf(os.Stderr, "forgo: reload failed: %v\n", err)
 		return
@@ -483,6 +493,21 @@ func (w *watcher) reload() {
 	for _, n := range notes {
 		fmt.Fprintf(os.Stderr, "forgo: note: %s\n", n)
 	}
+}
+
+// changesProgram reports whether a hot link's manifest asks the agent to
+// change anything in the running program: redirect an entry point, fill an
+// itab slot or method table entry, or run a new package's init. An image
+// without any of these is unreachable from the running program.
+func changesProgram(manifest string) bool {
+	for _, line := range strings.Split(manifest, "\n") {
+		kind, _, _ := strings.Cut(line, " ")
+		switch kind {
+		case "patch", "slot", "methodoff", "newpkg":
+			return true
+		}
+	}
+	return false
 }
 
 // deliver hands one image to the agent and waits for its verdict.
