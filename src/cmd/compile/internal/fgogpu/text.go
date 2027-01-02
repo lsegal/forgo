@@ -127,7 +127,7 @@ type text struct {
 
 // helperRes is what a helper needs from its entry point's arguments.
 type helperRes struct {
-	bufs   []*Var // buffer parameters, by binding
+	bufs   []*Var // buffer, texture and sampler parameters, by binding
 	params bool   // the params block (for buffer lengths)
 }
 
@@ -180,7 +180,7 @@ func newText(l lang, f *Func) *text {
 		walkFunc(h, func(e Expr) {
 			switch e := e.(type) {
 			case *Ref:
-				if e.V.Res != nil && e.V.Res.Kind == RBuffer {
+				if r := e.V.Res; r != nil && (r.Kind == RBuffer || r.Kind == RTexture || r.Kind == RSampler) {
 					add(e.V)
 				}
 			case *Len:
@@ -216,7 +216,14 @@ func (t *text) resArgs(g *Func, decl bool) []string {
 	var out []string
 	for _, v := range hr.bufs {
 		if decl {
-			out = append(out, fmt.Sprintf(buf, t.typ(v.Res.Type), resName(v)))
+			switch v.Res.Kind {
+			case RTexture:
+				out = append(out, "texture2d<float> "+resName(v))
+			case RSampler:
+				out = append(out, "sampler "+resName(v))
+			default:
+				out = append(out, fmt.Sprintf(buf, t.typ(v.Res.Type), resName(v)))
+			}
 		} else {
 			out = append(out, resName(v))
 		}
@@ -1363,8 +1370,12 @@ func (t *text) expr(e Expr) string {
 		if e.Op == syntax.AndNot {
 			return fmt.Sprintf("(%s & ~%s)", x, y)
 		}
-		if (e.Op == syntax.Shl || e.Op == syntax.Shr) && t.lang == langWGSL && e.Y.Type().Kind != KUint {
-			y = "u32(" + y + ")"
+		if (e.Op == syntax.Shl || e.Op == syntax.Shr) && t.lang == langWGSL && e.Y.Type().Scalar().Kind != KUint {
+			if yt := e.Y.Type(); yt.Kind == KVec {
+				y = t.conv(&Type{Kind: KVec, Elem: tUint, N: yt.N}, y) // WGSL shift counts are unsigned
+			} else {
+				y = "u32(" + y + ")"
+			}
 		}
 		return fmt.Sprintf("(%s %s %s)", x, opText[e.Op], y)
 	case *Conv:
@@ -1372,6 +1383,12 @@ func (t *text) expr(e Expr) string {
 			return t.clConv(e.T, e.X.Type(), t.expr(e.X))
 		}
 		return t.conv(e.T, t.expr(e.X))
+	case *Swizzle:
+		var parts string
+		for _, i := range e.Parts {
+			parts += components[i]
+		}
+		return "(" + t.expr(e.X) + ")." + parts
 	case *FieldOf:
 		if t.lang == langCL {
 			return t.clRead(e)
@@ -1501,6 +1518,11 @@ func (t *text) intrinsic(e *Intrinsic) string {
 		"Atan2", "Sinh", "Cosh", "Tanh", "Exp", "Exp2", "Log", "Log2", "Pow", "Mod", "Step", "Min", "Max",
 		"Clamp", "Mix", "Length", "Normalize", "Cross", "Distance", "Reflect", "Transpose", "Determinant":
 		return fmt.Sprintf("%s(%s)", strings.ToLower(e.Name), strings.Join(a, ", "))
+	case "Splat":
+		if t.lang == langCL {
+			return fmt.Sprintf("((%s)(%s))", t.typ(e.T), a[0])
+		}
+		return t.conv(e.T, a[0])
 	case "Inverse":
 		if t.isGLSL() {
 			return fmt.Sprintf("inverse(%s)", a[0])
@@ -1567,6 +1589,44 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			return fmt.Sprintf("texture(%s, %s)", tex, a[2])
 		}
 		return fmt.Sprintf("textureSample(%s, %s, %s)", tex, samp, a[2])
+	case "SampleLevel":
+		tex := t.texName(e.Args[0].(*Ref).V)
+		samp := resName(e.Args[1].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			return fmt.Sprintf("%s.sample(%s, %s, level(%s))", tex, samp, a[2], a[3])
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("textureLod(%s, %s, %s)", tex, a[2], a[3])
+		}
+		return fmt.Sprintf("textureSampleLevel(%s, %s, %s, %s)", tex, samp, a[2], a[3])
+	case "SampleGrad":
+		tex := t.texName(e.Args[0].(*Ref).V)
+		samp := resName(e.Args[1].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			return fmt.Sprintf("%s.sample(%s, %s, gradient2d(%s, %s))", tex, samp, a[2], a[3], a[4])
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("textureGrad(%s, %s, %s, %s)", tex, a[2], a[3], a[4])
+		}
+		return fmt.Sprintf("textureSampleGrad(%s, %s, %s, %s, %s)", tex, samp, a[2], a[3], a[4])
+	case "Load":
+		tex := t.texName(e.Args[0].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			return fmt.Sprintf("%s.read(uint2(%s), uint(%s))", tex, a[1], a[2])
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("texelFetch(%s, %s, %s)", tex, a[1], a[2])
+		}
+		return fmt.Sprintf("textureLoad(%s, %s, %s)", tex, a[1], a[2])
+	case "TextureSize":
+		tex := t.texName(e.Args[0].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			return fmt.Sprintf("int2(int(%s.get_width(uint(%s))), int(%s.get_height(uint(%s))))", tex, a[1], tex, a[1])
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("textureSize(%s, %s)", tex, a[1])
+		}
+		return fmt.Sprintf("vec2<i32>(textureDimensions(%s, %s))", tex, a[1])
 	}
 	return "?"
 }

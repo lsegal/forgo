@@ -630,6 +630,68 @@ func main() {}
 `)
 	})
 
+	t.Run("textures", func(t *testing.T) {
+		t.Parallel()
+		expectErrors(t, `package main
+
+import "fgo/gpu"
+
+type Vary struct{ UV gpu.Vec2[float32] }
+
+func sampleIt(t gpu.Texture2D, s gpu.Sampler, uv gpu.Vec2[float32]) gpu.Vec4[float32] {
+	return gpu.Sample(t, s, uv) // ERROR "gpu.Sample is only available in a fragment shader, but sampleIt is called from the vertex shader vert (use gpu.SampleLevel)"
+}
+
+func sampleK(t gpu.Texture2D, s gpu.Sampler, uv gpu.Vec2[float32]) gpu.Vec4[float32] {
+	return gpu.Sample(t, s, uv) // ERROR "gpu.Sample is only available in a fragment shader, but sampleK is called from the kernel kern (use gpu.SampleLevel)"
+}
+
+func level(t gpu.Texture2D, s gpu.Sampler, uv gpu.Vec2[float32]) gpu.Vec4[float32] {
+	return gpu.SampleLevel(t, s, uv, 0)
+}
+
+func through(t gpu.Texture2D, s gpu.Sampler, uv gpu.Vec2[float32]) gpu.Vec4[float32] {
+	return level(t, s, uv).Add(sampleIt(t, s, uv))
+}
+
+//fgo:fragment
+func frag(v Vary, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	return sampleIt(t, s, v.UV) // ok: a fragment shader
+}
+
+//fgo:vertex
+func vert(pos gpu.Vec2[float32], t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	return through(t, s, pos)
+}
+
+func maybe(t gpu.Texture2D, s gpu.Sampler, uv gpu.Vec2[float32]) gpu.Vec4[float32] {
+	if uv.X > .5 {
+		return gpu.Sample(t, s, uv) // ERROR "gpu.Sample must be called in uniform control flow, where neighboring fragments run it too to pick the texture's mip level, but it is in non-uniform control flow (in maybe, called at"
+	}
+	return gpu.SampleLevel(t, s, uv, 0) // ok: an explicit level
+}
+
+//fgo:fragment
+func fragMaybe(v Vary, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	return maybe(t, s, v.UV)
+}
+
+//fgo:vertex
+func vertDirect(pos gpu.Vec2[float32], t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(t, s, pos) // ERROR "gpu.Sample is only available in a fragment shader (use gpu.SampleLevel)"
+}
+
+//fgo:kernel
+func kern(out gpu.Buffer[gpu.Vec4[float32]], t gpu.Texture2D, s gpu.Sampler) {
+	i := gpu.GlobalInvocationID.X
+	size := gpu.TextureSize(t, 0)
+	out[i] = gpu.Load(t, gpu.Vec2[int32]{int32(i) % size.X, 0}, 0).Add(level(t, s, gpu.Vec2[float32]{})).Add(sampleK(t, s, gpu.Vec2[float32]{}))
+}
+
+func main() {}
+`)
+	})
+
 	t.Run("derivative-uniformity", func(t *testing.T) {
 		t.Parallel()
 		expectErrors(t, `package main
@@ -1365,6 +1427,73 @@ func fragCond(v Varying, u Cond, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[f
 	return c
 }
 
+type TexVary struct{ UV gpu.Vec2[float32] }
+
+// blur reads a texture passed down from the fragment shader.
+func blur(t gpu.Texture2D, s gpu.Sampler, uv gpu.Vec2[float32]) gpu.Vec4[float32] {
+	a := gpu.Sample(t, s, uv)
+	b := gpu.Sample(t, s, uv.Add(gpu.Vec2[float32]{X: .01}))
+	return a.Add(b).Scale(.5)
+}
+
+//fgo:fragment
+func blurFrag(v TexVary, t gpu.Texture2D, s gpu.Sampler) gpu.Vec4[float32] {
+	return blur(t, s, v.UV)
+}
+
+//fgo:vertex
+func heightVert(pos gpu.Vec2[float32], heights gpu.Texture2D, s gpu.Sampler) (gpu.Vec4[float32], TexVary) {
+	h := gpu.SampleLevel(heights, s, pos, 0)
+	size := gpu.TextureSize(heights, 0)
+	n := gpu.Load(heights, gpu.Vec2[int32]{X: int32(gpu.VertexIndex) % size.X}, 0)
+	g := gpu.SampleGrad(heights, s, pos, gpu.Vec2[float32]{X: 1}, gpu.Vec2[float32]{Y: 1})
+	return gpu.Vec4[float32]{X: pos.X, Y: pos.Y + h.X + n.X + g.Y, W: 1}, TexVary{pos}
+}
+
+// texel reads texel i of t, counting row by row.
+func texel(t gpu.Texture2D, i int32) gpu.Vec4[float32] {
+	size := gpu.TextureSize(t, 0)
+	return gpu.Load(t, gpu.Vec2[int32]{i % size.X, i / size.X}, 0)
+}
+
+// texk writes, for each texel i of a, texel i of a, texel i of b, and a
+// filtered read of a between texel i and its neighbors.
+//
+//fgo:kernel workgroup(4)
+func texk(out gpu.Buffer[gpu.Vec4[float32]], a, b gpu.Texture2D, s gpu.Sampler) {
+	i := gpu.GlobalInvocationID.X
+	if i >= uint32(len(out))/3 {
+		return
+	}
+	n := int32(i)
+	out[3*i] = texel(a, n)
+	out[3*i+1] = texel(b, n)
+	size := gpu.TextureSize(a, 0)
+	uv := gpu.Vec2[float32]{(float32(n%size.X) + 0.25) / float32(size.X), (float32(n/size.X) + 0.75) / float32(size.Y)}
+	out[3*i+2] = gpu.SampleLevel(a, s, uv, 0)
+}
+
+// runTex runs texk over two 4×2 textures.
+func runTex(dev *gpu.Device) (gpu.Buffer[gpu.Vec4[float32]], []byte, []byte, error) {
+	pa, pb := make([]byte, 4*8), make([]byte, 4*8)
+	for i := range pa {
+		pa[i] = byte(i * 7)
+		pb[i] = byte(255 - i*5)
+	}
+	a, err := gpu.NewTexture2D(4, 2, pa)
+	check(err == nil, "NewTexture2D: %v", err)
+	b, err := gpu.NewTexture2D(4, 2, pb)
+	check(err == nil, "NewTexture2D: %v", err)
+	out := gpu.NewBuffer[gpu.Vec4[float32]](3 * 8)
+	err = gpu.Launch4(dev, gpu.Threads(8), texk, out, a, b, gpu.Sampler{Filter: gpu.Linear, Address: gpu.Repeat})
+	return out, pa, pb, err
+}
+
+func near(x, y gpu.Vec4[float32]) bool {
+	d := func(a, b float32) bool { return a-b < 0.01 && b-a < 0.01 }
+	return d(x.X, y.X) && d(x.Y, y.Y) && d(x.Z, y.Z) && d(x.W, y.W)
+}
+
 func check(cond bool, format string, args ...any) {
 	if !cond {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -1378,7 +1507,14 @@ var noGLSLES = map[string]bool{"marked": true}
 
 func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
-	if ext == "comp" {
+	if ext == "tcomp" {
+		// A kernel that takes textures: no OpenCL C or PTX.
+		files[gpu.GLSL] = name + ".comp.glsl"
+		for _, b := range []gpu.Backend{gpu.OpenCL, gpu.PTX} {
+			_, err := source(b)
+			check(err != nil && strings.Contains(err.Error(), "takes textures or samplers"), "%s: %s of a kernel with textures: %v", name, b, err)
+		}
+	} else if ext == "comp" {
 		files[gpu.OpenCL] = name + ".cl"
 		src, err := source(gpu.GLSLES)
 		check(err != nil && src == "" && strings.Contains(err.Error(), "GLSL ES 3.00 has no compute shaders"), "%s: GLSL ES source of a kernel: %q, %v", name, src, err)
@@ -1393,6 +1529,9 @@ func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 		src, err := source(b)
 		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
 		check(os.WriteFile(file, []byte(src), 0o666) == nil, "write %s", file)
+	}
+	if ext == "tcomp" {
+		return
 	}
 	src, err := source(gpu.PTX)
 	if ext != "comp" {
@@ -1595,6 +1734,31 @@ func main() {
 		fmt.Printf("%s: shared ok\n", name)
 	}
 
+	tout, pa, pb, err := runTex(gpu.CPU())
+	check(err == nil, "cpu: texk: %v", err)
+	for i := range 8 {
+		c := func(p []byte) gpu.Vec4[float32] {
+			return gpu.Vec4[float32]{float32(p[4*i]) / 255, float32(p[4*i+1]) / 255, float32(p[4*i+2]) / 255, float32(p[4*i+3]) / 255}
+		}
+		check(tout[3*i] == c(pa) && tout[3*i+1] == c(pb), "cpu: texk texel %d = %v, %v; want %v, %v", i, tout[3*i], tout[3*i+1], c(pa), c(pb))
+	}
+	for d, dev := range devs {
+		name := names[d]
+		gout, _, _, err := runTex(dev)
+		if name != "metal" {
+			check(err != nil && strings.Contains(err.Error(), "kernels that take textures or samplers run only on the Metal and CPU devices"), "%s: texk: %v", name, err)
+			continue
+		}
+		check(err == nil, "%s: texk: %v", name, err)
+		tp, err := gpu.NewPipeline(heightVert, blurFrag)
+		check(err == nil, "NewPipeline: %v", err)
+		check(tp.Compile(dev) == nil, "%s: compiling heightVert and blurFrag: %v", name, tp.Compile(dev))
+		for i := range tout {
+			check(near(gout[i], tout[i]), "%s: texk[%d] = %v, cpu %v", name, i, gout[i], tout[i])
+		}
+		fmt.Printf("%s: textures ok\n", name)
+	}
+
 	if runtime.GOOS == "js" {
 		// A browser has no file system to write the code to.
 		fmt.Println("ok")
@@ -1613,6 +1777,9 @@ func main() {
 	dump("uvert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(uvert, b) })
 	dump("ufrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(ufrag, b) })
 	checkBindings()
+	dump("texk", "tcomp", func(b gpu.Backend) (string, error) { return gpu.Source(texk, b) })
+	dump("blurFrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(blurFrag, b) })
+	dump("heightVert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(heightVert, b) })
 	dump("fragCond", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(fragCond, b) })
 	dump("cutout", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(cutout, b) })
 	dump("marked", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(marked, b) })
@@ -1685,7 +1852,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("CUDA did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"intops", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"uvert", "vert"}, {"ufrag", "frag"}, {"fragCond", "frag"}, {"cutout", "frag"}, {"marked", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"intops", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"uvert", "vert"}, {"ufrag", "frag"}, {"fragCond", "frag"}, {"cutout", "frag"}, {"marked", "frag"}, {"texk", "tcomp"}, {"blurFrag", "frag"}, {"heightVert", "vert"}}
 	// Metal may let writes after discard_fragment through, so marked
 	// skips them itself.
 	if msl, err := os.ReadFile(filepath.Join(dir, "marked.metal")); err != nil || bytes.Count(msl, []byte("if (!fgo_discarded) {")) != 2 || !bytes.Contains(msl, []byte("(fgo_discarded ? void() : void(")) {
@@ -1700,12 +1867,16 @@ func TestGPURun(t *testing.T) {
 			t.Errorf("%s.spv is not a SPIR-V module", n.name)
 		}
 		validate(t, dir, "spirv-val", "--target-env", "vulkan1.1", n.name+".spv")
-		validate(t, dir, "glslangValidator", n.name+"."+n.stage+".glsl")
-		if n.stage != "comp" && n.name != "marked" { // marked writes a Buffer, which GLSL ES 3.00 lacks
+		glsl := n.stage
+		if glsl == "tcomp" {
+			glsl = "comp"
+		}
+		validate(t, dir, "glslangValidator", n.name+"."+glsl+".glsl")
+		if n.stage != "comp" && n.stage != "tcomp" && n.name != "marked" { // marked writes a Buffer, which GLSL ES 3.00 lacks
 			validate(t, dir, "glslangValidator", n.name+"_es."+n.stage+".glsl")
 		}
 		validate(t, dir, "naga", n.name+".wgsl")
-		if n.stage == "comp" {
+		if n.stage == "comp" { // not "tcomp": kernels with textures have neither
 			validateOpenCL(t, dir, n.name+".cl")
 			validate(t, dir, "ptxas", "-arch=sm_75", "-o", os.DevNull, n.name+".ptx")
 		}

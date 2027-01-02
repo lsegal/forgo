@@ -79,11 +79,15 @@ const (
 	opAccessChain          = 65
 	opDecorate             = 71
 	opMemberDecorate       = 72
+	opVectorShuffle        = 79
 	opCompositeConstruct   = 80
 	opCompositeExtract     = 81
 	opCompositeInsert      = 82
 	opSampledImage         = 86
 	opImageSampleImplicit  = 87
+	opImageSampleExplicit  = 88
+	opImageFetch           = 95
+	opImageQuerySizeLod    = 103
 	opConvertFToU          = 109
 	opConvertFToS          = 110
 	opConvertSToF          = 111
@@ -235,6 +239,8 @@ type spv struct {
 	colorVar uint32
 	params   uint32 // the params block variable
 	shared   map[*Var]uint32
+
+	imageQuery bool // uses OpImageQuerySizeLod, which needs the ImageQuery capability
 
 	// The function being emitted.
 	cur        *Func
@@ -574,6 +580,9 @@ func (s *spv) module() []uint32 {
 
 	var head []uint32
 	emit(&head, opCapability, 1) // Shader
+	if s.imageQuery {
+		emit(&head, opCapability, 50) // ImageQuery
+	}
 	emit(&head, opExtInstImport, append([]uint32{s.glsl}, strWords("GLSL.std.450")...)...)
 	emit(&head, opMemoryModel, 0, 1) // Logical GLSL450
 	model := map[Stage]uint32{Kernel: 5, Vertex: 0, Fragment: 4}[f.Stage]
@@ -982,6 +991,13 @@ func (s *spv) expr(e Expr) uint32 {
 		return s.binary(e)
 	case *Conv:
 		return s.conv(e.T, e.X.Type(), s.expr(e.X))
+	case *Swizzle:
+		x := s.expr(e.X)
+		operands := []uint32{x, x}
+		for _, i := range e.Parts {
+			operands = append(operands, uint32(i))
+		}
+		return s.op(opVectorShuffle, s.typ(e.T), operands...)
 	case *Call:
 		var args []uint32
 		for _, a := range e.Args {
@@ -1036,16 +1052,18 @@ func (s *spv) builtin(e *Builtin) uint32 {
 
 func (s *spv) conv(to, from *Type, x uint32) uint32 {
 	t := s.typ(to)
+	// Vector conversions convert each component, with the same opcodes.
+	tk, fk := to.Scalar().Kind, from.Scalar().Kind
 	switch {
-	case to.Kind == from.Kind:
+	case tk == fk:
 		return x
-	case to.Kind == KFloat && from.Kind == KInt:
+	case tk == KFloat && fk == KInt:
 		return s.op(opConvertSToF, t, x)
-	case to.Kind == KFloat && from.Kind == KUint:
+	case tk == KFloat && fk == KUint:
 		return s.op(opConvertUToF, t, x)
-	case to.Kind == KInt && from.Kind == KFloat:
+	case tk == KInt && fk == KFloat:
 		return s.op(opConvertFToS, t, x)
-	case to.Kind == KUint && from.Kind == KFloat:
+	case tk == KUint && fk == KFloat:
 		return s.op(opConvertFToU, t, x)
 	}
 	return s.op(opBitcast, t, x)
@@ -1185,14 +1203,31 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		p := s.chain(scStorageBuffer, s.typ(e.T), s.resVars[buf.Res], s.constUint(0), i)
 		return s.op(opAtomicIAdd, s.typ(e.T), p, s.constUint(1), s.constUint(0), v)
 	}
-	if e.Name == "Sample" {
+	switch e.Name {
+	case "Sample", "SampleLevel", "SampleGrad":
 		tex := e.Args[0].(*Ref).V
 		samp := e.Args[1].(*Ref).V
 		img := s.load(s.typ(tTex), s.resVars[tex.Res])
 		smp := s.load(s.typ(tSamp), s.resVars[samp.Res])
 		si := s.typeOnce("sampledimage", func(id uint32) { emit(&s.types, opTypeSampledImage, id, s.typ(tTex)) })
 		combined := s.op(opSampledImage, si, img, smp)
-		return s.op(opImageSampleImplicit, s.typ(e.T), combined, s.expr(e.Args[2]))
+		uv := s.expr(e.Args[2])
+		switch e.Name {
+		case "SampleLevel":
+			return s.op(opImageSampleExplicit, s.typ(e.T), combined, uv, 0x2, s.expr(e.Args[3])) // Lod
+		case "SampleGrad":
+			dx, dy := s.expr(e.Args[3]), s.expr(e.Args[4])
+			return s.op(opImageSampleExplicit, s.typ(e.T), combined, uv, 0x4, dx, dy) // Grad
+		}
+		return s.op(opImageSampleImplicit, s.typ(e.T), combined, uv)
+	case "Load":
+		img := s.load(s.typ(tTex), s.resVars[e.Args[0].(*Ref).V.Res])
+		coord, lod := s.expr(e.Args[1]), s.expr(e.Args[2])
+		return s.op(opImageFetch, s.typ(e.T), img, coord, 0x2, lod) // Lod
+	case "TextureSize":
+		s.imageQuery = true
+		img := s.load(s.typ(tTex), s.resVars[e.Args[0].(*Ref).V.Res])
+		return s.op(opImageQuerySizeLod, s.typ(e.T), img, s.expr(e.Args[1]))
 	}
 	var args []uint32
 	for _, a := range e.Args {
@@ -1210,6 +1245,12 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		return i
 	}
 	switch e.Name {
+	case "Splat":
+		splat := make([]uint32, e.T.N)
+		for i := range splat {
+			splat[i] = args[0]
+		}
+		return s.op(opCompositeConstruct, t, splat...)
 	case "Sqrt":
 		return s.ext(t, glslSqrt, args...)
 	case "Abs":

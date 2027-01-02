@@ -652,21 +652,48 @@ func (p *ptx) expr(e Expr) []string {
 	case *Builtin:
 		return p.builtin(e.Name)
 	case *Unary:
-		x := p.expr(e.X)[0]
-		r := p.reg(classOf(e.Type()))
-		switch e.Op {
-		case syntax.Sub:
-			p.ins("neg.%s %s, %s", suffix(e.Type()), r, x)
-		case syntax.Not:
-			p.ins("not.pred %s, %s", r, x)
-		case syntax.Xor:
-			p.ins("not.b32 %s, %s", r, x)
+		// A vector's components are separate registers.
+		st := e.Type().Scalar()
+		var out []string
+		for _, x := range p.expr(e.X) {
+			r := p.reg(classOf(st))
+			switch e.Op {
+			case syntax.Sub:
+				p.ins("neg.%s %s, %s", suffix(st), r, x)
+			case syntax.Not:
+				p.ins("not.pred %s, %s", r, x)
+			case syntax.Xor:
+				p.ins("not.b32 %s, %s", r, x)
+			}
+			out = append(out, r)
 		}
-		return []string{r}
+		return out
 	case *Binary:
+		if e.T.Kind == KVec {
+			xs, ys := p.expr(e.X), p.expr(e.Y)
+			var out []string
+			for i := range xs {
+				out = append(out, p.arith(e.Op, e.T.Elem, xs[i], ys[i]))
+			}
+			return out
+		}
 		return []string{p.binary(e)}
 	case *Conv:
+		if e.T.Kind == KVec {
+			var out []string
+			for _, x := range p.expr(e.X) {
+				out = append(out, p.conv(e.T.Elem, e.X.Type().Elem, x))
+			}
+			return out
+		}
 		return []string{p.conv(e.T, e.X.Type(), p.expr(e.X)[0])}
+	case *Swizzle:
+		x := p.expr(e.X)
+		var out []string
+		for _, i := range e.Parts {
+			out = append(out, x[i])
+		}
+		return out
 	case *FieldOf:
 		if l, ok := p.loc(e); ok {
 			return p.load(l, e.T)
@@ -971,6 +998,8 @@ func (p *ptx) intrinsic(e *Intrinsic) []string {
 			out = append(out, p.arith(syntax.Sub, tFloat, x, y))
 		}
 		return out
+	case "Splat":
+		return repeatReg(args[0][0], e.T.N)
 	case "Vec.Add", "Vec.Sub", "Vec.Mul", "Vec.Div":
 		op := map[string]syntax.Operator{"Vec.Add": syntax.Add, "Vec.Sub": syntax.Sub, "Vec.Mul": syntax.Mul, "Vec.Div": syntax.Div}[e.Name]
 		var out []string
@@ -1140,6 +1169,14 @@ func (p *ptx) atan2(y, x string) string {
 	p.ins("selp.f32 %s, %s, %s, %s", r2, f(syntax.Sub, ptxFloat(math.Pi), r1), r1, neg)
 	out := p.reg(ptxF32)
 	p.ins("copysign.f32 %s, %s, %s", out, y, r2)
+	return out
+}
+
+func repeatReg(r string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = r
+	}
 	return out
 }
 

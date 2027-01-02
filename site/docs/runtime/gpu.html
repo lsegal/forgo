@@ -278,14 +278,42 @@ func frag(v Vary) gpu.Vec4[float32] {
   <ul>
     <li><code>bool</code>, <code>int32</code>, <code>uint32</code> and <code>float32</code> (<code>int</code> and <code>uint</code> are 32 bits wide in GPU code); <code>gpu.Vec2</code>, <code>Vec3</code>, <code>Vec4</code>, and the float32 matrices <code>gpu.Mat2</code>, <code>Mat3</code> and <code>Mat4</code>, stored by columns; arrays, and structs of those.</li>
     <li>Local variables, <code>if</code>, <code>for</code> (including <code>range</code> over an int), <code>break</code>, <code>continue</code> and <code>return</code>; arithmetic, comparison and logical operators, conversions between numeric types, field selection and indexing. Package constants are folded in. Integer operators give Go’s results on every backend: <code>%</code> takes the sign of its left operand, and a shift by 32 or more gives 0 (or -1 for <code>&gt;&gt;</code> of a negative number).</li>
+    <li>The <a href="#gpu-vector-operators">vector and matrix operators</a>, swizzles such as <code>v.ZYX()</code>, <code>gpu.Convert2</code>/<code>3</code>/<code>4</code> and <code>gpu.Splat2</code>/<code>3</code>/<code>4</code>.</li>
     <li>Plain and generic functions and value-receiver methods of the package, exported ones of other packages (see <a href="#gpu-libraries">above</a>), Vec and Mat methods (<code>Add</code>, <code>Scale</code>, <code>Dot</code>, <code>MulVec</code>, …) and the functions of <code>fgo/gpu</code>: the usual shader math (<code>Sqrt</code>, <code>InverseSqrt</code>, <code>Abs</code>, <code>Sign</code>, <code>Min</code>, <code>Max</code>, <code>Clamp</code>, <code>Floor</code>, <code>Ceil</code>, <code>Trunc</code>, <code>Round</code>, <code>Fract</code>, <code>Mod</code>, <code>Step</code>, <code>Smoothstep</code>, <code>Mix</code>, <code>Sin</code>, <code>Cos</code>, <code>Tan</code>, <code>Asin</code>, <code>Acos</code>, <code>Atan</code>, <code>Atan2</code>, <code>Sinh</code>, <code>Cosh</code>, <code>Tanh</code>, <code>Exp</code>, <code>Exp2</code>, <code>Log</code>, <code>Log2</code>, <code>Pow</code>, <code>Float32bits</code>, <code>Float32frombits</code>), which also work component by component on float32 vectors (<code>Abs</code>, <code>Min</code>, <code>Max</code> and <code>Clamp</code> on integer vectors too, and <code>Mix</code> takes a float32 <code>t</code> for vectors); <code>Length</code>, <code>Distance</code>, <code>Normalize</code>, <code>Reflect</code> and <code>Cross</code> for vectors; <code>Transpose</code>, <code>Determinant</code> and <code>Inverse</code> for matrices; and <code>AtomicAdd</code>, <code>Barrier</code> and <code>Sample</code>. They compute the same values when called on the CPU, so helpers that use them can be tested there.</li>
+    <li>Texture reads: <code>Sample(tex, samp, uv)</code>, fragment shaders only (also through helpers), because the GPU picks its mip level from how fast <code>uv</code> changes between pixels; and, in every kind of GPU function, kernels included, <code>SampleLevel(tex, samp, uv, level)</code>, <code>SampleGrad(tex, samp, uv, dx, dy)</code>, <code>Load(tex, texel, level)</code> (one texel by <code>Vec2[int32]</code>, no sampler; outside the texture the value is undefined on a GPU) and <code>TextureSize(tex, level)</code>. On the CPU device they read the texels of a <code>gpu.NewTexture2D</code> texture, filtered and addressed as the sampler says. Kernels that take textures run on the Metal and CPU devices, and have no OpenCL C or PTX yet.</li>
     <li>The built-in inputs <code>GlobalInvocationID</code>, <code>LocalInvocationID</code>, <code>WorkgroupID</code>, <code>VertexIndex</code> and <code>FragCoord</code>.</li>
   </ul>
   <p>Anything that needs the Go runtime is a <strong>compile error at the line that uses it</strong>:</p>
   <ul>
     <li>allocation (<code>make</code>, <code>new</code>, <code>append</code>, <code>&amp;x</code>, slices other than <code>Buffer</code>), goroutines, channels, <code>select</code>, <code>defer</code>, maps, strings, interfaces, func values and closures, pointers, recursion, panics, package variables, <code>switch</code>, 64-bit and narrow numeric types, and calls to the standard library;</li>
-    <li>textures or samplers anywhere but an entry point’s own parameters, and Buffer arguments to helpers that are not passed straight through from a Buffer parameter;</li>
+    <li>Buffer, Texture2D and Sampler arguments to helpers that are not passed straight through from a parameter of the entry point or the calling helper, or that go to a function of another package, and textures or samplers anywhere else but parameters;</li>
     <li>a <code>workgroup(...)</code> size outside the limits every backend supports: each dimension at least 1, x and y at most 1024, z at most 64, and at most 1024 invocations in total.</li>
   </ul>
   <p>Integer division or remainder by zero, and <code>math.MinInt32 / -1</code>, cannot panic on a GPU. Their results depend on the backend (WebGPU gives <code>x / 0 = x</code> and <code>x % 0 = 0</code>; the others leave them undefined), so check divisors first. The CPU device runs kernels as Go, where they panic.</p>
+
+  <h2 id="gpu-vector-operators">Vector and matrix operators</h2>
+  <p>GPU code is mostly vector math, so <code>gpu.Vec2</code>, <code>Vec3</code> and <code>Vec4</code> have operators, in GPU code and in ordinary forgo code alike:</p>
+  <pre>func hash(p gpu.Vec3[uint32]) gpu.Vec3[uint32] {
+	p = p*1664525 + 1013904223
+	p.X += p.Y * p.Z
+	return p ^ p>>16
+}
+
+//fgo:fragment
+func frag(v Vary) gpu.Vec4[float32] {
+	p := v.UV*2 - 1
+	p += .1 * p.YX()
+	h := hash(gpu.Vec3[uint32]{X: uint32(p.X), Y: uint32(p.Y)})
+	return gpu.Vec4[float32]{X: p.X, Y: p.Y, Z: float32(h.X), W: 1}
+}</pre>
+  <ul>
+    <li><code>+ - * /</code> and their assignments work part by part on two vectors of the same type, and on a vector and a number of its element type, in either order: <code>v*2</code>, <code>1 - v</code>.</li>
+    <li><code>% &amp; | ^ &amp;^ &lt;&lt; &gt;&gt;</code> work the same way on vectors of an integer element type; a shift count can also be any integer. Unary <code>-</code> negates a vector, and unary <code>^</code> complements an integer one.</li>
+    <li><code>m * v</code> is <code>m.MulVec(v)</code> for a matrix (<code>gpu.Mat2</code>, <code>Mat3</code> or <code>Mat4</code>) and a float32 vector of its size, and <code>m * n</code> is <code>m.Mul(n)</code> for two matrices of the same size. <code>v * m</code> is an error.</li>
+    <li>Vectors of different sizes or element types are a compile error at the operator, as is an operator a vector does not have. <code>==</code> and <code>!=</code> compare whole vectors, as for any Go struct (outside GPU code).</li>
+    <li>Swizzle methods read two to four parts, in any order and with repeats: <code>v.XY()</code>, <code>v.YX()</code>, <code>v.ZYX()</code>, <code>v.XXYY()</code>. They lower to <code>.xy</code> in WGSL, GLSL, MSL and OpenCL C and to <code>OpVectorShuffle</code> in SPIR-V.</li>
+    <li><code>gpu.Convert3[float32](u)</code> converts each part to another element type, as <code>float32(x)</code> does, and <code>gpu.Splat4[float32](1)</code> makes a vector whose parts are all one number.</li>
+  </ul>
+  <p>The backends lower the operators to the shading languages' own vector operators. Outside GPU code, and in kernels run on <code>gpu.CPU()</code>, the compiler turns each into a call of a small generic function that computes the parts with Go's arithmetic, so a kernel gives the same results on the CPU as on a device.</p>
+
   <p>Runnable: <code>forgo run ./examples/gpu</code> runs <code>saxpy</code> on the CPU and every GPU device present, steps the particles, builds the pipeline, draws it on each device that draws, and prints <code>saxpy</code> in WGSL. See <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/examples/gpu/main.fgo"><code>examples/gpu</code></a>, and the <a href="https://github.com/lsegal/forgo/blob/release-branch.go1.28/src/fgo/gpu/gpu.go"><code>fgo/gpu</code> package documentation</a> (<code>go doc fgo/gpu</code>) for the full rules.</p>

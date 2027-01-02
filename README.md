@@ -1677,8 +1677,10 @@ func main() {
   `float32` (`int` and `uint` are 32 bits on the GPU), `gpu.Vec2/3/4`,
   `gpu.Mat2/3/4`, arrays and structs of those, `if`, `for` (including
   `range` over an integer), `break`, `continue`, the arithmetic, bitwise
-  and logical operators, numeric conversions, the `Vec`/`Mat` methods
-  (`Add`, `Scale`, `Dot`, `MulVec`, ...), the `gpu` intrinsics (`Sqrt`,
+  and logical operators, numeric conversions, the vector and matrix
+  operators (`v*2 - w`, `m * v`, `p ^ p>>16`, which also work outside GPU
+  code), swizzles (`v.ZYX()`), the `Vec`/`Mat` methods (`Dot`, `MulVec`,
+  ...), `gpu.Convert3` and `gpu.Splat4`, the `gpu` intrinsics (`Sqrt`,
   `Min`, `Clamp`, `Length`, `Cross`, `Transpose`, `Inverse`,
   `Determinant`, `AtomicAdd`, `Barrier`, `Sample`, ...)
   and plain functions and value-receiver methods of its package. Those
@@ -1759,6 +1761,12 @@ func main() {
   whatever order they're drawn in. Depth is the clip-space z divided by
   w, in [0, 1] on every device. Without a depth buffer, or with the zero
   `gpu.Depth`, later triangles cover earlier ones.
+- **Textures.** Helpers can take `Texture2D` and `Sampler` parameters
+  passed through from the entry point. `gpu.Sample` works in fragment
+  shaders; `gpu.SampleLevel`, `SampleGrad`, `Load` and `TextureSize`
+  work everywhere, kernels included (on the Metal and CPU devices), and
+  on `gpu.CPU()` they read the texture's texels with the sampler's
+  filter and address mode.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,
