@@ -265,6 +265,9 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 }
 
 func (w *webgpuDevice) draw(dc *drawCall) error {
+	if err := onlyTexture2D(dc, "WebGPU"); err != nil {
+		return err
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	depthOn := dc.depth.on()

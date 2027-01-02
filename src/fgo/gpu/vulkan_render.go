@@ -492,6 +492,9 @@ func (v *vulkanDevice) graphics(p *Pipeline, depth Depth) (*vkGraphics, error) {
 }
 
 func (v *vulkanDevice) draw(dc *drawCall) error {
+	if err := onlyTexture2D(dc, "Vulkan"); err != nil {
+		return err
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	depthOn := dc.depth.on()
