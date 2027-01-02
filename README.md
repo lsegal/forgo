@@ -1970,7 +1970,9 @@ type yields false.
   trigger a reload. The module root itself is always watched, even when it
   is inside a dot folder.
 - Each reload consumes a slice of the reserved region; after a few hundred
-  reloads the program must be restarted. It says so when that happens.
+  reloads the program must be restarted. It says so when that happens. A
+  save that changes no code the program runs (`forgo: nothing to reload`)
+  is not loaded and uses no room.
 - A reload links the whole program, so it costs about as long as a link,
   not as long as a build from scratch — under a second to a couple of
   seconds for a small program on a native filesystem. (If you're
