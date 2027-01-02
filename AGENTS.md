@@ -983,9 +983,11 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   and sampler pair that `SampleLevel`/`SampleGrad` reads, plus a
   point-filtered one per texture for `Load`/`TextureSize`
   (`ptxTextures`; the `ptxtex` descriptor field tells the CUDA device
-  which to create), passed to helpers like buffers. Only the Metal,
-  CUDA and CPU devices run kernels that take textures (`textures` in
-  the descriptor, `Device.textures`). `uniform.go` checks
+  which to create), passed to helpers like buffers. Every device runs
+  kernels that take textures (`textures` in the descriptor,
+  `Device.textures`): Metal, Vulkan, WebGPU, CUDA and the CPU, Vulkan
+  and WebGPU sharing the texture upload and sampler code of their
+  drawing. `uniform.go` checks
   that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` or
   derivative a fragment shader reaches, directly or through helpers, is in uniform
   control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in

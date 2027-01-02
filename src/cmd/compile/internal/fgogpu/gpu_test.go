@@ -1581,10 +1581,6 @@ func main() {
 	for d, dev := range devs {
 		name := names[d]
 		gout, _, _, err := runTex(dev)
-		if name != "metal" && name != "cuda" {
-			check(err != nil && strings.Contains(err.Error(), "kernels that take textures or samplers run only on the Metal, CUDA and CPU devices"), "%s: texk: %v", name, err)
-			continue
-		}
 		check(err == nil, "%s: texk: %v", name, err)
 		if name == "metal" {
 			tp, err := gpu.NewPipeline(heightVert, blurFrag)
@@ -1677,7 +1673,7 @@ func TestGPURun(t *testing.T) {
 			t.Errorf("Metal did not run")
 		}
 	}
-	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: ok")) || !bytes.Contains(out, []byte("vulkan: shared ok"))) {
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: ok")) || !bytes.Contains(out, []byte("vulkan: shared ok")) || !bytes.Contains(out, []byte("vulkan: textures ok"))) {
 		t.Errorf("Vulkan did not run")
 	}
 	if os.Getenv("FORGO_GPU_REQUIRE_CUDA") != "" && (!bytes.Contains(out, []byte("cuda: ok")) || !bytes.Contains(out, []byte("cuda: shared ok")) || !bytes.Contains(out, []byte("cuda: textures ok"))) {
