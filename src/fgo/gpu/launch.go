@@ -110,7 +110,7 @@ func launch(d *Device, threads Size, k any, args []arg, call func()) error {
 		return errors.New("gpu: wrong argument count for " + p.name)
 	}
 	if p.textures && !d.textures {
-		return errors.New("gpu: cannot run " + p.name + " on " + d.name + ": kernels that take textures or samplers run only on the Metal, Vulkan, WebGPU and CPU devices")
+		return errors.New("gpu: cannot run " + p.name + " on " + d.name + ": kernels that take textures or samplers run only on the Metal, Vulkan, WebGPU, CUDA and CPU devices")
 	}
 	ceil := func(n, d uint32) uint32 { return (n + d - 1) / d }
 	groups := Size{ceil(max(threads.X, 1), p.workgroup[0]), ceil(max(threads.Y, 1), p.workgroup[1]), ceil(max(threads.Z, 1), p.workgroup[2])}

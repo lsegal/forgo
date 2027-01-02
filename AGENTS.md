@@ -995,11 +995,17 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   the IR has no resource parameters. SPIR-V, GLSL and WGSL then use the
   global resource; MSL, OpenCL C and PTX pass each buffer (and the
   params block, or in PTX the buffer's length, for `len`), and MSL each
-  texture and sampler, that a helper uses as an extra parameter. Kernels
-  that take textures get no OpenCL C or PTX (`textures` in the
-  descriptor), and the CUDA device does not run them
-  (`Device.textures`); Metal, Vulkan, WebGPU and the CPU do, Vulkan and
-  WebGPU sharing the texture upload and sampler code of their drawing. `uniform.go` checks
+  texture and sampler (OpenCL C as `image2d_t` and `sampler_t`), that a
+  helper uses as an extra parameter. PTX takes CUDA texture objects
+  instead, which bind a sampler's state to the texture: one per texture
+  and sampler pair that `SampleLevel`/`SampleGrad` reads, plus a
+  point-filtered one per texture for `Load`/`TextureSize`
+  (`ptxTextures`; the `ptxtex` descriptor field tells the CUDA device
+  which to create), passed to helpers like buffers. Every device runs
+  kernels that take textures (`textures` in the descriptor,
+  `Device.textures`): Metal, Vulkan, WebGPU, CUDA and the CPU, Vulkan
+  and WebGPU sharing the texture upload and sampler code of their
+  drawing. `uniform.go` checks
   that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` or
   derivative a fragment shader reaches, directly or through helpers, is in uniform
   control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in

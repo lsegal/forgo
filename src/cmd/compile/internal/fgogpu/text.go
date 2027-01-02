@@ -215,17 +215,24 @@ func (t *text) resArgs(g *Func, decl bool) []string {
 		return nil
 	}
 	buf, params := "device %s* %s", "constant %s& fgo_params"
+	samp := "sampler "
 	if t.lang == langCL {
 		buf, params = "__global %s* %s", "__global const %s* fgo_params"
+		samp = "sampler_t "
 	}
 	var out []string
 	for _, v := range hr.bufs {
 		if decl {
 			switch v.Res.Kind {
 			case RTexture:
-				out = append(out, mslTextureTypes[v.Type.Dim()]+" "+resName(v))
+				if t.lang == langCL {
+					// Kernels take only Texture2D.
+					out = append(out, "read_only image2d_t "+resName(v))
+				} else {
+					out = append(out, mslTextureTypes[v.Type.Dim()]+" "+resName(v))
+				}
 			case RSampler:
-				out = append(out, "sampler "+resName(v))
+				out = append(out, samp+resName(v))
 			default:
 				out = append(out, fmt.Sprintf(buf, t.typ(v.Res.Type), resName(v)))
 			}
@@ -1660,6 +1667,10 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			return fmt.Sprintf("%s.sample(%s, %s, level(%s))", tex, samp, a[2], a[3])
 		case langGLSL, langGLSLES:
 			return fmt.Sprintf("textureLod(%s, %s, %s)", tex, a[2], a[3])
+		case langCL:
+			// OpenCL C 1.2 images have no mip levels: read level 0,
+			// the only level NewTexture2D makes.
+			return fmt.Sprintf("read_imagef(%s, %s, %s)", tex, samp, a[2])
 		}
 		return fmt.Sprintf("textureSampleLevel(%s, %s, %s, %s)", tex, samp, a[2], a[3])
 	case "SampleGrad":
@@ -1670,6 +1681,8 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			return fmt.Sprintf("%s.sample(%s, %s, gradient2d(%s, %s))", tex, samp, a[2], a[3], a[4])
 		case langGLSL, langGLSLES:
 			return fmt.Sprintf("textureGrad(%s, %s, %s, %s)", tex, a[2], a[3], a[4])
+		case langCL:
+			return fmt.Sprintf("read_imagef(%s, %s, %s)", tex, samp, a[2])
 		}
 		return fmt.Sprintf("textureSampleGrad(%s, %s, %s, %s, %s)", tex, samp, a[2], a[3], a[4])
 	case "Load":
@@ -1679,6 +1692,8 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			return fmt.Sprintf("%s.read(uint2(%s), uint(%s))", tex, a[1], a[2])
 		case langGLSL, langGLSLES:
 			return fmt.Sprintf("texelFetch(%s, %s, %s)", tex, a[1], a[2])
+		case langCL:
+			return fmt.Sprintf("read_imagef(%s, %s)", tex, a[1])
 		}
 		return fmt.Sprintf("textureLoad(%s, %s, %s)", tex, a[1], a[2])
 	case "TextureSize":
@@ -1688,6 +1703,8 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			return fmt.Sprintf("int2(int(%s.get_width(uint(%s))), int(%s.get_height(uint(%s))))", tex, a[1], tex, a[1])
 		case langGLSL, langGLSLES:
 			return fmt.Sprintf("textureSize(%s, %s)", tex, a[1])
+		case langCL:
+			return fmt.Sprintf("(int2)(get_image_width(%s), get_image_height(%s))", tex, tex)
 		}
 		return fmt.Sprintf("vec2<i32>(textureDimensions(%s, %s))", tex, a[1])
 	}
