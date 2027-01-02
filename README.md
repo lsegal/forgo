@@ -1795,7 +1795,7 @@ func main() {
 - **Textures.** Helpers can take `Texture2D` and `Sampler` parameters
   passed through from the entry point. `gpu.Sample` works in fragment
   shaders; `gpu.SampleLevel`, `SampleGrad`, `Load` and `TextureSize`
-  work everywhere, kernels included (on the Metal and CPU devices), and
+  work everywhere, kernels included (on every device but CUDA), and
   on `gpu.CPU()` they read the texture's texels with the sampler's
   filter and address mode.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
