@@ -352,6 +352,106 @@ func (v *vulkanDevice) renderPass(depth bool) (uintptr, error) {
 	return *h, nil
 }
 
+// vkTexture is a texture on its way to a shader: a staging buffer
+// holding its texels (or depths) and the sampled image they are copied
+// into.
+type vkTexture struct {
+	buf *vkBuffer
+	img *vkImage
+}
+
+// newTexture returns the staging buffer and the sampled image of tex.
+// The caller frees both, whatever the error, when they are not nil.
+func (v *vulkanDevice) newTexture(tex *texture, m *cmem) (vkTexture, error) {
+	if tex == nil {
+		return vkTexture{}, errors.New("gpu: a Texture2D argument needs a texture made by NewTexture2D")
+	}
+	var tu vkTexture
+	data := tex.pix
+	if tex.kind == texDepth2D {
+		data = unsafe.Slice((*byte)(unsafe.Pointer(&tex.depth[0])), 4*len(tex.depth))
+	}
+	b, err := v.newBuffer(len(data), vkBufferTransferSrc, m)
+	if err != nil {
+		return tu, err
+	}
+	tu.buf = b
+	copy(unsafe.Slice((*byte)(b.data), len(data)), data)
+	tu.img, err = v.newTextureImage(tex, m)
+	return tu, err
+}
+
+// info returns the VkDescriptorImageInfo of the texture's image.
+func (tu vkTexture) info(m *cmem) unsafe.Pointer {
+	info := m.alloc(24)
+	put64(info, 8, uint64(tu.img.view))
+	put32(info, 16, vkLayoutShaderReadOnly)
+	return info
+}
+
+// uploadTextures records the copy of each texture's texels into its
+// image and the transition of the image to the layout shaders read,
+// before the shader stages dstStage.
+func (v *vulkanDevice) uploadTextures(cb uintptr, textures []vkTexture, dstStage uint32, m *cmem) {
+	for _, tu := range textures {
+		v.textureBarrier(cb, tu.img, m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
+		vkCall(v.f.cmdCopyBufferToImage, cb, tu.buf.buf, tu.img.img, vkLayoutTransferDst, 1, uintptr(copyImage(tu.img, m)))
+		v.textureBarrier(cb, tu.img, m, vkPipeStageTransfer, dstStage, vkAccessTransferWrite, vkAccessShaderRead, vkLayoutTransferDst, vkLayoutShaderReadOnly)
+	}
+}
+
+// newSampler returns a new VkSampler filtering, addressing and, for a
+// ComparisonSampler, comparing as smp, a Sampler or a ComparisonSampler,
+// says. The caller destroys it.
+func (v *vulkanDevice) newSampler(smp any, m *cmem) (uintptr, error) {
+	var (
+		filter  Filter
+		address AddressMode
+		compare = -1
+	)
+	switch smp := smp.(type) {
+	case Sampler:
+		filter, address = smp.Filter, smp.Address
+	case ComparisonSampler:
+		filter, address = smp.Filter, smp.Address
+		compare = int(Less)
+		if smp.Compare >= 0 && int(smp.Compare) < len(compareOps) {
+			compare = int(smp.Compare)
+		}
+	}
+	vkFilter := uint32(0)
+	if filter == Linear {
+		vkFilter = 1
+	}
+	addr := vkAddressModes[ClampToEdge]
+	if address >= 0 && int(address) < len(vkAddressModes) {
+		addr = vkAddressModes[address]
+	}
+	sci := m.alloc(80)
+	put32(sci, 0, stSamplerCreateInfo)
+	put32(sci, 20, vkFilter)
+	put32(sci, 24, vkFilter)
+	put32(sci, 32, addr)
+	put32(sci, 36, addr)
+	put32(sci, 40, addr)
+	if compare >= 0 {
+		put32(sci, 56, 1) // compareEnable
+		put32(sci, 60, uint32(compareOps[compare]))
+	}
+	h := (*uintptr)(m.alloc(8))
+	if r := vkCall(v.f.createSampler, v.dev, uintptr(sci), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
+		return 0, vkError("vkCreateSampler", r)
+	}
+	return *h, nil
+}
+
+// samplerInfo returns the VkDescriptorImageInfo of the sampler s.
+func samplerInfo(s uintptr, m *cmem) unsafe.Pointer {
+	info := m.alloc(24)
+	put64(info, 0, uint64(s))
+	return info
+}
+
 // vkDescType returns the descriptor type of a shader argument, or -1
 // for one that is not a resource.
 func vkDescType(kind byte) int {
@@ -642,12 +742,8 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 	fb = *h
 
 	// The resources of both stages, and the descriptor writes for them.
-	type texUpload struct {
-		buf *vkBuffer
-		img *vkImage
-	}
 	var (
-		textures []texUpload
+		textures []vkTexture
 		vertex   []uintptr // vertex buffers, in binding order
 		counts   = map[int]int{}
 		writes   [2][]func(set uintptr) unsafe.Pointer
@@ -695,65 +791,25 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 				put64(bufInfo, 0, uint64(b.buf))
 				put64(bufInfo, 16, uint64(vkWholeSize))
 			case 't':
-				tex := textureOf(val)
-				data := tex.pix
-				if tex.kind == texDepth2D {
-					data = unsafe.Slice((*byte)(unsafe.Pointer(&tex.depth[0])), 4*len(tex.depth))
+				tu, err := v.newTexture(textureOf(val), &m)
+				if tu.buf != nil {
+					bufs = append(bufs, tu.buf)
 				}
-				b, err := upload(data, vkBufferTransferSrc)
+				if tu.img != nil {
+					imgs = append(imgs, tu.img)
+				}
 				if err != nil {
 					return err
 				}
-				im, err := v.newTextureImage(tex, &m)
-				if err != nil {
-					return err
-				}
-				imgs = append(imgs, im)
-				textures = append(textures, texUpload{b, im})
-				imgInfo = m.alloc(24)
-				put64(imgInfo, 8, uint64(im.view))
-				put32(imgInfo, 16, vkLayoutShaderReadOnly)
+				textures = append(textures, tu)
+				imgInfo = tu.info(&m)
 			case 'm':
-				var (
-					filter  Filter
-					address AddressMode
-					compare = -1
-				)
-				switch smp := val.(type) {
-				case Sampler:
-					filter, address = smp.Filter, smp.Address
-				case ComparisonSampler:
-					filter, address = smp.Filter, smp.Address
-					compare = int(Less)
-					if smp.Compare >= 0 && int(smp.Compare) < len(compareOps) {
-						compare = int(smp.Compare)
-					}
+				s, err := v.newSampler(val, &m)
+				if err != nil {
+					return err
 				}
-				vkFilter := uint32(0)
-				if filter == Linear {
-					vkFilter = 1
-				}
-				addr := vkAddressModes[ClampToEdge]
-				if address >= 0 && int(address) < len(vkAddressModes) {
-					addr = vkAddressModes[address]
-				}
-				sci := m.alloc(80)
-				put32(sci, 0, stSamplerCreateInfo)
-				put32(sci, 20, vkFilter)
-				put32(sci, 24, vkFilter)
-				put32(sci, 32, addr)
-				put32(sci, 36, addr)
-				put32(sci, 40, addr)
-				if compare >= 0 {
-					put32(sci, 56, 1) // compareEnable
-					put32(sci, 60, uint32(compareOps[compare]))
-				}
-				if r := vkCall(f.createSampler, v.dev, uintptr(sci), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
-					return vkError("vkCreateSampler", r)
-				}
-				samplers = append(samplers, *h)
-				imgInfo = m.alloc(24)
-				put64(imgInfo, 0, uint64(*h))
+				samplers = append(samplers, s)
+				imgInfo = samplerInfo(s, &m)
 			default:
 				continue
 			}
@@ -821,11 +877,7 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 	if err != nil {
 		return err
 	}
-	for _, tu := range textures {
-		v.textureBarrier(cb, tu.img, &m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
-		vkCall(f.cmdCopyBufferToImage, cb, tu.buf.buf, tu.img.img, vkLayoutTransferDst, 1, uintptr(copyImage(tu.img, &m)))
-		v.textureBarrier(cb, tu.img, &m, vkPipeStageTransfer, vkPipeStageVertexShader|vkPipeStageFragmentShader, vkAccessTransferWrite, vkAccessShaderRead, vkLayoutTransferDst, vkLayoutShaderReadOnly)
-	}
+	v.uploadTextures(cb, textures, vkPipeStageVertexShader|vkPipeStageFragmentShader, &m)
 	v.imageBarrier(cb, target.img, &m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
 	vkCall(f.cmdCopyBufferToImage, cb, stage.buf, target.img, vkLayoutTransferDst, 1, uintptr(copyRegion(t.W, t.H, &m)))
 	v.imageBarrier(cb, target.img, &m, vkPipeStageTransfer, vkPipeStageColorOutput, vkAccessTransferWrite, vkAccessColorRead|vkAccessColorWrite, vkLayoutTransferDst, vkLayoutColorAttachment)

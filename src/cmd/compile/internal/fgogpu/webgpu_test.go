@@ -233,7 +233,7 @@ func findChrome() string {
 // Chrome or the browser offers no WebGPU adapter, unless
 // FORGO_GPU_REQUIRE_WEBGPU is set.
 func TestGPURunWebGPU(t *testing.T) {
-	runWebGPU(t, runProgram, "webgpu: ok", "webgpu: shared ok")
+	runWebGPU(t, runProgram, "webgpu: ok", "webgpu: shared ok", "webgpu: textures ok")
 }
 
 // TestGPURenderWebGPU runs renderProgram (see TestGPURender) on WebGPU

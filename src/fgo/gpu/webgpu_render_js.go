@@ -83,6 +83,93 @@ type wgpuRender struct {
 
 func jsObject() js.Value { return js.Global().Get("Object").New() }
 
+// textureLayoutEntry makes the bind group layout entry e that of the
+// texture (kind 't') or sampler (kind 'm') argument l.
+func textureLayoutEntry(e js.Value, l argLayout) {
+	res := jsObject()
+	if l.kind == 't' {
+		res.Set("sampleType", "float")
+		if l.dim == texDepth2D {
+			res.Set("sampleType", "depth")
+		}
+		res.Set("viewDimension", wgpuViewDimensions[l.dim])
+		e.Set("texture", res)
+		return
+	}
+	switch {
+	case l.compare:
+		res.Set("type", "comparison")
+	case l.readsDepth:
+		res.Set("type", "non-filtering")
+	default:
+		res.Set("type", "filtering")
+	}
+	e.Set("sampler", res)
+}
+
+// newTexture returns a new RGBA8 texture of tw×th×td texels for usage
+// holding pix: td is the number of layers, or the depth of a 3D texture
+// (dim "3d"). The caller destroys it.
+func (w *webgpuDevice) newTexture(tw, th, td int, dim string, usage int, pix []byte) js.Value {
+	size := js.Global().Get("Array").New(tw, th, td)
+	d := jsObject()
+	d.Set("size", size)
+	d.Set("dimension", dim)
+	d.Set("format", "rgba8unorm")
+	d.Set("usage", usage|wgpuTextureCopyDst)
+	tex := w.dev.Call("createTexture", d)
+	dst := jsObject()
+	dst.Set("texture", tex)
+	layout := jsObject()
+	layout.Set("bytesPerRow", 4*tw)
+	layout.Set("rowsPerImage", th)
+	u8 := js.Global().Get("Uint8Array").New(len(pix))
+	js.CopyBytesToJS(u8, pix)
+	w.queue.Call("writeTexture", dst, u8, layout, size)
+	return tex
+}
+
+// newSampler returns a GPUSampler filtering, addressing and, for a
+// ComparisonSampler, comparing as smp, a Sampler or a ComparisonSampler,
+// says. WebGPU does not filter the depths of a depth32float texture read
+// through a Sampler, so a sampler that readsDepth reads the nearest
+// texel.
+func (w *webgpuDevice) newSampler(smp any, readsDepth bool) js.Value {
+	var (
+		filter  Filter
+		address AddressMode
+		compare = -1
+	)
+	switch smp := smp.(type) {
+	case Sampler:
+		filter, address = smp.Filter, smp.Address
+	case ComparisonSampler:
+		filter, address = smp.Filter, smp.Address
+		compare = int(Less)
+		if smp.Compare >= 0 && int(smp.Compare) < len(wgpuCompares) {
+			compare = int(smp.Compare)
+		}
+	}
+	mode := "nearest"
+	if filter == Linear && !readsDepth {
+		mode = "linear"
+	}
+	addr := wgpuAddressModes[ClampToEdge]
+	if address >= 0 && int(address) < len(wgpuAddressModes) {
+		addr = wgpuAddressModes[address]
+	}
+	d := jsObject()
+	d.Set("magFilter", mode)
+	d.Set("minFilter", mode)
+	d.Set("addressModeU", addr)
+	d.Set("addressModeV", addr)
+	d.Set("addressModeW", addr)
+	if compare >= 0 {
+		d.Set("compare", wgpuCompares[compare])
+	}
+	return w.dev.Call("createSampler", d)
+}
+
 // wgpuVertexFormat returns the GPUVertexFormat of a vertex attribute.
 func wgpuVertexFormat(l argLayout) string {
 	f := "float32"
@@ -188,23 +275,8 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 				case 'c':
 					res.Set("type", "read-only-storage")
 					e.Set("buffer", res)
-				case 't':
-					res.Set("sampleType", "float")
-					if l.dim == texDepth2D {
-						res.Set("sampleType", "depth")
-					}
-					res.Set("viewDimension", wgpuViewDimensions[l.dim])
-					e.Set("texture", res)
-				case 'm':
-					switch {
-					case l.compare:
-						res.Set("type", "comparison")
-					case l.readsDepth:
-						res.Set("type", "non-filtering")
-					default:
-						res.Set("type", "filtering")
-					}
-					e.Set("sampler", res)
+				case 't', 'm':
+					textureLayoutEntry(e, l)
 				default:
 					continue
 				}
@@ -310,26 +382,9 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 			}
 			return b
 		}
-		// newTexture returns a new rgba8unorm texture of tw×th×td
-		// texels holding pix: td is the number of layers, or the depth
-		// of a 3D texture (dim "3d").
 		newTexture := func(tw, th, td int, dim string, usage int, pix []byte) js.Value {
-			size := js.Global().Get("Array").New(tw, th, td)
-			d := jsObject()
-			d.Set("size", size)
-			d.Set("dimension", dim)
-			d.Set("format", "rgba8unorm")
-			d.Set("usage", usage|wgpuTextureCopyDst)
-			tex := w.dev.Call("createTexture", d)
+			tex := w.newTexture(tw, th, td, dim, usage, pix)
 			made = append(made, tex)
-			dst := jsObject()
-			dst.Set("texture", tex)
-			layout := jsObject()
-			layout.Set("bytesPerRow", 4*tw)
-			layout.Set("rowsPerImage", th)
-			u8 := js.Global().Get("Uint8Array").New(len(pix))
-			js.CopyBytesToJS(u8, pix)
-			w.queue.Call("writeTexture", dst, u8, layout, size)
 			return tex
 		}
 		// depthData returns the contents of the depth-loading shader's
@@ -464,42 +519,7 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 				case 't':
 					res = readTexture(textureOf(val))
 				case 'm':
-					var (
-						filter  Filter
-						address AddressMode
-						compare = -1
-					)
-					switch smp := val.(type) {
-					case Sampler:
-						filter, address = smp.Filter, smp.Address
-					case ComparisonSampler:
-						filter, address = smp.Filter, smp.Address
-						compare = int(Less)
-						if smp.Compare >= 0 && int(smp.Compare) < len(wgpuCompares) {
-							compare = int(smp.Compare)
-						}
-					}
-					// WebGPU does not filter the depths of a depth32float
-					// texture read through a Sampler, so such a sampler
-					// reads the nearest texel.
-					mode := "nearest"
-					if filter == Linear && !l.readsDepth {
-						mode = "linear"
-					}
-					addr := wgpuAddressModes[ClampToEdge]
-					if address >= 0 && int(address) < len(wgpuAddressModes) {
-						addr = wgpuAddressModes[address]
-					}
-					d := jsObject()
-					d.Set("magFilter", mode)
-					d.Set("minFilter", mode)
-					d.Set("addressModeU", addr)
-					d.Set("addressModeV", addr)
-					d.Set("addressModeW", addr)
-					if compare >= 0 {
-						d.Set("compare", wgpuCompares[compare])
-					}
-					res = w.dev.Call("createSampler", d)
+					res = w.newSampler(val, l.readsDepth)
 				default:
 					continue
 				}
