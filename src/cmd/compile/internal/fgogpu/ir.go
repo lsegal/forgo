@@ -204,6 +204,11 @@ type (
 	If       struct {
 		Cond       Expr
 		Then, Else []Stmt
+
+		// kind names the Go statement the If comes from in uniformity
+		// messages: "" for an if, "switch" for a switch's cases, and the
+		// jumped-over statement for the guards structure adds.
+		kind string
 	}
 	// Loop runs Body while Cond holds (always, when nil), then Post.
 	// A continue runs Post.
@@ -211,8 +216,11 @@ type (
 		Cond Expr
 		Post []Stmt
 		Body []Stmt
+
+		target *jumpTarget // the loop as a break or continue target
 	}
-	Block  struct{ Body []Stmt }
+	Block struct{ Body []Stmt }
+	// Branch breaks out of or continues the innermost loop.
 	Branch struct{ Break bool }
 	// Return returns from the function. Vertex entry points return the
 	// position and, when they have varyings, the varyings. Fragment
@@ -228,6 +236,27 @@ func (*Loop) stmt()     {}
 func (*Block) stmt()    {}
 func (*Branch) stmt()   {}
 func (*Return) stmt()   {}
+
+// jump and switchRegion exist only while a function is lowered: lowering
+// leaves a jump for every break and continue, and a switchRegion around
+// each switch's cases, and structure (see control.go) rewrites them into
+// the statements above before any backend sees the function.
+type (
+	// jump is a break (brk) or a continue of to.
+	jump struct {
+		to  *jumpTarget
+		brk bool
+	}
+	// switchRegion is the lowered cases of the switch to, which a
+	// break inside of them leaves.
+	switchRegion struct {
+		to   *jumpTarget
+		Body []Stmt
+	}
+)
+
+func (*jump) stmt()         {}
+func (*switchRegion) stmt() {}
 
 // Expr is an expression.
 type Expr interface{ Type() *Type }

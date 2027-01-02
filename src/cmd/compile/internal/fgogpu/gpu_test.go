@@ -119,7 +119,7 @@ func body(out gpu.Buffer[float32], n int32) {
 	defer fact(1) // ERROR "defer is not supported in GPU code"
 	m := map[int]int{} // ERROR "maps are not supported in GPU code"
 	_ = m
-	switch n { // ERROR "switch is not supported in GPU code (use if)"
+	switch (gpu.Vec4[float32]{}) { // ERROR "a switch in GPU code can only compare bool, integer and float values, not vector values"
 	}
 	gpu.GlobalInvocationID.X = 1 // ERROR "gpu.GlobalInvocationID is read-only"
 	out[i] = gpu.FragCoord.X // ERROR "gpu.FragCoord is only available in a fragment"
@@ -856,6 +856,15 @@ func vertWrites(places gpu.Buffer[gpu.Vec4[float32]]) gpu.Vec4[float32] {
 
 func store(b gpu.Buffer[float32], i uint32) {
 	b[i] = 1 // ERROR "vertex shader vertHelperWrites cannot write to a gpu.Buffer"
+}
+
+//fgo:vertex
+func vertSwitchWrites(b gpu.Buffer[float32]) gpu.Vec4[float32] {
+	switch gpu.VertexIndex {
+	case 0:
+		b[0] = 1 // ERROR "vertex shader vertSwitchWrites cannot write to a gpu.Buffer"
+	}
+	return gpu.Vec4[float32]{W: 1}
 }
 
 //fgo:vertex
