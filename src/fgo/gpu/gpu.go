@@ -74,8 +74,8 @@
 // (scalars, vectors, matrices and structs), which are passed in one
 // read-only block together with the buffers' lengths. It returns
 // nothing. It can also take Texture2D and Sampler parameters; such
-// kernels run on the Metal and CPU devices, and have no OpenCL C or PTX
-// yet. workgroup(x[, y[, z]]) sets its workgroup size (default 64),
+// kernels run on the Metal, Vulkan, WebGPU and CPU devices, and have no
+// OpenCL C or PTX yet, so the CUDA device cannot run them. workgroup(x[, y[, z]]) sets its workgroup size (default 64),
 // which the compiler checks against the limits every backend supports:
 // each dimension at least 1, x and y at most 1024, z at most 64, and at
 // most 1024 invocations in total. A kernel can declare workgroup-shared
