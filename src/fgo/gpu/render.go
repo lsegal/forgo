@@ -133,12 +133,15 @@ func NewTexture2D(w, h int, pix []byte) (Texture2D, error) {
 	if len(pix) != 4*w*h {
 		return Texture2D{}, errors.New("gpu: a " + strconv.Itoa(w) + "×" + strconv.Itoa(h) + " texture needs " + strconv.Itoa(4*w*h) + " bytes of RGBA texels, not " + strconv.Itoa(len(pix)))
 	}
-	return Texture2D{tex: &texture{w: w, h: h, pix: append([]byte(nil), pix...)}}, nil
+	return Texture2D{tex: &texture{kind: tex2D, w: w, h: h, d: 1, pix: append([]byte(nil), pix...)}}, nil
 }
 
+// texture is the data of a texture of any kind.
 type texture struct {
-	w, h int
-	pix  []byte
+	kind    texKind
+	w, h, d int       // d: layers (2D array), 6 (cube), depth (3D), else 1
+	pix     []byte    // RGBA texels
+	depth   []float32 // texDepth2D: the depths
 }
 
 // Size returns the width and height of t, or 0, 0 for the zero
@@ -179,7 +182,7 @@ type Args struct {
 // VertexArgs binds args to the parameters of the vertex shader vertex, in
 // order. The compiler checks every argument: a vertex attribute of type
 // T takes a Buffer[T] holding one T per vertex, and every other
-// parameter (a uniform struct, Buffer, Texture2D or Sampler) takes a
+// parameter (a uniform struct, Buffer, texture or sampler) takes a
 // value of exactly its type.
 func VertexArgs(vertex any, args ...any) Args { return shaderArgs(vertex, "vertex", args) }
 
@@ -269,12 +272,14 @@ func bindArgs(s *program, a Args, vertices int) ([]any, error) {
 				return nil, errors.New("gpu: vertex attribute buffer " + strconv.Itoa(l.location) + " of " + s.name + " holds " + strconv.Itoa(n) + " elements, fewer than the " + strconv.Itoa(vertices) + " vertices drawn")
 			}
 		case 't':
-			if tex, ok := val.(Texture2D); !ok || tex.tex == nil {
-				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a texture made by NewTexture2D")
+			if textureOf(val) == nil {
+				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a texture made by " + textureMaker(val))
 			}
 		case 'm':
-			if _, ok := val.(Sampler); !ok {
-				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a Sampler")
+			switch val.(type) {
+			case Sampler, ComparisonSampler:
+			default:
+				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a Sampler or ComparisonSampler")
 			}
 		}
 		out[i] = val

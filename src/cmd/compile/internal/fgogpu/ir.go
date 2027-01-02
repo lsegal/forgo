@@ -33,8 +33,19 @@ const (
 	KArray        // Elem, N elements
 	KStruct       // Fields
 	KBuffer       // storage buffer of Elem
-	KTexture      // 2D float4 texture
-	KSampler
+	KTexture      // N: its TexDim
+	KSampler      // N: 1 for a comparison sampler
+)
+
+// TexDim is the dimensionality of a texture type.
+type TexDim int
+
+const (
+	Tex2D      TexDim = iota // gpu.Texture2D
+	Tex2DArray               // gpu.Texture2DArray
+	TexCube                  // gpu.TextureCube
+	Tex3D                    // gpu.Texture3D
+	TexDepth2D               // gpu.DepthTexture2D
 )
 
 // Type is a GPU type. Types are interned: equal types are the same
@@ -80,9 +91,22 @@ var (
 	tInt   = &Type{Kind: KInt}
 	tUint  = &Type{Kind: KUint}
 	tFloat = &Type{Kind: KFloat}
-	tTex   = &Type{Kind: KTexture}
+	tTex   = &Type{Kind: KTexture, N: int(Tex2D)}
 	tSamp  = &Type{Kind: KSampler}
+	tCSamp = &Type{Kind: KSampler, N: 1}
+
+	// texTypes holds the texture type of each TexDim.
+	texTypes = [...]*Type{
+		Tex2D:      tTex,
+		Tex2DArray: {Kind: KTexture, N: int(Tex2DArray)},
+		TexCube:    {Kind: KTexture, N: int(TexCube)},
+		Tex3D:      {Kind: KTexture, N: int(Tex3D)},
+		TexDepth2D: {Kind: KTexture, N: int(TexDepth2D)},
+	}
 )
+
+// Dim returns the dimensionality of a texture type.
+func (t *Type) Dim() TexDim { return TexDim(t.N) }
 
 // Stage is the stage of a GPU entry point.
 type Stage int
@@ -134,6 +158,11 @@ type Resource struct {
 	Var     *Var  // the parameter (nil for RParams)
 	Type    *Type // RBuffer: element type; RUniform, RParams: block struct
 	Index   int   // RBuffer: its index among the buffers, for its length
+
+	// RTexture of a gpu.DepthTexture2D: whether the entry point compares
+	// its depths (SampleCompare) or reads them. GLSL declares it as a
+	// sampler2DShadow or a sampler2D accordingly, and it cannot be both.
+	Compare, Read bool
 }
 
 // InKind is the kind of an Input.
@@ -196,6 +225,11 @@ type (
 	If       struct {
 		Cond       Expr
 		Then, Else []Stmt
+
+		// kind names the Go statement the If comes from in uniformity
+		// messages: "" for an if, "switch" for a switch's cases, and the
+		// jumped-over statement for the guards structure adds.
+		kind string
 	}
 	// Loop runs Body while Cond holds (always, when nil), then Post.
 	// A continue runs Post.
@@ -203,8 +237,11 @@ type (
 		Cond Expr
 		Post []Stmt
 		Body []Stmt
+
+		target *jumpTarget // the loop as a break or continue target
 	}
-	Block  struct{ Body []Stmt }
+	Block struct{ Body []Stmt }
+	// Branch breaks out of or continues the innermost loop.
 	Branch struct{ Break bool }
 	// Return returns from the function. Vertex entry points return the
 	// position and, when they have varyings, the varyings.
@@ -219,6 +256,27 @@ func (*Loop) stmt()     {}
 func (*Block) stmt()    {}
 func (*Branch) stmt()   {}
 func (*Return) stmt()   {}
+
+// jump and switchRegion exist only while a function is lowered: lowering
+// leaves a jump for every break and continue, and a switchRegion around
+// each switch's cases, and structure (see control.go) rewrites them into
+// the statements above before any backend sees the function.
+type (
+	// jump is a break (brk) or a continue of to.
+	jump struct {
+		to  *jumpTarget
+		brk bool
+	}
+	// switchRegion is the lowered cases of the switch to, which a
+	// break inside of them leaves.
+	switchRegion struct {
+		to   *jumpTarget
+		Body []Stmt
+	}
+)
+
+func (*jump) stmt()         {}
+func (*switchRegion) stmt() {}
 
 // Expr is an expression.
 type Expr interface{ Type() *Type }
