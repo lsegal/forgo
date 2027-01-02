@@ -256,6 +256,13 @@ type (
 		X Expr
 	}
 	// FieldOf selects a struct field or a vector component.
+	// Swizzle reads the components Parts of the vector X, in order,
+	// as a vector (v.ZYX()).
+	Swizzle struct {
+		X     Expr
+		Parts []int
+		T     *Type
+	}
 	FieldOf struct {
 		X Expr
 		I int
@@ -295,6 +302,7 @@ func (e *Unary) Type() *Type     { return e.X.Type() }
 func (e *Binary) Type() *Type    { return e.T }
 func (e *Conv) Type() *Type      { return e.T }
 func (e *FieldOf) Type() *Type   { return e.T }
+func (e *Swizzle) Type() *Type   { return e.T }
 func (e *Index) Type() *Type     { return e.T }
 func (e *Len) Type() *Type       { return tInt }
 func (e *Call) Type() *Type      { return e.Fn.Result }
