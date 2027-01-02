@@ -65,6 +65,9 @@ func GLSL(f *Func) string { return newText(langGLSL, f).emit() }
 //     fragment shader that returns a struct, color N is fgo_colorN at
 //     layout(location = N) and the depth is gl_FragDepth.
 //
+// Nested arrays are flattened, since GLSL ES 3.00 has no arrays of
+// arrays; see flatArray.
+//
 // The stage prefix keeps the vertex and fragment shaders' uniforms apart,
 // since a program's stages share one namespace for them. The vertex
 // shader converts the position's z from the [0, w] range GPU functions
@@ -318,6 +321,10 @@ func (t *text) typ(ty *Type) string {
 	case KArray:
 		if t.lang == langCL {
 			return t.clArrayName(ty)
+		}
+		if t.flatArray(ty) {
+			n, leaf := arrayLeaves(ty)
+			return fmt.Sprintf("%s[%d]", t.typ(leaf), n) // see flatArray
 		}
 		if t.isGLSL() {
 			// The outermost dimension comes first: [2][3]T is T[2][3].
@@ -1225,6 +1232,9 @@ func (t *text) assign(s *Assign) string {
 		}
 		return fmt.Sprintf("%s = %s", t.clPlace(s.LHS), rhs)
 	}
+	if t.inFlat(s.LHS) && s.LHS.Type().Kind == KArray {
+		return t.flatAssign(s)
+	}
 	if ix, ok := s.LHS.(*Index); ok && t.lang == langWGSL {
 		if r, ok := ix.X.(*Ref); ok && t.atomic[r.V] {
 			return fmt.Sprintf("atomicStore(&%s[%s], %s)", resName(r.V), t.expr(ix.I), t.expr(s.RHS))
@@ -1320,6 +1330,9 @@ func (t *text) zero(ty *Type) string {
 	case KVec, KMat:
 		return t.typ(ty) + "(" + t.zero(ty.Scalar()) + ")"
 	case KArray:
+		if t.flatArray(ty) {
+			return t.typ(ty) + "(" + strings.Join(t.flatElems(&Zero{T: ty}), ", ") + ")"
+		}
 		var elems []string
 		for range ty.N {
 			elems = append(elems, t.zero(ty.Elem))
@@ -1473,6 +1486,9 @@ func (t *text) expr(e Expr) string {
 		if t.lang == langCL {
 			return t.clPlace(e)
 		}
+		if t.inFlat(e) {
+			return t.flatIndex(e)
+		}
 		if r, ok := e.X.(*Ref); ok && r.V.Res != nil {
 			name := resName(r.V)
 			idx := t.expr(e.I)
@@ -1497,6 +1513,9 @@ func (t *text) expr(e Expr) string {
 	case *Composite:
 		if t.lang == langCL {
 			return t.clComposite(e)
+		}
+		if t.flatArray(e.T) {
+			return t.typ(e.T) + "(" + strings.Join(t.flatElems(e), ", ") + ")"
 		}
 		elems := strings.Join(t.exprs(e.Elems), ", ")
 		switch e.T.Kind {

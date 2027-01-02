@@ -379,6 +379,12 @@ func lookup(fn any) (*program, error) {
 //     stages, which match by name; integer varyings are flat;
 //   - the fragment color is fgo_color, at layout(location = 0).
 //
+// GLSL ES 3.00 has no arrays of arrays either, so nested arrays are
+// flattened: an [A][B]T is a T[A*B] whose element i*B + j is [i][j], and
+// likewise for more dimensions. In a uniform block the flattened array
+// has the same std140 layout as the nested one, since each element takes
+// a multiple of 16 bytes either way, so the host writes the same bytes.
+//
 // Floats, integers and samplers are highp. As in GLSL, the vertex shader
 // converts the position's z from [0, w] to OpenGL's [-w, w].
 func Source(fn any, b Backend) (string, error) {
