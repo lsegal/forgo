@@ -1963,8 +1963,16 @@ type yields false.
   that changing a function cannot leave stale copies of its body inside
   callers that are not being replaced. Watch mode is therefore slower than
   a normal build — it is a development mode, not a production one.
+- The watcher looks at the `.go` and `.fgo` files under the module root. Like
+  `./...`, it skips folders whose names start with a dot (such as `.git`, or
+  git worktrees kept in `.worktrees`), plus `vendor`, `testdata` and
+  `node_modules`, so editing another checkout inside the module does not
+  trigger a reload. The module root itself is always watched, even when it
+  is inside a dot folder.
 - Each reload consumes a slice of the reserved region; after a few hundred
-  reloads the program must be restarted. It says so when that happens.
+  reloads the program must be restarted. It says so when that happens. A
+  save that changes no code the program runs (`forgo: nothing to reload`)
+  is not loaded and uses no room.
 - A reload links the whole program, so it costs about as long as a link,
   not as long as a build from scratch — under a second to a couple of
   seconds for a small program on a native filesystem. (If you're
