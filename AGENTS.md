@@ -656,6 +656,16 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   shader may return a struct: each `gpu.Vec4[float32]` field is a color
   output (locations 0, 1, ... in field order) and one `float32` field
   tagged `gpu:"depth"` is the depth, which the depth test and write use.
+- Besides `gpu.Texture2D` there are `Texture2DArray`, `TextureCube`,
+  `Texture3D` and `DepthTexture2D` (made by `gpu.NewTexture2DArray`,
+  `NewTextureCube`, `NewTexture3D`, `NewDepthTexture2D`). Read them with
+  `gpu.SampleArray`, `SampleCube`, `Sample3D` (fragment shaders only) or
+  their methods `SampleLevel`, `Load`, `Dimensions` (any shader).
+  `gpu.SampleCompare` / `SampleCompareLevel` compare depths and take a
+  `gpu.ComparisonSampler`, a different type from `gpu.Sampler`, so mixing
+  them up is a compile error. One shader cannot both compare and read the
+  same `DepthTexture2D` parameter (OpenGL binds one sampler type); use
+  `SampleCompareLevel` under non-uniform conditions.
 - Only reach for this for real data-parallel work. Plain Go stays the
   default for everything else.
 
@@ -977,8 +987,9 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   params block, or in PTX the buffer's length, for `len`), and MSL each
   texture and sampler, that a helper uses as an extra parameter. Kernels
   that take textures get no OpenCL C or PTX (`textures` in the
-  descriptor), and only the Metal and CPU devices run them
-  (`Device.textures`). `uniform.go` checks
+  descriptor), and the CUDA device does not run them
+  (`Device.textures`); Metal, Vulkan, WebGPU and the CPU do, Vulkan and
+  WebGPU sharing the texture upload and sampler code of their drawing. `uniform.go` checks
   that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` or
   derivative a fragment shader reaches, directly or through helpers, is in uniform
   control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in
@@ -995,6 +1006,8 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   CUDA device (`cuda.go`). `render.go` holds `Target` (with its
   optional `Depth` buffer), `Depth`/`Compare`,
   `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`;
+  `textures.go` the other texture types, `ComparisonSampler` and their
+  reads (lowered as `Tex.*` intrinsics, see `fgogpu.texReads`); and
   `metal_render_darwin_arm64.go`, `vulkan_render.go` and
   `webgpu_render_js.go` draw on Metal, Vulkan and WebGPU. Each uploads
   the `Target`, renders into it with a load/store render pass, and

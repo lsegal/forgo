@@ -119,7 +119,7 @@ func body(out gpu.Buffer[float32], n int32) {
 	defer fact(1) // ERROR "defer is not supported in GPU code"
 	m := map[int]int{} // ERROR "maps are not supported in GPU code"
 	_ = m
-	switch n { // ERROR "switch is not supported in GPU code (use if)"
+	switch (gpu.Vec4[float32]{}) { // ERROR "a switch in GPU code can only compare bool, integer and float values, not vector values"
 	}
 	gpu.GlobalInvocationID.X = 1 // ERROR "gpu.GlobalInvocationID is read-only"
 	out[i] = gpu.FragCoord.X // ERROR "gpu.FragCoord is only available in a fragment"
@@ -856,6 +856,15 @@ func vertWrites(places gpu.Buffer[gpu.Vec4[float32]]) gpu.Vec4[float32] {
 
 func store(b gpu.Buffer[float32], i uint32) {
 	b[i] = 1 // ERROR "vertex shader vertHelperWrites cannot write to a gpu.Buffer"
+}
+
+//fgo:vertex
+func vertSwitchWrites(b gpu.Buffer[float32]) gpu.Vec4[float32] {
+	switch gpu.VertexIndex {
+	case 0:
+		b[0] = 1 // ERROR "vertex shader vertSwitchWrites cannot write to a gpu.Buffer"
+	}
+	return gpu.Vec4[float32]{W: 1}
 }
 
 //fgo:vertex
@@ -1777,14 +1786,16 @@ func main() {
 	for d, dev := range devs {
 		name := names[d]
 		gout, _, _, err := runTex(dev)
-		if name != "metal" {
-			check(err != nil && strings.Contains(err.Error(), "kernels that take textures or samplers run only on the Metal and CPU devices"), "%s: texk: %v", name, err)
+		if name == "cuda" {
+			check(err != nil && strings.Contains(err.Error(), "kernels that take textures or samplers run only on the Metal, Vulkan, WebGPU and CPU devices"), "%s: texk: %v", name, err)
 			continue
 		}
 		check(err == nil, "%s: texk: %v", name, err)
-		tp, err := gpu.NewPipeline(heightVert, blurFrag)
-		check(err == nil, "NewPipeline: %v", err)
-		check(tp.Compile(dev) == nil, "%s: compiling heightVert and blurFrag: %v", name, tp.Compile(dev))
+		if name == "metal" {
+			tp, err := gpu.NewPipeline(heightVert, blurFrag)
+			check(err == nil, "NewPipeline: %v", err)
+			check(tp.Compile(dev) == nil, "%s: compiling heightVert and blurFrag: %v", name, tp.Compile(dev))
+		}
 		for i := range tout {
 			check(near(gout[i], tout[i]), "%s: texk[%d] = %v, cpu %v", name, i, gout[i], tout[i])
 		}
@@ -1874,7 +1885,7 @@ func TestGPURun(t *testing.T) {
 			t.Errorf("Metal did not run")
 		}
 	}
-	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: ok")) || !bytes.Contains(out, []byte("vulkan: shared ok"))) {
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: ok")) || !bytes.Contains(out, []byte("vulkan: shared ok")) || !bytes.Contains(out, []byte("vulkan: textures ok"))) {
 		t.Errorf("Vulkan did not run")
 	}
 	if os.Getenv("FORGO_GPU_REQUIRE_CUDA") != "" && (!bytes.Contains(out, []byte("cuda: ok")) || !bytes.Contains(out, []byte("cuda: shared ok"))) {

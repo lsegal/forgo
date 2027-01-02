@@ -33,6 +33,9 @@ const (
 // mtlAddressModes maps AddressMode to MTLSamplerAddressMode.
 var mtlAddressModes = [...]uintptr{ClampToEdge: 0, Repeat: 2, MirrorRepeat: 3}
 
+// mtlTextureTypes maps texKind to MTLTextureType.
+var mtlTextureTypes = [...]uintptr{tex2D: 2, tex2DArray: 3, texCube: 5, tex3D: 7, texDepth2D: 2}
+
 // metalAttributeBuffer is the Metal buffer index vertex attribute 0 is
 // read from; attribute i is read from metalAttributeBuffer-i. It must
 // match metalAttributeBuffer in cmd/compile/internal/fgogpu.
@@ -156,22 +159,86 @@ func (m *metalDevice) newTexture(format uintptr, w, h int, pix unsafe.Pointer, u
 	return tex, nil
 }
 
-// samplerState returns a new Metal sampler state for smp, which the
-// caller must release.
-func (m *metalDevice) samplerState(smp Sampler) (uintptr, error) {
+// readTexture returns a new shared Metal texture holding the texels of
+// tex, for shaders to read.
+func (m *metalDevice) readTexture(tex *texture) (uintptr, error) {
+	if tex.kind == tex2D {
+		return m.texture(tex.w, tex.h, tex.pix, mtlTextureUsageShaderRead)
+	}
+	desc := msg(class("MTLTextureDescriptor"), "new")
+	defer msg(desc, "release")
+	format, texel := uintptr(mtlPixelFormatRGBA8Unorm), 4
+	if tex.kind == texDepth2D {
+		format = mtlPixelFormatDepth32Float
+	}
+	msg(desc, "setTextureType:", mtlTextureTypes[tex.kind])
+	msg(desc, "setPixelFormat:", format)
+	msg(desc, "setWidth:", uintptr(tex.w))
+	msg(desc, "setHeight:", uintptr(tex.h))
+	slices, depth := 1, 1
+	switch tex.kind {
+	case tex2DArray:
+		msg(desc, "setArrayLength:", uintptr(tex.d))
+		slices = tex.d
+	case texCube:
+		slices = 6
+	case tex3D:
+		msg(desc, "setDepth:", uintptr(tex.d))
+		depth = tex.d
+	}
+	msg(desc, "setUsage:", mtlTextureUsageShaderRead)
+	msg(desc, "setStorageMode:", mtlStorageModeShared)
+	mt := msg(m.dev, "newTextureWithDescriptor:", desc)
+	if mt == 0 {
+		return 0, errors.New("gpu: cannot allocate a " + strconv.Itoa(tex.w) + "×" + strconv.Itoa(tex.h) + "×" + strconv.Itoa(tex.d) + " Metal texture")
+	}
+	var data unsafe.Pointer
+	if tex.kind == texDepth2D {
+		data = unsafe.Pointer(&tex.depth[0])
+	} else {
+		data = unsafe.Pointer(&tex.pix[0])
+	}
+	row, image := texel*tex.w, texel*tex.w*tex.h
+	region := &[6]uint64{0, 0, 0, uint64(tex.w), uint64(tex.h), uint64(depth)}
+	for s := range slices {
+		msg(mt, "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:", uintptr(unsafe.Pointer(region)), 0, uintptr(s), uintptr(unsafe.Add(data, s*image)), uintptr(row), uintptr(image))
+	}
+	return mt, nil
+}
+
+// samplerState returns a new Metal sampler state for smp, a Sampler or
+// a ComparisonSampler, which the caller must release.
+func (m *metalDevice) samplerState(smp any) (uintptr, error) {
+	var filter Filter
+	var address AddressMode
+	compare := -1
+	switch smp := smp.(type) {
+	case Sampler:
+		filter, address = smp.Filter, smp.Address
+	case ComparisonSampler:
+		filter, address = smp.Filter, smp.Address
+		compare = int(Less)
+		if smp.Compare >= 0 && int(smp.Compare) < len(compareOps) {
+			compare = int(smp.Compare)
+		}
+	}
 	desc := msg(class("MTLSamplerDescriptor"), "new")
-	filter := uintptr(0)
-	if smp.Filter == Linear {
-		filter = 1
+	mtlFilter := uintptr(0)
+	if filter == Linear {
+		mtlFilter = 1
 	}
 	addr := uintptr(0)
-	if smp.Address >= 0 && int(smp.Address) < len(mtlAddressModes) {
-		addr = mtlAddressModes[smp.Address]
+	if address >= 0 && int(address) < len(mtlAddressModes) {
+		addr = mtlAddressModes[address]
 	}
-	msg(desc, "setMinFilter:", filter)
-	msg(desc, "setMagFilter:", filter)
+	msg(desc, "setMinFilter:", mtlFilter)
+	msg(desc, "setMagFilter:", mtlFilter)
 	msg(desc, "setSAddressMode:", addr)
 	msg(desc, "setTAddressMode:", addr)
+	msg(desc, "setRAddressMode:", addr)
+	if compare >= 0 {
+		msg(desc, "setCompareFunction:", compareOps[compare])
+	}
 	ss := msg(m.dev, "newSamplerStateWithDescriptor:", desc)
 	msg(desc, "release")
 	if ss == 0 {
@@ -306,15 +373,14 @@ func (m *metalDevice) bindStage(enc uintptr, stage string, s *program, vals []an
 			}
 			msg(enc, "set"+stage+"Bytes:length:atIndex:", uintptr(unsafe.Pointer(&block[0])), uintptr(max(l.size, 1)), uintptr(l.binding))
 		case 't':
-			tex := v.(Texture2D).tex
-			mt, err := m.texture(tex.w, tex.h, tex.pix, mtlTextureUsageShaderRead)
+			mt, err := m.readTexture(textureOf(v))
 			if err != nil {
 				return err
 			}
 			*release = append(*release, mt)
 			msg(enc, "set"+stage+"Texture:atIndex:", mt, uintptr(l.binding))
 		case 'm':
-			ss, err := m.samplerState(v.(Sampler))
+			ss, err := m.samplerState(v)
 			if err != nil {
 				return err
 			}
