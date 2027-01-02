@@ -1293,6 +1293,11 @@ func texel(t gpu.Texture2D, i int32) gpu.Vec4[float32] {
 	return gpu.Load(t, gpu.Vec2[int32]{i % size.X, i / size.X}, 0)
 }
 
+// graded reads t at uv with zero gradients, which picks level 0.
+func graded(t gpu.Texture2D, s gpu.Sampler, uv gpu.Vec2[float32]) gpu.Vec4[float32] {
+	return gpu.SampleGrad(t, s, uv, gpu.Vec2[float32]{}, gpu.Vec2[float32]{})
+}
+
 // texk writes, for each texel i of a, texel i of a, texel i of b, and a
 // filtered read of a between texel i and its neighbors.
 //
@@ -1307,7 +1312,7 @@ func texk(out gpu.Buffer[gpu.Vec4[float32]], a, b gpu.Texture2D, s gpu.Sampler) 
 	out[3*i+1] = texel(b, n)
 	size := gpu.TextureSize(a, 0)
 	uv := gpu.Vec2[float32]{(float32(n%size.X) + 0.25) / float32(size.X), (float32(n/size.X) + 0.75) / float32(size.Y)}
-	out[3*i+2] = gpu.SampleLevel(a, s, uv, 0)
+	out[3*i+2] = (gpu.SampleLevel(a, s, uv, 0) + graded(a, s, uv)) * 0.5
 }
 
 // runTex runs texk over two 4×2 textures.
@@ -1344,14 +1349,11 @@ var noGLSLES = map[string]bool{"marked": true}
 
 func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 	files := map[gpu.Backend]string{gpu.SPIRV: name + ".spv", gpu.MSL: name + ".metal", gpu.GLSL: name + "." + ext + ".glsl", gpu.WGSL: name + ".wgsl"}
-	if ext == "tcomp" {
-		// A kernel that takes textures: no OpenCL C or PTX.
+	if ext == "tcomp" { // a kernel that takes textures
 		files[gpu.GLSL] = name + ".comp.glsl"
-		for _, b := range []gpu.Backend{gpu.OpenCL, gpu.PTX} {
-			_, err := source(b)
-			check(err != nil && strings.Contains(err.Error(), "takes textures or samplers"), "%s: %s of a kernel with textures: %v", name, b, err)
-		}
-	} else if ext == "comp" {
+		ext = "comp"
+	}
+	if ext == "comp" {
 		files[gpu.OpenCL] = name + ".cl"
 		src, err := source(gpu.GLSLES)
 		check(err != nil && src == "" && strings.Contains(err.Error(), "GLSL ES 3.00 has no compute shaders"), "%s: GLSL ES source of a kernel: %q, %v", name, src, err)
@@ -1366,9 +1368,6 @@ func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 		src, err := source(b)
 		check(err == nil && src != "", "%s: no %s source: %v", name, b, err)
 		check(os.WriteFile(file, []byte(src), 0o666) == nil, "write %s", file)
-	}
-	if ext == "tcomp" {
-		return
 	}
 	src, err := source(gpu.PTX)
 	if ext != "comp" {
@@ -1582,14 +1581,16 @@ func main() {
 	for d, dev := range devs {
 		name := names[d]
 		gout, _, _, err := runTex(dev)
-		if name != "metal" {
-			check(err != nil && strings.Contains(err.Error(), "kernels that take textures or samplers run only on the Metal and CPU devices"), "%s: texk: %v", name, err)
+		if name != "metal" && name != "cuda" {
+			check(err != nil && strings.Contains(err.Error(), "kernels that take textures or samplers run only on the Metal, CUDA and CPU devices"), "%s: texk: %v", name, err)
 			continue
 		}
 		check(err == nil, "%s: texk: %v", name, err)
-		tp, err := gpu.NewPipeline(heightVert, blurFrag)
-		check(err == nil, "NewPipeline: %v", err)
-		check(tp.Compile(dev) == nil, "%s: compiling heightVert and blurFrag: %v", name, tp.Compile(dev))
+		if name == "metal" {
+			tp, err := gpu.NewPipeline(heightVert, blurFrag)
+			check(err == nil, "NewPipeline: %v", err)
+			check(tp.Compile(dev) == nil, "%s: compiling heightVert and blurFrag: %v", name, tp.Compile(dev))
+		}
 		for i := range tout {
 			check(near(gout[i], tout[i]), "%s: texk[%d] = %v, cpu %v", name, i, gout[i], tout[i])
 		}
@@ -1679,7 +1680,7 @@ func TestGPURun(t *testing.T) {
 	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && (!bytes.Contains(out, []byte("vulkan: ok")) || !bytes.Contains(out, []byte("vulkan: shared ok"))) {
 		t.Errorf("Vulkan did not run")
 	}
-	if os.Getenv("FORGO_GPU_REQUIRE_CUDA") != "" && (!bytes.Contains(out, []byte("cuda: ok")) || !bytes.Contains(out, []byte("cuda: shared ok"))) {
+	if os.Getenv("FORGO_GPU_REQUIRE_CUDA") != "" && (!bytes.Contains(out, []byte("cuda: ok")) || !bytes.Contains(out, []byte("cuda: shared ok")) || !bytes.Contains(out, []byte("cuda: textures ok"))) {
 		t.Errorf("CUDA did not run")
 	}
 
@@ -1688,6 +1689,37 @@ func TestGPURun(t *testing.T) {
 	// skips them itself.
 	if msl, err := os.ReadFile(filepath.Join(dir, "marked.metal")); err != nil || bytes.Count(msl, []byte("if (!fgo_discarded) {")) != 2 || !bytes.Contains(msl, []byte("(fgo_discarded ? void() : void(")) {
 		t.Errorf("marked.metal does not skip buffer writes after a discard: %v\n%s", err, msl)
+	}
+	// texk passes its textures and sampler, and the helpers texel and
+	// graded take them: OpenCL C as images and samplers, PTX as texture
+	// objects, one for Load and TextureSize of each texture and one for
+	// a read with s.
+	for file, want := range map[string][]string{
+		"texk.cl": {
+			"void fgo_texk(__global float4* r_out, read_only image2d_t r_a, read_only image2d_t r_b, sampler_t r_s, __global const",
+			"(int2)(get_image_width(r_a), get_image_height(r_a))",
+			"read_imagef(r_a, r_s, v_uv)",
+			"read_imagef(r_b, (int2)(",
+			"fgo_f_graded(float2 v_uv, read_only image2d_t r_a, sampler_t r_s)",
+		},
+		"texk.ptx": {
+			".param .u64 fgo_tex0,\n\t.param .u64 fgo_tex1,\n\t.param .u64 fgo_tex2,",
+			"txq.width.b32",
+			"txq.height.b32",
+			"tex.2d.v4.f32.f32",
+			"tex.level.2d.v4.f32.f32",
+			"st.param.u64 [fgo_ctex1]",
+		},
+	} {
+		src, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range want {
+			if !bytes.Contains(src, []byte(w)) {
+				t.Errorf("%s does not contain %q:\n%s", file, w, src)
+			}
+		}
 	}
 	for _, n := range names {
 		spv, err := os.ReadFile(filepath.Join(dir, n.name+".spv"))
@@ -1707,7 +1739,7 @@ func TestGPURun(t *testing.T) {
 			validate(t, dir, "glslangValidator", n.name+"_es."+n.stage+".glsl")
 		}
 		validate(t, dir, "naga", n.name+".wgsl")
-		if n.stage == "comp" { // not "tcomp": kernels with textures have neither
+		if n.stage == "comp" || n.stage == "tcomp" {
 			validateOpenCL(t, dir, n.name+".cl")
 			validate(t, dir, "ptxas", "-arch=sm_75", "-o", os.DevNull, n.name+".ptx")
 		}
@@ -1721,11 +1753,13 @@ func TestGPURun(t *testing.T) {
 
 // validateOpenCL checks the OpenCL C file with clang for OpenCL C 1.2 and
 // 3.0 and, when the SPIR-V translator is installed, compiles it to an
-// OpenCL SPIR-V module and checks that with spirv-val.
+// OpenCL SPIR-V module and checks that with spirv-val. Images are
+// optional in OpenCL C 3.0, so the check assumes a device that has them,
+// as kernels that take textures need.
 func validateOpenCL(t *testing.T, dir, file string) {
 	t.Helper()
 	for _, std := range []string{"CL1.2", "CL3.0"} {
-		validate(t, dir, "clang", "-x", "cl", "-cl-std="+std, "-Xclang", "-finclude-default-header", "-fsyntax-only", "-Werror", file)
+		validate(t, dir, "clang", "-x", "cl", "-cl-std="+std, "-Xclang", "-cl-ext=+__opencl_c_images", "-Xclang", "-finclude-default-header", "-fsyntax-only", "-Werror", file)
 	}
 	if _, err := exec.LookPath("llvm-spirv"); err != nil {
 		return

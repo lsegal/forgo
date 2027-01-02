@@ -282,8 +282,9 @@ func lookup(fn any) (*program, error) {
 // and a sampler_t for each Sampler (with normalized coordinates, and the
 // Sampler's filter and addressing), then a __global const pointer to the
 // parameter block. OpenCL C 1.2 images have no mip levels, so SampleLevel
-// and SampleGrad read level 0, the only level NewTexture2D makes. Source
-// returns an error for a shader's OpenCL code.
+// and SampleGrad read level 0, the only level NewTexture2D makes; an
+// OpenCL 3.0 device needs its optional image support to run such a
+// kernel. Source returns an error for a shader's OpenCL code.
 //
 // PTX, too, is generated for kernels only; for a shader, Source returns
 // an error. Its entry point takes a .u64 global pointer to each buffer in

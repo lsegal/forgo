@@ -19,7 +19,9 @@ import (
 // block, laid out exactly as for the other backends. Its work-group size
 // is fixed with reqd_work_group_size. OpenCL C 1.2 images have no mip
 // levels, so SampleLevel and SampleGrad read level 0 with read_imagef,
-// as do Load and TextureSize.
+// as do Load and TextureSize. Images are optional in OpenCL C 3.0
+// (__opencl_c_images), so a kernel that takes textures needs a device
+// that has them.
 //
 // OpenCL C differs from the other languages in ways the emitter hides:
 // arrays are not values, so each array type is wrapped in a struct; a
