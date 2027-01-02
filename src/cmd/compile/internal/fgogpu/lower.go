@@ -49,7 +49,21 @@ type Entry struct {
 type Directive struct {
 	Stage     Stage
 	Workgroup [3]int
+	// Shaders: group(N) puts every resource in bind group (descriptor
+	// set) N, and binding(N) numbers the resources from N; -1 when the
+	// directive does not say.
+	Group, Binding int
+	// Shaders: group(param=N) and binding(param=N) place one parameter.
+	ParamGroup, ParamBinding map[string]int
 }
+
+// Binding limits: WebGPU's default maxBindGroups and
+// maxBindingsPerBindGroup, which Vulkan's minimum of 4 descriptor sets
+// also allows.
+const (
+	maxGroups   = 4
+	maxBindings = 1000
+)
 
 // ParseDirective parses the text of a GPU directive (without the leading
 // "//"). It reports ok=false when text is not a GPU directive at all.
@@ -66,12 +80,13 @@ func ParseDirective(text string) (d Directive, ok bool, err error) {
 		return d, false, nil
 	}
 	d.Workgroup = [3]int{64, 1, 1}
+	d.Group, d.Binding = -1, -1
 	rest = strings.TrimSpace(rest)
 	if rest == "" {
 		return d, true, nil
 	}
 	if d.Stage != Kernel {
-		return d, true, fmt.Errorf("//%s takes no arguments", word)
+		return d, true, parseShaderArgs(&d, word, rest)
 	}
 	args, ok := strings.CutPrefix(rest, "workgroup(")
 	if !ok || !strings.HasSuffix(args, ")") {
@@ -93,6 +108,86 @@ func ParseDirective(text string) (d Directive, ok bool, err error) {
 	}
 	return d, true, nil
 }
+
+// parseShaderArgs parses the group(...) and binding(...) arguments of
+// the shader directive word.
+func parseShaderArgs(d *Directive, word, rest string) error {
+	malformed := fmt.Errorf("malformed //%s directive: want group(N), binding(N), group(param=N) or binding(param=N)", word)
+	for rest != "" {
+		open := strings.IndexByte(rest, '(')
+		closing := strings.IndexByte(rest, ')')
+		if open < 0 || closing < open {
+			return malformed
+		}
+		key, arg := strings.TrimSpace(rest[:open]), strings.TrimSpace(rest[open+1:closing])
+		rest = strings.TrimSpace(rest[closing+1:])
+		if key != "group" && key != "binding" {
+			if key == "workgroup" {
+				return fmt.Errorf("//%s takes no workgroup size; only kernels have one", word)
+			}
+			return malformed
+		}
+		param, num, named := strings.Cut(arg, "=")
+		if !named {
+			num = param
+		}
+		param, num = strings.TrimSpace(param), strings.TrimSpace(num)
+		n, err := strconv.Atoi(num)
+		if err != nil || n < 0 {
+			return fmt.Errorf("%s %q is not a non-negative integer", key, num)
+		}
+		limit := maxBindings
+		if key == "group" {
+			limit = maxGroups
+		}
+		if n >= limit {
+			return fmt.Errorf("%s %d is out of range; WebGPU and Vulkan guarantee %ss 0 to %d", key, n, key, limit-1)
+		}
+		switch {
+		case named:
+			if !syntaxIsIdent(param) {
+				return malformed
+			}
+			m := &d.ParamBinding
+			if key == "group" {
+				m = &d.ParamGroup
+			}
+			if *m == nil {
+				*m = map[string]int{}
+			}
+			if _, dup := (*m)[param]; dup {
+				return fmt.Errorf("//%s sets the %s of %s twice", word, key, param)
+			}
+			(*m)[param] = n
+		case key == "group":
+			if d.Group >= 0 {
+				return fmt.Errorf("//%s sets the group twice", word)
+			}
+			d.Group = n
+		default:
+			if d.Binding >= 0 {
+				return fmt.Errorf("//%s sets the first binding twice", word)
+			}
+			d.Binding = n
+		}
+	}
+	return nil
+}
+
+func syntaxIsIdent(s string) bool {
+	for i, r := range s {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') && r < 128 {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// maxUniformBlock is the largest uniform struct placed in a uniform
+// buffer: the smallest maxUniformBufferRange Vulkan guarantees (WebGPU
+// allows 64 KiB by default). A larger one is bound as a read-only
+// storage buffer.
+const maxUniformBlock = 16384
 
 // Workgroup limits every backend supports (the minimums Vulkan, Metal
 // and WebGPU guarantee).
@@ -181,22 +276,24 @@ func Compile(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, files [
 // newCompiler returns a compiler for the functions of pkg in files.
 func newCompiler(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, files []*syntax.File, libraries func(string) string) *compiler {
 	c := &compiler{
-		pkg:       pkg,
-		info:      info,
-		sizes:     sizes,
-		decls:     map[*types2.Func]*syntax.FuncDecl{},
-		helpers:   map[helperKey]*Func{},
-		types:     map[string]*Type{},
-		names:     map[string]int{"fgo_vin": 1, "fgo_vout": 1, "fgo_fin": 1, "fgo_fout": 1}, // the backends' own stage structs
-		seenErr:   map[syntax.Pos]bool{},
-		goTypes:   map[*Var]types2.Type{},
-		params:    map[*Func][]*Var{},
-		pos:       map[any]syntax.Pos{},
-		libraries: libraries,
-		libs:      map[string]*library{},
-		imported:  map[string]*Func{},
-		bases:     map[string]*syntax.PosBase{},
-		tctxt:     types2.NewContext(),
+		pkg:        pkg,
+		info:       info,
+		sizes:      sizes,
+		decls:      map[*types2.Func]*syntax.FuncDecl{},
+		helpers:    map[helperKey]*Func{},
+		types:      map[string]*Type{},
+		names:      map[string]int{"fgo_vin": 1, "fgo_vout": 1, "fgo_fin": 1, "fgo_fout": 1}, // the backends' own stage structs
+		seenErr:    map[syntax.Pos]bool{},
+		goTypes:    map[*Var]types2.Type{},
+		params:     map[*Func][]*Var{},
+		pos:        map[any]syntax.Pos{},
+		unames:     map[*Type]UName{},
+		paramNames: map[*Func][]string{},
+		libraries:  libraries,
+		libs:       map[string]*library{},
+		imported:   map[string]*Func{},
+		bases:      map[string]*syntax.PosBase{},
+		tctxt:      types2.NewContext(),
 	}
 	for _, name := range intOpNames {
 		c.names[name] = 1 // emitted by the text backends; see intops.go
@@ -223,19 +320,21 @@ func newCompiler(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, fil
 }
 
 type compiler struct {
-	pkg       *types2.Package
-	info      *types2.Info
-	sizes     types2.Sizes
-	decls     map[*types2.Func]*syntax.FuncDecl
-	helpers   map[helperKey]*Func
-	lowering  map[*types2.Func]bool
-	entryObjs []*types2.Func
-	types     map[string]*Type
-	names     map[string]int
-	errs      []Error
-	seenErr   map[syntax.Pos]bool
-	goTypes   map[*Var]types2.Type
-	params    map[*Func][]*Var
+	pkg        *types2.Package
+	info       *types2.Info
+	sizes      types2.Sizes
+	decls      map[*types2.Func]*syntax.FuncDecl
+	helpers    map[helperKey]*Func
+	lowering   map[*types2.Func]bool
+	entryObjs  []*types2.Func
+	types      map[string]*Type
+	names      map[string]int
+	errs       []Error
+	seenErr    map[syntax.Pos]bool
+	goTypes    map[*Var]types2.Type
+	params     map[*Func][]*Var
+	unames     map[*Type]UName // see uniformNames
+	paramNames map[*Func][]string
 
 	// pos holds the positions of the IR nodes the uniformity analysis
 	// reports about: Ifs, Loops, && and || Binaries, Calls and Barrier
@@ -576,6 +675,7 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	var paramsBlock *Type
 	nbuf, binding, location := 0, 0, 0
 	var buffers []*Resource
+	resParam := map[*Resource]string{} // the parameter name of each resource
 	for i := 0; i < sig.Params().Len(); i++ {
 		p := sig.Params().At(i)
 		t, why := c.typeOf(p.Type())
@@ -587,13 +687,15 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 		l.vars[p] = v
 		c.goTypes[v] = p.Type()
 		c.params[f] = append(c.params[f], v)
+		c.paramNames[f] = append(c.paramNames[f], p.Name())
 		e.Attribute = append(e.Attribute, false)
 		switch t.Kind {
 		case KBuffer:
 			if !c.checkBufferLayout(paramPos(i), p.Type(), t.Elem) {
 				continue
 			}
-			r := &Resource{Kind: RBuffer, Binding: binding, Var: v, Type: t.Elem, Index: nbuf}
+			r := &Resource{Kind: RBuffer, Binding: binding, Slot: binding, Var: v, Type: t.Elem, Index: nbuf}
+			resParam[r] = p.Name()
 			binding++
 			nbuf++
 			v.Res = r
@@ -609,7 +711,8 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 			if t.Kind == KSampler {
 				k = RSampler
 			}
-			r := &Resource{Kind: k, Binding: binding, Var: v}
+			r := &Resource{Kind: k, Binding: binding, Slot: binding, Var: v}
+			resParam[r] = p.Name()
 			binding++
 			v.Res = r
 			f.Resources = append(f.Resources, r)
@@ -627,7 +730,10 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 			f.Inputs = append(f.Inputs, &Input{Kind: InParam, Var: v, Field: len(paramsBlock.Fields) - 1})
 		case Vertex:
 			if t.Kind == KStruct {
-				r := &Resource{Kind: RUniform, Binding: binding, Var: v, Type: t}
+				r := &Resource{Kind: RUniform, Binding: binding, Slot: binding, Var: v, Type: t}
+				size, _ := layoutOf(t, Std140)
+				r.Large = size > maxUniformBlock
+				resParam[r] = p.Name()
 				binding++
 				f.Resources = append(f.Resources, r)
 				f.Inputs = append(f.Inputs, &Input{Kind: InUniform, Var: v, Res: r})
@@ -661,7 +767,10 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 				continue
 			}
 			if t.Kind == KStruct {
-				r := &Resource{Kind: RUniform, Binding: binding, Var: v, Type: t}
+				r := &Resource{Kind: RUniform, Binding: binding, Slot: binding, Var: v, Type: t}
+				size, _ := layoutOf(t, Std140)
+				r.Large = size > maxUniformBlock
+				resParam[r] = p.Name()
 				binding++
 				f.Resources = append(f.Resources, r)
 				f.Inputs = append(f.Inputs, &Input{Kind: InUniform, Var: v, Res: r})
@@ -682,7 +791,10 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 			}
 			blk.Fields = append(blk.Fields, paramsBlock.Fields...)
 		}
-		f.Params_ = &Resource{Kind: RParams, Binding: binding, Type: blk}
+		f.Params_ = &Resource{Kind: RParams, Binding: binding, Slot: binding, Type: blk}
+	}
+	if dir.Stage != Kernel {
+		c.placeResources(fd, obj, dir, f, resParam)
 	}
 	if dir.Stage == Vertex && location > 0 {
 		for r, slot := range mslSlots(f) {
@@ -729,6 +841,7 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	if len(c.errs) > before {
 		return e
 	}
+	c.uniformNames(f)
 	if f.Stage == Kernel {
 		// A helper lowered for an earlier kernel is reused without
 		// lowering it again, so look for barriers in every helper.
@@ -767,6 +880,105 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	}
 	e.Func = f
 	return e
+}
+
+// placeResources gives the shader f's resources their bind group and
+// binding: by default bind group (descriptor set) 0 for a vertex shader
+// and 1 for a fragment shader, and bindings in parameter order from 0,
+// or what the directive dir chose. Two resources in the same place are
+// an error.
+func (c *compiler) placeResources(fd *syntax.FuncDecl, obj *types2.Func, dir Directive, f *Func, resParam map[*Resource]string) {
+	group := 0
+	if f.Stage == Fragment {
+		group = 1
+	}
+	if dir.Group >= 0 {
+		group = dir.Group
+	}
+	next := max(dir.Binding, 0)
+	byName := map[string]*Resource{}
+	for _, r := range f.Resources {
+		name := resParam[r]
+		byName[name] = r
+		r.Group = group
+		if g, ok := dir.ParamGroup[name]; ok {
+			r.Group = g
+		}
+		r.Binding, r.Explicit = next, dir.Binding >= 0
+		if b, ok := dir.ParamBinding[name]; ok {
+			r.Binding, r.Explicit = b, true
+		}
+		next = r.Binding + 1
+	}
+	for _, m := range []map[string]int{dir.ParamGroup, dir.ParamBinding} {
+		var names []string
+		for name := range m {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if byName[name] == nil {
+				c.errorf(fd.Pos(), "the directive of %s shader %s places %s, which is not one of its uniform struct, gpu.Buffer, texture or sampler parameters", f.Stage, obj.Name(), name)
+			}
+		}
+	}
+	used := map[[2]int]*Resource{}
+	for _, r := range f.Resources {
+		k := [2]int{r.Group, r.Binding}
+		if old := used[k]; old != nil {
+			c.errorf(fd.Pos(), "parameters %s and %s of %s shader %s both use group %d, binding %d", resParam[old], resParam[r], f.Stage, obj.Name(), r.Group, r.Binding)
+			continue
+		}
+		used[k] = r
+	}
+}
+
+// uniformNames names the std140 forms of the types f's uniform buffers
+// hold, which the WGSL and MSL backends declare (see UName).
+func (c *compiler) uniformNames(f *Func) {
+	f.UNames = map[*Type]UName{}
+	wrap := func(elem *Type) {
+		n, ok := c.unames[elem]
+		if !ok {
+			n = UName{Wrap: c.uniqueName("fgo_u_" + sanitize(typeKey(elem)))}
+			c.unames[elem] = n
+		}
+		f.UNames[elem] = n
+	}
+	var walk func(t *Type)
+	walk = func(t *Type) {
+		switch t.Kind {
+		case KStruct:
+			if _, ok := f.UNames[t]; ok {
+				return
+			}
+			for _, fl := range t.Fields {
+				walk(fl.Type)
+			}
+			n, ok := c.unames[t]
+			if !ok {
+				n = UName{Struct: c.uniqueName(t.Name + "_u"), Load: c.uniqueName(t.Name + "_load")}
+				c.unames[t] = n
+			}
+			f.UNames[t] = n
+		case KMat:
+			// A Mat2's columns are 8 bytes apart, std140's 16: its
+			// std140 form is an array of wrapped columns.
+			if matStride(t, Std430) < 16 {
+				wrap(t.Elem)
+			}
+		case KArray:
+			walk(t.Elem)
+			if (t.Elem.IsScalar() || t.Elem.Kind == KVec) && stride(t.Elem) < 16 {
+				wrap(t.Elem)
+			}
+		}
+	}
+	for _, r := range f.Resources {
+		if r.Std140() {
+			walk(r.Type)
+		}
+	}
 }
 
 func isVec4f(t types2.Type) bool {
@@ -957,9 +1169,9 @@ func (c *compiler) sameInner(goT types2.Type, t *Type) string {
 }
 
 // segments returns, for a value of Go type goT and GPU type t placed at
-// gpuOff in a parameter block, the byte ranges to copy: {host offset,
-// block offset, size}.
-func (c *compiler) segments(goT types2.Type, t *Type, goOff, gpuOff int, out [][3]int) [][3]int {
+// gpuOff in a parameter block laid out by the rules r, the byte ranges
+// to copy: {host offset, block offset, size}.
+func (c *compiler) segments(goT types2.Type, t *Type, goOff, gpuOff int, r Rules, out [][3]int) [][3]int {
 	switch t.Kind {
 	case KInt, KUint, KFloat:
 		if n := len(out); n > 0 && out[n-1][0]+out[n-1][2] == goOff && out[n-1][1]+out[n-1][2] == gpuOff {
@@ -969,19 +1181,19 @@ func (c *compiler) segments(goT types2.Type, t *Type, goOff, gpuOff int, out [][
 		return append(out, [3]int{goOff, gpuOff, 4})
 	case KVec:
 		for i := range t.N {
-			out = c.segments(nil, t.Elem, goOff+4*i, gpuOff+4*i, out)
+			out = c.segments(nil, t.Elem, goOff+4*i, gpuOff+4*i, r, out)
 		}
 	case KMat:
 		// Go packs a Mat3's columns in 12 bytes each; the GPU starts
 		// each one at a multiple of 16.
 		for i := range t.N {
-			out = c.segments(nil, t.Elem, goOff+i*4*t.N, gpuOff+i*stride(t.Elem), out)
+			out = c.segments(nil, t.Elem, goOff+i*4*t.N, gpuOff+i*matStride(t, r), r, out)
 		}
 	case KArray:
 		at := types2.Unalias(goT).Underlying().(*types2.Array)
 		goStride := int(c.sizes.Sizeof(at.Elem()))
 		for i := range t.N {
-			out = c.segments(at.Elem(), t.Elem, goOff+i*goStride, gpuOff+i*stride(t.Elem), out)
+			out = c.segments(at.Elem(), t.Elem, goOff+i*goStride, gpuOff+i*strideOf(t.Elem, r), r, out)
 		}
 	case KStruct:
 		st := types2.Unalias(goT).Underlying().(*types2.Struct)
@@ -990,8 +1202,31 @@ func (c *compiler) segments(goT types2.Type, t *Type, goOff, gpuOff int, out [][
 			fields = append(fields, st.Field(i))
 		}
 		goOffs := c.sizes.Offsetsof(fields)
-		for i, off := range fieldOffsets(t) {
-			out = c.segments(fields[i].Type(), t.Fields[i].Type, goOff+int(goOffs[i]), gpuOff+off, out)
+		for i, off := range fieldOffsetsOf(t, r) {
+			out = c.segments(fields[i].Type(), t.Fields[i].Type, goOff+int(goOffs[i]), gpuOff+off, r, out)
+		}
+	}
+	return out
+}
+
+// fieldLayout describes the fields of the struct t (Go type goT), laid
+// out by the rules r, for the host package's Field: one
+// name/offset/size/stride/len/depth record per field, nested fields
+// following theirs with depth+1.
+func (c *compiler) fieldLayout(goT types2.Type, t *Type, r Rules, depth int, out []string) []string {
+	st := types2.Unalias(goT).Underlying().(*types2.Struct)
+	for i, off := range fieldOffsetsOf(t, r) {
+		ft, goFT := t.Fields[i].Type, st.Field(i).Type()
+		size, _ := layoutOf(ft, r)
+		elemStride, n := 0, 0
+		inner, goInner := ft, goFT
+		if ft.Kind == KArray {
+			elemStride, n = strideOf(ft.Elem, r), ft.N
+			inner, goInner = ft.Elem, types2.Unalias(goFT).Underlying().(*types2.Array).Elem()
+		}
+		out = append(out, fmt.Sprintf("%s/%d/%d/%d/%d/%d", st.Field(i).Name(), off, size, elemStride, n, depth))
+		if inner.Kind == KStruct {
+			out = c.fieldLayout(goInner, inner, r, depth+1, out)
 		}
 	}
 	return out
@@ -2850,7 +3085,7 @@ func describe(f *Func, c *compiler) string {
 				args = append(args, "u")
 				continue
 			}
-			segs := c.segments(c.goTypes[v], v.Type, 0, offs[in.Field], nil)
+			segs := c.segments(c.goTypes[v], v.Type, 0, offs[in.Field], Std430, nil)
 			var parts []string
 			for _, s := range segs {
 				parts = append(parts, fmt.Sprintf("%d/%d/%d", s[0], s[1], s[2]))
@@ -2860,6 +3095,7 @@ func describe(f *Func, c *compiler) string {
 		put("args", strings.Join(args, ";"))
 	} else {
 		put("args", shaderArgs(f, c))
+		put("layout", shaderLayout(f, c))
 		put("bind", shaderBindings(f, c))
 	}
 	put("bindings", bindings(f))
@@ -2942,9 +3178,9 @@ func shaderArgs(f *Func, c *compiler) string {
 			kind := map[Kind]string{KFloat: "f", KInt: "i", KUint: "u"}[v.Type.Scalar().Kind]
 			args = append(args, fmt.Sprintf("a%d,%s,%d", in.Location, kind, comps))
 		case InUniform:
-			size, _ := layout(v.Type)
+			size, _ := layoutOf(v.Type, in.Res.Rules())
 			a := fmt.Sprintf("c%d,%d", slots[in.Res], size)
-			for _, s := range c.segments(c.goTypes[v], v.Type, 0, 0, nil) {
+			for _, s := range c.segments(c.goTypes[v], v.Type, 0, 0, in.Res.Rules(), nil) {
 				a += fmt.Sprintf(",%d/%d/%d", s[0], s[1], s[2])
 			}
 			args = append(args, a)
@@ -2955,10 +3191,85 @@ func shaderArgs(f *Func, c *compiler) string {
 	return strings.Join(args, ";")
 }
 
+// shaderLayout encodes, for the host package's Bindings, where each
+// parameter of the shader f is bound, separated by semicolons. Each
+// parameter is a record of |-separated fields:
+//
+//	a|name|location                   a vertex attribute
+//	v|name                            the fragment shader's varyings
+//	K|name|group|binding|glsl|msl|slot|size|fields|type
+//
+// where K is u for a uniform buffer, s for a uniform struct in a
+// read-only storage buffer, b for a storage buffer, t for a texture and
+// m for a sampler; group and binding are the SPIR-V and WGSL bind group
+// and binding, glsl the GLSL binding, msl the Metal argument table
+// index, slot the N of the GLSL ES names (see GLSLES); size is a
+// uniform block's size or a buffer's element stride; fields are a uniform struct's fields (see fieldLayout), separated by
+// commas; and type is the parameter's Go type.
+func shaderLayout(f *Func, c *compiler) string {
+	slots := mslSlots(f)
+	inputs := map[*Var]*Input{}
+	for _, in := range f.Inputs {
+		inputs[in.Var] = in
+	}
+	var recs []string
+	for i, v := range c.entryParams(f) {
+		name := c.paramNames[f][i]
+		r := v.Res
+		if in := inputs[v]; in != nil {
+			switch in.Kind {
+			case InAttribute:
+				recs = append(recs, fmt.Sprintf("a|%s|%d", name, in.Location))
+				continue
+			case InVarying:
+				recs = append(recs, "v|"+name)
+				continue
+			case InUniform:
+				r = in.Res
+			}
+		}
+		if r == nil {
+			recs = append(recs, "")
+			continue
+		}
+		kind, size, fields := "", 0, ""
+		switch r.Kind {
+		case RUniform:
+			kind = "u"
+			if r.Large {
+				kind = "s"
+			}
+			size, _ = layoutOf(r.Type, r.Rules())
+			fields = strings.Join(c.fieldLayout(c.goTypes[v], r.Type, r.Rules(), 0, nil), ",")
+		case RBuffer:
+			kind, size = "b", stride(r.Type)
+		case RTexture:
+			kind = "t"
+		case RSampler:
+			kind = "m"
+		}
+		goType := strings.ReplaceAll(types2.TypeString(c.goTypes[v], func(p *types2.Package) string { return p.Name() }), ";", ",")
+		recs = append(recs, fmt.Sprintf("%s|%s|%d|%d|%d|%d|%d|%d|%s|%s", kind, name, r.Group, r.Binding, glslBinding(f, r), slots[r], r.Slot, size, fields, goType))
+	}
+	return strings.Join(recs, ";")
+}
+
+// glslBinding returns the GLSL binding of the resource r of f: its
+// binding, moved up by 8 in a fragment shader whose directive did not
+// choose it, so that it does not collide with the vertex shader's.
+func glslBinding(f *Func, r *Resource) int {
+	if f.Stage == Fragment && !r.Explicit {
+		return r.Binding + 8
+	}
+	return r.Binding
+}
+
 // shaderBindings lists, separated by semicolons, the SPIR-V and WGSL
-// binding of each parameter of the shader f that is a resource or a
-// uniform block, in its descriptor set or bind group, and nothing for
-// the other parameters. Unlike shaderArgs' Metal slots, which count
+// place of each parameter of the shader f that is a resource or a
+// uniform block, as group.binding (its descriptor set or bind group and
+// binding), followed by .s for a uniform struct too big for a uniform
+// buffer, which is a read-only storage buffer; and nothing for the
+// other parameters. Unlike shaderArgs' Metal slots, which count
 // buffers, textures and samplers separately, these are unique within
 // the shader.
 func shaderBindings(f *Func, c *compiler) string {
@@ -2978,7 +3289,11 @@ func shaderBindings(f *Func, c *compiler) string {
 			binds = append(binds, "")
 			continue
 		}
-		binds = append(binds, strconv.Itoa(r.Binding))
+		b := strconv.Itoa(r.Group) + "." + strconv.Itoa(r.Binding)
+		if r.Kind == RUniform && r.Large {
+			b += ".s"
+		}
+		binds = append(binds, b)
 	}
 	return strings.Join(binds, ";")
 }
@@ -2990,7 +3305,12 @@ func bindings(f *Func) string {
 	if f.Params_ != nil {
 		all = append(all, f.Params_)
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].Binding < all[j].Binding })
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].Group != all[j].Group {
+			return all[i].Group < all[j].Group
+		}
+		return all[i].Binding < all[j].Binding
+	})
 	for _, r := range all {
 		what := ""
 		switch r.Kind {
@@ -3005,7 +3325,11 @@ func bindings(f *Func) string {
 		case RSampler:
 			what = "sampler " + r.Var.Name
 		}
-		lines = append(lines, fmt.Sprintf("%d: %s", r.Binding, what))
+		if f.Stage == Kernel {
+			lines = append(lines, fmt.Sprintf("%d: %s", r.Binding, what))
+		} else {
+			lines = append(lines, fmt.Sprintf("%d.%d: %s", r.Group, r.Binding, what))
+		}
 	}
 	return strings.Join(lines, "\n")
 }

@@ -77,6 +77,9 @@ func GLSLES(f *Func) (string, error) {
 		if r.Kind == RBuffer {
 			return "", fmt.Errorf("%s is a %s shader with a gpu.Buffer parameter; GLSL ES 3.00 has no storage buffers", f.GoName, f.Stage)
 		}
+		if r.Kind == RUniform && r.Large {
+			return "", fmt.Errorf("%s is a %s shader with a uniform struct larger than %d bytes, which is a storage buffer; GLSL ES 3.00 has no storage buffers", f.GoName, f.Stage, maxUniformBlock)
+		}
 	}
 	return newText(langGLSLES, f).emit(), nil
 }
@@ -96,7 +99,7 @@ func (t *text) stagePrefix() string {
 // texName returns the name of the texture parameter v.
 func (t *text) texName(v *Var) string {
 	if t.lang == langGLSLES {
-		return fmt.Sprintf("%s_tex%d", t.stagePrefix(), v.Res.Binding)
+		return fmt.Sprintf("%s_tex%d", t.stagePrefix(), v.Res.Slot)
 	}
 	return resName(v)
 }
@@ -197,7 +200,7 @@ func newText(l lang, f *Func) *text {
 				}
 			}
 		})
-		sort.Slice(hr.bufs, func(i, j int) bool { return hr.bufs[i].Res.Binding < hr.bufs[j].Res.Binding })
+		sort.Slice(hr.bufs, func(i, j int) bool { return hr.bufs[i].Res.Slot < hr.bufs[j].Res.Slot })
 		t.helperRes[h] = hr
 	}
 	return t
@@ -271,21 +274,7 @@ func (t *text) line(format string, args ...any) {
 	t.b.WriteByte('\n')
 }
 
-// group returns the descriptor set or bind group of the entry point's
-// resources: 0, or 1 for a fragment shader.
-func (t *text) group() int {
-	if t.f.Stage == Fragment {
-		return 1
-	}
-	return 0
-}
-
-func (t *text) glslBinding(r *Resource) int {
-	if t.f.Stage == Fragment {
-		return r.Binding + 8
-	}
-	return r.Binding
-}
+func (t *text) glslBinding(r *Resource) int { return glslBinding(t.f, r) }
 
 // Types.
 
@@ -324,7 +313,13 @@ func (t *text) typ(ty *Type) string {
 			return t.clArrayName(ty)
 		}
 		if t.isGLSL() {
-			return fmt.Sprintf("%s[%d]", t.typ(ty.Elem), ty.N)
+			// The outermost dimension comes first: [2][3]T is T[2][3].
+			dims := ""
+			for ty.Kind == KArray {
+				dims += fmt.Sprintf("[%d]", ty.N)
+				ty = ty.Elem
+			}
+			return t.typ(ty) + dims
 		}
 		return fmt.Sprintf("array<%s, %d>", t.typ(ty.Elem), ty.N)
 	case KStruct:
@@ -413,6 +408,209 @@ func (t *text) structs() {
 	}
 }
 
+// uniformType returns the name of the type a uniform buffer holding a
+// ty is declared with: in WGSL and MSL, the std140 form of a struct.
+func (t *text) uniformType(ty *Type) string {
+	if n, ok := t.f.UNames[ty]; ok && n.Struct != "" {
+		return n.Struct
+	}
+	return t.typ(ty)
+}
+
+// uniformStructs declares, in WGSL and MSL, the std140 forms of the
+// structs the entry point's uniform buffers hold, the wrappers that
+// give array elements their 16-byte stride, and the functions that
+// convert a std140 struct to the plain one. GLSL and SPIR-V lay out the
+// plain types themselves.
+func (t *text) uniformStructs() {
+	if t.lang != langWGSL && t.lang != langMSL || len(t.f.UNames) == 0 {
+		return
+	}
+	// Wrappers first, then structs in dependency order.
+	var wraps []*Type
+	for ty, n := range t.f.UNames {
+		if n.Wrap != "" {
+			wraps = append(wraps, ty)
+		}
+	}
+	sort.Slice(wraps, func(i, j int) bool { return t.f.UNames[wraps[i]].Wrap < t.f.UNames[wraps[j]].Wrap })
+	for _, ty := range wraps {
+		name := t.f.UNames[ty].Wrap
+		if t.lang == langWGSL {
+			t.line("struct %s {", name)
+			t.line("    @size(16) v: %s,", t.typ(ty))
+			t.line("};")
+		} else {
+			size, _ := layout(ty)
+			t.line("struct %s {", name)
+			t.line("    %s v;", t.typ(ty))
+			t.line("    char fgo_pad[%d];", 16-size)
+			t.line("};")
+		}
+		t.line("")
+	}
+	for _, st := range t.f.Structs {
+		n, ok := t.f.UNames[st]
+		if !ok || n.Struct == "" {
+			continue
+		}
+		offs := fieldOffsetsOf(st, Std140)
+		t.line("struct %s {", n.Struct)
+		t.indent++
+		switch t.lang {
+		case langWGSL:
+			for i, fl := range st.Fields {
+				_, a := layoutOf(fl.Type, Std140)
+				if i == 0 {
+					// A std140 struct is aligned to 16 bytes, which
+					// also rounds its size up to a multiple of 16.
+					a = 16
+				}
+				t.line("@align(%d) %s: %s,", a, fl.Name, t.uniformField(fl.Type))
+			}
+		case langMSL:
+			off, pad := 0, 0
+			for i, fl := range st.Fields {
+				s, _ := layoutOf(fl.Type, Std140)
+				if fl.Type.Kind == KVec && fl.Type.N == 3 {
+					s = 12
+				}
+				off = roundUp(off, t.mslUniformAlign(fl.Type))
+				if off < offs[i] {
+					t.line("char fgo_pad%d[%d];", pad, offs[i]-off)
+					pad++
+					off = offs[i]
+				}
+				t.line("%s;", t.mslUniformDecl(fl.Type, fl.Name))
+				off += s
+			}
+			if size, _ := layoutOf(st, Std140); off < size {
+				t.line("char fgo_pad%d[%d];", pad, size-off)
+			}
+		}
+		t.indent--
+		t.line("};")
+		t.line("")
+		// The conversion to the plain struct.
+		if t.lang == langWGSL {
+			t.line("fn %s(u: %s) -> %s {", n.Load, n.Struct, st.Name)
+		} else {
+			t.line("static inline %s %s(constant %s& u) {", st.Name, n.Load, n.Struct)
+		}
+		t.indent++
+		if t.lang == langWGSL {
+			t.line("var r: %s;", st.Name)
+		} else {
+			t.line("%s r = {};", st.Name)
+		}
+		for _, fl := range st.Fields {
+			t.uniformCopy("r."+fl.Name, "u."+fl.Name, fl.Type, 0)
+		}
+		t.line("return r;")
+		t.indent--
+		t.line("}")
+		t.line("")
+	}
+}
+
+// uniformField returns the WGSL type of a field of type ty in a std140
+// struct.
+func (t *text) uniformField(ty *Type) string {
+	switch ty.Kind {
+	case KStruct:
+		return t.f.UNames[ty].Struct
+	case KArray:
+		elem := t.uniformField(ty.Elem)
+		if n := t.f.UNames[ty.Elem]; n.Wrap != "" {
+			elem = n.Wrap
+		}
+		return fmt.Sprintf("array<%s, %d>", elem, ty.N)
+	case KMat:
+		if n := t.f.UNames[ty.Elem]; n.Wrap != "" && matStride(ty, Std430) < 16 {
+			return fmt.Sprintf("array<%s, %d>", n.Wrap, ty.N)
+		}
+	}
+	return t.typ(ty)
+}
+
+// mslUniformDecl declares the field name of type ty in an MSL std140
+// struct. Arrays are C arrays, whose elements a constant reference
+// can index.
+func (t *text) mslUniformDecl(ty *Type, name string) string {
+	dims := ""
+	for ty.Kind == KArray {
+		dims += fmt.Sprintf("[%d]", ty.N)
+		if n := t.f.UNames[ty.Elem]; n.Wrap != "" {
+			return n.Wrap + " " + name + dims
+		}
+		ty = ty.Elem
+	}
+	elem := t.typ(ty)
+	switch {
+	case ty.Kind == KMat && matStride(ty, Std430) < 16:
+		elem = t.f.UNames[ty.Elem].Wrap
+		dims += fmt.Sprintf("[%d]", ty.N)
+	case ty.Kind == KStruct:
+		elem = t.f.UNames[ty].Struct
+	case ty.Kind == KVec && ty.N == 3:
+		elem = "packed_" + elem
+	}
+	return elem + " " + name + dims
+}
+
+// mslUniformAlign returns the alignment MSL gives a field of type ty in
+// a std140 struct (see mslUniformDecl).
+func (t *text) mslUniformAlign(ty *Type) int {
+	switch ty.Kind {
+	case KArray:
+		return t.mslUniformAlign(ty.Elem)
+	case KStruct:
+		a := 1
+		for _, fl := range ty.Fields {
+			a = max(a, t.mslUniformAlign(fl.Type))
+		}
+		return a
+	}
+	_, a := mslLayout(ty)
+	return a
+}
+
+// uniformCopy stores src, a value of ty's std140 form, in dst, of type
+// ty.
+func (t *text) uniformCopy(dst, src string, ty *Type, depth int) {
+	switch ty.Kind {
+	case KMat:
+		if matStride(ty, Std430) >= 16 {
+			t.line("%s = %s;", dst, src)
+			break
+		}
+		var cols []string
+		for i := range ty.N {
+			cols = append(cols, fmt.Sprintf("%s[%d].v", src, i))
+		}
+		t.line("%s = %s(%s);", dst, t.typ(ty), strings.Join(cols, ", "))
+	case KStruct:
+		t.line("%s = %s(%s);", dst, t.f.UNames[ty].Load, src)
+	case KArray:
+		i := fmt.Sprintf("i%d", depth)
+		if t.lang == langWGSL {
+			t.line("for (var %s = 0; %s < %d; %s++) {", i, i, ty.N, i)
+		} else {
+			t.line("for (int %s = 0; %s < %d; %s++) {", i, i, ty.N, i)
+		}
+		t.indent++
+		s := src + "[" + i + "]"
+		if t.f.UNames[ty.Elem].Wrap != "" {
+			s += ".v"
+		}
+		t.uniformCopy(dst+"["+i+"]", s, ty.Elem, depth+1)
+		t.indent--
+		t.line("}")
+	default:
+		t.line("%s = %s;", dst, src)
+	}
+}
+
 // The texture types of each TexDim in WGSL and MSL.
 var (
 	wgslTextureTypes = [...]string{Tex2D: "texture_2d<f32>", Tex2DArray: "texture_2d_array<f32>", TexCube: "texture_cube<f32>", Tex3D: "texture_3d<f32>", TexDepth2D: "texture_depth_2d"}
@@ -445,9 +643,13 @@ func (t *text) globals() {
 		for _, r := range f.Resources {
 			switch r.Kind {
 			case RBuffer:
-				t.line("layout(std430, binding = %d) buffer fgo_buf%d { %s data[]; } %s;", t.glslBinding(r), r.Binding, t.typ(r.Type), resName(r.Var))
+				t.line("layout(std430, binding = %d) buffer fgo_buf%d { %s data[]; } %s;", t.glslBinding(r), r.Slot, t.typ(r.Type), resName(r.Var))
 			case RUniform:
-				t.line("layout(std430, binding = %d) readonly buffer fgo_uniform%d { %s data; } %s;", t.glslBinding(r), r.Binding, t.typ(r.Type), resName(r.Var))
+				if r.Large {
+					t.line("layout(std430, binding = %d) readonly buffer fgo_uniform%d { %s data; } %s;", t.glslBinding(r), r.Slot, t.typ(r.Type), resName(r.Var))
+				} else {
+					t.line("layout(std140, binding = %d) uniform fgo_uniform%d { %s data; } %s;", t.glslBinding(r), r.Slot, t.typ(r.Type), resName(r.Var))
+				}
 			case RTexture:
 				t.line("layout(binding = %d) uniform %s %s;", t.glslBinding(r), glslSamplerTypes(r), resName(r.Var))
 			}
@@ -481,7 +683,7 @@ func (t *text) globals() {
 		for _, r := range f.Resources {
 			switch r.Kind {
 			case RUniform:
-				t.line("layout(std140) uniform %s_uniform%d { %s data; } %s;", t.stagePrefix(), r.Binding, t.typ(r.Type), resName(r.Var))
+				t.line("layout(std140) uniform %s_uniform%d { %s data; } %s;", t.stagePrefix(), r.Slot, t.typ(r.Type), resName(r.Var))
 			case RTexture:
 				t.line("uniform %s %s;", glslSamplerTypes(r), t.texName(r.Var))
 			}
@@ -502,8 +704,8 @@ func (t *text) globals() {
 		}
 		t.colorOutputs()
 	case langWGSL:
-		g := t.group()
 		for _, r := range f.Resources {
+			g := r.Group
 			switch r.Kind {
 			case RBuffer:
 				elem := t.typ(r.Type)
@@ -516,7 +718,11 @@ func (t *text) globals() {
 				}
 				t.line("@group(%d) @binding(%d) var<storage, %s> %s: array<%s>;", g, r.Binding, access, resName(r.Var), elem)
 			case RUniform:
-				t.line("@group(%d) @binding(%d) var<storage, read> %s: %s;", g, r.Binding, resName(r.Var), t.typ(r.Type))
+				if r.Large {
+					t.line("@group(%d) @binding(%d) var<storage, read> %s: %s;", g, r.Binding, resName(r.Var), t.typ(r.Type))
+				} else {
+					t.line("@group(%d) @binding(%d) var<uniform> %s: %s;", g, r.Binding, resName(r.Var), t.uniformType(r.Type))
+				}
 			case RTexture:
 				t.line("@group(%d) @binding(%d) var %s: %s;", g, r.Binding, resName(r.Var), wgslTextureTypes[r.Var.Type.Dim()])
 			case RSampler:
@@ -528,7 +734,7 @@ func (t *text) globals() {
 			}
 		}
 		if p := f.Params_; p != nil {
-			t.line("@group(%d) @binding(%d) var<storage, read> fgo_params: %s;", g, p.Binding, p.Type.Name)
+			t.line("@group(%d) @binding(%d) var<storage, read> fgo_params: %s;", p.Group, p.Binding, p.Type.Name)
 		}
 		for _, v := range f.Shared {
 			t.line("var<workgroup> %s: %s;", v.Name, t.typ(v.Type))
@@ -614,6 +820,7 @@ func (t *text) emit() string {
 		t.clDecls()
 	} else {
 		t.structs()
+		t.uniformStructs()
 		t.globals()
 		if !t.isGLSL() {
 			t.matDecls()
@@ -697,8 +904,8 @@ func mslSlots(f *Func) map[*Resource]int {
 	for _, r := range f.Resources {
 		switch r.Kind {
 		case RBuffer:
-			slots[r] = r.Binding
-			nbuf = max(nbuf, r.Binding+1)
+			slots[r] = r.Slot
+			nbuf = max(nbuf, r.Slot+1)
 		case RUniform:
 			slots[r] = nbuf
 			nbuf++
@@ -727,7 +934,7 @@ func (t *text) entryHeader(f *Func) {
 			case RBuffer:
 				params = append(params, fmt.Sprintf("device %s* %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), slots[r]))
 			case RUniform:
-				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), slots[r]))
+				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.uniformType(r.Type), resName(r.Var), slots[r]))
 			case RTexture:
 				params = append(params, fmt.Sprintf("%s %s [[texture(%d)]]", mslTextureTypes[r.Var.Type.Dim()], resName(r.Var), slots[r]))
 			case RSampler:
@@ -836,6 +1043,9 @@ func (t *text) prologue(f *Func) {
 			src = resName(in.Var)
 			if t.isGLSL() {
 				src += ".data"
+			}
+			if in.Res.Std140() && (t.lang == langWGSL || t.lang == langMSL) {
+				src = fmt.Sprintf("%s(%s)", t.f.UNames[in.Var.Type].Load, src)
 			}
 		case InAttribute:
 			src = fmt.Sprintf("fgo_attr%d", in.Location)

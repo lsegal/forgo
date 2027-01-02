@@ -27,6 +27,7 @@ import (
 // specification.
 const (
 	wgpuBufferVertex            = 0x0020
+	wgpuBufferUniform           = 0x0040
 	wgpuTextureCopySrc          = 0x01
 	wgpuTextureCopyDst          = 0x02
 	wgpuTextureBinding          = 0x04
@@ -70,11 +71,12 @@ type wgpuRenderKey struct {
 	depth Depth
 }
 
-// wgpuRender is a Pipeline's render pipeline: bind group 0 holds the
-// vertex shader's resources and bind group 1 the fragment shader's.
+// wgpuRender is a Pipeline's render pipeline. Bind group i holds the
+// resources of both shaders in group i, by default the vertex shader's
+// in group 0 and the fragment shader's in group 1.
 type wgpuRender struct {
-	layouts  [2]js.Value // GPUBindGroupLayout
-	pipeline js.Value    // GPURenderPipeline
+	layouts  []js.Value // GPUBindGroupLayout
+	pipeline js.Value   // GPURenderPipeline
 }
 
 func jsObject() js.Value { return js.Global().Get("Object").New() }
@@ -186,7 +188,7 @@ func (w *webgpuDevice) depthLoader() (*wgpuRender, error) {
 			return err
 		}
 		r.pipeline = pipe
-		r.layouts[0] = pipe.Call("getBindGroupLayout", 0)
+		r.layouts = []js.Value{pipe.Call("getBindGroupLayout", 0)}
 		return nil
 	})
 	if err != nil {
@@ -216,44 +218,58 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 		if err != nil {
 			return err
 		}
-		for i, s := range []*program{p.vertex, p.fragment} {
-			vis := wgpuShaderVertex
-			if i == 1 {
-				vis = wgpuShaderFragment
-			}
+		r.layouts = make([]js.Value, p.groups())
+		for group := range r.layouts {
 			entries := js.Global().Get("Array").New()
-			for _, l := range s.args {
-				e := jsObject()
-				e.Set("binding", l.bind)
-				e.Set("visibility", vis)
-				res := jsObject()
-				switch l.kind {
-				case 'b':
-					if i == 0 {
-						// WebGPU only lets a vertex shader read buffers.
-						res.Set("type", "read-only-storage")
-					} else {
-						res.Set("type", "storage")
-					}
-					e.Set("buffer", res)
-				case 'c':
-					res.Set("type", "read-only-storage")
-					e.Set("buffer", res)
-				case 't', 'm':
-					textureLayoutEntry(e, l.kind)
-				default:
-					continue
+			for i, s := range []*program{p.vertex, p.fragment} {
+				vis := wgpuShaderVertex
+				if i == 1 {
+					vis = wgpuShaderFragment
 				}
-				entries.Call("push", e)
+				for _, l := range s.args {
+					if !l.isResource() || l.group != group {
+						continue
+					}
+					e := jsObject()
+					e.Set("binding", l.bind)
+					e.Set("visibility", vis)
+					res := jsObject()
+					switch l.kind {
+					case 'b':
+						if i == 0 {
+							// WebGPU only lets a vertex shader read buffers.
+							res.Set("type", "read-only-storage")
+						} else {
+							res.Set("type", "storage")
+						}
+						e.Set("buffer", res)
+					case 'c':
+						if l.storage {
+							res.Set("type", "read-only-storage")
+						} else {
+							res.Set("type", "uniform")
+						}
+						e.Set("buffer", res)
+					case 't', 'm':
+						textureLayoutEntry(e, l.kind)
+					default:
+						continue
+					}
+					entries.Call("push", e)
+				}
 			}
 			bgl := jsObject()
-			bgl.Set("label", s.name)
+			bgl.Set("label", name+" group "+strconv.Itoa(group))
 			bgl.Set("entries", entries)
-			r.layouts[i] = w.dev.Call("createBindGroupLayout", bgl)
+			r.layouts[group] = w.dev.Call("createBindGroupLayout", bgl)
+		}
+		layouts := js.Global().Get("Array").New()
+		for _, l := range r.layouts {
+			layouts.Call("push", l)
 		}
 		pld := jsObject()
 		pld.Set("label", name)
-		pld.Set("bindGroupLayouts", js.Global().Get("Array").New(r.layouts[0], r.layouts[1]))
+		pld.Set("bindGroupLayouts", layouts)
 
 		// Vertex attribute i is read from vertex buffer slot i.
 		buffers := js.Global().Get("Array").New()
@@ -420,11 +436,14 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 		}
 		pass.Call("setPipeline", r.pipeline)
 		slot := 0
-		for i, st := range []struct {
+		entries := make([]js.Value, len(r.layouts))
+		for i := range entries {
+			entries[i] = js.Global().Get("Array").New()
+		}
+		for _, st := range []struct {
 			s    *program
 			vals []any
 		}{{dc.pipe.vertex, dc.vertex}, {dc.pipe.fragment, dc.fragment}} {
-			entries := js.Global().Get("Array").New()
 			for j, l := range st.s.args {
 				val := st.vals[j]
 				var res js.Value
@@ -444,8 +463,12 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 					for _, sg := range l.segs {
 						copy(block[sg[1]:sg[1]+sg[2]], unsafe.Slice((*byte)(unsafe.Add(src, sg[0])), sg[2]))
 					}
+					usage := wgpuBufferUniform
+					if l.storage {
+						usage = wgpuBufferStorage
+					}
 					res = jsObject()
-					res.Set("buffer", upload(block, wgpuBufferStorage))
+					res.Set("buffer", upload(block, usage))
 				case 't':
 					tex := val.(Texture2D).tex
 					res = newTexture(tex.w, tex.h, wgpuTextureBinding, tex.pix).Call("createView")
@@ -457,12 +480,14 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 				e := jsObject()
 				e.Set("binding", l.bind)
 				e.Set("resource", res)
-				entries.Call("push", e)
+				entries[l.group].Call("push", e)
 			}
-			// Every bind group of the layout must be set, even an empty one.
+		}
+		// Every bind group of the layout must be set, even an empty one.
+		for i, l := range r.layouts {
 			bgd := jsObject()
-			bgd.Set("layout", r.layouts[i])
-			bgd.Set("entries", entries)
+			bgd.Set("layout", l)
+			bgd.Set("entries", entries[i])
 			pass.Call("setBindGroup", i, w.dev.Call("createBindGroup", bgd))
 		}
 		pass.Call("draw", dc.vertices, dc.instances)

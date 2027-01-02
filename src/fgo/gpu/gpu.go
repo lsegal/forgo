@@ -114,6 +114,35 @@
 // A Target has one color, so Draw keeps the first color output and drops
 // the others.
 //
+// A uniform struct is passed in a uniform buffer: var<uniform> in WGSL,
+// a std140 uniform block in GLSL, the Uniform storage class in SPIR-V
+// and a constant reference in MSL. Its layout there is std140's, the
+// layout of WGSL's uniform address space: array elements and nested
+// structs start at multiples of 16 bytes, so a [8]float32 takes 128
+// bytes. Go types need no padding for it; host code packs the values
+// field by field. A uniform struct larger than MaxUniformBufferSize
+// (16 KiB, what Vulkan guarantees) is passed in a read-only storage
+// buffer instead, with the std430 layout.
+//
+// By default a vertex shader's resources (uniform structs, Buffers,
+// textures and samplers) are in bind group (descriptor set) 0 and a
+// fragment shader's in bind group 1, at bindings 0, 1, ... in parameter
+// order; in GLSL a fragment shader's bindings start at 8. The directive
+// can place them: group(N) puts them all in group N, binding(N)
+// numbers them from N, and group(p=N) and binding(p=N) place the
+// parameter p, the parameters after it continuing from its binding:
+//
+//	//fgo:fragment group(0) binding(4) binding(shadow=9)
+//
+// Two resources in the same place are a compile error, and NewPipeline
+// returns an error when its two shaders put resources in the same
+// place. Drawing on Vulkan and WebGPU binds every group the shaders use. GLSL has no
+// groups and uses only the binding. Bindings reports where every
+// parameter ended up in a backend's code, with each uniform struct's
+// size and field offsets, and Binding.Append packs a value into the
+// buffer a uniform struct is read from, for programs that load the code
+// from Source themselves.
+//
 // NewPipeline pairs a vertex shader with a fragment shader. The compiler
 // checks the pair: the fragment shader's varyings must be exactly the
 // vertex shader's, flat in both or in neither, so a mismatch is a compile
@@ -184,6 +213,7 @@ package gpu
 
 import (
 	"errors"
+	"internal/abi"
 	"strconv"
 	"strings"
 	"sync"
@@ -238,8 +268,9 @@ type program struct {
 	depth     bool // a fragment shader that writes the depth
 	textures  bool // a kernel that takes textures or samplers
 	args      []argLayout
-	params    int // size of the parameter block, 0 if there is none
-	paramsAt  int // its binding index
+	params_   []*abi.Type // the function's parameter types
+	params    int         // size of the parameter block, 0 if there is none
+	paramsAt  int         // its binding index
 }
 
 // argLayout says how a kernel or shader argument reaches the device.
@@ -257,7 +288,9 @@ type argLayout struct {
 	scalar   byte // 'a': 'f', 'i' or 'u'
 	comps    int  // 'a': the number of components
 	size     int  // 'c': the size of the block
-	bind     int  // 'b', 'c', 't', 'm': the SPIR-V and WGSL binding in the stage's set
+	bind     int  // 'b', 'c', 't', 'm': the SPIR-V and WGSL binding in its group
+	group    int  // 'b', 'c', 't', 'm': the SPIR-V descriptor set, WGSL bind group
+	storage  bool // 'c': a read-only storage buffer rather than a uniform buffer
 }
 
 var (
@@ -273,6 +306,7 @@ func Register(fn any, desc string) bool {
 	if err != nil {
 		panic("gpu: bad program for " + p.name + ": " + err.Error())
 	}
+	p.params_ = paramTypes(fn)
 	progMu.Lock()
 	progs[funcPC(fn)] = p
 	progMu.Unlock()
@@ -316,11 +350,13 @@ func lookup(fn any) (*program, error) {
 // GLSLES is GLSL ES 3.00, for WebGL 2 and OpenGL ES 3.0. That language
 // has no compute shaders and no storage buffers, so Source returns an
 // error for a kernel's GLSL ES code and for a shader with a Buffer
-// parameter. It has no binding qualifiers either, so the host looks each
-// resource up by name. With S the stage prefix, fgo_vs for a vertex
-// shader and fgo_fs for a fragment shader, and N the resource's binding,
-// its index among the shader's uniform struct, Texture2D and Sampler
-// parameters as in the other backends:
+// parameter or a uniform struct larger than MaxUniformBufferSize. It has
+// no binding qualifiers either, so the host looks each resource up by
+// name. With S the stage prefix, fgo_vs for a vertex shader and fgo_fs
+// for a fragment shader, and N the resource's index among the shader's
+// uniform struct, Texture2D and Sampler parameters (the default binding,
+// which a directive's binding(...) does not change; Bindings reports
+// it):
 //
 //   - a uniform struct is the std140 uniform block S_uniformN, whose one
 //     member, data, holds the struct;
@@ -426,7 +462,12 @@ func parseProgram(desc string) (p *program, err error) {
 		}
 		for i, b := range strings.Split(p.fields["bind"], ";") {
 			if i < len(p.args) && b != "" {
-				p.args[i].bind, _ = strconv.Atoi(b)
+				f := strings.Split(b, ".")
+				p.args[i].group, _ = strconv.Atoi(f[0])
+				if len(f) > 1 {
+					p.args[i].bind, _ = strconv.Atoi(f[1])
+				}
+				p.args[i].storage = len(f) > 2 && f[2] == "s"
 			}
 		}
 	} else if s != "" {

@@ -37,7 +37,17 @@ func TestParseDirective(t *testing.T) {
 		{"fgo:kernel workgroup(1, 2, 3, 4)", [3]int{}, "at most 3 allowed"},
 		{"fgo:kernel workgroup(n)", [3]int{}, `workgroup size "n" is not an integer`},
 		{"fgo:kernel threads(4)", [3]int{}, "malformed //fgo:kernel directive"},
-		{"fgo:vertex workgroup(4)", [3]int{}, "//fgo:vertex takes no arguments"},
+		{"fgo:vertex workgroup(4)", [3]int{}, "//fgo:vertex takes no workgroup size"},
+		{"fgo:fragment group(0) binding(4)", [3]int{64, 1, 1}, ""},
+		{"fgo:fragment binding(tex=3) group(u=2)", [3]int{64, 1, 1}, ""},
+		{"fgo:fragment group(4)", [3]int{}, "group 4 is out of range; WebGPU and Vulkan guarantee groups 0 to 3"},
+		{"fgo:fragment binding(1000)", [3]int{}, "binding 1000 is out of range"},
+		{"fgo:fragment binding(-1)", [3]int{}, `binding "-1" is not a non-negative integer`},
+		{"fgo:fragment group(0) group(1)", [3]int{}, "//fgo:fragment sets the group twice"},
+		{"fgo:fragment binding(u=1) binding(u=2)", [3]int{}, "//fgo:fragment sets the binding of u twice"},
+		{"fgo:vertex set(0)", [3]int{}, "malformed //fgo:vertex directive"},
+		{"fgo:vertex group(0", [3]int{}, "malformed //fgo:vertex directive"},
+		{"fgo:kernel group(0)", [3]int{}, "malformed //fgo:kernel directive"},
 	} {
 		d, ok, err := fgogpu.ParseDirective(tt.text)
 		if !ok {
@@ -53,6 +63,13 @@ func TestParseDirective(t *testing.T) {
 		if err != nil || d.Workgroup != tt.wg {
 			t.Errorf("%q: got %v, %v; want %v", tt.text, d.Workgroup, err, tt.wg)
 		}
+	}
+	d, _, err := fgogpu.ParseDirective("fgo:fragment group(0) binding(tex=3) binding(4) group(u=2)")
+	if err != nil || d.Group != 0 || d.Binding != 4 || d.ParamBinding["tex"] != 3 || d.ParamGroup["u"] != 2 || len(d.ParamBinding) != 1 || len(d.ParamGroup) != 1 {
+		t.Errorf("group and binding: got %+v, %v", d, err)
+	}
+	if d, _, _ := fgogpu.ParseDirective("fgo:vertex"); d.Group != -1 || d.Binding != -1 {
+		t.Errorf("no group or binding: got %+v", d)
 	}
 	if _, ok, _ := fgogpu.ParseDirective("fgo:nogc"); ok {
 		t.Errorf("fgo:nogc recognized as a GPU directive")
@@ -496,6 +513,26 @@ type Uni struct{ Scale float32 }
 //fgo:fragment
 func fragU(v VaryingA, u Uni, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 	return gpu.Sample(tex, samp, gpu.Vec2[float32]{u.Scale, 0}).Mul(v.Color)
+}
+
+//fgo:fragment binding(samp=0)
+func fragClash(v VaryingA, u Uni, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] { // ERROR "parameters u and samp of fragment shader fragClash both use group 1, binding 0"
+	return v.Color
+}
+
+//fgo:fragment group(0) binding(nope=1)
+func fragNope(v VaryingA) gpu.Vec4[float32] { // ERROR "the directive of fragment shader fragNope places nope, which is not one of its uniform struct, gpu.Buffer, texture or sampler parameters"
+	return v.Color
+}
+
+//fgo:vertex binding(pos=1)
+func vertAttrBinding(pos gpu.Vec3[float32]) gpu.Vec4[float32] { // ERROR "the directive of vertex shader vertAttrBinding places pos"
+	return gpu.Vec4[float32]{pos.X, pos.Y, pos.Z, 1}
+}
+
+//fgo:fragment group(u=0) group(tex=0) binding(tex=0)
+func fragGroups(v VaryingA, u Uni, tex gpu.Texture2D) gpu.Vec4[float32] { // ERROR "parameters u and tex of fragment shader fragGroups both use group 0, binding 0"
+	return v.Color
 }
 
 //fgo:vertex
@@ -1023,7 +1060,9 @@ func expectErrors(t *testing.T, src string) {
 const runProgram = `package main
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"strings"
@@ -1343,6 +1382,130 @@ func frag(v Varying, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
 		c.W = gpu.Clamp(c.W*gpu.Length(gpu.Vec3[float32]{1, 2, 2}), 0, 1)
 	}
 	return c
+}
+
+type Light struct {
+	Pos gpu.Vec2[float32]
+	K   float32
+}
+
+// Rich has every kind of field whose std140 offset differs from its
+// std430 one.
+type Rich struct {
+	A float32
+	C gpu.Vec3[float32]
+	W [8]float32
+	L [2]Light
+	M gpu.Mat4
+	P gpu.Mat2
+	Q gpu.Mat3
+}
+
+// Big is too big for a uniform buffer.
+type Big struct{ W [1100]gpu.Vec4[float32] }
+
+//fgo:vertex
+func uvert(pos gpu.Vec2[float32], r Rich) gpu.Vec4[float32] {
+	return gpu.Vec4[float32]{pos.X*r.A + r.W[7] + r.L[1].K + r.C.Z, pos.Y + r.M.Cols[3].W, 0, 1}
+}
+
+//fgo:fragment group(0) binding(4) binding(samp=9)
+func ufrag(v Varying, r Rich, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[float32] {
+	return gpu.Sample(tex, samp, v.UV).Scale(r.A + r.L[0].Pos.Y + r.P.Cols[1].Y + r.Q.Cols[2].Z)
+}
+
+//fgo:fragment binding(4)
+func bigFrag(v Varying, big Big) gpu.Vec4[float32] {
+	return big.W[3]
+}
+
+func f32(b []byte, off int) float32 { return math.Float32frombits(binary.LittleEndian.Uint32(b[off:])) }
+
+// checkBindings checks the layout Bindings reports for uvert and ufrag,
+// and the bytes Append writes.
+func checkBindings() {
+	bs, err := gpu.Bindings(uvert, gpu.WGSL)
+	check(err == nil && len(bs) == 2, "Bindings(uvert): %v, %v", bs, err)
+	check(bs[0].Kind == gpu.VertexAttribute && bs[0].Name == "pos" && bs[0].Binding == 0, "uvert pos: %+v", bs[0])
+	r := bs[1]
+	check(r.Kind == gpu.UniformBuffer && r.Name == "r" && r.Group == 0 && r.Binding == 0 && r.Size == 336, "uvert r: %+v", r)
+	offs := []int{0, 16, 32, 160, 192, 256, 288}
+	check(len(r.Fields) == len(offs), "uvert r fields: %+v", r.Fields)
+	for i, off := range offs {
+		check(r.Fields[i].Offset == off, "field %s at %d, want %d", r.Fields[i].Name, r.Fields[i].Offset, off)
+	}
+	w, l, m := r.Fields[2], r.Fields[3], r.Fields[4]
+	check(w.Name == "W" && w.Len == 8 && w.Stride == 16 && w.Size == 128, "W: %+v", w)
+	check(l.Len == 2 && l.Stride == 16 && len(l.Fields) == 2 && l.Fields[1].Name == "K" && l.Fields[1].Offset == 8, "L: %+v", l)
+	check(m.Name == "M" && m.Len == 0 && m.Size == 64, "M: %+v", m)
+	check(r.Fields[5].Size == 32, "P (a Mat2) takes %d bytes, want 32", r.Fields[5].Size)
+
+	v := Rich{A: 1.5, C: gpu.Vec3[float32]{2, 3, 4}, L: [2]Light{{K: 7}, {Pos: gpu.Vec2[float32]{5, 6}, K: 8}}}
+	for i := range v.W {
+		v.W[i] = float32(i) + 0.25
+	}
+	v.M.Cols[3] = gpu.Vec4[float32]{10, 11, 12, 13}
+	v.P.Cols[1] = gpu.Vec2[float32]{14, 15}
+	v.Q.Cols[2] = gpu.Vec3[float32]{16, 17, 18}
+	buf, err := r.Append([]byte{0xff}, v)
+	check(err == nil && len(buf) == 1+336, "Append: %d bytes, %v", len(buf), err)
+	buf = buf[1:]
+	check(f32(buf, 0) == 1.5 && f32(buf, 24) == 4 && f32(buf, 32+7*16) == 7.25 && f32(buf, 32+16) == 1.25, "Append: A, C, W wrong: % x", buf[:160])
+	check(f32(buf, 4) == 0 && f32(buf, 36) == 0, "Append: padding not zero")
+	check(f32(buf, 160+16) == 5 && f32(buf, 160+16+4) == 6 && f32(buf, 160+16+8) == 8, "Append: L wrong")
+	check(f32(buf, 192+48) == 10 && f32(buf, 192+60) == 13, "Append: M wrong")
+	check(f32(buf, 256+16) == 14 && f32(buf, 256+20) == 15 && f32(buf, 256+8) == 0, "Append: P wrong")
+	check(f32(buf, 288+32) == 16 && f32(buf, 288+40) == 18, "Append: Q wrong")
+	_, err = r.Append(nil, Light{})
+	check(err != nil && err.Error() == "gpu: parameter r of uvert needs a value of type main.Rich", "Append(Light): %v", err)
+	_, err = bs[0].Append(nil, v)
+	check(err != nil, "Append to an attribute: %v", err)
+
+	for _, tt := range []struct {
+		b                  gpu.Backend
+		rBind, texB, sampB int
+	}{
+		{gpu.WGSL, 4, 5, 9},
+		{gpu.SPIRV, 4, 5, 9},
+		{gpu.GLSL, 4, 5, 9},
+		{gpu.MSL, 0, 0, 0},
+		{gpu.GLSLES, 0, 1, 2},
+	} {
+		bs, err := gpu.Bindings(ufrag, tt.b)
+		check(err == nil && len(bs) == 4, "Bindings(ufrag, %v): %v", tt.b, err)
+		check(bs[0].Kind == gpu.Varyings, "ufrag v: %+v", bs[0])
+		check(bs[1].Kind == gpu.UniformBuffer && bs[1].Binding == tt.rBind, "%v: ufrag r: %+v", tt.b, bs[1])
+		check(bs[2].Kind == gpu.TextureBinding && bs[2].Binding == tt.texB, "%v: ufrag tex: %+v", tt.b, bs[2])
+		check(bs[3].Kind == gpu.SamplerBinding && bs[3].Binding == tt.sampB, "%v: ufrag samp: %+v", tt.b, bs[3])
+		for _, b := range bs {
+			check(b.Group == 0, "%v: ufrag %s in group %d", tt.b, b.Name, b.Group)
+		}
+	}
+	bs, err = gpu.Bindings(frag, gpu.GLSL)
+	check(err == nil && bs[1].Binding == 8 && bs[2].Binding == 9, "Bindings(frag, GLSL): %+v, %v", bs, err)
+	bs, err = gpu.Bindings(frag, gpu.WGSL)
+	check(err == nil && bs[1].Group == 1 && bs[1].Binding == 0, "Bindings(frag, WGSL): %+v, %v", bs, err)
+	_, err = gpu.Bindings(saxpy, gpu.WGSL)
+	check(err != nil, "Bindings of a kernel: %v", err)
+
+	wgsl, _ := gpu.Source(uvert, gpu.WGSL)
+	check(strings.Contains(wgsl, "@group(0) @binding(0) var<uniform> r_r: "), "uvert WGSL has no uniform buffer:\n%s", wgsl)
+	glsl, _ := gpu.Source(uvert, gpu.GLSL)
+	check(strings.Contains(glsl, "layout(std140, binding = 0) uniform "), "uvert GLSL has no std140 block:\n%s", glsl)
+	wgsl, _ = gpu.Source(ufrag, gpu.WGSL)
+	check(strings.Contains(wgsl, "@group(0) @binding(4) var<uniform> r_r: "), "ufrag WGSL bindings:\n%s", wgsl)
+
+	// A uniform struct too big for a uniform buffer is a read-only
+	// storage buffer, which GLSL ES lacks.
+	bs, err = gpu.Bindings(bigFrag, gpu.WGSL)
+	check(err == nil && len(bs) == 2 && bs[1].Kind == gpu.ReadOnlyStorageBuffer && bs[1].Group == 1 && bs[1].Binding == 4 && bs[1].Size == 1100*16, "Bindings(bigFrag): %+v, %v", bs, err)
+	wgsl, _ = gpu.Source(bigFrag, gpu.WGSL)
+	check(strings.Contains(wgsl, "@group(1) @binding(4) var<storage, read> r_big: "), "bigFrag WGSL:\n%s", wgsl)
+	glsl, _ = gpu.Source(bigFrag, gpu.GLSL)
+	check(strings.Contains(glsl, "layout(std430, binding = 4) readonly buffer "), "bigFrag GLSL:\n%s", glsl)
+	_, err = gpu.Source(bigFrag, gpu.GLSLES)
+	check(err != nil && strings.Contains(err.Error(), "GLSL ES 3.00 has no storage buffers"), "bigFrag GLSL ES: %v", err)
+	fmt.Println("bindings: ok")
 }
 
 type Vary struct{ UV gpu.Vec2[float32] }
@@ -1817,6 +1980,9 @@ func main() {
 	dump("bufhelp", "comp", func(b gpu.Backend) (string, error) { return gpu.Source(bufhelp, b) })
 	dump("vert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(vert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
+	dump("uvert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(uvert, b) })
+	dump("ufrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(ufrag, b) })
+	checkBindings()
 	dump("ivert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(ivert, b) })
 	dump("ivertES", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(ivertES, b) })
 	dump("ifrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(ifrag, b) })
@@ -1880,6 +2046,9 @@ func TestGPURun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS != "js" && !bytes.Contains(out, []byte("bindings: ok")) {
+		t.Errorf("the bindings were not checked")
+	}
 	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" {
 		if !bytes.Contains(out, []byte("metal: ok")) || !bytes.Contains(out, []byte("metal: shared ok")) {
 			t.Errorf("Metal did not run")
@@ -1892,7 +2061,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("CUDA did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"intops", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"fragCond", "frag"}, {"cutout", "frag"}, {"marked", "frag"}, {"texk", "tcomp"}, {"blurFrag", "frag"}, {"heightVert", "vert"}, {"ivert", "vert"}, {"ivertES", "vert"}, {"ifrag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"intops", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"uvert", "vert"}, {"ufrag", "frag"}, {"fragCond", "frag"}, {"cutout", "frag"}, {"marked", "frag"}, {"texk", "tcomp"}, {"blurFrag", "frag"}, {"heightVert", "vert"}, {"ivert", "vert"}, {"ivertES", "vert"}, {"ifrag", "frag"}}
 	// Metal may let writes after discard_fragment through, so marked
 	// skips them itself.
 	if msl, err := os.ReadFile(filepath.Join(dir, "marked.metal")); err != nil || bytes.Count(msl, []byte("if (!fgo_discarded) {")) != 2 || !bytes.Contains(msl, []byte("(fgo_discarded ? void() : void(")) {
@@ -2015,6 +2184,62 @@ func shadedVert(pos gpu.Vec2[float32], color gpu.Vec3[float32], xf Transform) (g
 //fgo:fragment
 func shadedFrag(v Shaded, t Tint) gpu.Vec4[float32] {
 	return gpu.Vec4[float32]{v.Color.X, v.Color.Y, v.Color.Z, 1}.Mul(t.Color)
+}
+
+type Light struct {
+	Pos gpu.Vec2[float32]
+	K   float32
+}
+
+// Rich is laid out differently in a uniform buffer than in Go.
+type Rich struct {
+	A float32
+	C gpu.Vec3[float32]
+	D float32
+	W [8]float32
+	L [2]Light
+	N [2][3]uint32
+	P gpu.Mat2
+	E float32
+}
+
+// richFrag is green when it reads the values of richValue, else red.
+//
+//fgo:fragment group(0) binding(3)
+func richFrag(v Shaded, r Rich) gpu.Vec4[float32] {
+	ok := r.A == 1.5 && r.C.X == 2 && r.C.Y == 3 && r.C.Z == 4 && r.D == 4.5
+	for i := 0; i < 8; i++ {
+		if r.W[i] != float32(i)+0.25 {
+			ok = false
+		}
+	}
+	ok = ok && r.L[0].Pos.X == 5 && r.L[0].Pos.Y == 6 && r.L[0].K == 7 && r.L[1].K == 8
+	ok = ok && r.N[0][0] == 1 && r.N[1][2] == 9
+	ok = ok && r.P.Cols[0].X == 10 && r.P.Cols[1].X == 12 && r.P.Cols[1].Y == 13 && r.E == 14
+	if ok {
+		return gpu.Vec4[float32]{0, 1, 0, 1}
+	}
+	return gpu.Vec4[float32]{1, 0, 0, 1}
+}
+
+// clashFrag's uniform is in the place of shadedVert's.
+//
+//fgo:fragment group(0) binding(0)
+func clashFrag(v Shaded, t Tint) gpu.Vec4[float32] {
+	return t.Color
+}
+
+func richValue() Rich {
+	r := Rich{A: 1.5, C: gpu.Vec3[float32]{2, 3, 4}, D: 4.5}
+	for i := range r.W {
+		r.W[i] = float32(i) + 0.25
+	}
+	r.L[0] = Light{Pos: gpu.Vec2[float32]{5, 6}, K: 7}
+	r.L[1].K = 8
+	r.N[0][0], r.N[1][2] = 1, 9
+	r.P = gpu.Mat2{Cols: [2]gpu.Vec2[float32]{{10, 11}, {12, 13}}}
+	r.E = 14
+	return r
 }
 
 //fgo:vertex
@@ -2263,6 +2488,10 @@ func main() {
 		return bad
 	}
 
+	rich, err := gpu.NewPipeline(shadedVert, richFrag)
+	check(err == nil, "NewPipeline: %v", err)
+	_, err = gpu.NewPipeline(shadedVert, clashFrag)
+	check(err != nil && err.Error() == "gpu: vertex shader shadedVert and fragment shader clashFrag both bind group 0, binding 0", "NewPipeline with clashing bindings: %v", err)
 	// numberedOK checks flat varyings on dev: each triangle keeps the
 	// values of its first vertex, with no blend between its vertices.
 	// The two triangles of each half are numbered 0 and 3, plus 10 times
@@ -2325,6 +2554,14 @@ func main() {
 		bad := differing(target, true)
 		check(bad == 0, "%s: %d of %d pixels differ from the reference", d.name, bad, size*size)
 
+		// A uniform struct whose std140 layout pads its arrays, structs
+		// and Mat2 reaches the shader intact, in a fragment shader whose
+		// resources share bind group 0 with the vertex shader's.
+		richTarget := gpu.NewTarget(size, size)
+		err = rich.Draw(dev, richTarget, len(square), gpu.VertexArgs(shadedVert, square, colors, left), gpu.FragmentArgs(richFrag, richValue()))
+		check(err == nil, "%s: drawing with the rich uniform: %v", d.name, err)
+		got := richTarget.Pix[4*(size/2*size+size/4):][:4]
+		check(got[0] == 0 && got[1] == 255 && got[2] == 0, "%s: the rich uniform reached the shader wrong: pixel %v", d.name, got)
 		// A round cutout: the pixels outside the disk keep the target's
 		// color. The quad's v grows upward, and the window's y axis points
 		// down, so Dpdy of v is negative.
