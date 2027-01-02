@@ -979,8 +979,9 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   params block, or in PTX the buffer's length, for `len`), and MSL each
   texture and sampler, that a helper uses as an extra parameter. Kernels
   that take textures get no OpenCL C or PTX (`textures` in the
-  descriptor), and only the Metal and CPU devices run them
-  (`Device.textures`). `uniform.go` checks
+  descriptor), and the CUDA device does not run them
+  (`Device.textures`); Metal, Vulkan, WebGPU and the CPU do, Vulkan and
+  WebGPU sharing the texture upload and sampler code of their drawing. `uniform.go` checks
   that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` or
   derivative a fragment shader reaches, directly or through helpers, is in uniform
   control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in

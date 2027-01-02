@@ -45,8 +45,8 @@ var (
 // through the browser's navigator.gpu. It is only supported on js/wasm,
 // and returns an error when the JavaScript host has no WebGPU or no
 // adapter. It runs a kernel's WGSL code (Source(k, WGSL)), binding its
-// buffers in order and then the read-only parameter block in bind group
-// 0.
+// buffers, textures and samplers in order and then the read-only
+// parameter block in bind group 0.
 //
 // WebGPU is asynchronous, and a launch or a draw on this device waits
 // for the browser to finish it. The waiting goroutine lets the
@@ -188,7 +188,7 @@ func openWebGPU() (dev *Device, err error) {
 			}
 		}
 	}
-	return &Device{name: name, run: w.run, compile: w.compile, draw: w.draw}, nil
+	return &Device{name: name, run: w.run, compile: w.compile, draw: w.draw, textures: true}, nil
 }
 
 func panicMessage(r any) string {
@@ -259,7 +259,9 @@ func (w *webgpuDevice) compile(p *program) error {
 // pipeline returns the compute pipeline of the kernel p, creating it the
 // first time. Its bind group layout is explicit rather than "auto", so
 // that bindings the kernel never touches stay in it: every Buffer is a
-// storage buffer and the parameter block is a read-only one.
+// storage buffer, every Texture2D a float texture, every Sampler a
+// filtering sampler, and the parameter block is a read-only storage
+// buffer.
 func (w *webgpuDevice) pipeline(p *program) (*wgpuPipeline, error) {
 	if pl := w.pipelines[p]; pl != nil {
 		return pl, nil
@@ -282,8 +284,15 @@ func (w *webgpuDevice) pipeline(p *program) (*wgpuPipeline, error) {
 			entries.Call("push", e)
 		}
 		for _, l := range p.args {
-			if l.buffer {
+			switch {
+			case l.buffer:
 				entry(l.binding, "storage")
+			case l.kind == 't' || l.kind == 'm':
+				e := obj()
+				e.Set("binding", l.binding)
+				e.Set("visibility", wgpuShaderCompute)
+				textureLayoutEntry(e, l.kind)
+				entries.Call("push", e)
 			}
 		}
 		if p.params > 0 {
@@ -347,10 +356,16 @@ func (w *webgpuDevice) run(p *program, groups Size, args []arg, call func()) err
 		n    int            // its size in bytes
 		size int            // the GPU buffer's size
 	}
-	var binds []binding
+	var (
+		binds    []binding
+		textures []js.Value
+	)
 	defer func() {
 		for _, b := range binds {
 			b.buf.Call("destroy")
+		}
+		for _, t := range textures {
+			t.Call("destroy")
 		}
 	}()
 	var readback js.Value
@@ -376,8 +391,29 @@ func (w *webgpuDevice) run(p *program, groups Size, args []arg, call func()) err
 		}
 		block := make([]byte, alignUp(max(p.params, 16), wgpuParamAlignment))
 		nbuf, total := 0, 0
+		entries := js.Global().Get("Array").New()
+		entry := func(at int, res js.Value) {
+			e := js.Global().Get("Object").New()
+			e.Set("binding", at)
+			e.Set("resource", res)
+			entries.Call("push", e)
+		}
 		for i, l := range p.args {
 			a := args[i]
+			switch l.kind {
+			case 't':
+				tex := (*Texture2D)(a.p).tex
+				if tex == nil {
+					return errors.New("parameter " + strconv.Itoa(i) + " of " + p.name + " needs a texture made by NewTexture2D")
+				}
+				t := w.newTexture(tex.w, tex.h, wgpuTextureBinding, tex.pix)
+				textures = append(textures, t)
+				entry(l.binding, t.Call("createView"))
+				continue
+			case 'm':
+				entry(l.binding, w.newSampler(*(*Sampler)(a.p)))
+				continue
+			}
 			if l.buffer {
 				h := (*sliceHeader)(a.p)
 				n := h.len * l.elemSize
@@ -415,16 +451,12 @@ func (w *webgpuDevice) run(p *program, groups Size, args []arg, call func()) err
 		enc := w.dev.Call("createCommandEncoder")
 		pass := enc.Call("beginComputePass")
 		pass.Call("setPipeline", pl.pipeline)
-		if len(binds) > 0 {
-			entries := js.Global().Get("Array").New()
-			for _, b := range binds {
-				res := js.Global().Get("Object").New()
-				res.Set("buffer", b.buf)
-				e := js.Global().Get("Object").New()
-				e.Set("binding", b.at)
-				e.Set("resource", res)
-				entries.Call("push", e)
-			}
+		for _, b := range binds {
+			res := js.Global().Get("Object").New()
+			res.Set("buffer", b.buf)
+			entry(b.at, res)
+		}
+		if entries.Length() > 0 {
 			bgd := js.Global().Get("Object").New()
 			bgd.Set("layout", pl.layout)
 			bgd.Set("entries", entries)
