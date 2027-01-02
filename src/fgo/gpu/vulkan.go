@@ -153,8 +153,9 @@ type vulkanDevice struct {
 
 	mu        sync.Mutex // guards everything below and the queue
 	pipelines map[*program]*vkPipeline
-	gfx       map[renderKey]*vkGraphics
+	gfx       map[vkGraphicsKey]*vkGraphics
 	rpass     uintptr // the render pass of every draw, made by the first
+	rpassZ    uintptr // the same with a depth attachment
 	cmdPool   uintptr
 	cmdBuf    uintptr
 	fence     uintptr
@@ -222,7 +223,7 @@ func openVulkan() (*Device, error) {
 		}
 		return nil, vkError("vkCreateInstance", r)
 	}
-	v := &vulkanDevice{instance: *instp, pipelines: map[*program]*vkPipeline{}, gfx: map[renderKey]*vkGraphics{}}
+	v := &vulkanDevice{instance: *instp, pipelines: map[*program]*vkPipeline{}, gfx: map[vkGraphicsKey]*vkGraphics{}}
 	ok := false
 	defer func() {
 		if !ok && v.f.destroyInstance != 0 {
@@ -361,7 +362,7 @@ func openVulkan() (*Device, error) {
 	}
 	v.fence = *h
 	ok = true
-	d := &Device{name: "vulkan: " + name, run: v.run, compile: v.compile}
+	d := &Device{name: "vulkan: " + name, run: v.run, compile: v.compile, textures: true}
 	if v.canDraw {
 		d.draw = v.draw
 	}
@@ -500,21 +501,29 @@ func (v *vulkanDevice) pipeline(p *program) (*vkPipeline, error) {
 	var m cmem
 	defer m.free()
 	f := &v.f
-	// Every binding of a kernel is a storage buffer in set 0: the Buffer
-	// parameters, then the read-only parameter block.
-	var bindings []int
+	// A kernel's bindings are in set 0: a storage buffer for each
+	// Buffer parameter, a sampled image for each Texture2D and a sampler
+	// for each Sampler, then the read-only parameter block, a storage
+	// buffer too.
+	type binding struct{ at, typ int }
+	var bindings []binding
 	for _, l := range p.args {
-		if l.buffer {
-			bindings = append(bindings, l.binding)
+		switch {
+		case l.buffer:
+			bindings = append(bindings, binding{l.binding, vkDescStorageBuffer})
+		case l.kind == 't':
+			bindings = append(bindings, binding{l.binding, vkDescSampledImage})
+		case l.kind == 'm':
+			bindings = append(bindings, binding{l.binding, vkDescSampler})
 		}
 	}
 	if p.params > 0 {
-		bindings = append(bindings, p.paramsAt)
+		bindings = append(bindings, binding{p.paramsAt, vkDescStorageBuffer})
 	}
 	lb := m.alloc(24 * max(len(bindings), 1))
 	for i, b := range bindings {
-		put32(lb, uintptr(24*i), uint32(b))
-		put32(lb, uintptr(24*i+4), vkDescStorageBuffer)
+		put32(lb, uintptr(24*i), uint32(b.at))
+		put32(lb, uintptr(24*i+4), uint32(b.typ))
 		put32(lb, uintptr(24*i+8), 1)
 		put32(lb, uintptr(24*i+12), vkStageCompute)
 	}
@@ -643,8 +652,24 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 		dst unsafe.Pointer // the host slice to copy results back to
 		n   int
 	}
-	var binds []binding
+	var (
+		binds    []binding
+		textures []vkTexture
+		samplers []uintptr
+		images   []imageBinding // the textures' and samplers' bindings
+	)
 	defer func() {
+		for _, s := range samplers {
+			vkCall(f.destroySampler, v.dev, s, 0)
+		}
+		for _, tu := range textures {
+			if tu.img != nil {
+				v.freeImage(tu.img)
+			}
+			if tu.buf != nil {
+				v.freeBuffer(tu.buf)
+			}
+		}
 		for _, b := range binds {
 			v.freeBuffer(b.buf)
 		}
@@ -653,6 +678,30 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 	nbuf := 0
 	for i, l := range p.args {
 		a := args[i]
+		switch l.kind {
+		case 't':
+			tex := (*Texture2D)(a.p).tex
+			if tex == nil {
+				return errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + p.name + " needs a texture made by NewTexture2D")
+			}
+			tu, err := v.newTexture(tex, &m)
+			if tu.buf != nil || tu.img != nil {
+				textures = append(textures, tu)
+			}
+			if err != nil {
+				return err
+			}
+			images = append(images, imageBinding{l.binding, vkDescSampledImage, tu.info(&m)})
+			continue
+		case 'm':
+			s, err := v.newSampler(*(*Sampler)(a.p), &m)
+			if err != nil {
+				return err
+			}
+			samplers = append(samplers, s)
+			images = append(images, imageBinding{l.binding, vkDescSampler, samplerInfo(s, &m)})
+			continue
+		}
 		if l.buffer {
 			h := (*sliceHeader)(a.p)
 			n := h.len * l.elemSize
@@ -685,14 +734,25 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 	// A descriptor set pointing at them.
 	h := (*uintptr)(m.alloc(8))
 	var set uintptr
-	if len(binds) > 0 {
-		ps := m.alloc(8)
-		put32(ps, 0, vkDescStorageBuffer)
-		put32(ps, 4, uint32(len(binds)))
+	if nw := len(binds) + len(images); nw > 0 {
+		counts := map[int]int{}
+		if len(binds) > 0 {
+			counts[vkDescStorageBuffer] = len(binds)
+		}
+		for _, ib := range images {
+			counts[ib.typ]++
+		}
+		ps := m.alloc(8 * len(counts))
+		n := 0
+		for typ, c := range counts {
+			put32(ps, uintptr(8*n), uint32(typ))
+			put32(ps, uintptr(8*n+4), uint32(c))
+			n++
+		}
 		dpi := m.alloc(40)
 		put32(dpi, 0, stDescPoolInfo)
 		put32(dpi, 20, 1)
-		put32(dpi, 24, 1)
+		put32(dpi, 24, uint32(n))
 		putp(dpi, 32, ps)
 		if r := vkCall(f.createDescriptorPool, v.dev, uintptr(dpi), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
 			return vkError("vkCreateDescriptorPool", r)
@@ -710,8 +770,8 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 			return vkError("vkAllocateDescriptorSets", r)
 		}
 		set = *h
-		infos := m.alloc(24 * len(binds))
-		writes := m.alloc(64 * len(binds))
+		infos := m.alloc(24 * max(len(binds), 1))
+		writes := m.alloc(64 * nw)
 		for i, b := range binds {
 			info := unsafe.Add(infos, 24*i)
 			put64(info, 0, uint64(b.buf.buf))
@@ -724,7 +784,16 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 			put32(w, 36, vkDescStorageBuffer)
 			putp(w, 48, info)
 		}
-		vkCall(f.updateDescriptorSets, v.dev, uintptr(len(binds)), uintptr(writes), 0, 0)
+		for i, ib := range images {
+			w := unsafe.Add(writes, 64*(len(binds)+i))
+			put32(w, 0, stWriteDescriptorSet)
+			put64(w, 16, uint64(set))
+			put32(w, 24, uint32(ib.at))
+			put32(w, 32, 1)
+			put32(w, 36, uint32(ib.typ))
+			putp(w, 40, ib.info)
+		}
+		vkCall(f.updateDescriptorSets, v.dev, uintptr(nw), uintptr(writes), 0, 0)
 	}
 
 	// Record, submit and wait.
@@ -732,6 +801,7 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 	if err != nil {
 		return err
 	}
+	v.uploadTextures(cb, textures, vkPipeStageCompute, &m)
 	vkCall(f.cmdBindPipeline, cb, vkBindPointCompute, pl.pipeline)
 	if set != 0 {
 		sets := m.alloc(8)
@@ -754,6 +824,13 @@ func (v *vulkanDevice) run(p *program, groups Size, args []arg, call func()) err
 		}
 	}
 	return nil
+}
+
+// imageBinding is a kernel's Texture2D or Sampler argument: its binding,
+// its descriptor type and its VkDescriptorImageInfo.
+type imageBinding struct {
+	at, typ int
+	info    unsafe.Pointer
 }
 
 // begin resets the device's command buffer and starts recording it.

@@ -29,7 +29,7 @@ func metalDeviceForTest(t *testing.T) *metalDevice {
 	}
 	defer autoreleasePool()()
 	dev := ccall(abi.FuncPCABI0(fgo_gpu_MTLCreateSystemDefaultDevice_trampoline))
-	return &metalDevice{dev: dev, queue: msg(dev, "newCommandQueue"), pipelines: map[*program]uintptr{}, renders: map[renderKey]uintptr{}}
+	return &metalDevice{dev: dev, queue: msg(dev, "newCommandQueue"), pipelines: map[*program]uintptr{}, renders: map[renderKey]uintptr{}, depths: map[Compare]uintptr{}}
 }
 
 // TestMetalErrorPaths checks the Metal device's error paths, which
@@ -66,7 +66,7 @@ func TestMetalErrorPaths(t *testing.T) {
 			}
 		}
 		// The vertex function compiles, then the fragment shader fails.
-		if _, err := m.renderPipeline(&Pipeline{vertex: vert, fragment: bad}, BlendNone); err == nil {
+		if _, err := m.renderPipeline(&Pipeline{vertex: vert, fragment: bad}, i%2 == 0, BlendNone); err == nil {
 			t.Fatalf("renderPipeline with a bad fragment shader succeeded")
 		}
 	}

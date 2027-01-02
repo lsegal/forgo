@@ -6,6 +6,7 @@ package gpu
 
 import (
 	"errors"
+	"strconv"
 	"sync"
 	"unsafe"
 )
@@ -24,6 +25,10 @@ type Device struct {
 	run     func(p *program, groups Size, args []arg, call func()) error
 	compile func(p *program) error // nil: the device cannot run shaders
 	draw    func(dc *drawCall) error
+
+	// textures reports whether the device runs kernels that take
+	// textures or samplers.
+	textures bool
 }
 
 // String returns the device's name.
@@ -43,7 +48,7 @@ func argOf[T any](v *T) arg { return arg{unsafe.Pointer(v), unsafe.Sizeof(*v)} }
 // Barrier or use Shared memory.
 func CPU() *Device { return cpuDevice }
 
-var cpuDevice = &Device{name: "cpu", run: runCPU}
+var cpuDevice = &Device{name: "cpu", run: runCPU, textures: true}
 
 var cpuMu sync.Mutex // the built-in inputs are package variables
 
@@ -103,6 +108,9 @@ func launch(d *Device, threads Size, k any, args []arg, call func()) error {
 	}
 	if len(args) != len(p.args) {
 		return errors.New("gpu: wrong argument count for " + p.name)
+	}
+	if p.textures && !d.textures {
+		return errors.New("gpu: cannot run " + p.name + " on " + d.name + ": kernels that take textures or samplers run only on the Metal, Vulkan, WebGPU, CUDA and CPU devices")
 	}
 	ceil := func(n, d uint32) uint32 { return (n + d - 1) / d }
 	groups := Size{ceil(max(threads.X, 1), p.workgroup[0]), ceil(max(threads.Y, 1), p.workgroup[1]), ceil(max(threads.Z, 1), p.workgroup[2])}
@@ -166,12 +174,22 @@ func Launch8[A, B, C, E, F, G, H, I any](d *Device, threads Size, k func(A, B, C
 //		gpu.VertexArgs(vert, positions, colors, transform),
 //		gpu.FragmentArgs(frag, tex, gpu.Sampler{Filter: gpu.Linear}))
 //
+// Set Depth to test and write the depth buffer of a Target, so nearer
+// triangles hide farther ones whatever order they are drawn in:
+//
+//	p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}
+//	target.ClearDepth(1)
+//
 // Set Blend to blend what the fragment shader writes with the target's
 // pixels instead of replacing them:
 //
 //	p.Blend = gpu.BlendAlpha
 type Pipeline struct {
 	vertex, fragment *program
+
+	// Depth is the depth test and write settings for drawing into a
+	// Target with a depth buffer. The zero value turns them off.
+	Depth Depth
 
 	// Blend is how a draw combines the fragment shader's color with the
 	// target pixel underneath. The zero value, BlendNone, replaces the
@@ -195,7 +213,39 @@ func NewPipeline(vertex, fragment any) (*Pipeline, error) {
 	if v.stage != "vertex" || f.stage != "fragment" {
 		return nil, errors.New("gpu: NewPipeline needs a vertex and a fragment shader")
 	}
-	return &Pipeline{vertex: v, fragment: f}, nil
+	p := &Pipeline{vertex: v, fragment: f}
+	used := map[[2]int]bool{}
+	for _, l := range v.args {
+		if l.isResource() {
+			used[[2]int{l.group, l.bind}] = true
+		}
+	}
+	for _, l := range f.args {
+		if l.isResource() && used[[2]int{l.group, l.bind}] {
+			return nil, errors.New("gpu: vertex shader " + v.name + " and fragment shader " + f.name + " both bind group " + strconv.Itoa(l.group) + ", binding " + strconv.Itoa(l.bind))
+		}
+	}
+	return p, nil
+}
+
+// isResource reports whether l is a shader argument with a binding: a
+// uniform struct, Buffer, texture or sampler.
+func (l argLayout) isResource() bool {
+	return l.kind == 'b' || l.kind == 'c' || l.kind == 't' || l.kind == 'm'
+}
+
+// groups returns how many bind groups (descriptor sets) the pipeline's
+// layout has: every group its shaders use, and at least 0 and 1.
+func (p *Pipeline) groups() int {
+	n := 2
+	for _, s := range []*program{p.vertex, p.fragment} {
+		for _, l := range s.args {
+			if l.isResource() {
+				n = max(n, l.group+1)
+			}
+		}
+	}
+	return n
 }
 
 // Compile compiles the pipeline's shaders for d, reporting whatever the

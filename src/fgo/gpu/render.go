@@ -15,9 +15,17 @@ import (
 // row, the layout of image.RGBA's Pix. Drawing into a Target copies its
 // pixels to the device, draws over them, and copies the result back, so
 // successive draws accumulate.
+//
+// Depth, when not nil, is the target's depth buffer: one float32 per
+// pixel, in the layout of Pix, holding the depth of what was drawn there
+// (0 near, 1 far). Drawing with a Pipeline whose Depth settings test or
+// write depth uses it, and draws copy it to the device and back the way
+// they copy Pix. ClearDepth makes one. A target without a depth buffer
+// ignores the pipeline's Depth settings.
 type Target struct {
-	W, H int
-	Pix  []byte
+	W, H  int
+	Pix   []byte
+	Depth []float32
 }
 
 // NewTarget returns a w×h target whose pixels are all transparent black.
@@ -32,6 +40,76 @@ func (t *Target) Fill(c Vec4[float32]) {
 	for i := 0; i+4 <= len(t.Pix); i += 4 {
 		copy(t.Pix[i:i+4], px[:])
 	}
+}
+
+// ClearDepth sets every depth value of t to d, giving t a W×H depth
+// buffer first if it has none. ClearDepth(1) clears it to the far plane.
+func (t *Target) ClearDepth(d float32) {
+	if len(t.Depth) != max(t.W, 0)*max(t.H, 0) {
+		t.Depth = make([]float32, max(t.W, 0)*max(t.H, 0))
+	}
+	for i := range t.Depth {
+		t.Depth[i] = d
+	}
+}
+
+// Compare is how a depth test compares a fragment's depth with the depth
+// already in the target. The fragment passes when its depth, on the
+// left, compares true.
+type Compare int
+
+const (
+	Less         Compare = iota // passes if nearer
+	LessEqual                   // passes if nearer or at the same depth
+	Greater                     // passes if farther
+	GreaterEqual                // passes if farther or at the same depth
+	Equal                       // passes if at the same depth
+	NotEqual                    // passes if not at the same depth
+	Always                      // always passes
+	Never                       // never passes
+)
+
+// Depth is a Pipeline's depth settings, which take effect when drawing
+// into a Target with a depth buffer. The zero value turns depth off, so
+// drawing ignores the depth buffer.
+//
+// A fragment's depth is the z of its clip-space position divided by w,
+// which is in [0, 1] on every device: 0 on the near plane and 1 on the
+// far one. Triangles outside that range are clipped.
+type Depth struct {
+	// Test discards a fragment unless Compare of its depth with the
+	// target's depth at its pixel is true. Without Test, every fragment
+	// passes.
+	Test    bool
+	Compare Compare
+	// Write stores the depth of every fragment that passes in the
+	// target's depth buffer.
+	Write bool
+}
+
+// compareOps maps Compare to Metal's MTLCompareFunction and Vulkan's
+// VkCompareOp, which number the comparisons the same way.
+var compareOps = [...]uintptr{Never: 0, Less: 1, Equal: 2, LessEqual: 3, Greater: 4, NotEqual: 5, GreaterEqual: 6, Always: 7}
+
+// key returns d reduced to what a device's depth state depends on: the
+// zero Depth if d is off, or else a test with d's comparison (Always for
+// no test) and d's write setting.
+func (d Depth) key() Depth {
+	if !d.on() {
+		return Depth{}
+	}
+	return Depth{Test: true, Compare: d.compare(), Write: d.Write}
+}
+
+// on reports whether d uses the depth buffer at all.
+func (d Depth) on() bool { return d.Test || d.Write }
+
+// compare returns the comparison d makes, Always without a test.
+func (d Depth) compare() Compare {
+	if !d.Test || d.Compare < Less || d.Compare > Never {
+		return Always
+	}
+	return d.Compare
 }
 
 func unorm8(v float32) byte {
@@ -55,12 +133,15 @@ func NewTexture2D(w, h int, pix []byte) (Texture2D, error) {
 	if len(pix) != 4*w*h {
 		return Texture2D{}, errors.New("gpu: a " + strconv.Itoa(w) + "×" + strconv.Itoa(h) + " texture needs " + strconv.Itoa(4*w*h) + " bytes of RGBA texels, not " + strconv.Itoa(len(pix)))
 	}
-	return Texture2D{tex: &texture{w: w, h: h, pix: append([]byte(nil), pix...)}}, nil
+	return Texture2D{tex: &texture{kind: tex2D, w: w, h: h, d: 1, pix: append([]byte(nil), pix...)}}, nil
 }
 
+// texture is the data of a texture of any kind.
 type texture struct {
-	w, h int
-	pix  []byte
+	kind    texKind
+	w, h, d int       // d: layers (2D array), 6 (cube), depth (3D), else 1
+	pix     []byte    // RGBA texels
+	depth   []float32 // texDepth2D: the depths
 }
 
 // Size returns the width and height of t, or 0, 0 for the zero
@@ -146,14 +227,6 @@ func (b BlendMode) state() blendState {
 
 func (b BlendMode) valid() bool { return b >= BlendNone && b <= BlendAdd }
 
-// A renderKey names a device's render pipeline: a Pipeline's shaders
-// with the blend mode it draws with. Setting Pipeline.Blend between
-// draws selects another one.
-type renderKey struct {
-	p     *Pipeline
-	blend BlendMode
-}
-
 // Args binds values to the parameters of a vertex or fragment shader for
 // Pipeline.Draw. Make one with VertexArgs or FragmentArgs.
 type Args struct {
@@ -165,7 +238,7 @@ type Args struct {
 // VertexArgs binds args to the parameters of the vertex shader vertex, in
 // order. The compiler checks every argument: a vertex attribute of type
 // T takes a Buffer[T] holding one T per vertex, and every other
-// parameter (a uniform struct, Buffer, Texture2D or Sampler) takes a
+// parameter (a uniform struct, Buffer, texture or sampler) takes a
 // value of exactly its type.
 func VertexArgs(vertex any, args ...any) Args { return shaderArgs(vertex, "vertex", args) }
 
@@ -186,33 +259,55 @@ func shaderArgs(fn any, stage string, args []any) Args {
 
 // drawCall is one Pipeline.Draw for a device to run.
 type drawCall struct {
-	pipe     *Pipeline
-	blend    BlendMode // pipe.Blend when Draw was called
-	target   *Target
-	vertices int
-	vertex   []any // one per p.vertex.args entry; nil for varyings
-	fragment []any // likewise for p.fragment.args
+	pipe      *Pipeline
+	target    *Target
+	vertices  int
+	instances int
+	depth     Depth     // the pipeline's depth settings; zero without a depth buffer
+	blend     BlendMode // the pipeline's Blend when Draw was called
+	vertex    []any     // one per p.vertex.args entry; nil for varyings
+	fragment  []any     // likewise for p.fragment.args
 }
 
 // Draw draws vertices vertices, as a list of triangles, with the pipeline
 // on device d into the target t. v binds the vertex shader's parameters
 // and f the fragment shader's (see VertexArgs and FragmentArgs). Every
-// vertex attribute buffer must hold at least vertices elements. The CPU
-// device cannot draw.
+// vertex attribute buffer must hold at least vertices elements. When t
+// has a depth buffer, p.Depth says how the draw tests and writes it.
+// p.Blend says how the fragment shader's color combines with the
+// target's pixels. The CPU device cannot draw.
 func (p *Pipeline) Draw(d *Device, t *Target, vertices int, v, f Args) error {
+	return p.DrawInstances(d, t, vertices, 1, v, f)
+}
+
+// DrawInstances is like Draw, but draws the vertices instances times.
+// The vertex shader reads the number of the instance it is drawing, from
+// 0, in InstanceIndex. Vertex attributes advance per vertex, not per
+// instance, so per-instance values come from a Buffer indexed by
+// InstanceIndex.
+func (p *Pipeline) DrawInstances(d *Device, t *Target, vertices, instances int, v, f Args) error {
 	if d.draw == nil {
 		return errors.New("gpu: " + d.name + " cannot run shaders")
 	}
 	if t == nil || t.W <= 0 || t.H <= 0 || len(t.Pix) != 4*t.W*t.H {
 		return errors.New("gpu: Draw needs a target of at least 1×1 pixels whose Pix holds 4*W*H bytes")
 	}
+	if t.Depth != nil && len(t.Depth) != t.W*t.H {
+		return errors.New("gpu: Draw needs a target whose Depth is nil or holds W*H values")
+	}
 	if vertices < 0 {
 		return errors.New("gpu: negative vertex count")
+	}
+	if instances < 0 {
+		return errors.New("gpu: negative instance count")
 	}
 	if !p.Blend.valid() {
 		return errors.New("gpu: unknown blend mode " + strconv.Itoa(int(p.Blend)))
 	}
-	dc := &drawCall{pipe: p, blend: p.Blend, target: t, vertices: vertices}
+	dc := &drawCall{pipe: p, target: t, vertices: vertices, instances: instances, depth: p.Depth, blend: p.Blend}
+	if t.Depth == nil {
+		dc.depth = Depth{}
+	}
 	var err error
 	if dc.vertex, err = bindArgs(p.vertex, v, vertices); err != nil {
 		return err
@@ -220,7 +315,7 @@ func (p *Pipeline) Draw(d *Device, t *Target, vertices int, v, f Args) error {
 	if dc.fragment, err = bindArgs(p.fragment, f, vertices); err != nil {
 		return err
 	}
-	if vertices == 0 {
+	if vertices == 0 || instances == 0 {
 		return nil
 	}
 	return d.draw(dc)
@@ -251,12 +346,14 @@ func bindArgs(s *program, a Args, vertices int) ([]any, error) {
 				return nil, errors.New("gpu: vertex attribute buffer " + strconv.Itoa(l.location) + " of " + s.name + " holds " + strconv.Itoa(n) + " elements, fewer than the " + strconv.Itoa(vertices) + " vertices drawn")
 			}
 		case 't':
-			if tex, ok := val.(Texture2D); !ok || tex.tex == nil {
-				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a texture made by NewTexture2D")
+			if textureOf(val) == nil {
+				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a texture made by " + textureMaker(val))
 			}
 		case 'm':
-			if _, ok := val.(Sampler); !ok {
-				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a Sampler")
+			switch val.(type) {
+			case Sampler, ComparisonSampler:
+			default:
+				return nil, errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + s.name + " needs a Sampler or ComparisonSampler")
 			}
 		}
 		out[i] = val

@@ -20,7 +20,8 @@ import (
 // down, but the SPIR-V backend negates the y of the position a vertex
 // shader returns (see cmd/compile/internal/fgogpu), so the viewport here
 // is the ordinary one and the image comes out the same way up as on
-// Metal and WebGPU.
+// Metal and WebGPU. A Target's depth buffer travels the same way, in a
+// D32_SFLOAT image.
 
 // Vulkan enums and flags used for drawing.
 const (
@@ -29,33 +30,42 @@ const (
 	vkFormatR32Uint           = 98 // R32G32_UINT and so on follow, 3 apart
 	vkFormatR32Sint           = 99
 	vkFormatR32Sfloat         = 100
+	vkFormatD32Sfloat         = 126
 	vkImageUsageTransferSrc   = 0x1
 	vkImageUsageTransferDst   = 0x2
 	vkImageUsageSampled       = 0x4
 	vkImageUsageColor         = 0x10
+	vkImageUsageDepth         = 0x20
 	vkBufferTransferSrc       = 0x1
 	vkBufferTransferDst       = 0x2
 	vkBufferVertex            = 0x80
 	vkMemDeviceLocal          = 0x1
 	vkLayoutUndefined         = 0
 	vkLayoutColorAttachment   = 2
+	vkLayoutDepthAttachment   = 3
 	vkLayoutShaderReadOnly    = 5
 	vkLayoutTransferSrc       = 6
 	vkLayoutTransferDst       = 7
 	vkAspectColor             = 1
+	vkAspectDepth             = 2
 	vkDescSampler             = 0
 	vkDescSampledImage        = 2
+	vkDescUniformBuffer       = 6
+	vkBufferUniform           = 0x10
 	vkStageVertex             = 0x1
 	vkStageFragment           = 0x10
 	vkBindPointGraphics       = 0
 	vkPipeStageTop            = 0x1
 	vkPipeStageVertexShader   = 0x8
 	vkPipeStageFragmentShader = 0x80
+	vkPipeStageFragmentTests  = 0x100 | 0x200 // early and late
 	vkPipeStageColorOutput    = 0x400
 	vkPipeStageTransfer       = 0x1000
 	vkAccessShaderRead        = 0x20
 	vkAccessColorRead         = 0x80
 	vkAccessColorWrite        = 0x100
+	vkAccessDepthRead         = 0x200
+	vkAccessDepthWrite        = 0x400
 	vkAccessTransferRead      = 0x800
 	vkAccessTransferWrite     = 0x1000
 	vkQueueFamilyIgnored      = ^uint32(0)
@@ -69,6 +79,7 @@ const (
 	stViewportState         = 22
 	stRasterizationState    = 23
 	stMultisampleState      = 24
+	stDepthStencilState     = 25
 	stColorBlendState       = 26
 	stDynamicState          = 27
 	stGraphicsPipelineInfo  = 28
@@ -79,21 +90,32 @@ const (
 	stImageMemoryBarrier    = 45
 )
 
-// vkBlendFactors maps blendFactor to VkBlendFactor.
-var vkBlendFactors = [...]uint32{blendZero: 0, blendOne: 1, blendSrcAlpha: 6, blendOneMinusSrcAlpha: 7}
-
 // vkAddressModes maps AddressMode to VkSamplerAddressMode.
 var vkAddressModes = [...]uint32{ClampToEdge: 2, Repeat: 0, MirrorRepeat: 1}
 
-// vkGraphics is a Pipeline's graphics pipeline: descriptor set 0 holds
-// the vertex shader's resources and set 1 the fragment shader's.
+// vkGraphicsKey identifies a graphics pipeline: a Pipeline and the
+// depth settings it draws with, the zero Depth for a draw without a
+// depth attachment (see Depth.key), and the blend mode.
+type vkGraphicsKey struct {
+	p     *Pipeline
+	depth Depth
+	blend BlendMode
+}
+
+// vkBlendFactors maps blendFactor to VkBlendFactor.
+var vkBlendFactors = [...]uint32{blendZero: 0, blendOne: 1, blendSrcAlpha: 6, blendOneMinusSrcAlpha: 7}
+
+// vkGraphics is a Pipeline's graphics pipeline. Descriptor set i holds
+// the resources of both shaders in bind group i, by default the vertex
+// shader's in set 0 and the fragment shader's in set 1.
 type vkGraphics struct {
-	setLayouts [2]uintptr
+	setLayouts []uintptr
 	layout     uintptr
 	pipeline   uintptr
 }
 
-// vkImage is a 2D RGBA8 image, its memory and a view of it.
+// vkImage is a 2D RGBA8 or D32_SFLOAT image, its memory and a view of
+// it.
 type vkImage struct {
 	img, mem, view uintptr
 }
@@ -112,11 +134,17 @@ func (v *vulkanDevice) memoryType(bits, want uint32) int {
 }
 
 func (v *vulkanDevice) newImage(w, h int, usage uint32, m *cmem) (*vkImage, error) {
+	return v.newImageOf(vkFormatRGBA8Unorm, vkAspectColor, w, h, usage, m)
+}
+
+// newImageOf returns a new w×h image of the format, with a view of its
+// aspect.
+func (v *vulkanDevice) newImageOf(format, aspect uint32, w, h int, usage uint32, m *cmem) (*vkImage, error) {
 	f := &v.f
 	ici := m.alloc(88)
 	put32(ici, 0, stImageCreateInfo)
 	put32(ici, 20, 1) // VK_IMAGE_TYPE_2D
-	put32(ici, 24, vkFormatRGBA8Unorm)
+	put32(ici, 24, format)
 	put32(ici, 28, uint32(w))
 	put32(ici, 32, uint32(h))
 	put32(ici, 36, 1) // depth
@@ -153,8 +181,8 @@ func (v *vulkanDevice) newImage(w, h int, usage uint32, m *cmem) (*vkImage, erro
 	put32(ivi, 0, stImageViewCreateInfo)
 	put64(ivi, 24, uint64(im.img))
 	put32(ivi, 32, 1) // VK_IMAGE_VIEW_TYPE_2D
-	put32(ivi, 36, vkFormatRGBA8Unorm)
-	put32(ivi, 56, vkAspectColor)
+	put32(ivi, 36, format)
+	put32(ivi, 56, aspect)
 	put32(ivi, 64, 1) // levelCount
 	put32(ivi, 72, 1) // layerCount
 	if r := vkCall(f.createImageView, v.dev, uintptr(ivi), 0, uintptr(unsafe.Pointer(hp))); vkResult(r) != vkSuccess {
@@ -177,8 +205,14 @@ func (v *vulkanDevice) freeImage(im *vkImage) {
 	}
 }
 
-// imageBarrier records a layout transition of the whole image img.
+// imageBarrier records a layout transition of the whole color image img.
 func (v *vulkanDevice) imageBarrier(cb, img uintptr, m *cmem, srcStage, dstStage, srcAccess, dstAccess, oldLayout, newLayout uint32) {
+	v.aspectBarrier(cb, img, vkAspectColor, m, srcStage, dstStage, srcAccess, dstAccess, oldLayout, newLayout)
+}
+
+// aspectBarrier records a layout transition of the aspect of the whole
+// image img.
+func (v *vulkanDevice) aspectBarrier(cb, img uintptr, aspect uint32, m *cmem, srcStage, dstStage, srcAccess, dstAccess, oldLayout, newLayout uint32) {
 	b := m.alloc(72)
 	put32(b, 0, stImageMemoryBarrier)
 	put32(b, 16, srcAccess)
@@ -188,7 +222,7 @@ func (v *vulkanDevice) imageBarrier(cb, img uintptr, m *cmem, srcStage, dstStage
 	put32(b, 32, vkQueueFamilyIgnored)
 	put32(b, 36, vkQueueFamilyIgnored)
 	put64(b, 40, uint64(img))
-	put32(b, 48, vkAspectColor)
+	put32(b, 48, aspect)
 	put32(b, 56, 1) // levelCount
 	put32(b, 64, 1) // layerCount
 	vkCall(v.f.cmdPipelineBarrier, cb, uintptr(srcStage), uintptr(dstStage), 0, 0, 0, 0, 0, 1, uintptr(b))
@@ -197,8 +231,13 @@ func (v *vulkanDevice) imageBarrier(cb, img uintptr, m *cmem, srcStage, dstStage
 // copyRegion returns a VkBufferImageCopy of a whole w×h image whose
 // rows are packed in the buffer.
 func copyRegion(w, h int, m *cmem) unsafe.Pointer {
+	return copyAspect(vkAspectColor, w, h, m)
+}
+
+// copyAspect is copyRegion for the aspect of an image.
+func copyAspect(aspect uint32, w, h int, m *cmem) unsafe.Pointer {
 	r := m.alloc(56)
-	put32(r, 16, vkAspectColor)
+	put32(r, 16, aspect)
 	put32(r, 28, 1) // layerCount
 	put32(r, 44, uint32(w))
 	put32(r, 48, uint32(h))
@@ -208,14 +247,19 @@ func copyRegion(w, h int, m *cmem) unsafe.Pointer {
 
 // renderPass returns the render pass every draw uses: one RGBA8 color
 // attachment, loaded and stored, in the color attachment layout
-// throughout. v.mu is held.
-func (v *vulkanDevice) renderPass() (uintptr, error) {
-	if v.rpass != 0 {
-		return v.rpass, nil
+// throughout, and with depth a D32_SFLOAT depth attachment, likewise
+// loaded and stored. v.mu is held.
+func (v *vulkanDevice) renderPass(depth bool) (uintptr, error) {
+	cached := &v.rpass
+	if depth {
+		cached = &v.rpassZ
+	}
+	if *cached != 0 {
+		return *cached, nil
 	}
 	var m cmem
 	defer m.free()
-	att := m.alloc(36)
+	att := m.alloc(2 * 36)
 	put32(att, 4, vkFormatRGBA8Unorm)
 	put32(att, 8, 1)  // one sample
 	put32(att, 12, 0) // VK_ATTACHMENT_LOAD_OP_LOAD
@@ -230,9 +274,26 @@ func (v *vulkanDevice) renderPass() (uintptr, error) {
 	put32(sub, 4, vkBindPointGraphics)
 	put32(sub, 24, 1)
 	putp(sub, 32, ref)
+	natt := uint32(1)
+	if depth {
+		za := unsafe.Add(att, 36)
+		put32(za, 4, vkFormatD32Sfloat)
+		put32(za, 8, 1)  // one sample
+		put32(za, 12, 0) // VK_ATTACHMENT_LOAD_OP_LOAD
+		put32(za, 16, 0) // VK_ATTACHMENT_STORE_OP_STORE
+		put32(za, 20, 2) // stencil: don't care
+		put32(za, 24, 1)
+		put32(za, 28, vkLayoutDepthAttachment)
+		put32(za, 32, vkLayoutDepthAttachment)
+		zref := m.alloc(8)
+		put32(zref, 0, 1)
+		put32(zref, 4, vkLayoutDepthAttachment)
+		putp(sub, 48, zref)
+		natt = 2
+	}
 	rpi := m.alloc(64)
 	put32(rpi, 0, stRenderPassCreateInfo)
-	put32(rpi, 20, 1)
+	put32(rpi, 20, natt)
 	putp(rpi, 24, att)
 	put32(rpi, 32, 1)
 	putp(rpi, 40, sub)
@@ -240,16 +301,98 @@ func (v *vulkanDevice) renderPass() (uintptr, error) {
 	if r := vkCall(v.f.createRenderPass, v.dev, uintptr(rpi), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
 		return 0, vkError("vkCreateRenderPass", r)
 	}
-	v.rpass = *h
-	return v.rpass, nil
+	*cached = *h
+	return *h, nil
+}
+
+// vkTexture is a Texture2D on its way to a shader: a staging buffer
+// holding its texels and the sampled image they are copied into.
+type vkTexture struct {
+	buf  *vkBuffer
+	img  *vkImage
+	w, h int
+}
+
+// newTexture returns the staging buffer and the sampled image of tex.
+// The caller frees both, whatever the error, when they are not nil.
+func (v *vulkanDevice) newTexture(tex *texture, m *cmem) (vkTexture, error) {
+	if tex == nil {
+		return vkTexture{}, errors.New("gpu: a Texture2D argument needs a texture made by NewTexture2D")
+	}
+	tu := vkTexture{w: tex.w, h: tex.h}
+	b, err := v.newBuffer(len(tex.pix), vkBufferTransferSrc, m)
+	if err != nil {
+		return tu, err
+	}
+	tu.buf = b
+	copy(unsafe.Slice((*byte)(b.data), len(tex.pix)), tex.pix)
+	tu.img, err = v.newImage(tex.w, tex.h, vkImageUsageSampled|vkImageUsageTransferDst, m)
+	return tu, err
+}
+
+// info returns the VkDescriptorImageInfo of the texture's image.
+func (tu vkTexture) info(m *cmem) unsafe.Pointer {
+	info := m.alloc(24)
+	put64(info, 8, uint64(tu.img.view))
+	put32(info, 16, vkLayoutShaderReadOnly)
+	return info
+}
+
+// uploadTextures records the copy of each texture's texels into its
+// image and the transition of the image to the layout shaders read,
+// before the shader stages dstStage.
+func (v *vulkanDevice) uploadTextures(cb uintptr, textures []vkTexture, dstStage uint32, m *cmem) {
+	for _, tu := range textures {
+		v.imageBarrier(cb, tu.img.img, m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
+		vkCall(v.f.cmdCopyBufferToImage, cb, tu.buf.buf, tu.img.img, vkLayoutTransferDst, 1, uintptr(copyRegion(tu.w, tu.h, m)))
+		v.imageBarrier(cb, tu.img.img, m, vkPipeStageTransfer, dstStage, vkAccessTransferWrite, vkAccessShaderRead, vkLayoutTransferDst, vkLayoutShaderReadOnly)
+	}
+}
+
+// newSampler returns a new VkSampler filtering and addressing as smp
+// says. The caller destroys it.
+func (v *vulkanDevice) newSampler(smp Sampler, m *cmem) (uintptr, error) {
+	filter := uint32(0)
+	if smp.Filter == Linear {
+		filter = 1
+	}
+	addr := vkAddressModes[ClampToEdge]
+	if smp.Address >= 0 && int(smp.Address) < len(vkAddressModes) {
+		addr = vkAddressModes[smp.Address]
+	}
+	sci := m.alloc(80)
+	put32(sci, 0, stSamplerCreateInfo)
+	put32(sci, 20, filter)
+	put32(sci, 24, filter)
+	put32(sci, 32, addr)
+	put32(sci, 36, addr)
+	put32(sci, 40, addr)
+	h := (*uintptr)(m.alloc(8))
+	if r := vkCall(v.f.createSampler, v.dev, uintptr(sci), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
+		return 0, vkError("vkCreateSampler", r)
+	}
+	return *h, nil
+}
+
+// samplerInfo returns the VkDescriptorImageInfo of the sampler s.
+func samplerInfo(s uintptr, m *cmem) unsafe.Pointer {
+	info := m.alloc(24)
+	put64(info, 0, uint64(s))
+	return info
 }
 
 // vkDescType returns the descriptor type of a shader argument, or -1
 // for one that is not a resource.
-func vkDescType(kind byte) int {
-	switch kind {
-	case 'b', 'c':
-		// Uniform blocks are read-only storage buffers in the SPIR-V.
+func vkDescType(l argLayout) int {
+	switch l.kind {
+	case 'c':
+		if l.storage {
+			// Too big for a uniform buffer: a read-only storage
+			// buffer in the SPIR-V.
+			return vkDescStorageBuffer
+		}
+		return vkDescUniformBuffer
+	case 'b':
 		return vkDescStorageBuffer
 	case 't':
 		return vkDescSampledImage
@@ -271,14 +414,15 @@ func vkAttributeFormat(l argLayout) uint32 {
 	return base + 3*uint32(l.comps-1)
 }
 
-// graphics returns the graphics pipeline of p drawing with the blend
+// graphics returns the graphics pipeline of p drawing with the depth
+// settings depth (the zero Depth for no depth attachment) and the blend
 // mode blend, creating it the first time. v.mu is held.
-func (v *vulkanDevice) graphics(p *Pipeline, blend BlendMode) (*vkGraphics, error) {
-	key := renderKey{p, blend}
+func (v *vulkanDevice) graphics(p *Pipeline, depth Depth, blend BlendMode) (*vkGraphics, error) {
+	key := vkGraphicsKey{p, depth.key(), blend}
 	if g := v.gfx[key]; g != nil {
 		return g, nil
 	}
-	rpass, err := v.renderPass()
+	rpass, err := v.renderPass(depth.on())
 	if err != nil {
 		return nil, err
 	}
@@ -287,24 +431,27 @@ func (v *vulkanDevice) graphics(p *Pipeline, blend BlendMode) (*vkGraphics, erro
 	f := &v.f
 	g := &vkGraphics{}
 	h := (*uintptr)(m.alloc(8))
-	for i, s := range []*program{p.vertex, p.fragment} {
-		stage := uint32(vkStageVertex)
-		if i == 1 {
-			stage = vkStageFragment
-		}
-		lb := m.alloc(24 * max(len(s.args), 1))
+	g.setLayouts = make([]uintptr, p.groups())
+	for set := range g.setLayouts {
+		lb := m.alloc(24 * max(len(p.vertex.args)+len(p.fragment.args), 1))
 		n := 0
-		for _, l := range s.args {
-			t := vkDescType(l.kind)
-			if t < 0 {
-				continue
+		for i, s := range []*program{p.vertex, p.fragment} {
+			stage := uint32(vkStageVertex)
+			if i == 1 {
+				stage = vkStageFragment
 			}
-			e := unsafe.Add(lb, 24*n)
-			put32(e, 0, uint32(l.bind))
-			put32(e, 4, uint32(t))
-			put32(e, 8, 1)
-			put32(e, 12, stage)
-			n++
+			for _, l := range s.args {
+				t := vkDescType(l)
+				if t < 0 || l.group != set {
+					continue
+				}
+				e := unsafe.Add(lb, 24*n)
+				put32(e, 0, uint32(l.bind))
+				put32(e, 4, uint32(t))
+				put32(e, 8, 1)
+				put32(e, 12, stage)
+				n++
+			}
 		}
 		dli := m.alloc(32)
 		put32(dli, 0, stDescSetLayoutInfo)
@@ -313,14 +460,15 @@ func (v *vulkanDevice) graphics(p *Pipeline, blend BlendMode) (*vkGraphics, erro
 		if r := vkCall(f.createDescriptorSetLayout, v.dev, uintptr(dli), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
 			return nil, vkError("vkCreateDescriptorSetLayout", r)
 		}
-		g.setLayouts[i] = *h
+		g.setLayouts[set] = *h
 	}
-	sl := m.alloc(16)
-	put64(sl, 0, uint64(g.setLayouts[0]))
-	put64(sl, 8, uint64(g.setLayouts[1]))
+	sl := m.alloc(8 * len(g.setLayouts))
+	for i, l := range g.setLayouts {
+		put64(sl, uintptr(8*i), uint64(l))
+	}
 	pli := m.alloc(48)
 	put32(pli, 0, stPipelineLayoutInfo)
-	put32(pli, 20, 2)
+	put32(pli, 20, uint32(len(g.setLayouts)))
 	putp(pli, 24, sl)
 	if r := vkCall(f.createPipelineLayout, v.dev, uintptr(pli), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
 		return nil, vkError("vkCreatePipelineLayout", r)
@@ -408,6 +556,19 @@ func (v *vulkanDevice) graphics(p *Pipeline, blend BlendMode) (*vkGraphics, erro
 	put32(dss, 0, stDynamicState)
 	put32(dss, 20, 2)
 	putp(dss, 24, dyn)
+	var zs unsafe.Pointer
+	if depth.on() {
+		// Without a test, the comparison is Always and depth is still
+		// enabled, because Vulkan writes no depth while the test is off.
+		zs = m.alloc(104)
+		put32(zs, 0, stDepthStencilState)
+		put32(zs, 20, 1)
+		if depth.Write {
+			put32(zs, 24, 1)
+		}
+		put32(zs, 28, uint32(compareOps[depth.compare()]))
+		put32(zs, 100, math.Float32bits(1)) // maxDepthBounds
+	}
 	gpi := m.alloc(144)
 	put32(gpi, 0, stGraphicsPipelineInfo)
 	put32(gpi, 20, 2)
@@ -417,6 +578,7 @@ func (v *vulkanDevice) graphics(p *Pipeline, blend BlendMode) (*vkGraphics, erro
 	putp(gpi, 56, vps)
 	putp(gpi, 64, rs)
 	putp(gpi, 72, ms)
+	putp(gpi, 80, zs)
 	putp(gpi, 88, cbs)
 	putp(gpi, 96, dss)
 	put64(gpi, 104, uint64(g.layout))
@@ -431,13 +593,20 @@ func (v *vulkanDevice) graphics(p *Pipeline, blend BlendMode) (*vkGraphics, erro
 }
 
 func (v *vulkanDevice) draw(dc *drawCall) error {
+	if err := onlyTexture2D(dc, "Vulkan"); err != nil {
+		return err
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	g, err := v.graphics(dc.pipe, dc.blend)
+	depthOn := dc.depth.on()
+	g, err := v.graphics(dc.pipe, dc.depth, dc.blend)
 	if err != nil {
 		return err
 	}
-	rpass := v.rpass
+	rpass, err := v.renderPass(depthOn)
+	if err != nil {
+		return err
+	}
 	f := &v.f
 	var m cmem
 	defer m.free()
@@ -488,12 +657,31 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 		return err
 	}
 	imgs = append(imgs, target)
-	view := m.alloc(8)
+	view := m.alloc(16)
 	put64(view, 0, uint64(target.view))
+	nview := uint32(1)
+	// The depth buffer, and its own staging buffer.
+	var (
+		depthStage *vkBuffer
+		depthImg   *vkImage
+	)
+	if depthOn {
+		depthStage, err = upload(unsafe.Slice((*byte)(unsafe.Pointer(&t.Depth[0])), 4*len(t.Depth)), vkBufferTransferSrc|vkBufferTransferDst)
+		if err != nil {
+			return err
+		}
+		depthImg, err = v.newImageOf(vkFormatD32Sfloat, vkAspectDepth, t.W, t.H, vkImageUsageDepth|vkImageUsageTransferSrc|vkImageUsageTransferDst, &m)
+		if err != nil {
+			return err
+		}
+		imgs = append(imgs, depthImg)
+		put64(view, 8, uint64(depthImg.view))
+		nview = 2
+	}
 	fbi := m.alloc(64)
 	put32(fbi, 0, stFramebufferCreateInfo)
 	put64(fbi, 24, uint64(rpass))
-	put32(fbi, 32, 1)
+	put32(fbi, 32, nview)
 	putp(fbi, 40, view)
 	put32(fbi, 48, uint32(t.W))
 	put32(fbi, 52, uint32(t.H))
@@ -504,25 +692,20 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 	fb = *h
 
 	// The resources of both stages, and the descriptor writes for them.
-	type texUpload struct {
-		buf  *vkBuffer
-		img  *vkImage
-		w, h int
-	}
 	var (
-		textures []texUpload
+		textures []vkTexture
 		vertex   []uintptr // vertex buffers, in binding order
 		counts   = map[int]int{}
-		writes   [2][]func(set uintptr) unsafe.Pointer
+		writes   = make([][]func(set uintptr) unsafe.Pointer, len(g.setLayouts))
 	)
-	for i, st := range []struct {
+	for _, st := range []struct {
 		s    *program
 		vals []any
 	}{{dc.pipe.vertex, dc.vertex}, {dc.pipe.fragment, dc.fragment}} {
 		for j, l := range st.s.args {
 			val := st.vals[j]
 			var (
-				typ     = vkDescType(l.kind)
+				typ     = vkDescType(l)
 				bufInfo unsafe.Pointer
 				imgInfo unsafe.Pointer
 			)
@@ -550,7 +733,11 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 				for _, sg := range l.segs {
 					copy(block[sg[1]:sg[1]+sg[2]], unsafe.Slice((*byte)(unsafe.Add(src, sg[0])), sg[2]))
 				}
-				b, err := upload(block, vkBufferStorage)
+				usage := uint32(vkBufferUniform)
+				if l.storage {
+					usage = vkBufferStorage
+				}
+				b, err := upload(block, usage)
 				if err != nil {
 					return err
 				}
@@ -558,49 +745,31 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 				put64(bufInfo, 0, uint64(b.buf))
 				put64(bufInfo, 16, uint64(vkWholeSize))
 			case 't':
-				tex := val.(Texture2D).tex
-				b, err := upload(tex.pix, vkBufferTransferSrc)
+				tu, err := v.newTexture(val.(Texture2D).tex, &m)
+				if tu.buf != nil {
+					bufs = append(bufs, tu.buf)
+				}
+				if tu.img != nil {
+					imgs = append(imgs, tu.img)
+				}
 				if err != nil {
 					return err
 				}
-				im, err := v.newImage(tex.w, tex.h, vkImageUsageSampled|vkImageUsageTransferDst, &m)
-				if err != nil {
-					return err
-				}
-				imgs = append(imgs, im)
-				textures = append(textures, texUpload{b, im, tex.w, tex.h})
-				imgInfo = m.alloc(24)
-				put64(imgInfo, 8, uint64(im.view))
-				put32(imgInfo, 16, vkLayoutShaderReadOnly)
+				textures = append(textures, tu)
+				imgInfo = tu.info(&m)
 			case 'm':
-				smp := val.(Sampler)
-				filter := uint32(0)
-				if smp.Filter == Linear {
-					filter = 1
+				s, err := v.newSampler(val.(Sampler), &m)
+				if err != nil {
+					return err
 				}
-				addr := vkAddressModes[ClampToEdge]
-				if smp.Address >= 0 && int(smp.Address) < len(vkAddressModes) {
-					addr = vkAddressModes[smp.Address]
-				}
-				sci := m.alloc(80)
-				put32(sci, 0, stSamplerCreateInfo)
-				put32(sci, 20, filter)
-				put32(sci, 24, filter)
-				put32(sci, 32, addr)
-				put32(sci, 36, addr)
-				put32(sci, 40, addr)
-				if r := vkCall(f.createSampler, v.dev, uintptr(sci), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
-					return vkError("vkCreateSampler", r)
-				}
-				samplers = append(samplers, *h)
-				imgInfo = m.alloc(24)
-				put64(imgInfo, 0, uint64(*h))
+				samplers = append(samplers, s)
+				imgInfo = samplerInfo(s, &m)
 			default:
 				continue
 			}
 			counts[typ]++
 			binding := l.bind
-			writes[i] = append(writes[i], func(set uintptr) unsafe.Pointer {
+			writes[l.group] = append(writes[l.group], func(set uintptr) unsafe.Pointer {
 				w := m.alloc(64)
 				put32(w, 0, stWriteDescriptorSet)
 				put64(w, 16, uint64(set))
@@ -614,8 +783,8 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 		}
 	}
 
-	// A descriptor set for each stage that has resources.
-	var sets [2]uintptr
+	// A descriptor set for each bind group that has resources.
+	sets := make([]uintptr, len(g.setLayouts))
 	if len(counts) > 0 {
 		ps := m.alloc(8 * len(counts))
 		n := 0
@@ -626,14 +795,14 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 		}
 		dpi := m.alloc(40)
 		put32(dpi, 0, stDescPoolInfo)
-		put32(dpi, 20, 2)
+		put32(dpi, 20, uint32(len(sets)))
 		put32(dpi, 24, uint32(n))
 		putp(dpi, 32, ps)
 		if r := vkCall(f.createDescriptorPool, v.dev, uintptr(dpi), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
 			return vkError("vkCreateDescriptorPool", r)
 		}
 		pool = *h
-		for i := range 2 {
+		for i := range sets {
 			if len(writes[i]) == 0 {
 				continue
 			}
@@ -662,14 +831,15 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 	if err != nil {
 		return err
 	}
-	for _, tu := range textures {
-		v.imageBarrier(cb, tu.img.img, &m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
-		vkCall(f.cmdCopyBufferToImage, cb, tu.buf.buf, tu.img.img, vkLayoutTransferDst, 1, uintptr(copyRegion(tu.w, tu.h, &m)))
-		v.imageBarrier(cb, tu.img.img, &m, vkPipeStageTransfer, vkPipeStageVertexShader|vkPipeStageFragmentShader, vkAccessTransferWrite, vkAccessShaderRead, vkLayoutTransferDst, vkLayoutShaderReadOnly)
-	}
+	v.uploadTextures(cb, textures, vkPipeStageVertexShader|vkPipeStageFragmentShader, &m)
 	v.imageBarrier(cb, target.img, &m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
 	vkCall(f.cmdCopyBufferToImage, cb, stage.buf, target.img, vkLayoutTransferDst, 1, uintptr(copyRegion(t.W, t.H, &m)))
 	v.imageBarrier(cb, target.img, &m, vkPipeStageTransfer, vkPipeStageColorOutput, vkAccessTransferWrite, vkAccessColorRead|vkAccessColorWrite, vkLayoutTransferDst, vkLayoutColorAttachment)
+	if depthOn {
+		v.aspectBarrier(cb, depthImg.img, vkAspectDepth, &m, vkPipeStageTop, vkPipeStageTransfer, 0, vkAccessTransferWrite, vkLayoutUndefined, vkLayoutTransferDst)
+		vkCall(f.cmdCopyBufferToImage, cb, depthStage.buf, depthImg.img, vkLayoutTransferDst, 1, uintptr(copyAspect(vkAspectDepth, t.W, t.H, &m)))
+		v.aspectBarrier(cb, depthImg.img, vkAspectDepth, &m, vkPipeStageTransfer, vkPipeStageFragmentTests, vkAccessTransferWrite, vkAccessDepthRead|vkAccessDepthWrite, vkLayoutTransferDst, vkLayoutDepthAttachment)
+	}
 
 	rbi := m.alloc(64)
 	put32(rbi, 0, stRenderPassBeginInfo)
@@ -703,11 +873,15 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 		}
 		vkCall(f.cmdBindVertexBuffers, cb, 0, uintptr(len(vertex)), uintptr(vbs), uintptr(offs))
 	}
-	vkCall(f.cmdDraw, cb, uintptr(dc.vertices), 1, 0, 0)
+	vkCall(f.cmdDraw, cb, uintptr(dc.vertices), uintptr(dc.instances), 0, 0)
 	vkCall(f.cmdEndRenderPass, cb)
 
 	v.imageBarrier(cb, target.img, &m, vkPipeStageColorOutput, vkPipeStageTransfer, vkAccessColorWrite, vkAccessTransferRead, vkLayoutColorAttachment, vkLayoutTransferSrc)
 	vkCall(f.cmdCopyImageToBuffer, cb, target.img, vkLayoutTransferSrc, stage.buf, 1, uintptr(copyRegion(t.W, t.H, &m)))
+	if depthOn {
+		v.aspectBarrier(cb, depthImg.img, vkAspectDepth, &m, vkPipeStageFragmentTests, vkPipeStageTransfer, vkAccessDepthWrite, vkAccessTransferRead, vkLayoutDepthAttachment, vkLayoutTransferSrc)
+		vkCall(f.cmdCopyImageToBuffer, cb, depthImg.img, vkLayoutTransferSrc, depthStage.buf, 1, uintptr(copyAspect(vkAspectDepth, t.W, t.H, &m)))
+	}
 	mb := m.alloc(24)
 	put32(mb, 0, stMemoryBarrier)
 	put32(mb, 16, vkAccessTransferWrite)
@@ -717,5 +891,8 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 		return err
 	}
 	copy(t.Pix, unsafe.Slice((*byte)(stage.data), len(t.Pix)))
+	if depthOn && dc.depth.Write {
+		copy(t.Depth, unsafe.Slice((*float32)(depthStage.data), len(t.Depth)))
+	}
 	return nil
 }

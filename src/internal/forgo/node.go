@@ -249,6 +249,9 @@ func (c fromNode) moved(n *node) bool {
 }
 
 func (c fromNode) pos(n *node) token.Pos {
+	if n.Placed {
+		return posOf(n.Pos)
+	}
 	if c.moved(n) {
 		return c.in.TemplatePos
 	}
@@ -259,6 +262,9 @@ func (c fromNode) pos(n *node) token.Pos {
 }
 
 func (c fromNode) end(n *node) token.Pos {
+	if n.Placed {
+		return posOf(n.End)
+	}
 	if c.moved(n) {
 		return c.in.TemplatePos
 	}

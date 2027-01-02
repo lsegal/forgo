@@ -8,6 +8,7 @@ import (
 	"errors"
 	"internal/abi"
 	"runtime"
+	"strconv"
 	"sync"
 	"unsafe"
 )
@@ -139,6 +140,15 @@ type metalDevice struct {
 	mu         sync.Mutex
 	pipelines  map[*program]uintptr
 	renders    map[renderKey]uintptr
+	depths     map[Compare]uintptr // depth stencil states; key+8 when writing
+}
+
+// renderKey identifies a Metal render pipeline state: a Pipeline drawing
+// with or without a depth attachment, and with a blend mode.
+type renderKey struct {
+	p     *Pipeline
+	depth bool
+	blend BlendMode
 }
 
 var (
@@ -157,9 +167,9 @@ func Metal() (*Device, error) {
 			metalErr = errors.New("gpu: no Metal device")
 			return
 		}
-		m := &metalDevice{dev: dev, queue: msg(dev, "newCommandQueue"), pipelines: map[*program]uintptr{}, renders: map[renderKey]uintptr{}}
+		m := &metalDevice{dev: dev, queue: msg(dev, "newCommandQueue"), pipelines: map[*program]uintptr{}, renders: map[renderKey]uintptr{}, depths: map[Compare]uintptr{}}
 		name := goString(msg(msg(dev, "name"), "UTF8String"))
-		metalDev = &Device{name: "metal: " + name, run: m.run, compile: m.compile, draw: m.draw}
+		metalDev = &Device{name: "metal: " + name, run: m.run, compile: m.compile, draw: m.draw, textures: true}
 	})
 	return metalDev, metalErr
 }
@@ -243,6 +253,28 @@ func (m *metalDevice) run(p *program, groups Size, args []arg, call func()) erro
 	nbuf := 0
 	for i, l := range p.args {
 		a := args[i]
+		switch l.kind {
+		case 't':
+			tex := (*Texture2D)(a.p).tex
+			if tex == nil {
+				return errors.New("gpu: parameter " + strconv.Itoa(i) + " of " + p.name + " needs a texture made by NewTexture2D")
+			}
+			mt, err := m.texture(tex.w, tex.h, tex.pix, mtlTextureUsageShaderRead)
+			if err != nil {
+				return err
+			}
+			release = append(release, mt)
+			msg(enc, "setTexture:atIndex:", mt, uintptr(l.slot))
+			continue
+		case 'm':
+			ss, err := m.samplerState(*(*Sampler)(a.p))
+			if err != nil {
+				return err
+			}
+			release = append(release, ss)
+			msg(enc, "setSamplerState:atIndex:", ss, uintptr(l.slot))
+			continue
+		}
 		if l.buffer {
 			h := (*sliceHeader)(a.p)
 			n := h.len * l.elemSize

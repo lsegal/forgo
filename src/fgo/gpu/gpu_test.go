@@ -64,7 +64,7 @@ func TestParseShaderArgs(t *testing.T) {
 	for _, kv := range [][2]string{
 		{"name", "frag"}, {"stage", "fragment"}, {"entry", "fgo_frag"},
 		{"args", "v;a2,u,3;c1,32,0/0/8,8/16/4;b0,16;t0;m1"},
-		{"bind", ";;1;0;2;3"},
+		{"bind", ";;1.1.s;1.0;0.2;3.3"},
 	} {
 		desc += kv[0] + " " + strconv.Itoa(len(kv[1])) + " " + kv[1] + "\n"
 	}
@@ -75,10 +75,10 @@ func TestParseShaderArgs(t *testing.T) {
 	want := []argLayout{
 		{kind: 'v'},
 		{kind: 'a', location: 2, scalar: 'u', comps: 3},
-		{kind: 'c', binding: 1, size: 32, segs: [][3]int{{0, 0, 8}, {8, 16, 4}}, bind: 1},
-		{kind: 'b', buffer: true, binding: 0, elemSize: 16},
+		{kind: 'c', binding: 1, size: 32, segs: [][3]int{{0, 0, 8}, {8, 16, 4}}, bind: 1, group: 1, storage: true},
+		{kind: 'b', buffer: true, binding: 0, elemSize: 16, group: 1},
 		{kind: 't', binding: 0, bind: 2},
-		{kind: 'm', binding: 1, bind: 3},
+		{kind: 'm', binding: 1, bind: 3, group: 3},
 	}
 	if !reflect.DeepEqual(p.args, want) {
 		t.Errorf("args = %+v, want %+v", p.args, want)
@@ -109,6 +109,76 @@ func TestTargetAndTexture(t *testing.T) {
 	}
 	if a := VertexArgs(func() {}); a.err == nil {
 		t.Errorf("VertexArgs of a plain function succeeded")
+	}
+}
+
+func TestMatrices(t *testing.T) {
+	near := func(got, want float32) bool { return got-want < 1e-5 && want-got < 1e-5 }
+	m2 := Mat2{Cols: [2]Vec2[float32]{{3, 1}, {2, 4}}}
+	m3 := Mat3{Cols: [3]Vec3[float32]{{2, 0, 1}, {1, 3, 0}, {0, 1, 4}}}
+	m4 := Mat4{Cols: [4]Vec4[float32]{{1, 0, 0, 0}, {0, 2, 0, 0}, {0, 0, 4, 0}, {3, 5, 7, 1}}}
+	if d := Determinant(m2); d != 10 {
+		t.Errorf("Determinant(m2) = %v, want 10", d)
+	}
+	// 2(12-0) - 1(0-1) + 0 = 25, expanding the rows of the transpose.
+	if d := Determinant(m3); d != 25 {
+		t.Errorf("Determinant(m3) = %v, want 25", d)
+	}
+	if d := Determinant(m4); d != 8 {
+		t.Errorf("Determinant(m4) = %v, want 8", d)
+	}
+	if tr := Transpose(m3); tr.Cols[0] != (Vec3[float32]{2, 1, 0}) || tr.Cols[2] != (Vec3[float32]{1, 0, 4}) {
+		t.Errorf("Transpose(m3) = %v", tr)
+	}
+	// m4 scales by (1, 2, 4) and then translates by (3, 5, 7).
+	inv := Inverse(m4)
+	want := Mat4{Cols: [4]Vec4[float32]{{1, 0, 0, 0}, {0, 0.5, 0, 0}, {0, 0, 0.25, 0}, {-3, -2.5, -1.75, 1}}}
+	for c := range 4 {
+		for _, r := range [][2]float32{{inv.Cols[c].X, want.Cols[c].X}, {inv.Cols[c].Y, want.Cols[c].Y}, {inv.Cols[c].Z, want.Cols[c].Z}, {inv.Cols[c].W, want.Cols[c].W}} {
+			if !near(r[0], r[1]) {
+				t.Errorf("Inverse(m4) = %v, want %v", inv, want)
+			}
+		}
+	}
+	id2 := m2.Mul(Inverse(m2))
+	id3 := Inverse(m3).Mul(m3)
+	if v := id2.MulVec(Vec2[float32]{1, 2}); !near(v.X, 1) || !near(v.Y, 2) {
+		t.Errorf("m2 times its inverse = %v", id2)
+	}
+	if v := id3.MulVec(Vec3[float32]{1, 2, 3}); !near(v.X, 1) || !near(v.Y, 2) || !near(v.Z, 3) {
+		t.Errorf("the inverse of m3 times m3 = %v", id3)
+	}
+}
+
+func TestDepth(t *testing.T) {
+	tg := NewTarget(2, 2)
+	if tg.Depth != nil {
+		t.Errorf("NewTarget has a depth buffer")
+	}
+	tg.ClearDepth(1)
+	if want := []float32{1, 1, 1, 1}; !reflect.DeepEqual(tg.Depth, want) {
+		t.Errorf("Depth = %v, want %v", tg.Depth, want)
+	}
+	depth := tg.Depth
+	tg.ClearDepth(0.5)
+	if &tg.Depth[0] != &depth[0] || tg.Depth[3] != 0.5 {
+		t.Errorf("ClearDepth(0.5) = %v, reallocated: %v", tg.Depth, &tg.Depth[0] != &depth[0])
+	}
+	for _, tc := range []struct {
+		d       Depth
+		on      bool
+		compare Compare
+	}{
+		{Depth{}, false, Always},
+		{Depth{Test: true}, true, Less},
+		{Depth{Test: true, Compare: GreaterEqual}, true, GreaterEqual},
+		{Depth{Test: true, Compare: Never}, true, Never},
+		{Depth{Compare: Greater, Write: true}, true, Always},
+		{Depth{Test: true, Compare: Compare(99)}, true, Always},
+	} {
+		if on, c := tc.d.on(), tc.d.compare(); on != tc.on || c != tc.compare {
+			t.Errorf("%+v: on, compare = %v, %v, want %v, %v", tc.d, on, c, tc.on, tc.compare)
+		}
 	}
 }
 

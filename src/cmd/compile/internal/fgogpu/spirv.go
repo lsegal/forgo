@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"go/constant"
 	"math"
+	"strings"
 
 	"cmd/compile/internal/syntax"
 )
@@ -79,11 +80,17 @@ const (
 	opAccessChain          = 65
 	opDecorate             = 71
 	opMemberDecorate       = 72
+	opVectorShuffle        = 79
 	opCompositeConstruct   = 80
 	opCompositeExtract     = 81
 	opCompositeInsert      = 82
 	opSampledImage         = 86
 	opImageSampleImplicit  = 87
+	opImageSampleExplicit  = 88
+	opImageSampleDrefImpl  = 89
+	opImageSampleDrefExpl  = 90
+	opImageFetch           = 95
+	opImageQuerySizeLod    = 103
 	opConvertFToU          = 109
 	opConvertFToS          = 110
 	opConvertSToF          = 111
@@ -104,12 +111,14 @@ const (
 	opSRem                 = 138
 	opFMod                 = 141
 	opVectorTimesScalar    = 142
+	opTranspose            = 84
 	opMatrixTimesVector    = 145
 	opMatrixTimesMatrix    = 146
 	opDot                  = 148
 	opLogicalEqual         = 164
 	opLogicalNotEqual      = 165
 	opLogicalNot           = 168
+	opSelect               = 169
 	opIEqual               = 170
 	opINotEqual            = 171
 	opUGreaterThan         = 172
@@ -141,6 +150,10 @@ const (
 	opLabel                = 248
 	opBranch               = 249
 	opBranchConditional    = 250
+	opDPdx                 = 207
+	opDPdy                 = 208
+	opFwidth               = 209
+	opKill                 = 252
 	opReturn               = 253
 	opReturnValue          = 254
 	opUnreachable          = 255
@@ -150,6 +163,7 @@ const (
 	decArrayStride   = 6
 	decMatrixStride  = 7
 	decBuiltIn       = 11
+	decFlat          = 14
 	decNonWritable   = 24
 	decLocation      = 30
 	decBinding       = 33
@@ -158,52 +172,55 @@ const (
 
 	scUniformConstant = 0
 	scInput           = 1
+	scUniform         = 2
 	scOutput          = 3
 	scWorkgroup       = 4
 	scFunction        = 7
 	scStorageBuffer   = 12
 
-	glslRoundEven   = 2
-	glslTrunc       = 3
-	glslFAbs        = 4
-	glslSAbs        = 5
-	glslFSign       = 6
-	glslFloor       = 8
-	glslCeil        = 9
-	glslFract       = 10
-	glslSin         = 13
-	glslCos         = 14
-	glslTan         = 15
-	glslAsin        = 16
-	glslAcos        = 17
-	glslAtan        = 18
-	glslSinh        = 19
-	glslCosh        = 20
-	glslTanh        = 21
-	glslAtan2       = 25
-	glslPow         = 26
-	glslExp         = 27
-	glslLog         = 28
-	glslExp2        = 29
-	glslLog2        = 30
-	glslSqrt        = 31
-	glslInverseSqrt = 32
-	glslFMin        = 37
-	glslUMin        = 38
-	glslSMin        = 39
-	glslFMax        = 40
-	glslUMax        = 41
-	glslSMax        = 42
-	glslFClamp      = 43
-	glslUClamp      = 44
-	glslSClamp      = 45
-	glslFMix        = 46
-	glslStep        = 48
-	glslLength      = 66
-	glslDistance    = 67
-	glslCross       = 68
-	glslNormalize   = 69
-	glslReflect     = 71
+	glslRoundEven     = 2
+	glslTrunc         = 3
+	glslFAbs          = 4
+	glslSAbs          = 5
+	glslFSign         = 6
+	glslFloor         = 8
+	glslCeil          = 9
+	glslFract         = 10
+	glslSin           = 13
+	glslCos           = 14
+	glslTan           = 15
+	glslAsin          = 16
+	glslAcos          = 17
+	glslAtan          = 18
+	glslSinh          = 19
+	glslCosh          = 20
+	glslTanh          = 21
+	glslAtan2         = 25
+	glslPow           = 26
+	glslExp           = 27
+	glslLog           = 28
+	glslExp2          = 29
+	glslLog2          = 30
+	glslSqrt          = 31
+	glslInverseSqrt   = 32
+	glslDeterminant   = 33
+	glslMatrixInverse = 34
+	glslFMin          = 37
+	glslUMin          = 38
+	glslSMin          = 39
+	glslFMax          = 40
+	glslUMax          = 41
+	glslSMax          = 42
+	glslFClamp        = 43
+	glslUClamp        = 44
+	glslSClamp        = 45
+	glslFMix          = 46
+	glslStep          = 48
+	glslLength        = 66
+	glslDistance      = 67
+	glslCross         = 68
+	glslNormalize     = 69
+	glslReflect       = 71
 )
 
 type spv struct {
@@ -224,8 +241,11 @@ type spv struct {
 	varyVars []uint32
 	posVar   uint32
 	colorVar uint32
-	params   uint32 // the params block variable
+	outVars  []uint32 // the fragment Output's fields
+	params   uint32   // the params block variable
 	shared   map[*Var]uint32
+
+	imageQuery bool // uses OpImageQuerySizeLod, which needs the ImageQuery capability
 
 	// The function being emitted.
 	cur        *Func
@@ -279,12 +299,43 @@ func (s *spv) void() uint32 {
 }
 
 // typ returns the plain type of t, for values and Function variables.
-func (s *spv) typ(t *Type) uint32 { return s.typeOf(t, false) }
+func (s *spv) typ(t *Type) uint32 { return s.typeIn(t, layPlain) }
 
 // ltyp returns t's explicitly laid out type, for storage buffers.
-func (s *spv) ltyp(t *Type) uint32 { return s.typeOf(t, true) }
+func (s *spv) ltyp(t *Type) uint32 { return s.typeIn(t, lay430) }
 
+// utyp returns t's type laid out by the std140 rules, for uniform
+// buffers.
+func (s *spv) utyp(t *Type) uint32 { return s.typeIn(t, lay140) }
+
+// typeOf returns t's laid-out type (std430) if laid, else its plain type.
 func (s *spv) typeOf(t *Type, laid bool) uint32 {
+	if laid {
+		return s.ltyp(t)
+	}
+	return s.typ(t)
+}
+
+// layMode is whether a SPIR-V type carries explicit layout decorations,
+// and by which rules.
+type layMode int
+
+const (
+	layPlain layMode = iota
+	lay430
+	lay140
+)
+
+func (m layMode) key() string { return [...]string{"", "laid ", "std140 "}[m] }
+
+func (m layMode) rules() Rules {
+	if m == lay140 {
+		return Std140
+	}
+	return Std430
+}
+
+func (s *spv) typeIn(t *Type, m layMode) uint32 {
 	switch t.Kind {
 	case KBool:
 		return s.typeOnce("bool", func(id uint32) { emit(&s.types, opTypeBool, id) })
@@ -298,43 +349,49 @@ func (s *spv) typeOf(t *Type, laid bool) uint32 {
 		elem := s.typ(t.Elem)
 		return s.typeOnce(typeKey(t), func(id uint32) { emit(&s.types, opTypeVector, id, elem, uint32(t.N)) })
 	case KMat:
-		col := s.typ(&Type{Kind: KVec, Elem: tFloat, N: 4})
-		return s.typeOnce("mat4", func(id uint32) { emit(&s.types, opTypeMatrix, id, col, 4) })
+		col := s.typ(t.Elem)
+		return s.typeOnce(typeKey(t), func(id uint32) { emit(&s.types, opTypeMatrix, id, col, uint32(t.N)) })
 	case KArray:
-		elem := s.typeOf(t.Elem, laid)
+		elem := s.typeIn(t.Elem, m)
 		n := s.constUint(uint32(t.N))
-		key := typeKey(t)
-		if laid && isAggregate(t) {
-			key = "laid " + key
-		}
+		key := m.key() + typeKey(t)
 		return s.typeOnce(key, func(id uint32) {
 			emit(&s.types, opTypeArray, id, elem, n)
-			if laid {
-				emit(&s.annot, opDecorate, id, decArrayStride, uint32(stride(t.Elem)))
+			if m != layPlain {
+				emit(&s.annot, opDecorate, id, decArrayStride, uint32(strideOf(t.Elem, m.rules())))
 			}
 		})
 	case KStruct:
-		key := typeKey(t)
-		if laid {
-			key = "laid " + key
-		}
+		key := m.key() + typeKey(t)
 		var members []uint32
 		for _, f := range t.Fields {
-			members = append(members, s.typeOf(f.Type, laid))
+			members = append(members, s.typeIn(f.Type, m))
 		}
 		return s.typeOnce(key, func(id uint32) {
 			emit(&s.types, opTypeStruct, append([]uint32{id}, members...)...)
-			if laid {
-				for i, off := range fieldOffsets(t) {
-					s.memberLayout(id, uint32(i), off, t.Fields[i].Type)
+			if m != layPlain {
+				for i, off := range fieldOffsetsOf(t, m.rules()) {
+					s.memberLayout(id, uint32(i), off, t.Fields[i].Type, m.rules())
 				}
 			}
 		})
 	case KTexture:
 		f := s.typ(tFloat)
-		return s.typeOnce("image2d", func(id uint32) {
-			// Sampled Type, Dim 2D, Depth 0, Arrayed 0, MS 0, Sampled 1, Format Unknown
-			emit(&s.types, opTypeImage, id, f, 1, 0, 0, 0, 1, 0)
+		// Dim 2D, 3D or Cube; Depth; Arrayed.
+		dim, depth, arrayed := uint32(1), uint32(0), uint32(0)
+		switch t.Dim() {
+		case Tex2DArray:
+			arrayed = 1
+		case TexCube:
+			dim = 3
+		case Tex3D:
+			dim = 2
+		case TexDepth2D:
+			depth = 1
+		}
+		return s.typeOnce(typeKey(t), func(id uint32) {
+			// Sampled Type, Dim, Depth, Arrayed, MS 0, Sampled 1, Format Unknown
+			emit(&s.types, opTypeImage, id, f, dim, depth, arrayed, 0, 1, 0)
 		})
 	case KSampler:
 		return s.typeOnce("sampler", func(id uint32) { emit(&s.types, opTypeSampler, id) })
@@ -342,7 +399,7 @@ func (s *spv) typeOf(t *Type, laid bool) uint32 {
 	panic(fmt.Sprintf("fgogpu: no SPIR-V type for %v", t.Kind))
 }
 
-func (s *spv) memberLayout(st, i uint32, off int, t *Type) {
+func (s *spv) memberLayout(st, i uint32, off int, t *Type, r Rules) {
 	emit(&s.annot, opMemberDecorate, st, i, decOffset, uint32(off))
 	inner := t
 	for inner.Kind == KArray {
@@ -350,7 +407,7 @@ func (s *spv) memberLayout(st, i uint32, off int, t *Type) {
 	}
 	if inner.Kind == KMat {
 		emit(&s.annot, opMemberDecorate, st, i, decColMajor)
-		emit(&s.annot, opMemberDecorate, st, i, decMatrixStride, 16)
+		emit(&s.annot, opMemberDecorate, st, i, decMatrixStride, uint32(matStride(inner, r)))
 	}
 }
 
@@ -437,13 +494,9 @@ func (s *spv) global(sc, t uint32) uint32 {
 func (s *spv) module() []uint32 {
 	f := s.f
 	s.glsl = s.id()
-	set := uint32(0)
-	if f.Stage == Fragment {
-		set = 1
-	}
-	bind := func(v uint32, binding int) {
-		emit(&s.annot, opDecorate, v, decDescriptorSet, set)
-		emit(&s.annot, opDecorate, v, decBinding, uint32(binding))
+	bind := func(v uint32, r *Resource) {
+		emit(&s.annot, opDecorate, v, decDescriptorSet, uint32(r.Group))
+		emit(&s.annot, opDecorate, v, decBinding, uint32(r.Binding))
 	}
 	for _, r := range f.Resources {
 		switch r.Kind {
@@ -455,22 +508,37 @@ func (s *spv) module() []uint32 {
 			blk := s.id()
 			emit(&s.types, opTypeStruct, blk, rt)
 			emit(&s.annot, opDecorate, blk, decBlock)
-			s.memberLayout(blk, 0, 0, r.Type)
+			s.memberLayout(blk, 0, 0, r.Type, Std430)
 			v := s.global(scStorageBuffer, blk)
-			bind(v, r.Binding)
+			if f.Stage == Vertex {
+				// Vertex shaders only read buffers (see checkVertexStores),
+				// which Vulkan requires unless vertexPipelineStoresAndAtomics
+				// is enabled.
+				emit(&s.annot, opDecorate, v, decNonWritable)
+			}
+			bind(v, r)
 			s.resVars[r] = v
 		case RUniform:
 			blk := s.id()
-			emit(&s.types, opTypeStruct, blk, s.ltyp(r.Type))
+			if r.Large {
+				emit(&s.types, opTypeStruct, blk, s.ltyp(r.Type))
+			} else {
+				emit(&s.types, opTypeStruct, blk, s.utyp(r.Type))
+			}
 			emit(&s.annot, opDecorate, blk, decBlock)
-			s.memberLayout(blk, 0, 0, r.Type)
-			v := s.global(scStorageBuffer, blk)
-			emit(&s.annot, opDecorate, v, decNonWritable)
-			bind(v, r.Binding)
+			s.memberLayout(blk, 0, 0, r.Type, r.Rules())
+			var v uint32
+			if r.Large {
+				v = s.global(scStorageBuffer, blk)
+				emit(&s.annot, opDecorate, v, decNonWritable)
+			} else {
+				v = s.global(scUniform, blk)
+			}
+			bind(v, r)
 			s.resVars[r] = v
 		case RTexture, RSampler:
 			v := s.global(scUniformConstant, s.typ(r.Var.Type))
-			bind(v, r.Binding)
+			bind(v, r)
 			s.resVars[r] = v
 		}
 	}
@@ -483,11 +551,11 @@ func (s *spv) module() []uint32 {
 		emit(&s.types, opTypeStruct, append([]uint32{blk}, members...)...)
 		emit(&s.annot, opDecorate, blk, decBlock)
 		for i, off := range fieldOffsets(p.Type) {
-			s.memberLayout(blk, uint32(i), off, p.Type.Fields[i].Type)
+			s.memberLayout(blk, uint32(i), off, p.Type.Fields[i].Type, Std430)
 		}
 		s.params = s.global(scStorageBuffer, blk)
 		emit(&s.annot, opDecorate, s.params, decNonWritable)
-		bind(s.params, p.Binding)
+		bind(s.params, p)
 	}
 	for _, in := range f.Inputs {
 		switch in.Kind {
@@ -499,6 +567,9 @@ func (s *spv) module() []uint32 {
 			for i, fl := range f.Varying.Fields {
 				v := s.global(scInput, s.typ(fl.Type))
 				emit(&s.annot, opDecorate, v, decLocation, uint32(i))
+				if f.Flat[i] {
+					emit(&s.annot, opDecorate, v, decFlat)
+				}
 				s.varyVars = append(s.varyVars, v)
 			}
 		}
@@ -515,12 +586,27 @@ func (s *spv) module() []uint32 {
 			for i, fl := range f.Varying.Fields {
 				v := s.global(scOutput, s.typ(fl.Type))
 				emit(&s.annot, opDecorate, v, decLocation, uint32(i))
+				if f.Flat[i] {
+					emit(&s.annot, opDecorate, v, decFlat)
+				}
 				s.varyVars = append(s.varyVars, v)
 			}
 		}
 	case Fragment:
-		s.colorVar = s.global(scOutput, vec4)
-		emit(&s.annot, opDecorate, s.colorVar, decLocation, 0)
+		if f.Output == nil {
+			s.colorVar = s.global(scOutput, vec4)
+			emit(&s.annot, opDecorate, s.colorVar, decLocation, 0)
+			break
+		}
+		for i, fl := range f.Output.Fields {
+			v := s.global(scOutput, s.typ(fl.Type))
+			if n := f.colorLocation(i); n >= 0 {
+				emit(&s.annot, opDecorate, v, decLocation, uint32(n))
+			} else {
+				emit(&s.annot, opDecorate, v, decBuiltIn, 22) // FragDepth
+			}
+			s.outVars = append(s.outVars, v)
+		}
 	}
 
 	// Function ids first, so calls can refer to them.
@@ -535,6 +621,9 @@ func (s *spv) module() []uint32 {
 
 	var head []uint32
 	emit(&head, opCapability, 1) // Shader
+	if s.imageQuery {
+		emit(&head, opCapability, 50) // ImageQuery
+	}
 	emit(&head, opExtInstImport, append([]uint32{s.glsl}, strWords("GLSL.std.450")...)...)
 	emit(&head, opMemoryModel, 0, 1) // Logical GLSL450
 	model := map[Stage]uint32{Kernel: 5, Vertex: 0, Fragment: 4}[f.Stage]
@@ -545,6 +634,9 @@ func (s *spv) module() []uint32 {
 		emit(&head, opExecutionMode, s.funcIDs[f], 17, uint32(f.Workgroup[0]), uint32(f.Workgroup[1]), uint32(f.Workgroup[2]))
 	case Fragment:
 		emit(&head, opExecutionMode, s.funcIDs[f], 7) // OriginUpperLeft
+		if f.Depth >= 0 {
+			emit(&head, opExecutionMode, s.funcIDs[f], 12) // DepthReplacing
+		}
 	}
 	words := []uint32{0x07230203, 0x00010300, 0, s.next, 0}
 	words = append(words, head...)
@@ -626,8 +718,13 @@ func (s *spv) prologue(f *Func) {
 			p := s.chain(scStorageBuffer, s.ltyp(fl.Type), s.params, s.constUint(uint32(in.Field)))
 			val = s.fromLayout(s.load(s.ltyp(fl.Type), p), fl.Type)
 		case InUniform:
-			p := s.chain(scStorageBuffer, s.ltyp(in.Var.Type), s.resVars[in.Res], s.constUint(0))
-			val = s.fromLayout(s.load(s.ltyp(in.Var.Type), p), in.Var.Type)
+			if in.Res.Large {
+				p := s.chain(scStorageBuffer, s.ltyp(in.Var.Type), s.resVars[in.Res], s.constUint(0))
+				val = s.fromLayout(s.load(s.ltyp(in.Var.Type), p), in.Var.Type)
+				break
+			}
+			p := s.chain(scUniform, s.utyp(in.Var.Type), s.resVars[in.Res], s.constUint(0))
+			val = s.relayout(s.load(s.utyp(in.Var.Type), p), in.Var.Type, lay140, layPlain)
 		case InAttribute:
 			val = s.load(s.typ(in.Var.Type), s.attrVars[in.Location])
 		case InVarying:
@@ -655,12 +752,14 @@ func (s *spv) chain(sc, elem, base uint32, idx ...uint32) uint32 {
 }
 
 // fromLayout converts v, a value of t's laid-out type, to t's plain type.
-func (s *spv) fromLayout(v uint32, t *Type) uint32 { return s.relayout(v, t, true) }
+func (s *spv) fromLayout(v uint32, t *Type) uint32 { return s.relayout(v, t, lay430, layPlain) }
 
 // toLayout converts v, a value of t's plain type, to t's laid-out type.
-func (s *spv) toLayout(v uint32, t *Type) uint32 { return s.relayout(v, t, false) }
+func (s *spv) toLayout(v uint32, t *Type) uint32 { return s.relayout(v, t, layPlain, lay430) }
 
-func (s *spv) relayout(v uint32, t *Type, fromLaid bool) uint32 {
+// relayout converts v, a value of t's type in mode from, to t's type in
+// mode to.
+func (s *spv) relayout(v uint32, t *Type, from, to layMode) uint32 {
 	if !isAggregate(t) {
 		return v
 	}
@@ -668,16 +767,16 @@ func (s *spv) relayout(v uint32, t *Type, fromLaid bool) uint32 {
 	switch t.Kind {
 	case KArray:
 		for i := range t.N {
-			e := s.op(opCompositeExtract, s.typeOf(t.Elem, fromLaid), v, uint32(i))
-			parts = append(parts, s.relayout(e, t.Elem, fromLaid))
+			e := s.op(opCompositeExtract, s.typeIn(t.Elem, from), v, uint32(i))
+			parts = append(parts, s.relayout(e, t.Elem, from, to))
 		}
 	case KStruct:
 		for i, f := range t.Fields {
-			e := s.op(opCompositeExtract, s.typeOf(f.Type, fromLaid), v, uint32(i))
-			parts = append(parts, s.relayout(e, f.Type, fromLaid))
+			e := s.op(opCompositeExtract, s.typeIn(f.Type, from), v, uint32(i))
+			parts = append(parts, s.relayout(e, f.Type, from, to))
 		}
 	}
-	return s.op(opCompositeConstruct, s.typeOf(t, !fromLaid), parts...)
+	return s.op(opCompositeConstruct, s.typeIn(t, to), parts...)
 }
 
 // Statements.
@@ -835,6 +934,12 @@ func (s *spv) ret(st *Return) {
 			}
 		}
 		emit(&s.body, opReturn)
+	case g.Stage == Fragment && g.Output != nil:
+		out := s.expr(st.Results[0])
+		for i, fl := range g.Output.Fields {
+			emit(&s.body, opStore, s.outVars[i], s.op(opCompositeExtract, s.typ(fl.Type), out, uint32(i)))
+		}
+		emit(&s.body, opReturn)
 	case g.Stage == Fragment:
 		emit(&s.body, opStore, s.colorVar, s.expr(st.Results[0]))
 		emit(&s.body, opReturn)
@@ -936,6 +1041,13 @@ func (s *spv) expr(e Expr) uint32 {
 		return s.binary(e)
 	case *Conv:
 		return s.conv(e.T, e.X.Type(), s.expr(e.X))
+	case *Swizzle:
+		x := s.expr(e.X)
+		operands := []uint32{x, x}
+		for _, i := range e.Parts {
+			operands = append(operands, uint32(i))
+		}
+		return s.op(opVectorShuffle, s.typ(e.T), operands...)
 	case *Call:
 		var args []uint32
 		for _, a := range e.Args {
@@ -971,13 +1083,13 @@ func (s *spv) loadLvalue(e Expr) uint32 {
 func (s *spv) builtin(e *Builtin) uint32 {
 	t := s.typ(e.T)
 	vt := t
-	if e.Name == "VertexIndex" {
+	if e.Name == "VertexIndex" || e.Name == "InstanceIndex" {
 		vt = s.typ(tInt)
 	}
 	v, ok := s.builtins[e.Name]
 	if !ok {
 		v = s.global(scInput, vt)
-		b := map[string]uint32{"GlobalInvocationID": 28, "LocalInvocationID": 27, "WorkgroupID": 26, "VertexIndex": 42, "FragCoord": 15}[e.Name]
+		b := map[string]uint32{"GlobalInvocationID": 28, "LocalInvocationID": 27, "WorkgroupID": 26, "VertexIndex": 42, "InstanceIndex": 43, "FragCoord": 15, "FrontFacing": 17}[e.Name]
 		emit(&s.annot, opDecorate, v, decBuiltIn, b)
 		s.builtins[e.Name] = v
 	}
@@ -990,16 +1102,18 @@ func (s *spv) builtin(e *Builtin) uint32 {
 
 func (s *spv) conv(to, from *Type, x uint32) uint32 {
 	t := s.typ(to)
+	// Vector conversions convert each component, with the same opcodes.
+	tk, fk := to.Scalar().Kind, from.Scalar().Kind
 	switch {
-	case to.Kind == from.Kind:
+	case tk == fk:
 		return x
-	case to.Kind == KFloat && from.Kind == KInt:
+	case tk == KFloat && fk == KInt:
 		return s.op(opConvertSToF, t, x)
-	case to.Kind == KFloat && from.Kind == KUint:
+	case tk == KFloat && fk == KUint:
 		return s.op(opConvertUToF, t, x)
-	case to.Kind == KInt && from.Kind == KFloat:
+	case tk == KInt && fk == KFloat:
 		return s.op(opConvertFToS, t, x)
-	case to.Kind == KUint && from.Kind == KFloat:
+	case tk == KUint && fk == KFloat:
 		return s.op(opConvertFToU, t, x)
 	}
 	return s.op(opBitcast, t, x)
@@ -1033,6 +1147,9 @@ func (s *spv) binary(e *Binary) uint32 {
 	case syntax.Div:
 		op = pick(opSDiv, opUDiv, opFDiv)
 	case syntax.Rem:
+		if remNeedsFix(e) {
+			return s.spvRem(t, x, y)
+		}
 		op = pick(opSRem, opUMod, 0)
 	case syntax.And:
 		op = opBitwiseAnd
@@ -1042,10 +1159,14 @@ func (s *spv) binary(e *Binary) uint32 {
 		op = opBitwiseXor
 	case syntax.AndNot:
 		return s.op(opBitwiseAnd, t, x, s.op(opNot, t, y))
-	case syntax.Shl:
+	case syntax.Shl, syntax.Shr:
 		op = opShiftLeftLogical
-	case syntax.Shr:
-		op = pick(opShiftRightArithmetic, opShiftRightLogical, 0)
+		if e.Op == syntax.Shr {
+			op = pick(opShiftRightArithmetic, opShiftRightLogical, 0)
+		}
+		if shiftNeedsGuard(e) {
+			return s.spvShift(e, op, t, x, y)
+		}
 	case syntax.Eql:
 		if k == KBool {
 			op = opLogicalEqual
@@ -1116,6 +1237,15 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		emit(&s.body, opControlBarrier, w, w, s.constUint(0x148))
 		return 0
 	}
+	if e.Name == "Discard" {
+		// OpKill ends the invocation; the code after it is unreachable.
+		emit(&s.body, opKill)
+		s.terminated = true
+		return 0
+	}
+	if op, ok := map[string]int{"Dpdx": opDPdx, "Dpdy": opDPdy, "Fwidth": opFwidth}[e.Name]; ok {
+		return s.op(op, s.typ(e.T), s.expr(e.Args[0]))
+	}
 	if e.Name == "AtomicAdd" {
 		buf := e.Args[0].(*Ref).V
 		i := s.expr(e.Args[1])
@@ -1123,14 +1253,34 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		p := s.chain(scStorageBuffer, s.typ(e.T), s.resVars[buf.Res], s.constUint(0), i)
 		return s.op(opAtomicIAdd, s.typ(e.T), p, s.constUint(1), s.constUint(0), v)
 	}
-	if e.Name == "Sample" {
+	switch e.Name {
+	case "Sample", "SampleLevel", "SampleGrad":
 		tex := e.Args[0].(*Ref).V
 		samp := e.Args[1].(*Ref).V
 		img := s.load(s.typ(tTex), s.resVars[tex.Res])
 		smp := s.load(s.typ(tSamp), s.resVars[samp.Res])
 		si := s.typeOnce("sampledimage", func(id uint32) { emit(&s.types, opTypeSampledImage, id, s.typ(tTex)) })
 		combined := s.op(opSampledImage, si, img, smp)
-		return s.op(opImageSampleImplicit, s.typ(e.T), combined, s.expr(e.Args[2]))
+		uv := s.expr(e.Args[2])
+		switch e.Name {
+		case "SampleLevel":
+			return s.op(opImageSampleExplicit, s.typ(e.T), combined, uv, 0x2, s.expr(e.Args[3])) // Lod
+		case "SampleGrad":
+			dx, dy := s.expr(e.Args[3]), s.expr(e.Args[4])
+			return s.op(opImageSampleExplicit, s.typ(e.T), combined, uv, 0x4, dx, dy) // Grad
+		}
+		return s.op(opImageSampleImplicit, s.typ(e.T), combined, uv)
+	case "Load":
+		img := s.load(s.typ(tTex), s.resVars[e.Args[0].(*Ref).V.Res])
+		coord, lod := s.expr(e.Args[1]), s.expr(e.Args[2])
+		return s.op(opImageFetch, s.typ(e.T), img, coord, 0x2, lod) // Lod
+	case "TextureSize":
+		s.imageQuery = true
+		img := s.load(s.typ(tTex), s.resVars[e.Args[0].(*Ref).V.Res])
+		return s.op(opImageQuerySizeLod, s.typ(e.T), img, s.expr(e.Args[1]))
+	}
+	if strings.HasPrefix(e.Name, "Tex.") {
+		return s.texRead(e)
 	}
 	var args []uint32
 	for _, a := range e.Args {
@@ -1148,6 +1298,12 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 		return i
 	}
 	switch e.Name {
+	case "Splat":
+		splat := make([]uint32, e.T.N)
+		for i := range splat {
+			splat[i] = args[0]
+		}
+		return s.op(opCompositeConstruct, t, splat...)
 	case "Sqrt":
 		return s.ext(t, glslSqrt, args...)
 	case "Abs":
@@ -1268,10 +1424,95 @@ func (s *spv) intrinsic(e *Intrinsic) uint32 {
 			}
 		}
 		return sum
-	case "Mat4.MulVec":
+	case "Mat.MulVec":
 		return s.op(opMatrixTimesVector, t, args...)
-	case "Mat4.Mul":
+	case "Mat.Mul":
 		return s.op(opMatrixTimesMatrix, t, args...)
+	case "Transpose":
+		return s.op(opTranspose, t, args...)
+	case "Determinant":
+		return s.ext(t, glslDeterminant, args...)
+	case "Inverse":
+		return s.ext(t, glslMatrixInverse, args...)
 	}
 	panic("fgogpu: no SPIR-V for intrinsic " + e.Name)
+}
+
+// texRead returns a read of a texture other than a Texture2D, the
+// intrinsic e.
+func (s *spv) texRead(e *Intrinsic) uint32 {
+	tt := e.Args[0].Type()
+	img := s.load(s.typ(tt), s.resVars[e.Args[0].(*Ref).V.Res])
+	op := strings.TrimPrefix(e.Name, "Tex.")
+	vec := func(n int, elem *Type) *Type { return &Type{Kind: KVec, Elem: elem, N: n} }
+	lodOperand := uint32(0x2) // ImageOperands Lod
+	switch op {
+	case "Dimensions", "Layers":
+		s.imageQuery = true
+		n := 2
+		if tt.Dim() == Tex3D || tt.Dim() == Tex2DArray {
+			n = 3
+		}
+		lod := s.constInt(0)
+		if op == "Dimensions" {
+			lod = s.expr(e.Args[1])
+		}
+		size := s.op(opImageQuerySizeLod, s.typ(vec(n, tInt)), img, lod)
+		switch {
+		case op == "Layers":
+			return s.op(opCompositeExtract, s.typ(tInt), size, 2)
+		case tt.Dim() == Tex2DArray:
+			x := s.op(opCompositeExtract, s.typ(tInt), size, 0)
+			y := s.op(opCompositeExtract, s.typ(tInt), size, 1)
+			return s.op(opCompositeConstruct, s.typ(e.T), x, y)
+		}
+		return size
+	case "Load":
+		coord := s.expr(e.Args[1])
+		level := s.expr(e.Args[len(e.Args)-1])
+		if tt.Dim() == Tex2DArray {
+			x := s.op(opCompositeExtract, s.typ(tInt), coord, 0)
+			y := s.op(opCompositeExtract, s.typ(tInt), coord, 1)
+			coord = s.op(opCompositeConstruct, s.typ(vec(3, tInt)), x, y, s.expr(e.Args[2]))
+		}
+		texel := s.op(opImageFetch, s.typ(vec(4, tFloat)), img, coord, lodOperand, level)
+		if tt.Dim() == TexDepth2D {
+			return s.op(opCompositeExtract, s.typ(tFloat), texel, 0)
+		}
+		return texel
+	}
+	// The sampling reads combine the image with its sampler.
+	smp := s.load(s.typ(e.Args[1].Type()), s.resVars[e.Args[1].(*Ref).V.Res])
+	imgType := s.typ(tt)
+	si := s.typeOnce("sampled "+typeKey(tt), func(id uint32) { emit(&s.types, opTypeSampledImage, id, imgType) })
+	combined := s.op(opSampledImage, si, img, smp)
+	coord := s.expr(e.Args[2])
+	if tt.Dim() == Tex2DArray {
+		// The layer is the last coordinate, as a float.
+		x := s.op(opCompositeExtract, s.typ(tFloat), coord, 0)
+		y := s.op(opCompositeExtract, s.typ(tFloat), coord, 1)
+		layer := s.op(opConvertSToF, s.typ(tFloat), s.expr(e.Args[3]))
+		coord = s.op(opCompositeConstruct, s.typ(vec(3, tFloat)), x, y, layer)
+	}
+	switch op {
+	case "SampleCompare":
+		return s.op(opImageSampleDrefImpl, s.typ(tFloat), combined, coord, s.expr(e.Args[3]))
+	case "SampleCompareLevel":
+		zero := s.constant(tFloat, constant.MakeFloat64(0))
+		return s.op(opImageSampleDrefExpl, s.typ(tFloat), combined, coord, s.expr(e.Args[3]), lodOperand, zero)
+	}
+	var texel uint32
+	if op == "SampleLevel" {
+		level := s.expr(e.Args[len(e.Args)-1])
+		if tt.Dim() == TexDepth2D {
+			level = s.op(opConvertSToF, s.typ(tFloat), level)
+		}
+		texel = s.op(opImageSampleExplicit, s.typ(vec(4, tFloat)), combined, coord, lodOperand, level)
+	} else {
+		texel = s.op(opImageSampleImplicit, s.typ(vec(4, tFloat)), combined, coord)
+	}
+	if tt.Dim() == TexDepth2D {
+		return s.op(opCompositeExtract, s.typ(tFloat), texel, 0)
+	}
+	return texel
 }

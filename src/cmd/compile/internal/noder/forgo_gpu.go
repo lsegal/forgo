@@ -24,8 +24,12 @@ import (
 // arguments of gpu.NewPipeline, whose two shaders' varyings must match,
 // and as the first argument of gpu.VertexArgs or gpu.FragmentArgs, whose
 // other arguments must match the shader's parameters.
-// Both can also be passed to gpu.Source, gpu.EntryPoint and
-// gpu.WorkgroupSize.
+// Both can also be passed to gpu.Source, gpu.EntryPoint,
+// gpu.WorkgroupSize and gpu.Bindings.
+//
+// GPU code can call the exported functions of other packages, which
+// their packages lower with fgogpu.ExportLibrary when they import fgo/gpu
+// or such a package, and put in their export data.
 //
 // For each GPU function it adds
 //
@@ -45,7 +49,7 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 	}
 	importsGPU := false
 	for _, imp := range pkg.Imports() {
-		if imp.Path() == fgogpu.GPUPkg {
+		if imp.Path() == fgogpu.GPUPkg || forgoGPULibrary(imp.Path()) != "" {
 			importsGPU = true
 		}
 	}
@@ -57,7 +61,15 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 	}
 
 	sizes := types2.SizesFor("gc", buildcfg.GOARCH)
-	entries, errs := fgogpu.Compile(info, sizes, files, forgoGPUDirective)
+	// Lower the functions that GPU code of other packages can call. The
+	// standard library's functions have float64 signatures, and fgo/gpu's
+	// are intrinsics.
+	if importsGPU && !base.Flag.Std && pkg.Name() != "main" && pkg.Path() != fgogpu.GPUPkg {
+		forgoExport.gpu = fgogpu.ExportLibrary(pkg, info, sizes, files, forgoGPULibrary, func(pos syntax.Pos) string {
+			return fmt.Sprintf("%s:%d:%d", trimFilename(pos.Base()), pos.RelLine(), pos.RelCol())
+		})
+	}
+	entries, errs := fgogpu.Compile(pkg, info, sizes, files, forgoGPUDirective, forgoGPULibrary)
 	for _, e := range errs {
 		errorAt(e.Pos, "%s", e.Msg)
 	}
@@ -111,7 +123,7 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 							types2.TypeString(at, qual), p.Name(), pt, e.Obj.Name(), pt)
 					}
 				}
-			case name == "Source" || name == "EntryPoint" || name == "WorkgroupSize":
+			case name == "Source" || name == "EntryPoint" || name == "WorkgroupSize" || name == "Bindings":
 				if len(call.ArgList) > 0 {
 					if n, ok := syntax.Unparen(call.ArgList[0]).(*syntax.Name); ok && byObj[info.Uses[n]] != nil {
 						allowed[n] = true
@@ -148,6 +160,10 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 				case f.VaryingGo != nil && v.VaryingGo == nil:
 					errorAt(call.Pos(), "fragment shader %s reads varyings %s, but vertex shader %s writes none", f.Obj.Name(), types2.TypeString(f.VaryingGo, qual), v.Obj.Name())
 				case f.VaryingGo != nil && !types2.Identical(f.VaryingGo, v.VaryingGo):
+					if name, flatIn, other, ok := flatMismatch(v, f); ok && types2.IdenticalIgnoreTags(f.VaryingGo, v.VaryingGo) {
+						errorAt(call.Pos(), "varying %s is flat in %s shader %s but interpolated in %s shader %s; tag it gpu:\"flat\" in both", name, flatIn.Stage, flatIn.Obj.Name(), other.Stage, other.Obj.Name())
+						break
+					}
 					errorAt(call.Pos(), "vertex shader %s writes varyings %s, but fragment shader %s reads %s", v.Obj.Name(), types2.TypeString(v.VaryingGo, qual), f.Obj.Name(), types2.TypeString(f.VaryingGo, qual))
 				}
 			}
@@ -167,7 +183,7 @@ func forgoGPU(m posMap, pkg *types2.Package, info *types2.Info, files []*syntax.
 			if e.Stage == fgogpu.Kernel {
 				errorAt(name.Pos(), "GPU kernel %s can only be launched with gpu.LaunchN (or passed to gpu.Source, gpu.EntryPoint or gpu.WorkgroupSize)", name.Value)
 			} else {
-				errorAt(name.Pos(), "GPU %s shader %s can only be passed to gpu.NewPipeline, gpu.VertexArgs, gpu.FragmentArgs, gpu.Source or gpu.EntryPoint", e.Stage, name.Value)
+				errorAt(name.Pos(), "GPU %s shader %s can only be passed to gpu.NewPipeline, gpu.VertexArgs, gpu.FragmentArgs, gpu.Source, gpu.EntryPoint or gpu.Bindings", e.Stage, name.Value)
 			}
 			return true
 		})
@@ -264,6 +280,17 @@ func forgoGPUShaderArgs(info *types2.Info, e *fgogpu.Entry, call *syntax.CallExp
 	}
 }
 
+// forgoGPULibrary returns the GPU code that the export data of the
+// imported package with the given path has for GPU code of other packages
+// to call (see fgogpu.ExportLibrary), or "".
+func forgoGPULibrary(path string) string {
+	imp, err := openImport(path)
+	if err != nil {
+		return ""
+	}
+	return imp.pr.ForgoGPU()
+}
+
 // forgoGPUDirective returns fd's GPU directive text, or "".
 func forgoGPUDirective(fd *syntax.FuncDecl) string {
 	pr, _ := fd.Pragma.(*pragmas)
@@ -332,4 +359,24 @@ func forgoGPUFile(files []*syntax.File, fd *syntax.FuncDecl) (*syntax.File, stri
 		}
 	}
 	return nil, ""
+}
+
+// flatMismatch finds a varying that is flat in one of the shaders v and
+// f and interpolated in the other. It returns its name, the shader it is
+// flat in, and the other shader, or ok=false.
+func flatMismatch(v, f *fgogpu.Entry) (name string, flatIn, other *fgogpu.Entry, ok bool) {
+	if v.Func == nil || f.Func == nil || len(v.Func.Flat) != len(f.Func.Flat) {
+		return "", nil, nil, false
+	}
+	for i := range v.Func.Flat {
+		if v.Func.Flat[i] == f.Func.Flat[i] {
+			continue
+		}
+		name = v.VaryingGo.Underlying().(*types2.Struct).Field(i).Name()
+		if v.Func.Flat[i] {
+			return name, v, f, true
+		}
+		return name, f, v, true
+	}
+	return "", nil, nil, false
 }

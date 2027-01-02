@@ -570,24 +570,49 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   slices explicitly: `gpu.Buffer[float32](s)`. Never call a GPU function
   directly or store it in a variable. The only other places it may appear
   are `gpu.NewPipeline`, `gpu.VertexArgs`, `gpu.FragmentArgs`,
-  `gpu.Source`, `gpu.EntryPoint` and `gpu.WorkgroupSize`.
+  `gpu.Source`, `gpu.EntryPoint`, `gpu.WorkgroupSize` and
+  `gpu.Bindings`.
 - GPU code is a restricted subset: `bool`/`int32`/`uint32`/`float32`
-  (plus `int`/`uint` as 32-bit), `gpu.Vec2/3/4`, `gpu.Mat4`, arrays and
-  structs of those, `if`, `for`, and plain same-package helper functions
-  with at most one result. Helpers can take `gpu.Buffer[T]` parameters
-  that the entry point passes through. Vector math goes through methods (`v.Add(w)`,
-  `v.Scale(s)`, `m.MulVec(v)`), because Go has no operator overloading.
+  (plus `int`/`uint` as 32-bit), `gpu.Vec2/3/4`, `gpu.Mat2/3/4`, arrays and
+  structs of those, `if`, `for`, and helper functions with at most one
+  result: plain or generic functions of the same package, and exported
+  functions and value-receiver methods of other packages that import
+  `fgo/gpu` (their constants and struct types work too). Same-package
+  helpers can take `gpu.Buffer[T]`, `gpu.Texture2D` and `gpu.Sampler`
+  parameters that the entry point passes through; helpers of other
+  packages cannot. `gpu.Sample` works only in fragment shaders (also
+  through helpers); elsewhere read textures with `gpu.SampleLevel`,
+  `gpu.SampleGrad`, `gpu.Load` and `gpu.TextureSize`. A generic helper of
+  another package needs constraints with finite type sets
+  (`gpu.Scalar`, `gpu.Float`). Put shared noise/color/lighting helpers
+  in a library package instead of copying them. Write vector math with operators,
+  as in a shading language: `v*2 - w`, `0.5 * v`, `m * v` (`Mat4 * Vec4`),
+  `p ^ p>>16` on integer vectors, and `p += d`. They work part by part on
+  vectors of the same type, or a vector and a number of its element type;
+  mixed sizes or element types are compile errors. Swizzles are methods
+  (`v.XY()`, `v.ZYX()`), `gpu.Convert3[float32](u)` changes the element
+  type and `gpu.Splat4[float32](1)` makes a vector from one number. The
+  operators work outside GPU code too, so CPU helpers and `gpu.CPU()`
+  kernels use the same code.
   The `gpu` math functions (`gpu.Sin`, `gpu.Fract`, `gpu.Smoothstep`, `gpu.Mix`,
   ...) take float32 vectors as well as float32 and work component by component,
   so write `gpu.Floor(uv)` rather than one call per component.
+  Matrices have `gpu.Transpose`, `gpu.Inverse` and `gpu.Determinant`.
   Allocation, goroutines, channels, `defer`, maps, strings, interfaces,
   closures, func values, pointers, recursion, `panic`, `switch`, package
-  variables and calls into other packages are compile errors. The
+  variables and calls into the standard library (`math`) are compile
+  errors; a helper of another package that breaks a rule is an error at
+  the call that names the helper's line. The
   built-in inputs (`gpu.GlobalInvocationID`, ...) can only be read in the
   entry point itself, so pass them to helpers.
+- Integer `%` and shifts match Go on every backend (sign of the left
+  operand; shifts by 32+ give 0 or -1). Division or `%` by zero cannot
+  panic on a GPU and gives a backend-dependent value, so guard divisors.
 - Buffer element types must have the same layout in Go and on the GPU:
-  no `Vec3` elements, and pad structs so that every `Vec2`/`Vec4`/`Mat4`
-  field is naturally aligned. The compiler names the offending field.
+  no `Vec3` or `Mat3` elements or fields, and pad structs so that every
+  `Vec2`/`Vec4`/`Mat2`/`Mat4` field is naturally aligned. The compiler
+  names the offending field. Uniform and kernel parameter structs are
+  copied field by field, so a `Mat3` is fine there.
 - Workgroup-shared memory is `var tile gpu.Shared[[256]float32]`,
   declared with `var` and no initializer in the kernel's top-level block,
   and used only through `tile.V` (`tile.V[lid] = x`, then `gpu.Barrier()`).
@@ -603,9 +628,12 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
 - `gpu.Sample` in a fragment shader must be in uniform control flow too
   (its mip level comes from neighboring fragments): not under a
   condition, or after a `return`, that depends on the varyings,
-  `FragCoord`, or data read from a `Buffer` or with `Sample`. Uniform
+  `FragCoord`, `FrontFacing`, or data read from a `Buffer` or with `Sample`. Uniform
   struct parameters are uniform. Sample before the `if` and use the
-  result inside it.
+  result inside it. The same goes for the derivatives `gpu.Dpdx`,
+  `gpu.Dpdy` and `gpu.Fwidth`, also in helpers, and for both after a
+  `gpu.Discard` under such a condition: take them first, then discard.
+  `Discard` and the derivatives are fragment-shader only.
 - Use `gpu.CPU()` in tests: it runs kernels as plain Go on any machine.
   It refuses kernels that call `gpu.Barrier` or use `gpu.Shared`, so test
   those on Metal.
@@ -618,6 +646,36 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   attribute of type `T` takes a `gpu.Buffer[T]`, every other parameter a
   value of exactly its type (`gpu.NewTexture2D`, `gpu.Sampler{...}`,
   uniform structs), and the fragment shader's varyings take nothing.
+  For depth, give the target a buffer with `target.ClearDepth(1)` and set
+  `p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}`;
+  clip-space z/w runs from 0 (near) to 1 (far).
+- Varyings can be `float32`, `int32`, `uint32` and vectors of them.
+  Integer varyings are never interpolated (flat); tag a float field
+  `gpu:"flat"` to make it flat too, in both shaders. Vertex shaders read
+  `gpu.InstanceIndex` (draw instances with `p.DrawInstances(dev, target,
+  n, instances, ...)`), fragment shaders `gpu.FrontFacing`. A fragment
+  shader may return a struct: each `gpu.Vec4[float32]` field is a color
+  output (locations 0, 1, ... in field order) and one `float32` field
+  tagged `gpu:"depth"` is the depth, which the depth test and write use.
+- Besides `gpu.Texture2D` there are `Texture2DArray`, `TextureCube`,
+  `Texture3D` and `DepthTexture2D` (made by `gpu.NewTexture2DArray`,
+  `NewTextureCube`, `NewTexture3D`, `NewDepthTexture2D`). Read them with
+  `gpu.SampleArray`, `SampleCube`, `Sample3D` (fragment shaders only) or
+  their methods `SampleLevel`, `Load`, `Dimensions` (any shader).
+  `gpu.SampleCompare` / `SampleCompareLevel` compare depths and take a
+  `gpu.ComparisonSampler`, a different type from `gpu.Sampler`, so mixing
+  them up is a compile error. One shader cannot both compare and read the
+  same `DepthTexture2D` parameter (OpenGL binds one sampler type); use
+  `SampleCompareLevel` under non-uniform conditions.
+- Uniform structs are real uniform buffers (WGSL `var<uniform>`, GLSL
+  `std140`, SPIR-V `Uniform`, MSL `constant`) with the std140 layout:
+  array elements and nested structs start at 16-byte multiples. Go
+  types need no padding. Structs over 16 KiB stay read-only storage
+  buffers (std430). Place resources with `//fgo:fragment group(0)
+  binding(4)` or per parameter `binding(tex=9)`; clashes are compile
+  errors. `gpu.Bindings(fn, backend)` reports each parameter's kind,
+  group, binding, size and field offsets, and `Binding.Append` packs a
+  uniform struct's buffer.
 - Only reach for this for real data-parallel work. Plain Go stays the
   default for everything else.
 
@@ -927,18 +985,29 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   structured control flow and separate laid-out types for storage),
   `text.go` (MSL, GLSL, WGSL and, with the helpers in `opencl.go`,
   OpenCL C for kernels: arrays wrapped in structs, packed Vec3 struct
-  fields and explicit padding, Mat4 as four float4 columns) and `ptx.go`
+  fields and explicit padding, matrices as structs of columns) and `ptx.go`
   (PTX for CUDA, kernels only: every value is held as scalar registers,
   variables holding arrays or matrices live in local memory, helpers are
   `.func` with `.param` byte-array arguments). A helper
-  with `gpu.Buffer` parameters is lowered once per set of entry point
-  buffers it is called with (`helperKey`), its buffer parameters bound
-  to those buffers, so the IR has no buffer parameters. SPIR-V, GLSL and
-  WGSL then use the global resource; MSL, OpenCL C and PTX pass each
-  buffer (and the params block, or in PTX the buffer's length, for
-  `len`) that a helper uses as an extra parameter. `uniform.go` checks
-  that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` a
-  fragment shader reaches, directly or through helpers, is in uniform
+  with `gpu.Buffer`, `gpu.Texture2D` or `gpu.Sampler` parameters is
+  lowered once per set of entry point resources it is called with
+  (`helperKey`), its resource parameters bound to those resources, so
+  the IR has no resource parameters. SPIR-V, GLSL and WGSL then use the
+  global resource; MSL, OpenCL C and PTX pass each buffer (and the
+  params block, or in PTX the buffer's length, for `len`), and MSL each
+  texture and sampler (OpenCL C as `image2d_t` and `sampler_t`), that a
+  helper uses as an extra parameter. PTX takes CUDA texture objects
+  instead, which bind a sampler's state to the texture: one per texture
+  and sampler pair that `SampleLevel`/`SampleGrad` reads, plus a
+  point-filtered one per texture for `Load`/`TextureSize`
+  (`ptxTextures`; the `ptxtex` descriptor field tells the CUDA device
+  which to create), passed to helpers like buffers. Every device runs
+  kernels that take textures (`textures` in the descriptor,
+  `Device.textures`): Metal, Vulkan, WebGPU, CUDA and the CPU, Vulkan
+  and WebGPU sharing the texture upload and sampler code of their
+  drawing. `uniform.go` checks
+  that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` or
+  derivative a fragment shader reaches, directly or through helpers, is in uniform
   control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in
   `fgogpu/gpu_test.go` and `fgogpu/opencl_test.go`: the
   compile-error cases, plus a program that runs kernels on the CPU and
@@ -950,8 +1019,11 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   implementations, `Register`/`Source`, the descriptor parser,
   `LaunchN`, the CPU device, the Metal device
   (`metal_darwin_arm64.go`), the Vulkan device (`vulkan.go`) and the
-  CUDA device (`cuda.go`). `render.go` holds `Target`,
+  CUDA device (`cuda.go`). `render.go` holds `Target` (with its
+  optional `Depth` buffer), `Depth`/`Compare`,
   `NewTexture2D`, `VertexArgs`/`FragmentArgs` and `Pipeline.Draw`;
+  `textures.go` the other texture types, `ComparisonSampler` and their
+  reads (lowered as `Tex.*` intrinsics, see `fgogpu.texReads`); and
   `metal_render_darwin_arm64.go`, `vulkan_render.go` and
   `webgpu_render_js.go` draw on Metal, Vulkan and WebGPU. Each uploads
   the `Target`, renders into it with a load/store render pass, and

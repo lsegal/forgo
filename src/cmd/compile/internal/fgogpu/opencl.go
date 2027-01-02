@@ -14,16 +14,21 @@ import (
 // OpenCL runs only kernels.
 //
 // The kernel's arguments are its bindings in order: a __global pointer
-// to each buffer, then a __global const pointer to the parameter block,
-// laid out exactly as for the other backends. Its work-group size is
-// fixed with reqd_work_group_size.
+// to each buffer, a read_only image2d_t for each texture and a sampler_t
+// for each sampler, then a __global const pointer to the parameter
+// block, laid out exactly as for the other backends. Its work-group size
+// is fixed with reqd_work_group_size. OpenCL C 1.2 images have no mip
+// levels, so SampleLevel and SampleGrad read level 0 with read_imagef,
+// as do Load and TextureSize. Images are optional in OpenCL C 3.0
+// (__opencl_c_images), so a kernel that takes textures needs a device
+// that has them.
 //
 // OpenCL C differs from the other languages in ways the emitter hides:
 // arrays are not values, so each array type is wrapped in a struct; a
 // three-component vector takes 16 bytes, so struct fields of that type
 // are stored as packed three-float structs and padding is explicit, as
-// for MSL; and there is no matrix type, so Mat4 is a struct of four
-// float4 columns with helper functions for its products.
+// for MSL; and there is no matrix type, so a matrix is a struct of its
+// columns with functions written out for its operations.
 func OpenCL(f *Func) string {
 	if f.Stage != Kernel {
 		return ""
@@ -125,10 +130,7 @@ func (t *text) clDecls() {
 	order, packed := clTypes(t.f)
 	for _, ty := range order {
 		if ty.Kind == KMat {
-			t.line("typedef struct { float4 c[4]; } fgo_mat4;")
-			t.line("float4 fgo_mat4_mulvec(fgo_mat4 m, float4 v) { return m.c[0] * v.x + m.c[1] * v.y + m.c[2] * v.z + m.c[3] * v.w; }")
-			t.line("fgo_mat4 fgo_mat4_mul(fgo_mat4 a, fgo_mat4 b) { fgo_mat4 r; for (int i = 0; i < 4; i++) { r.c[i] = fgo_mat4_mulvec(a, b.c[i]); } return r; }")
-			t.line("")
+			t.matFuncs(ty.N)
 		}
 	}
 	for _, v := range packed {
@@ -194,9 +196,14 @@ func (t *text) clEntry(f *Func) {
 			if r.Binding != b {
 				continue
 			}
-			if r.Kind == RParams {
+			switch r.Kind {
+			case RParams:
 				params = append(params, fmt.Sprintf("__global const %s* fgo_params", r.Type.Name))
-			} else {
+			case RTexture:
+				params = append(params, "read_only image2d_t "+resName(r.Var))
+			case RSampler:
+				params = append(params, "sampler_t "+resName(r.Var))
+			default:
 				params = append(params, fmt.Sprintf("__global %s* %s", t.typ(r.Type), resName(r.Var)))
 			}
 		}
@@ -279,6 +286,18 @@ func (t *text) clZero(ty *Type) string {
 }
 
 func (t *text) clConv(to, from *Type, x string) string {
+	if to.Kind == KVec {
+		// OpenCL C has no casts between vector types: as_ reinterprets
+		// between int and uint, as Go's conversions do, and convert_
+		// converts to and from float, truncating toward zero as Go does.
+		switch {
+		case to.Elem.Kind == from.Elem.Kind:
+			return x
+		case to.Elem.Kind != KFloat && from.Elem.Kind != KFloat:
+			return "as_" + t.typ(to) + "(" + x + ")"
+		}
+		return "convert_" + t.typ(to) + "(" + x + ")"
+	}
 	switch {
 	case to.Kind == from.Kind:
 		return x

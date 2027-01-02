@@ -1675,11 +1675,14 @@ func main() {
   Buffers are copied to the device and back around each launch.
 - **The GPU subset.** GPU code can use `bool`, `int32`, `uint32` and
   `float32` (`int` and `uint` are 32 bits on the GPU), `gpu.Vec2/3/4`,
-  `gpu.Mat4`, arrays and structs of those, `if`, `for` (including
+  `gpu.Mat2/3/4`, arrays and structs of those, `if`, `for` (including
   `range` over an integer), `break`, `continue`, the arithmetic, bitwise
-  and logical operators, numeric conversions, the `Vec`/`Mat` methods
-  (`Add`, `Scale`, `Dot`, `MulVec`, ...), the `gpu` intrinsics (`Sqrt`,
-  `Min`, `Clamp`, `Length`, `Cross`, `AtomicAdd`, `Barrier`, `Sample`, ...)
+  and logical operators, numeric conversions, the vector and matrix
+  operators (`v*2 - w`, `m * v`, `p ^ p>>16`, which also work outside GPU
+  code), swizzles (`v.ZYX()`), the `Vec`/`Mat` methods (`Dot`, `MulVec`,
+  ...), `gpu.Convert3` and `gpu.Splat4`, the `gpu` intrinsics (`Sqrt`,
+  `Min`, `Clamp`, `Length`, `Cross`, `Transpose`, `Inverse`,
+  `Determinant`, `AtomicAdd`, `Barrier`, `Sample`, ...)
   and plain functions and value-receiver methods of its package. Those
   helpers can take `gpu.Buffer[T]` parameters that the entry point passes
   through, so buffer reads, writes, `len` and atomics can live in a
@@ -1718,11 +1721,16 @@ func main() {
   avoid hangs and wrong results. `gpu.Sample` follows the same rule in a
   fragment shader, because it picks the texture's mip level from
   neighboring fragments: sampling under a condition on the varyings,
-  `FragCoord`, or data read from a buffer or texture is a compile error
+  `FragCoord`, `FrontFacing`, or data read from a buffer or texture is a compile error
   (conditions on uniform structs are fine), so sample before the `if`.
+  The derivatives `gpu.Dpdx`, `gpu.Dpdy` and `gpu.Fwidth` follow it too,
+  and `gpu.Discard` drops a fragment; take derivatives before a
+  discard that depends on the pixel.
 - **Shaders.** A vertex shader's scalar and vector parameters are its
-  attributes. Its struct parameters are uniform blocks, and its `Buffer`,
-  `Texture2D` and `Sampler` parameters are resources. It returns the clip
+  attributes. Its struct parameters are uniform buffers (std140: array
+  elements and nested structs start at 16-byte multiples; over 16 KiB
+  they stay read-only storage buffers), and its `Buffer`,
+  texture and sampler parameters are resources. It returns the clip
   position and, optionally, a struct of varyings. A fragment shader reads
   those varyings in its first parameter and returns its color.
   `gpu.NewPipeline(vert, frag)` pairs them, and the compiler checks the
@@ -1730,6 +1738,37 @@ func main() {
   shader's, that's a compile error, not a pipeline creation failure.
   `Pipeline.Compile(dev)` compiles both shaders with the device's own
   compiler.
+- **Shader inputs and outputs.** Varyings can be `float32`, `int32`,
+  `uint32` and vectors of them. Integer varyings are flat: every fragment
+  of a triangle gets its first vertex's value. A float varying tagged
+  `gpu:"flat"` is flat too, and it must be flat in both shaders of a
+  pipeline. Vertex shaders read `gpu.VertexIndex` and `gpu.InstanceIndex`,
+  fragment shaders `gpu.FragCoord` and `gpu.FrontFacing`. A fragment
+  shader returns its color, or a struct whose `gpu.Vec4[float32]` fields
+  are color outputs (locations 0, 1, ...) and whose one `float32` field
+  tagged `gpu:"depth"` replaces the fragment's depth.
+- **Textures.** Besides `gpu.Texture2D`, shaders take `Texture2DArray`,
+  `TextureCube`, `Texture3D` and `DepthTexture2D` parameters, made on the
+  host by `gpu.NewTexture2DArray`, `NewTextureCube`, `NewTexture3D` and
+  `NewDepthTexture2D`. Fragment shaders sample them with
+  `gpu.SampleArray`, `gpu.SampleCube` and `gpu.Sample3D` (or the types'
+  `Sample` methods); every shader can read an explicit mipmap level
+  (`SampleLevel`), a single texel (`Load`, except on cube maps) and the
+  size (`Dimensions`, and `Layers` for arrays). `gpu.SampleCompare`
+  compares a reference value with a depth texture's depths, as shadow
+  maps do, giving 0 to 1, and `gpu.SampleCompareLevel` does the same at
+  level 0, also under non-uniform conditions and outside fragment
+  shaders. Comparisons take a `gpu.ComparisonSampler` (with its
+  `Compare` function) and every other read a `gpu.Sampler`; they are
+  different types, as WGSL requires, so a wrong one is a compile error.
+  A shader cannot both compare and read the depths of one
+  `DepthTexture2D` parameter, because OpenGL binds one kind of sampler to
+  it. These become WGSL `texture_2d_array`, `texture_cube`, `texture_3d`
+  and `texture_depth_2d`, GLSL `sampler2DArray`, `samplerCube`,
+  `sampler3D` and `sampler2DShadow`, MSL `texture2d_array`, `texturecube`,
+  `texture3d` and `depth2d`, and the matching SPIR-V images. Drawing with
+  them, or with a `ComparisonSampler`, runs only on Metal so far; the
+  Vulkan and WebGPU devices return an error.
 - **Drawing.** `p.Draw(dev, target, n, gpu.VertexArgs(vert, ...),
   gpu.FragmentArgs(frag, ...))` draws `n` vertices as triangles into a
   `gpu.Target`, an offscreen RGBA8 image in Go memory (`gpu.NewTarget(w,
@@ -1739,20 +1778,41 @@ func main() {
   vertex, and uniform structs, buffers, textures (`gpu.NewTexture2D`)
   and samplers (`gpu.Sampler{Filter: gpu.Linear, Address: gpu.Repeat}`)
   take a value of exactly their parameter's type. Successive draws into
-  one target accumulate. Drawing runs on the Metal, Vulkan and WebGPU
-  devices; the CPU device can't run shaders.
+  one target accumulate. `p.DrawInstances(dev, target, n, instances,
+  ...)` draws the vertices `instances` times, and the vertex shader reads
+  which instance it is drawing in `gpu.InstanceIndex`. Drawing runs on
+  the Metal, Vulkan and WebGPU devices; the CPU device can't run shaders.
+  A target has one color, so only color output 0 reaches it.
 - **Clip space.** It is the same on every device: y points up and z
   runs from 0 to w, as in Metal and WebGPU. Vulkan's y points down, so
   the SPIR-V negates the y of the position a vertex shader returns;
   Vulkan code that loads the SPIR-V itself uses an ordinary viewport,
   not one of negative height.
+- **Depth.** `target.ClearDepth(1)` gives a target a depth buffer
+  (`target.Depth`, one `float32` per pixel, 0 near and 1 far), and
+  `p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}` makes
+  the pipeline test and write it, so nearer triangles hide farther ones
+  whatever order they're drawn in. Depth is the clip-space z divided by
+  w, in [0, 1] on every device. Without a depth buffer, or with the zero
+  `gpu.Depth`, later triangles cover earlier ones.
+- **Textures.** Helpers can take `Texture2D` and `Sampler` parameters
+  passed through from the entry point. `gpu.Sample` works in fragment
+  shaders; `gpu.SampleLevel`, `SampleGrad`, `Load` and `TextureSize`
+  work everywhere, kernels included (on every device, CUDA too), and
+  on `gpu.CPU()` they read the texture's texels with the sampler's
+  filter and address mode.
 - **Generated code.** `gpu.Source(fn, gpu.WGSL)` (or `SPIRV`, `MSL`,
   `GLSL`) returns what the compiler generated, and `gpu.EntryPoint(fn)`
   gives the entry point name for loading it into your own Vulkan,
   OpenGL or WebGPU code. Resources are bound in parameter order. A kernel's
   value parameters and its buffers' lengths come last, in one read-only
-  storage block. Fragment shaders use descriptor set (or bind group) 1;
-  in GLSL their bindings start at 8. `gpu.Source(kernel, gpu.OpenCL)`
+  storage block. By default fragment shaders use descriptor set (or bind
+  group) 1, and in GLSL their bindings start at 8; a shader's directive
+  can place them instead (`//fgo:fragment group(0) binding(4)`, or per
+  parameter `binding(tex=9)`), and clashes are compile errors.
+  `gpu.Bindings(fn, gpu.WGSL)` reports every parameter's kind, group,
+  binding, size and field offsets, and `Binding.Append` packs a uniform
+  struct's buffer. `gpu.Source(kernel, gpu.OpenCL)`
   returns OpenCL C 1.2 for `clCreateProgramWithSource`: the kernel takes
   each buffer as a `__global` pointer, then the parameter block as a
   `__global const` pointer, in that same order, with the same layout.

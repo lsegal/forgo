@@ -23,7 +23,8 @@ const (
 	langMSL lang = iota
 	langGLSL
 	langWGSL
-	langCL // OpenCL C; see OpenCL
+	langCL     // OpenCL C; see OpenCL
+	langGLSLES // GLSL ES 3.00; see GLSLES
 )
 
 // MSL returns f as Metal Shading Language source.
@@ -34,7 +35,74 @@ func MSL(f *Func) string { return newText(langMSL, f).emit() }
 // collide with the vertex shader's; Sampler parameters are not declared
 // (OpenGL binds samplers to texture units), and Sample reads the
 // texture with whatever sampler is bound to its unit.
+// The vertex shader converts the position's z from the [0, w] range GPU
+// functions return to OpenGL's [-w, w].
 func GLSL(f *Func) string { return newText(langGLSL, f).emit() }
+
+// GLSLES returns f as GLSL ES 3.00 source for WebGL 2 and OpenGL ES 3.0,
+// or an error for what that language cannot express: a kernel (it has no
+// compute shaders) or a shader with a Buffer parameter (it has no storage
+// buffers). Its entry point is main.
+//
+// GLSL ES 3.00 has no binding qualifiers, so the host finds each resource
+// by name. With S the stage prefix, fgo_vs for a vertex shader and fgo_fs
+// for a fragment shader, and N the resource's binding (the index of the
+// parameter among the shader's uniform struct, texture and sampler
+// parameters, as in the other backends):
+//
+//   - a uniform struct is the std140 uniform block S_uniformN, whose one
+//     member, data, holds the struct;
+//   - a texture is the uniform S_texN: a sampler2D for a Texture2D, and
+//     a sampler2DArray, samplerCube, sampler3D, or, for a DepthTexture2D,
+//     a sampler2D or a sampler2DShadow when the shader compares its
+//     depths, as in GLSL; Sampler and ComparisonSampler parameters are
+//     not declared, as in GLSL, and the texture is read with whatever
+//     sampler state is bound to its unit;
+//   - vertex attribute N is fgo_attrN, at layout(location = N);
+//   - varying field N is fgo_varyN in both stages, which match by name;
+//     integer varyings and gpu:"flat" ones are flat;
+//   - the fragment color is fgo_color, at layout(location = 0), or, for a
+//     fragment shader that returns a struct, color N is fgo_colorN at
+//     layout(location = N) and the depth is gl_FragDepth.
+//
+// The stage prefix keeps the vertex and fragment shaders' uniforms apart,
+// since a program's stages share one namespace for them. The vertex
+// shader converts the position's z from the [0, w] range GPU functions
+// return to OpenGL's [-w, w].
+func GLSLES(f *Func) (string, error) {
+	if f.Stage == Kernel {
+		return "", fmt.Errorf("%s is a kernel; GLSL ES 3.00 has no compute shaders", f.GoName)
+	}
+	for _, r := range f.Resources {
+		if r.Kind == RBuffer {
+			return "", fmt.Errorf("%s is a %s shader with a gpu.Buffer parameter; GLSL ES 3.00 has no storage buffers", f.GoName, f.Stage)
+		}
+		if r.Kind == RUniform && r.Large {
+			return "", fmt.Errorf("%s is a %s shader with a uniform struct larger than %d bytes, which is a storage buffer; GLSL ES 3.00 has no storage buffers", f.GoName, f.Stage, maxUniformBlock)
+		}
+	}
+	return newText(langGLSLES, f).emit(), nil
+}
+
+// isGLSL reports whether t emits GLSL or GLSL ES.
+func (t *text) isGLSL() bool { return t.lang == langGLSL || t.lang == langGLSLES }
+
+// stagePrefix returns the prefix of the GLSL ES names of the entry
+// point's resources; see GLSLES.
+func (t *text) stagePrefix() string {
+	if t.f.Stage == Fragment {
+		return "fgo_fs"
+	}
+	return "fgo_vs"
+}
+
+// texName returns the name of the texture parameter v.
+func (t *text) texName(v *Var) string {
+	if t.lang == langGLSLES {
+		return fmt.Sprintf("%s_tex%d", t.stagePrefix(), v.Res.Slot)
+	}
+	return resName(v)
+}
 
 // WGSL returns f as WGSL source for WebGPU.
 func WGSL(f *Func) string { return newText(langWGSL, f).emit() }
@@ -49,6 +117,13 @@ type text struct {
 	math   []*Intrinsic  // one call of each math helper function f uses; see mathHelper
 	tmp    int
 
+	// MSL: the fragment shader can discard and write buffers. Metal may
+	// run the code after discard_fragment and let its writes through, so
+	// the shader tracks whether it discarded in fgo_discarded, which it
+	// passes to every helper, and skips buffer writes after a discard,
+	// as WebGPU requires of its backends.
+	guard bool
+
 	// MSL and OpenCL C: the entry point resources each helper uses, directly or
 	// through its callees, which it takes as extra parameters because
 	// MSL resources are entry point arguments rather than globals.
@@ -57,7 +132,7 @@ type text struct {
 
 // helperRes is what a helper needs from its entry point's arguments.
 type helperRes struct {
-	bufs   []*Var // buffer parameters, by binding
+	bufs   []*Var // buffer, texture and sampler parameters, by binding
 	params bool   // the params block (for buffer lengths)
 }
 
@@ -80,6 +155,22 @@ func newText(l lang, f *Func) *text {
 		})
 	}
 	sort.Slice(t.math, func(i, j int) bool { return t.mathHelper(t.math[i]) < t.mathHelper(t.math[j]) })
+	if l == langMSL && f.Stage == Fragment {
+		discards, stores := false, false
+		for _, g := range append(append([]*Func(nil), f.Helpers...), f) {
+			walkFunc(g, func(e Expr) {
+				if in, ok := e.(*Intrinsic); ok && in.Name == "Discard" {
+					discards = true
+				}
+			})
+			walkStmts(g.Body, func(s Stmt) {
+				if a, ok := s.(*Assign); ok && storesBuffer(a) {
+					stores = true
+				}
+			})
+		}
+		t.guard = discards && stores
+	}
 	// Helpers come callees first, so each callee's set is complete
 	// before its callers use it.
 	for _, h := range f.Helpers {
@@ -94,7 +185,7 @@ func newText(l lang, f *Func) *text {
 		walkFunc(h, func(e Expr) {
 			switch e := e.(type) {
 			case *Ref:
-				if e.V.Res != nil && e.V.Res.Kind == RBuffer {
+				if r := e.V.Res; r != nil && (r.Kind == RBuffer || r.Kind == RTexture || r.Kind == RSampler) {
 					add(e.V)
 				}
 			case *Len:
@@ -109,7 +200,7 @@ func newText(l lang, f *Func) *text {
 				}
 			}
 		})
-		sort.Slice(hr.bufs, func(i, j int) bool { return hr.bufs[i].Res.Binding < hr.bufs[j].Res.Binding })
+		sort.Slice(hr.bufs, func(i, j int) bool { return hr.bufs[i].Res.Slot < hr.bufs[j].Res.Slot })
 		t.helperRes[h] = hr
 	}
 	return t
@@ -124,13 +215,27 @@ func (t *text) resArgs(g *Func, decl bool) []string {
 		return nil
 	}
 	buf, params := "device %s* %s", "constant %s& fgo_params"
+	samp := "sampler "
 	if t.lang == langCL {
 		buf, params = "__global %s* %s", "__global const %s* fgo_params"
+		samp = "sampler_t "
 	}
 	var out []string
 	for _, v := range hr.bufs {
 		if decl {
-			out = append(out, fmt.Sprintf(buf, t.typ(v.Res.Type), resName(v)))
+			switch v.Res.Kind {
+			case RTexture:
+				if t.lang == langCL {
+					// Kernels take only Texture2D.
+					out = append(out, "read_only image2d_t "+resName(v))
+				} else {
+					out = append(out, mslTextureTypes[v.Type.Dim()]+" "+resName(v))
+				}
+			case RSampler:
+				out = append(out, samp+resName(v))
+			default:
+				out = append(out, fmt.Sprintf(buf, t.typ(v.Res.Type), resName(v)))
+			}
 		} else {
 			out = append(out, resName(v))
 		}
@@ -142,7 +247,32 @@ func (t *text) resArgs(g *Func, decl bool) []string {
 			out = append(out, "fgo_params")
 		}
 	}
+	if t.guard {
+		if decl {
+			out = append(out, "thread bool& fgo_discarded")
+		} else {
+			out = append(out, "fgo_discarded")
+		}
+	}
 	return out
+}
+
+// storesBuffer reports whether a stores to a buffer parameter.
+func storesBuffer(a *Assign) bool {
+	x := a.LHS
+	for {
+		switch e := x.(type) {
+		case *FieldOf:
+			x = e.X
+			continue
+		case *Index:
+			x = e.X
+			continue
+		case *Ref:
+			return e.V.Res != nil && e.V.Res.Kind == RBuffer
+		}
+		return false
+	}
 }
 
 func (t *text) line(format string, args ...any) {
@@ -151,21 +281,7 @@ func (t *text) line(format string, args ...any) {
 	t.b.WriteByte('\n')
 }
 
-// group returns the descriptor set or bind group of the entry point's
-// resources: 0, or 1 for a fragment shader.
-func (t *text) group() int {
-	if t.f.Stage == Fragment {
-		return 1
-	}
-	return 0
-}
-
-func (t *text) glslBinding(r *Resource) int {
-	if t.f.Stage == Fragment {
-		return r.Binding + 8
-	}
-	return r.Binding
-}
+func (t *text) glslBinding(r *Resource) int { return glslBinding(t.f, r) }
 
 // Types.
 
@@ -185,26 +301,32 @@ func (t *text) typ(ty *Type) string {
 		switch t.lang {
 		case langMSL, langCL:
 			return t.scalarName(ty.Elem.Kind) + strconv.Itoa(ty.N)
-		case langGLSL:
+		case langGLSL, langGLSLES:
 			return map[Kind]string{KFloat: "", KInt: "i", KUint: "u", KBool: "b"}[ty.Elem.Kind] + "vec" + strconv.Itoa(ty.N)
 		}
 		return fmt.Sprintf("vec%d<%s>", ty.N, t.scalarName(ty.Elem.Kind))
 	case KMat:
 		switch t.lang {
 		case langMSL:
-			return "float4x4"
+			return fmt.Sprintf("float%[1]dx%[1]d", ty.N)
 		case langCL:
-			return "fgo_mat4"
-		case langGLSL:
-			return "mat4"
+			return matNames(ty.N)[0]
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("mat%d", ty.N)
 		}
-		return "mat4x4<f32>"
+		return fmt.Sprintf("mat%[1]dx%[1]d<f32>", ty.N)
 	case KArray:
 		if t.lang == langCL {
 			return t.clArrayName(ty)
 		}
-		if t.lang == langGLSL {
-			return fmt.Sprintf("%s[%d]", t.typ(ty.Elem), ty.N)
+		if t.isGLSL() {
+			// The outermost dimension comes first: [2][3]T is T[2][3].
+			dims := ""
+			for ty.Kind == KArray {
+				dims += fmt.Sprintf("[%d]", ty.N)
+				ty = ty.Elem
+			}
+			return t.typ(ty) + dims
 		}
 		return fmt.Sprintf("array<%s, %d>", t.typ(ty.Elem), ty.N)
 	case KStruct:
@@ -272,7 +394,7 @@ func (t *text) structs() {
 				sets = append(sets, fmt.Sprintf("s.%s = a%d;", f.Name, i))
 			}
 			t.line("static inline %s %s_make(%s) { %s s = {}; %s return s; }", st.Name, st.Name, strings.Join(params, ", "), st.Name, strings.Join(sets, " "))
-		case langGLSL:
+		case langGLSL, langGLSLES:
 			t.line("struct %s {", st.Name)
 			t.indent++
 			for _, f := range st.Fields {
@@ -293,6 +415,232 @@ func (t *text) structs() {
 	}
 }
 
+// uniformType returns the name of the type a uniform buffer holding a
+// ty is declared with: in WGSL and MSL, the std140 form of a struct.
+func (t *text) uniformType(ty *Type) string {
+	if n, ok := t.f.UNames[ty]; ok && n.Struct != "" {
+		return n.Struct
+	}
+	return t.typ(ty)
+}
+
+// uniformStructs declares, in WGSL and MSL, the std140 forms of the
+// structs the entry point's uniform buffers hold, the wrappers that
+// give array elements their 16-byte stride, and the functions that
+// convert a std140 struct to the plain one. GLSL and SPIR-V lay out the
+// plain types themselves.
+func (t *text) uniformStructs() {
+	if t.lang != langWGSL && t.lang != langMSL || len(t.f.UNames) == 0 {
+		return
+	}
+	// Wrappers first, then structs in dependency order.
+	var wraps []*Type
+	for ty, n := range t.f.UNames {
+		if n.Wrap != "" {
+			wraps = append(wraps, ty)
+		}
+	}
+	sort.Slice(wraps, func(i, j int) bool { return t.f.UNames[wraps[i]].Wrap < t.f.UNames[wraps[j]].Wrap })
+	for _, ty := range wraps {
+		name := t.f.UNames[ty].Wrap
+		if t.lang == langWGSL {
+			t.line("struct %s {", name)
+			t.line("    @size(16) v: %s,", t.typ(ty))
+			t.line("};")
+		} else {
+			size, _ := layout(ty)
+			t.line("struct %s {", name)
+			t.line("    %s v;", t.typ(ty))
+			t.line("    char fgo_pad[%d];", 16-size)
+			t.line("};")
+		}
+		t.line("")
+	}
+	for _, st := range t.f.Structs {
+		n, ok := t.f.UNames[st]
+		if !ok || n.Struct == "" {
+			continue
+		}
+		offs := fieldOffsetsOf(st, Std140)
+		t.line("struct %s {", n.Struct)
+		t.indent++
+		switch t.lang {
+		case langWGSL:
+			for i, fl := range st.Fields {
+				_, a := layoutOf(fl.Type, Std140)
+				if i == 0 {
+					// A std140 struct is aligned to 16 bytes, which
+					// also rounds its size up to a multiple of 16.
+					a = 16
+				}
+				t.line("@align(%d) %s: %s,", a, fl.Name, t.uniformField(fl.Type))
+			}
+		case langMSL:
+			off, pad := 0, 0
+			for i, fl := range st.Fields {
+				s, _ := layoutOf(fl.Type, Std140)
+				if fl.Type.Kind == KVec && fl.Type.N == 3 {
+					s = 12
+				}
+				off = roundUp(off, t.mslUniformAlign(fl.Type))
+				if off < offs[i] {
+					t.line("char fgo_pad%d[%d];", pad, offs[i]-off)
+					pad++
+					off = offs[i]
+				}
+				t.line("%s;", t.mslUniformDecl(fl.Type, fl.Name))
+				off += s
+			}
+			if size, _ := layoutOf(st, Std140); off < size {
+				t.line("char fgo_pad%d[%d];", pad, size-off)
+			}
+		}
+		t.indent--
+		t.line("};")
+		t.line("")
+		// The conversion to the plain struct.
+		if t.lang == langWGSL {
+			t.line("fn %s(u: %s) -> %s {", n.Load, n.Struct, st.Name)
+		} else {
+			t.line("static inline %s %s(constant %s& u) {", st.Name, n.Load, n.Struct)
+		}
+		t.indent++
+		if t.lang == langWGSL {
+			t.line("var r: %s;", st.Name)
+		} else {
+			t.line("%s r = {};", st.Name)
+		}
+		for _, fl := range st.Fields {
+			t.uniformCopy("r."+fl.Name, "u."+fl.Name, fl.Type, 0)
+		}
+		t.line("return r;")
+		t.indent--
+		t.line("}")
+		t.line("")
+	}
+}
+
+// uniformField returns the WGSL type of a field of type ty in a std140
+// struct.
+func (t *text) uniformField(ty *Type) string {
+	switch ty.Kind {
+	case KStruct:
+		return t.f.UNames[ty].Struct
+	case KArray:
+		elem := t.uniformField(ty.Elem)
+		if n := t.f.UNames[ty.Elem]; n.Wrap != "" {
+			elem = n.Wrap
+		}
+		return fmt.Sprintf("array<%s, %d>", elem, ty.N)
+	case KMat:
+		if n := t.f.UNames[ty.Elem]; n.Wrap != "" && matStride(ty, Std430) < 16 {
+			return fmt.Sprintf("array<%s, %d>", n.Wrap, ty.N)
+		}
+	}
+	return t.typ(ty)
+}
+
+// mslUniformDecl declares the field name of type ty in an MSL std140
+// struct. Arrays are C arrays, whose elements a constant reference
+// can index.
+func (t *text) mslUniformDecl(ty *Type, name string) string {
+	dims := ""
+	for ty.Kind == KArray {
+		dims += fmt.Sprintf("[%d]", ty.N)
+		if n := t.f.UNames[ty.Elem]; n.Wrap != "" {
+			return n.Wrap + " " + name + dims
+		}
+		ty = ty.Elem
+	}
+	elem := t.typ(ty)
+	switch {
+	case ty.Kind == KMat && matStride(ty, Std430) < 16:
+		elem = t.f.UNames[ty.Elem].Wrap
+		dims += fmt.Sprintf("[%d]", ty.N)
+	case ty.Kind == KStruct:
+		elem = t.f.UNames[ty].Struct
+	case ty.Kind == KVec && ty.N == 3:
+		elem = "packed_" + elem
+	}
+	return elem + " " + name + dims
+}
+
+// mslUniformAlign returns the alignment MSL gives a field of type ty in
+// a std140 struct (see mslUniformDecl).
+func (t *text) mslUniformAlign(ty *Type) int {
+	switch ty.Kind {
+	case KArray:
+		return t.mslUniformAlign(ty.Elem)
+	case KStruct:
+		a := 1
+		for _, fl := range ty.Fields {
+			a = max(a, t.mslUniformAlign(fl.Type))
+		}
+		return a
+	}
+	_, a := mslLayout(ty)
+	return a
+}
+
+// uniformCopy stores src, a value of ty's std140 form, in dst, of type
+// ty.
+func (t *text) uniformCopy(dst, src string, ty *Type, depth int) {
+	switch ty.Kind {
+	case KMat:
+		if matStride(ty, Std430) >= 16 {
+			t.line("%s = %s;", dst, src)
+			break
+		}
+		var cols []string
+		for i := range ty.N {
+			cols = append(cols, fmt.Sprintf("%s[%d].v", src, i))
+		}
+		t.line("%s = %s(%s);", dst, t.typ(ty), strings.Join(cols, ", "))
+	case KStruct:
+		t.line("%s = %s(%s);", dst, t.f.UNames[ty].Load, src)
+	case KArray:
+		i := fmt.Sprintf("i%d", depth)
+		if t.lang == langWGSL {
+			t.line("for (var %s = 0; %s < %d; %s++) {", i, i, ty.N, i)
+		} else {
+			t.line("for (int %s = 0; %s < %d; %s++) {", i, i, ty.N, i)
+		}
+		t.indent++
+		s := src + "[" + i + "]"
+		if t.f.UNames[ty.Elem].Wrap != "" {
+			s += ".v"
+		}
+		t.uniformCopy(dst+"["+i+"]", s, ty.Elem, depth+1)
+		t.indent--
+		t.line("}")
+	default:
+		t.line("%s = %s;", dst, src)
+	}
+}
+
+// The texture types of each TexDim in WGSL and MSL.
+var (
+	wgslTextureTypes = [...]string{Tex2D: "texture_2d<f32>", Tex2DArray: "texture_2d_array<f32>", TexCube: "texture_cube<f32>", Tex3D: "texture_3d<f32>", TexDepth2D: "texture_depth_2d"}
+	mslTextureTypes  = [...]string{Tex2D: "texture2d<float>", Tex2DArray: "texture2d_array<float>", TexCube: "texturecube<float>", Tex3D: "texture3d<float>", TexDepth2D: "depth2d<float>"}
+)
+
+// glslSamplerTypes returns the GLSL type of the texture r.
+func glslSamplerTypes(r *Resource) string {
+	switch r.Var.Type.Dim() {
+	case Tex2DArray:
+		return "sampler2DArray"
+	case TexCube:
+		return "samplerCube"
+	case Tex3D:
+		return "sampler3D"
+	case TexDepth2D:
+		if r.Compare {
+			return "sampler2DShadow"
+		}
+	}
+	return "sampler2D"
+}
+
 func resName(v *Var) string { return "r" + strings.TrimPrefix(v.Name, "v") }
 
 func (t *text) globals() {
@@ -302,11 +650,15 @@ func (t *text) globals() {
 		for _, r := range f.Resources {
 			switch r.Kind {
 			case RBuffer:
-				t.line("layout(std430, binding = %d) buffer fgo_buf%d { %s data[]; } %s;", t.glslBinding(r), r.Binding, t.typ(r.Type), resName(r.Var))
+				t.line("layout(std430, binding = %d) buffer fgo_buf%d { %s data[]; } %s;", t.glslBinding(r), r.Slot, t.typ(r.Type), resName(r.Var))
 			case RUniform:
-				t.line("layout(std430, binding = %d) readonly buffer fgo_uniform%d { %s data; } %s;", t.glslBinding(r), r.Binding, t.typ(r.Type), resName(r.Var))
+				if r.Large {
+					t.line("layout(std430, binding = %d) readonly buffer fgo_uniform%d { %s data; } %s;", t.glslBinding(r), r.Slot, t.typ(r.Type), resName(r.Var))
+				} else {
+					t.line("layout(std140, binding = %d) uniform fgo_uniform%d { %s data; } %s;", t.glslBinding(r), r.Slot, t.typ(r.Type), resName(r.Var))
+				}
 			case RTexture:
-				t.line("layout(binding = %d) uniform sampler2D %s;", t.glslBinding(r), resName(r.Var))
+				t.line("layout(binding = %d) uniform %s %s;", t.glslBinding(r), glslSamplerTypes(r), resName(r.Var))
 			}
 		}
 		if p := f.Params_; p != nil {
@@ -327,35 +679,69 @@ func (t *text) globals() {
 				dir = "in"
 			}
 			for i, fl := range f.Varying.Fields {
-				t.line("layout(location = %d) %s %s fgo_vary%d;", i, dir, t.typ(fl.Type), i)
+				t.line("layout(location = %d) %s%s %s fgo_vary%d;", i, t.flat(f, i), dir, t.typ(fl.Type), i)
 			}
 		}
-		if f.Stage == Fragment {
-			t.line("layout(location = 0) out vec4 fgo_color;")
-		}
+		t.colorOutputs()
 		for _, v := range f.Shared {
 			t.line("shared %s %s;", t.typ(v.Type), v.Name)
 		}
-	case langWGSL:
-		g := t.group()
+	case langGLSLES:
 		for _, r := range f.Resources {
+			switch r.Kind {
+			case RUniform:
+				t.line("layout(std140) uniform %s_uniform%d { %s data; } %s;", t.stagePrefix(), r.Slot, t.typ(r.Type), resName(r.Var))
+			case RTexture:
+				t.line("uniform %s %s;", glslSamplerTypes(r), t.texName(r.Var))
+			}
+		}
+		for _, in := range f.Inputs {
+			if in.Kind == InAttribute {
+				t.line("layout(location = %d) in %s fgo_attr%d;", in.Location, t.typ(in.Var.Type), in.Location)
+			}
+		}
+		if f.Varying != nil {
+			dir := "out"
+			if f.Stage == Fragment {
+				dir = "in"
+			}
+			for i, fl := range f.Varying.Fields {
+				t.line("%s%s %s fgo_vary%d;", t.flat(f, i), dir, t.typ(fl.Type), i)
+			}
+		}
+		t.colorOutputs()
+	case langWGSL:
+		for _, r := range f.Resources {
+			g := r.Group
 			switch r.Kind {
 			case RBuffer:
 				elem := t.typ(r.Type)
 				if t.atomic[r.Var] {
 					elem = "atomic<" + elem + ">"
 				}
-				t.line("@group(%d) @binding(%d) var<storage, read_write> %s: array<%s>;", g, r.Binding, resName(r.Var), elem)
+				access := "read_write"
+				if f.Stage == Vertex {
+					access = "read" // WebGPU's only access mode for vertex shaders; see checkVertexStores
+				}
+				t.line("@group(%d) @binding(%d) var<storage, %s> %s: array<%s>;", g, r.Binding, access, resName(r.Var), elem)
 			case RUniform:
-				t.line("@group(%d) @binding(%d) var<storage, read> %s: %s;", g, r.Binding, resName(r.Var), t.typ(r.Type))
+				if r.Large {
+					t.line("@group(%d) @binding(%d) var<storage, read> %s: %s;", g, r.Binding, resName(r.Var), t.typ(r.Type))
+				} else {
+					t.line("@group(%d) @binding(%d) var<uniform> %s: %s;", g, r.Binding, resName(r.Var), t.uniformType(r.Type))
+				}
 			case RTexture:
-				t.line("@group(%d) @binding(%d) var %s: texture_2d<f32>;", g, r.Binding, resName(r.Var))
+				t.line("@group(%d) @binding(%d) var %s: %s;", g, r.Binding, resName(r.Var), wgslTextureTypes[r.Var.Type.Dim()])
 			case RSampler:
-				t.line("@group(%d) @binding(%d) var %s: sampler;", g, r.Binding, resName(r.Var))
+				samp := "sampler"
+				if r.Var.Type.N == 1 {
+					samp = "sampler_comparison"
+				}
+				t.line("@group(%d) @binding(%d) var %s: %s;", g, r.Binding, resName(r.Var), samp)
 			}
 		}
 		if p := f.Params_; p != nil {
-			t.line("@group(%d) @binding(%d) var<storage, read> fgo_params: %s;", g, p.Binding, p.Type.Name)
+			t.line("@group(%d) @binding(%d) var<storage, read> fgo_params: %s;", p.Group, p.Binding, p.Type.Name)
 		}
 		for _, v := range f.Shared {
 			t.line("var<workgroup> %s: %s;", v.Name, t.typ(v.Type))
@@ -369,10 +755,11 @@ func (t *text) globals() {
 			t.line("    @builtin(position) position: vec4<f32>,")
 			if f.Varying != nil {
 				for i, fl := range f.Varying.Fields {
-					t.line("    @location(%d) vary%d: %s,", i, i, t.typ(fl.Type))
+					t.line("    @location(%d) %svary%d: %s,", i, t.flat(f, i), i, t.typ(fl.Type))
 				}
 			}
 			t.line("};")
+			t.outputStruct(f)
 		}
 	case langMSL:
 		if f.Stage == Vertex || f.Stage == Fragment {
@@ -399,10 +786,11 @@ func (t *text) globals() {
 			t.line("    float4 position [[position]];")
 			if f.Varying != nil {
 				for i, fl := range f.Varying.Fields {
-					t.line("    %s vary%d [[user(locn%d)]];", t.typ(fl.Type), i, i)
+					t.line("    %s vary%d [[user(locn%d)%s]];", t.typ(fl.Type), i, i, t.flat(f, i))
 				}
 			}
 			t.line("};")
+			t.outputStruct(f)
 		}
 	}
 	t.line("")
@@ -421,6 +809,16 @@ func (t *text) emit() string {
 			t.line("layout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;", f.Workgroup[0], f.Workgroup[1], f.Workgroup[2])
 		}
 		t.line("")
+	case langGLSLES:
+		t.line("#version 300 es")
+		t.line("precision highp float;")
+		t.line("precision highp int;")
+		// Only sampler2D and samplerCube have default precisions; the
+		// other sampler types need one to be declared at all.
+		for _, st := range []string{"sampler2D", "sampler2DArray", "samplerCube", "sampler3D", "sampler2DShadow"} {
+			t.line("precision highp %s;", st)
+		}
+		t.line("")
 	case langCL:
 		t.line("// OpenCL C 1.2")
 		t.line("")
@@ -429,9 +827,14 @@ func (t *text) emit() string {
 		t.clDecls()
 	} else {
 		t.structs()
+		t.uniformStructs()
 		t.globals()
+		if !t.isGLSL() {
+			t.matDecls()
+		}
 	}
 	t.mathHelpers()
+	t.intOps()
 	for _, h := range f.Helpers {
 		t.function(h)
 	}
@@ -476,6 +879,9 @@ func (t *text) function(g *Func) {
 	default:
 		t.entryHeader(g)
 		t.indent++
+		if t.guard {
+			t.line("bool fgo_discarded = false;")
+		}
 		switch t.lang {
 		case langMSL, langCL:
 			// MSL and OpenCL C declare workgroup memory in the kernel's
@@ -505,8 +911,8 @@ func mslSlots(f *Func) map[*Resource]int {
 	for _, r := range f.Resources {
 		switch r.Kind {
 		case RBuffer:
-			slots[r] = r.Binding
-			nbuf = max(nbuf, r.Binding+1)
+			slots[r] = r.Slot
+			nbuf = max(nbuf, r.Slot+1)
 		case RUniform:
 			slots[r] = nbuf
 			nbuf++
@@ -525,7 +931,7 @@ func (t *text) entryHeader(f *Func) {
 	switch t.lang {
 	case langCL:
 		t.clEntry(f)
-	case langGLSL:
+	case langGLSL, langGLSLES:
 		t.line("void main() {")
 	case langMSL:
 		var params []string
@@ -535,9 +941,9 @@ func (t *text) entryHeader(f *Func) {
 			case RBuffer:
 				params = append(params, fmt.Sprintf("device %s* %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), slots[r]))
 			case RUniform:
-				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), slots[r]))
+				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.uniformType(r.Type), resName(r.Var), slots[r]))
 			case RTexture:
-				params = append(params, fmt.Sprintf("texture2d<float> %s [[texture(%d)]]", resName(r.Var), slots[r]))
+				params = append(params, fmt.Sprintf("%s %s [[texture(%d)]]", mslTextureTypes[r.Var.Type.Dim()], resName(r.Var), slots[r]))
 			case RSampler:
 				params = append(params, fmt.Sprintf("sampler %s [[sampler(%d)]]", resName(r.Var), slots[r]))
 			}
@@ -567,10 +973,20 @@ func (t *text) entryHeader(f *Func) {
 			if f.Builtins["VertexIndex"] {
 				params = append(params, "uint fgo_vid [[vertex_id]]")
 			}
+			if f.Builtins["InstanceIndex"] {
+				params = append(params, "uint fgo_iid [[instance_id]]")
+			}
 			t.line("vertex fgo_vout %s(%s) {", f.Name, strings.Join(params, ", "))
 		case Fragment:
 			params = append([]string{"fgo_fin fgo_in [[stage_in]]"}, params...)
-			t.line("fragment float4 %s(%s) {", f.Name, strings.Join(params, ", "))
+			if f.Builtins["FrontFacing"] {
+				params = append(params, "bool fgo_ff [[front_facing]]")
+			}
+			res := "float4"
+			if f.Output != nil {
+				res = "fgo_fout"
+			}
+			t.line("fragment %s %s(%s) {", res, f.Name, strings.Join(params, ", "))
 		}
 	case langWGSL:
 		var params []string
@@ -596,11 +1012,22 @@ func (t *text) entryHeader(f *Func) {
 			if f.Builtins["VertexIndex"] {
 				params = append(params, "@builtin(vertex_index) fgo_vid: u32")
 			}
+			if f.Builtins["InstanceIndex"] {
+				params = append(params, "@builtin(instance_index) fgo_iid: u32")
+			}
 			t.line("@vertex")
 			t.line("fn %s(%s) -> fgo_vout {", f.Name, strings.Join(params, ", "))
 		case Fragment:
+			params = append(params, "fgo_in: fgo_fin")
+			if f.Builtins["FrontFacing"] {
+				params = append(params, "@builtin(front_facing) fgo_ff: bool")
+			}
+			res := "@location(0) vec4<f32>"
+			if f.Output != nil {
+				res = "fgo_fout"
+			}
 			t.line("@fragment")
-			t.line("fn %s(fgo_in: fgo_fin) -> @location(0) vec4<f32> {", f.Name)
+			t.line("fn %s(%s) -> %s {", f.Name, strings.Join(params, ", "), res)
 		}
 	}
 }
@@ -621,8 +1048,11 @@ func (t *text) prologue(f *Func) {
 			}
 		case InUniform:
 			src = resName(in.Var)
-			if t.lang == langGLSL {
+			if t.isGLSL() {
 				src += ".data"
+			}
+			if in.Res.Std140() && (t.lang == langWGSL || t.lang == langMSL) {
+				src = fmt.Sprintf("%s(%s)", t.f.UNames[in.Var.Type].Load, src)
 			}
 		case InAttribute:
 			src = fmt.Sprintf("fgo_attr%d", in.Location)
@@ -633,7 +1063,7 @@ func (t *text) prologue(f *Func) {
 			var fields []string
 			for i := range f.Varying.Fields {
 				switch t.lang {
-				case langGLSL:
+				case langGLSL, langGLSLES:
 					fields = append(fields, fmt.Sprintf("fgo_vary%d", i))
 				default:
 					fields = append(fields, fmt.Sprintf("fgo_in.vary%d", i))
@@ -676,8 +1106,23 @@ func (t *text) stmt(s Stmt) {
 		}
 		t.decl(s.V, init)
 	case *Assign:
+		if t.guard && storesBuffer(s) {
+			t.line("if (!fgo_discarded) { %s; }", t.assign(s))
+			return
+		}
 		t.line("%s;", t.assign(s))
 	case *ExprStmt:
+		if in, ok := s.X.(*Intrinsic); ok && in.Name == "Discard" {
+			if t.lang == langMSL {
+				if t.guard {
+					t.line("fgo_discarded = true;")
+				}
+				t.line("discard_fragment();")
+			} else {
+				t.line("discard;")
+			}
+			return
+		}
 		if in, ok := s.X.(*Intrinsic); ok && in.Name == "Barrier" {
 			switch t.lang {
 			case langMSL:
@@ -744,7 +1189,11 @@ func (t *text) stmt(s Stmt) {
 		}
 		var post []string
 		for _, p := range s.Post {
-			post = append(post, t.assign(p.(*Assign)))
+			a := t.assign(p.(*Assign))
+			if t.guard && storesBuffer(p.(*Assign)) {
+				a = fmt.Sprintf("(fgo_discarded ? void() : void(%s))", a)
+			}
+			post = append(post, a)
 		}
 		t.line("for (; %s; %s) {", cond, strings.Join(post, ", "))
 		t.indent++
@@ -798,7 +1247,11 @@ func (t *text) ret(s *Return) {
 	case Kernel:
 		t.line("return;")
 	case Fragment:
-		if t.lang == langGLSL {
+		if g.Output != nil {
+			t.fragmentReturn(g, s.Results[0])
+			return
+		}
+		if t.isGLSL() {
 			t.line("{ fgo_color = %s; return; }", t.expr(s.Results[0]))
 			return
 		}
@@ -814,8 +1267,11 @@ func (t *text) ret(s *Return) {
 			t.decl(&Var{Name: vary, Type: g.Varying}, t.expr(s.Results[1]))
 		}
 		switch t.lang {
-		case langGLSL:
+		case langGLSL, langGLSLES:
 			t.line("gl_Position = %s;", pos)
+			// GPU functions return z in [0, w]; OpenGL's clip space has
+			// it in [-w, w].
+			t.line("gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;")
 			if g.Varying != nil {
 				for i, fl := range g.Varying.Fields {
 					t.line("fgo_vary%d = %s.%s;", i, vary, fl.Name)
@@ -909,7 +1365,7 @@ func (t *text) constant(ty *Type, v constant.Value) string {
 		if !strings.ContainsAny(s, ".e") {
 			s += ".0"
 		}
-		if t.lang != langGLSL {
+		if !t.isGLSL() {
 			s += "f"
 		}
 		if f < 0 {
@@ -931,13 +1387,15 @@ var components = [...]string{"x", "y", "z", "w"}
 
 func (t *text) builtin(name string) string {
 	switch t.lang {
-	case langGLSL:
+	case langGLSL, langGLSLES:
 		return map[string]string{
 			"GlobalInvocationID": "gl_GlobalInvocationID",
 			"LocalInvocationID":  "gl_LocalInvocationID",
 			"WorkgroupID":        "gl_WorkGroupID",
 			"VertexIndex":        "uint(gl_VertexID)",
+			"InstanceIndex":      "uint(gl_InstanceID)",
 			"FragCoord":          "gl_FragCoord",
+			"FrontFacing":        "gl_FrontFacing",
 		}[name]
 	}
 	return map[string]string{
@@ -945,7 +1403,9 @@ func (t *text) builtin(name string) string {
 		"LocalInvocationID":  "fgo_lid",
 		"WorkgroupID":        "fgo_wid",
 		"VertexIndex":        "fgo_vid",
+		"InstanceIndex":      "fgo_iid",
 		"FragCoord":          "fgo_in.position",
+		"FrontFacing":        "fgo_ff",
 	}[name]
 }
 
@@ -973,12 +1433,19 @@ func (t *text) expr(e Expr) string {
 		op := map[syntax.Operator]string{syntax.Sub: "-", syntax.Not: "!", syntax.Xor: "~"}[e.Op]
 		return "(" + op + t.expr(e.X) + ")"
 	case *Binary:
+		if name := t.intOpName(e); name != "" {
+			return t.intOp(name, e)
+		}
 		x, y := t.expr(e.X), t.expr(e.Y)
 		if e.Op == syntax.AndNot {
 			return fmt.Sprintf("(%s & ~%s)", x, y)
 		}
-		if (e.Op == syntax.Shl || e.Op == syntax.Shr) && t.lang == langWGSL && e.Y.Type().Kind != KUint {
-			y = "u32(" + y + ")"
+		if (e.Op == syntax.Shl || e.Op == syntax.Shr) && t.lang == langWGSL && e.Y.Type().Scalar().Kind != KUint {
+			if yt := e.Y.Type(); yt.Kind == KVec {
+				y = t.conv(&Type{Kind: KVec, Elem: tUint, N: yt.N}, y) // WGSL shift counts are unsigned
+			} else {
+				y = "u32(" + y + ")"
+			}
 		}
 		return fmt.Sprintf("(%s %s %s)", x, opText[e.Op], y)
 	case *Conv:
@@ -986,6 +1453,12 @@ func (t *text) expr(e Expr) string {
 			return t.clConv(e.T, e.X.Type(), t.expr(e.X))
 		}
 		return t.conv(e.T, t.expr(e.X))
+	case *Swizzle:
+		var parts string
+		for _, i := range e.Parts {
+			parts += components[i]
+		}
+		return "(" + t.expr(e.X) + ")." + parts
 	case *FieldOf:
 		if t.lang == langCL {
 			return t.clRead(e)
@@ -1004,7 +1477,7 @@ func (t *text) expr(e Expr) string {
 			name := resName(r.V)
 			idx := t.expr(e.I)
 			switch {
-			case t.lang == langGLSL:
+			case t.isGLSL():
 				return fmt.Sprintf("%s.data[%s]", name, idx)
 			case t.lang == langWGSL && t.atomic[r.V]:
 				return fmt.Sprintf("atomicLoad(&%s[%s])", name, idx)
@@ -1056,10 +1529,9 @@ func (t *text) intrinsic(e *Intrinsic) string {
 				return a[0]
 			}
 			return fmt.Sprintf("as_%s(abs(%s))", t.typ(e.T), a[0])
-		case "Mat4.MulVec":
-			return fmt.Sprintf("fgo_mat4_mulvec(%s, %s)", a[0], a[1])
-		case "Mat4.Mul":
-			return fmt.Sprintf("fgo_mat4_mul(%s, %s)", a[0], a[1])
+		case "Mat.MulVec", "Mat.Mul", "Transpose", "Determinant", "Inverse":
+			i := map[string]int{"Mat.MulVec": 1, "Mat.Mul": 2, "Transpose": 3, "Determinant": 4, "Inverse": 5}[e.Name]
+			return fmt.Sprintf("%s(%s)", matNames(e.Args[0].Type().N)[i], strings.Join(a, ", "))
 		case "AtomicAdd":
 			return fmt.Sprintf("atomic_add(&%s[%s], %s)", resName(e.Args[0].(*Ref).V), a[1], a[2])
 		}
@@ -1077,14 +1549,14 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			a[2] = fmt.Sprintf("%s(%s)", t.typ(e.T), a[2]) // MSL's mix takes no scalar t for vectors
 		}
 	case "Atan2":
-		if t.lang == langGLSL {
+		if t.isGLSL() {
 			return fmt.Sprintf("atan(%s, %s)", a[0], a[1])
 		}
 	case "InverseSqrt":
 		switch t.lang {
 		case langWGSL:
 			return fmt.Sprintf("inverseSqrt(%s)", a[0])
-		case langGLSL:
+		case langGLSL, langGLSLES:
 			return fmt.Sprintf("inversesqrt(%s)", a[0])
 		}
 		return fmt.Sprintf("rsqrt(%s)", a[0])
@@ -1092,7 +1564,7 @@ func (t *text) intrinsic(e *Intrinsic) string {
 		switch t.lang {
 		case langWGSL:
 			return fmt.Sprintf("round(%s)", a[0]) // rounds halves to even
-		case langGLSL:
+		case langGLSL, langGLSLES:
 			return fmt.Sprintf("roundEven(%s)", a[0])
 		}
 		return fmt.Sprintf("rint(%s)", a[0])
@@ -1101,7 +1573,7 @@ func (t *text) intrinsic(e *Intrinsic) string {
 		switch t.lang {
 		case langWGSL:
 			return fmt.Sprintf("bitcast<%s>(%s)", to, a[0])
-		case langGLSL:
+		case langGLSL, langGLSLES:
 			if e.Name == "Float32bits" {
 				return fmt.Sprintf("floatBitsToUint(%s)", a[0])
 			}
@@ -1114,13 +1586,30 @@ func (t *text) intrinsic(e *Intrinsic) string {
 	switch e.Name {
 	case "Sqrt", "Abs", "Floor", "Ceil", "Trunc", "Fract", "Sign", "Sin", "Cos", "Tan", "Asin", "Acos", "Atan",
 		"Atan2", "Sinh", "Cosh", "Tanh", "Exp", "Exp2", "Log", "Log2", "Pow", "Mod", "Step", "Min", "Max",
-		"Clamp", "Mix", "Length", "Normalize", "Cross", "Distance", "Reflect":
+		"Clamp", "Mix", "Length", "Normalize", "Cross", "Distance", "Reflect", "Transpose", "Determinant":
 		return fmt.Sprintf("%s(%s)", strings.ToLower(e.Name), strings.Join(a, ", "))
+	case "Splat":
+		if t.lang == langCL {
+			return fmt.Sprintf("((%s)(%s))", t.typ(e.T), a[0])
+		}
+		return t.conv(e.T, a[0])
+	case "Inverse":
+		if t.isGLSL() {
+			return fmt.Sprintf("inverse(%s)", a[0])
+		}
+		return fmt.Sprintf("%s(%s)", matNames(e.T.N)[5], a[0])
 	case "Vec.Add":
 		return fmt.Sprintf("(%s + %s)", a[0], a[1])
 	case "Vec.Sub":
 		return fmt.Sprintf("(%s - %s)", a[0], a[1])
-	case "Vec.Mul", "Vec.Scale", "Mat4.MulVec", "Mat4.Mul":
+	case "Mat.MulVec":
+		if t.lang == langMSL {
+			// A Vec3 struct field is a packed_float3, which MSL does
+			// not multiply by a matrix.
+			a[1] = t.typ(e.Args[1].Type()) + "(" + a[1] + ")"
+		}
+		return fmt.Sprintf("(%s * %s)", a[0], a[1])
+	case "Vec.Mul", "Vec.Scale", "Mat.Mul":
 		return fmt.Sprintf("(%s * %s)", a[0], a[1])
 	case "Vec.Div":
 		return fmt.Sprintf("(%s / %s)", a[0], a[1])
@@ -1146,18 +1635,290 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			return fmt.Sprintf("atomicAdd(%s.data[%s], %s)", buf, a[1], a[2])
 		}
 		return fmt.Sprintf("atomicAdd(&%s[%s], %s)", buf, a[1], a[2])
+	case "Dpdx", "Dpdy", "Fwidth":
+		names := map[lang][3]string{
+			langMSL:  {"dfdx", "dfdy", "fwidth"},
+			langWGSL: {"dpdx", "dpdy", "fwidth"},
+		}[t.lang]
+		if t.isGLSL() {
+			names = [3]string{"dFdx", "dFdy", "fwidth"}
+		}
+		fn := names[map[string]int{"Dpdx": 0, "Dpdy": 1, "Fwidth": 2}[e.Name]]
+		if e.Name == "Dpdy" && t.isGLSL() {
+			// OpenGL's window y axis points up; the others' points down.
+			return fmt.Sprintf("(-%s(%s))", fn, a[0])
+		}
+		return fmt.Sprintf("%s(%s)", fn, a[0])
 	case "Sample":
-		tex := resName(e.Args[0].(*Ref).V)
+		tex := t.texName(e.Args[0].(*Ref).V)
 		samp := resName(e.Args[1].(*Ref).V)
 		switch t.lang {
 		case langMSL:
 			return fmt.Sprintf("%s.sample(%s, %s)", tex, samp, a[2])
-		case langGLSL:
+		case langGLSL, langGLSLES:
 			return fmt.Sprintf("texture(%s, %s)", tex, a[2])
 		}
 		return fmt.Sprintf("textureSample(%s, %s, %s)", tex, samp, a[2])
+	case "SampleLevel":
+		tex := t.texName(e.Args[0].(*Ref).V)
+		samp := resName(e.Args[1].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			return fmt.Sprintf("%s.sample(%s, %s, level(%s))", tex, samp, a[2], a[3])
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("textureLod(%s, %s, %s)", tex, a[2], a[3])
+		case langCL:
+			// OpenCL C 1.2 images have no mip levels: read level 0,
+			// the only level NewTexture2D makes.
+			return fmt.Sprintf("read_imagef(%s, %s, %s)", tex, samp, a[2])
+		}
+		return fmt.Sprintf("textureSampleLevel(%s, %s, %s, %s)", tex, samp, a[2], a[3])
+	case "SampleGrad":
+		tex := t.texName(e.Args[0].(*Ref).V)
+		samp := resName(e.Args[1].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			return fmt.Sprintf("%s.sample(%s, %s, gradient2d(%s, %s))", tex, samp, a[2], a[3], a[4])
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("textureGrad(%s, %s, %s, %s)", tex, a[2], a[3], a[4])
+		case langCL:
+			return fmt.Sprintf("read_imagef(%s, %s, %s)", tex, samp, a[2])
+		}
+		return fmt.Sprintf("textureSampleGrad(%s, %s, %s, %s, %s)", tex, samp, a[2], a[3], a[4])
+	case "Load":
+		tex := t.texName(e.Args[0].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			return fmt.Sprintf("%s.read(uint2(%s), uint(%s))", tex, a[1], a[2])
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("texelFetch(%s, %s, %s)", tex, a[1], a[2])
+		case langCL:
+			return fmt.Sprintf("read_imagef(%s, %s)", tex, a[1])
+		}
+		return fmt.Sprintf("textureLoad(%s, %s, %s)", tex, a[1], a[2])
+	case "TextureSize":
+		tex := t.texName(e.Args[0].(*Ref).V)
+		switch t.lang {
+		case langMSL:
+			return fmt.Sprintf("int2(int(%s.get_width(uint(%s))), int(%s.get_height(uint(%s))))", tex, a[1], tex, a[1])
+		case langGLSL, langGLSLES:
+			return fmt.Sprintf("textureSize(%s, %s)", tex, a[1])
+		case langCL:
+			return fmt.Sprintf("(int2)(get_image_width(%s), get_image_height(%s))", tex, tex)
+		}
+		return fmt.Sprintf("vec2<i32>(textureDimensions(%s, %s))", tex, a[1])
+	}
+	if strings.HasPrefix(e.Name, "Tex.") {
+		return t.texRead(e, a)
 	}
 	return "?"
+}
+
+// texRead returns a read of a texture other than a Texture2D: the
+// intrinsic e, whose arguments are a.
+func (t *text) texRead(e *Intrinsic, a []string) string {
+	for i, arg := range e.Args {
+		switch arg.Type().Kind {
+		case KTexture:
+			a[i] = t.texName(arg.(*Ref).V)
+		case KSampler:
+			a[i] = resName(arg.(*Ref).V)
+		}
+	}
+	dim := e.Args[0].Type().Dim()
+	tex := a[0]
+	op := strings.TrimPrefix(e.Name, "Tex.")
+	switch t.lang {
+	case langWGSL:
+		switch op {
+		case "Sample", "SampleCompare", "SampleCompareLevel":
+			// textureSample(t, s, coords[, layer][, ref]), the same
+			// order as the Go arguments.
+			return fmt.Sprintf("texture%s(%s)", op, strings.Join(a, ", "))
+		case "SampleLevel":
+			return fmt.Sprintf("textureSampleLevel(%s)", strings.Join(a, ", "))
+		case "Load":
+			return fmt.Sprintf("textureLoad(%s)", strings.Join(a, ", "))
+		case "Dimensions":
+			return fmt.Sprintf("%s(textureDimensions(%s, %s))", t.typ(e.T), tex, a[1])
+		case "Layers":
+			return fmt.Sprintf("i32(textureNumLayers(%s))", tex)
+		}
+	case langMSL:
+		switch op {
+		case "Sample":
+			if dim == Tex2DArray {
+				return fmt.Sprintf("%s.sample(%s, %s, uint(%s))", tex, a[1], a[2], a[3])
+			}
+			return fmt.Sprintf("%s.sample(%s, %s)", tex, a[1], a[2])
+		case "SampleLevel":
+			switch dim {
+			case Tex2DArray:
+				return fmt.Sprintf("%s.sample(%s, %s, uint(%s), level(%s))", tex, a[1], a[2], a[3], a[4])
+			case TexDepth2D:
+				return fmt.Sprintf("%s.sample(%s, %s, level(float(%s)))", tex, a[1], a[2], a[3])
+			}
+			return fmt.Sprintf("%s.sample(%s, %s, level(%s))", tex, a[1], a[2], a[3])
+		case "SampleCompare":
+			return fmt.Sprintf("%s.sample_compare(%s, %s, %s)", tex, a[1], a[2], a[3])
+		case "SampleCompareLevel":
+			return fmt.Sprintf("%s.sample_compare(%s, %s, %s, level(0))", tex, a[1], a[2], a[3])
+		case "Load":
+			switch dim {
+			case Tex2DArray:
+				return fmt.Sprintf("%s.read(uint2(%s), uint(%s), uint(%s))", tex, a[1], a[2], a[3])
+			case Tex3D:
+				return fmt.Sprintf("%s.read(uint3(%s), uint(%s))", tex, a[1], a[2])
+			}
+			return fmt.Sprintf("%s.read(uint2(%s), uint(%s))", tex, a[1], a[2])
+		case "Dimensions":
+			lod := fmt.Sprintf("uint(%s)", a[1])
+			if dim == Tex3D {
+				return fmt.Sprintf("int3(int(%[1]s.get_width(%[2]s)), int(%[1]s.get_height(%[2]s)), int(%[1]s.get_depth(%[2]s)))", tex, lod)
+			}
+			return fmt.Sprintf("int2(int(%[1]s.get_width(%[2]s)), int(%[1]s.get_height(%[2]s)))", tex, lod)
+		case "Layers":
+			return fmt.Sprintf("int(%s.get_array_size())", tex)
+		}
+	case langGLSL, langGLSLES:
+		// OpenGL binds samplers to texture units, so the sampler
+		// arguments are not passed. A texture array's layer is a float
+		// coordinate, and so is a shadow sampler's reference value.
+		coord := func() string {
+			switch {
+			case dim == Tex2DArray:
+				return fmt.Sprintf("vec3(%s, float(%s))", a[2], a[3])
+			case op == "SampleCompare" || op == "SampleCompareLevel":
+				return fmt.Sprintf("vec3(%s, %s)", a[2], a[3])
+			}
+			return a[2]
+		}
+		depth := ""
+		if dim == TexDepth2D {
+			depth = ".x"
+		}
+		switch op {
+		case "Sample":
+			return fmt.Sprintf("texture(%s, %s)%s", tex, coord(), depth)
+		case "SampleCompare":
+			return fmt.Sprintf("texture(%s, %s)", tex, coord())
+		case "SampleCompareLevel":
+			return fmt.Sprintf("textureLod(%s, %s, 0.0)", tex, coord())
+		case "SampleLevel":
+			level := a[len(a)-1]
+			if dim == TexDepth2D {
+				level = "float(" + level + ")"
+			}
+			return fmt.Sprintf("textureLod(%s, %s, %s)%s", tex, coord(), level, depth)
+		case "Load":
+			if dim == Tex2DArray {
+				return fmt.Sprintf("texelFetch(%s, ivec3(%s, %s), %s)", tex, a[1], a[2], a[3])
+			}
+			return fmt.Sprintf("texelFetch(%s, %s, %s)%s", tex, a[1], a[2], depth)
+		case "Dimensions":
+			if dim == Tex2DArray {
+				return fmt.Sprintf("textureSize(%s, %s).xy", tex, a[1])
+			}
+			return fmt.Sprintf("textureSize(%s, %s)", tex, a[1])
+		case "Layers":
+			return fmt.Sprintf("textureSize(%s, 0).z", tex)
+		}
+	}
+	return "?"
+}
+
+// flat returns the qualifier that keeps varying i of f from being
+// interpolated, or "" when it is interpolated. MSL qualifies only the
+// fragment shader's input.
+func (t *text) flat(f *Func, i int) string {
+	if !f.Flat[i] {
+		return ""
+	}
+	switch t.lang {
+	case langGLSL, langGLSLES:
+		return "flat "
+	case langWGSL:
+		return "@interpolate(flat) "
+	case langMSL:
+		if f.Stage == Fragment {
+			return ", flat"
+		}
+	}
+	return ""
+}
+
+// colorOutputs declares a GLSL or GLSL ES fragment shader's color
+// outputs: fgo_color, or fgo_colorN for each color of its Output struct.
+func (t *text) colorOutputs() {
+	f := t.f
+	if f.Stage != Fragment {
+		return
+	}
+	if f.Output == nil {
+		t.line("layout(location = 0) out vec4 fgo_color;")
+		return
+	}
+	for i := range f.Output.Fields {
+		if n := f.colorLocation(i); n >= 0 {
+			t.line("layout(location = %d) out vec4 fgo_color%d;", n, n)
+		}
+	}
+}
+
+// outputStruct declares fgo_fout, the outputs of a fragment shader that
+// returns a struct, in WGSL or MSL.
+func (t *text) outputStruct(f *Func) {
+	if f.Stage != Fragment || f.Output == nil {
+		return
+	}
+	t.line("struct fgo_fout {")
+	for i := range f.Output.Fields {
+		n := f.colorLocation(i)
+		switch {
+		case t.lang == langWGSL && n < 0:
+			t.line("    @builtin(frag_depth) out%d: f32,", i)
+		case t.lang == langWGSL:
+			t.line("    @location(%d) out%d: vec4<f32>,", n, i)
+		case n < 0:
+			t.line("    float out%d [[depth(any)]];", i)
+		default:
+			t.line("    float4 out%d [[color(%d)]];", i, n)
+		}
+	}
+	t.line("};")
+}
+
+// fragmentReturn returns res, of g's Output type, from the fragment
+// shader g.
+func (t *text) fragmentReturn(g *Func, res Expr) {
+	t.line("{")
+	t.indent++
+	t.tmp++
+	out := fmt.Sprintf("fgo_ret%d", t.tmp)
+	t.decl(&Var{Name: out, Type: g.Output}, t.expr(res))
+	switch t.lang {
+	case langGLSL, langGLSLES:
+		for i, fl := range g.Output.Fields {
+			if n := g.colorLocation(i); n >= 0 {
+				t.line("fgo_color%d = %s.%s;", n, out, fl.Name)
+			} else {
+				t.line("gl_FragDepth = %s.%s;", out, fl.Name)
+			}
+		}
+		t.line("return;")
+	default:
+		if t.lang == langWGSL {
+			t.line("var fgo_out: fgo_fout;")
+		} else {
+			t.line("fgo_fout fgo_out;")
+		}
+		for i, fl := range g.Output.Fields {
+			t.line("fgo_out.out%d = %s.%s;", i, out, fl.Name)
+		}
+		t.line("return fgo_out;")
+	}
+	t.indent--
+	t.line("}")
 }
 
 // mathHelper returns the name of the function this backend defines for
@@ -1169,7 +1930,7 @@ func (t *text) mathHelper(e *Intrinsic) string {
 	switch e.Name {
 	case "Smoothstep":
 	case "Mod": // WGSL's %, MSL's fmod and OpenCL C's fmod truncate
-		if t.lang == langGLSL {
+		if t.isGLSL() {
 			return ""
 		}
 	case "Fract", "Reflect": // OpenCL C's fract also returns the floor; it has no reflect

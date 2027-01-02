@@ -31,16 +31,29 @@ import (
 // variables live in .shared memory with the same layout. Helper
 // functions are .func with their arguments and result passed as .param
 // byte arrays in the same layout, followed by the global address and
-// length of each entry point buffer the helper uses.
+// length of each entry point buffer the helper uses, then the texture
+// objects it uses.
+//
+// Textures are CUDA texture objects (cudaTextureObject_t), which hold a
+// sampler's state as well as the texels: the entry point takes one .u64
+// texture object per texture and sampler pair that SampleLevel or
+// SampleGrad reads with, and one per texture that Load or TextureSize
+// reads, with point filtering at unnormalized coordinates and a zero
+// border, after the buffers and before the parameter block. PTXTextures
+// lists them in order.
 func PTX(f *Func) string {
 	if f.Stage != Kernel {
 		return ""
 	}
-	p := &ptx{f: f, helperBufs: map[*Func][]*Var{}}
+	p := &ptx{f: f, helperBufs: map[*Func][]*Var{}, helperTexs: map[*Func][]int{}, texIdx: map[ptxTex]int{}}
+	for i, tx := range ptxTextures(f) {
+		p.texIdx[tx] = i
+	}
 	// Helpers come callees first, so each callee's buffers are known
 	// before its callers'.
 	for _, h := range f.Helpers {
 		p.helperBufs[h] = helperBuffers(h, p.helperBufs)
+		p.helperTexs[h] = p.helperTextures(h)
 	}
 	p.line(".version 7.0")
 	p.line(".target sm_52")
@@ -117,6 +130,15 @@ type ptx struct {
 	// global address and length as extra parameters.
 	helperBufs map[*Func][]*Var
 	locals     []string
+
+	// texIdx numbers the entry point's texture objects (see PTX), and
+	// helperTexs holds those each helper uses, directly or through its
+	// callees, in order; a helper takes each as an extra parameter.
+	// texRegs holds the register with each texture object in the
+	// function being emitted.
+	texIdx     map[ptxTex]int
+	helperTexs map[*Func][]int
+	texRegs    map[int]string
 	loops      [][2]string // innermost last: continue label, break label
 }
 
@@ -159,7 +181,7 @@ func scalars(t *Type) []*Type {
 	case KVec:
 		return repeat(t.Elem, t.N)
 	case KMat:
-		return repeat(tFloat, 16)
+		return repeat(tFloat, t.N*t.N)
 	case KArray:
 		var out []*Type
 		for range t.N {
@@ -195,8 +217,10 @@ func offsets(t *Type) []int {
 		return out
 	case KMat:
 		var out []int
-		for i := range 16 {
-			out = append(out, 4*i)
+		for c := range t.N {
+			for r := range t.N {
+				out = append(out, c*stride(t.Elem)+4*r)
+			}
 		}
 		return out
 	case KArray:
@@ -221,15 +245,9 @@ func offsets(t *Type) []int {
 	return []int{0}
 }
 
-// elemOf returns the element type of an indexable value type.
-func elemOf(t *Type) *Type {
-	if t.Kind == KMat {
-		return vec4f
-	}
-	return t.Elem
-}
-
-var vec4f = &Type{Kind: KVec, Elem: tFloat, N: 4}
+// elemOf returns the element type of an indexable value type: for a
+// matrix, its column type.
+func elemOf(t *Type) *Type { return t.Elem }
 
 // part returns the first component and the component count of t's
 // field or vector component i.
@@ -419,12 +437,16 @@ func (p *ptx) function(g *Func) {
 	p.vars = map[*Var]*ptxVar{}
 	p.bufs = map[*Var]string{}
 	p.lens = map[*Var]string{}
+	p.texRegs = map[int]string{}
 	p.locals = nil
 
 	var header string
 	if g.Entry {
 		var params []string
 		for _, r := range g.Resources {
+			if r.Kind != RBuffer {
+				continue
+			}
 			name := fmt.Sprintf("fgo_buf%d", r.Binding)
 			params = append(params, "\t.param .u64 "+name)
 			a := p.reg(ptxB64)
@@ -432,6 +454,11 @@ func (p *ptx) function(g *Func) {
 			ga := p.reg(ptxB64)
 			p.ins("cvta.to.global.u64 %s, %s", ga, a)
 			p.bufs[r.Var] = ga
+		}
+		for i := range len(p.texIdx) {
+			params = append(params, fmt.Sprintf("\t.param .u64 fgo_tex%d", i))
+			p.texRegs[i] = p.reg(ptxB64)
+			p.ins("ld.param.u64 %s, [fgo_tex%d]", p.texRegs[i], i)
 		}
 		if pr := g.Params_; pr != nil {
 			params = append(params, "\t"+paramDecl("fgo_params", pr.Type))
@@ -462,6 +489,9 @@ func (p *ptx) function(g *Func) {
 			b := v.Res.Binding
 			params = append(params, fmt.Sprintf(".param .u64 fgo_buf%d", b), fmt.Sprintf(".param .b32 fgo_len%d", b))
 		}
+		for _, i := range p.helperTexs[g] {
+			params = append(params, fmt.Sprintf(".param .u64 fgo_tex%d", i))
+		}
 		header = fmt.Sprintf(".func %s%s(%s)", res, g.Name, strings.Join(params, ", "))
 		for i, v := range g.Params {
 			p.declare(v, p.load(ptxLoc{space: "param", base: fmt.Sprintf("fgo_arg%d", i)}, v.Type))
@@ -473,6 +503,10 @@ func (p *ptx) function(g *Func) {
 			n := p.reg(ptxB32)
 			p.ins("ld.param.u32 %s, [fgo_len%d]", n, v.Res.Binding)
 			p.lens[v] = n
+		}
+		for _, i := range p.helperTexs[g] {
+			p.texRegs[i] = p.reg(ptxB64)
+			p.ins("ld.param.u64 %s, [fgo_tex%d]", p.texRegs[i], i)
 		}
 	}
 	p.stmts(g.Body)
@@ -656,21 +690,48 @@ func (p *ptx) expr(e Expr) []string {
 	case *Builtin:
 		return p.builtin(e.Name)
 	case *Unary:
-		x := p.expr(e.X)[0]
-		r := p.reg(classOf(e.Type()))
-		switch e.Op {
-		case syntax.Sub:
-			p.ins("neg.%s %s, %s", suffix(e.Type()), r, x)
-		case syntax.Not:
-			p.ins("not.pred %s, %s", r, x)
-		case syntax.Xor:
-			p.ins("not.b32 %s, %s", r, x)
+		// A vector's components are separate registers.
+		st := e.Type().Scalar()
+		var out []string
+		for _, x := range p.expr(e.X) {
+			r := p.reg(classOf(st))
+			switch e.Op {
+			case syntax.Sub:
+				p.ins("neg.%s %s, %s", suffix(st), r, x)
+			case syntax.Not:
+				p.ins("not.pred %s, %s", r, x)
+			case syntax.Xor:
+				p.ins("not.b32 %s, %s", r, x)
+			}
+			out = append(out, r)
 		}
-		return []string{r}
+		return out
 	case *Binary:
+		if e.T.Kind == KVec {
+			xs, ys := p.expr(e.X), p.expr(e.Y)
+			var out []string
+			for i := range xs {
+				out = append(out, p.arith(e.Op, e.T.Elem, xs[i], ys[i]))
+			}
+			return out
+		}
 		return []string{p.binary(e)}
 	case *Conv:
+		if e.T.Kind == KVec {
+			var out []string
+			for _, x := range p.expr(e.X) {
+				out = append(out, p.conv(e.T.Elem, e.X.Type().Elem, x))
+			}
+			return out
+		}
 		return []string{p.conv(e.T, e.X.Type(), p.expr(e.X)[0])}
+	case *Swizzle:
+		x := p.expr(e.X)
+		var out []string
+		for _, i := range e.Parts {
+			out = append(out, x[i])
+		}
+		return out
 	case *FieldOf:
 		if l, ok := p.loc(e); ok {
 			return p.load(l, e.T)
@@ -802,6 +863,8 @@ func (p *ptx) arith(op syntax.Operator, t *Type, x, y string) string {
 		// Counts of 32 or more give 0, as in Go.
 		p.ins("shl.b32 %s, %s, %s", r, x, y)
 	case syntax.Shr:
+		// Counts of 32 or more give 0, or -1 for a negative signed x, as
+		// in Go. rem above takes the sign of x, as in Go, too.
 		p.ins("shr.%s %s, %s, %s", s, r, x, y)
 	default:
 		panic(fmt.Sprintf("fgogpu: unexpected operator %v", op))
@@ -853,6 +916,11 @@ func (p *ptx) call(e *Call) []string {
 		p.ins("st.param.u32 [fgo_clen%d], %s", b, lens[i])
 		names = append(names, fmt.Sprintf("fgo_cbuf%d", b), fmt.Sprintf("fgo_clen%d", b))
 	}
+	for _, i := range p.helperTexs[e.Fn] {
+		p.ins(".param .u64 fgo_ctex%d", i)
+		p.ins("st.param.u64 [fgo_ctex%d], %s", i, p.texRegs[i])
+		names = append(names, fmt.Sprintf("fgo_ctex%d", i))
+	}
 	var out []string
 	if e.Fn.Result != nil {
 		p.ins("%s", paramDecl("fgo_cret", e.Fn.Result))
@@ -903,9 +971,150 @@ func helperBuffers(h *Func, done map[*Func][]*Var) []*Var {
 	return out
 }
 
+// ptxTex is one of the kernel's texture objects: the texture tex read
+// with the state of the sampler samp, or, when samp is nil, with point
+// filtering at unnormalized coordinates and a zero border, for Load and
+// TextureSize.
+type ptxTex struct{ tex, samp *Var }
+
+// ptxTextures returns the texture objects the PTX of the kernel f takes,
+// in order: by texture binding, each texture's point-filtered object
+// first, then its pairs by sampler binding.
+func ptxTextures(f *Func) []ptxTex {
+	used := map[ptxTex]bool{}
+	for _, g := range append(append([]*Func(nil), f.Helpers...), f) {
+		walkFunc(g, func(e Expr) {
+			if tx, ok := texUse(e); ok {
+				used[tx] = true
+			}
+		})
+	}
+	var out []ptxTex
+	for tx := range used {
+		out = append(out, tx)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.tex != b.tex {
+			return a.tex.Res.Binding < b.tex.Res.Binding
+		}
+		if a.samp == nil || b.samp == nil {
+			return a.samp == nil && b.samp != nil
+		}
+		return a.samp.Res.Binding < b.samp.Res.Binding
+	})
+	return out
+}
+
+// PTXTextures describes the texture objects the PTX of the kernel f
+// takes, in order, for the CUDA device: "t,s" for each, with the
+// binding of its texture and of its sampler (-1 for the point-filtered
+// object), separated by semicolons.
+func PTXTextures(f *Func) string {
+	var out []string
+	for _, tx := range ptxTextures(f) {
+		s := -1
+		if tx.samp != nil {
+			s = tx.samp.Res.Binding
+		}
+		out = append(out, fmt.Sprintf("%d,%d", tx.tex.Res.Binding, s))
+	}
+	return strings.Join(out, ";")
+}
+
+// texUse returns the texture object e reads, if it reads a texture.
+func texUse(e Expr) (ptxTex, bool) {
+	in, ok := e.(*Intrinsic)
+	if !ok {
+		return ptxTex{}, false
+	}
+	switch in.Name {
+	case "Sample", "SampleLevel", "SampleGrad":
+		return ptxTex{in.Args[0].(*Ref).V, in.Args[1].(*Ref).V}, true
+	case "Load", "TextureSize":
+		return ptxTex{tex: in.Args[0].(*Ref).V}, true
+	}
+	return ptxTex{}, false
+}
+
+// helperTextures returns the texture objects the helper h uses, directly
+// or through its callees, in order.
+func (p *ptx) helperTextures(h *Func) []int {
+	seen := map[int]bool{}
+	walkFunc(h, func(e Expr) {
+		if tx, ok := texUse(e); ok {
+			seen[p.texIdx[tx]] = true
+		}
+		if c, ok := e.(*Call); ok {
+			for _, i := range p.helperTexs[c.Fn] {
+				seen[i] = true
+			}
+		}
+	})
+	var out []int
+	for i := range seen {
+		out = append(out, i)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// texture reads a texture: the intrinsic e is SampleLevel, SampleGrad,
+// Load or TextureSize.
+func (p *ptx) texture(e *Intrinsic) []string {
+	tx, _ := texUse(e)
+	obj := p.texRegs[p.texIdx[tx]]
+	if e.Name == "TextureSize" {
+		// Textures made by NewTexture2D have only level 0.
+		w, h := p.reg(ptxB32), p.reg(ptxB32)
+		p.ins("txq.width.b32 %s, [%s]", w, obj)
+		p.ins("txq.height.b32 %s, [%s]", h, obj)
+		return []string{w, h}
+	}
+	var u, v string
+	lod := p.scalarConst(tFloat, constant.MakeInt64(0))
+	switch e.Name {
+	case "Load":
+		// The object has unnormalized coordinates: texel (x, y) is
+		// centered at (x+0.5, y+0.5). Outside the texture, its border
+		// reads zero, as on the CPU device.
+		xy := p.expr(e.Args[1])
+		half := p.scalarConst(tFloat, constant.MakeFloat64(0.5))
+		var c [2]string
+		for i := range c {
+			f := p.reg(ptxF32)
+			p.ins("cvt.rn.f32.s32 %s, %s", f, xy[i])
+			c[i] = p.reg(ptxF32)
+			p.ins("add.f32 %s, %s, %s", c[i], f, half)
+		}
+		u, v = c[0], c[1]
+	default:
+		uv := p.expr(e.Args[2])
+		u, v = uv[0], uv[1]
+		if e.Name == "SampleLevel" {
+			lod = p.expr(e.Args[3])[0]
+		} else {
+			// Textures made by NewTexture2D have only level 0, so the
+			// gradients do not change which level is read.
+			p.expr(e.Args[3])
+			p.expr(e.Args[4])
+		}
+	}
+	out := []string{p.reg(ptxF32), p.reg(ptxF32), p.reg(ptxF32), p.reg(ptxF32)}
+	if e.Name == "Load" {
+		p.ins("tex.2d.v4.f32.f32 {%s}, [%s, {%s, %s}]", strings.Join(out, ", "), obj, u, v)
+	} else {
+		p.ins("tex.level.2d.v4.f32.f32 {%s}, [%s, {%s, %s}], %s", strings.Join(out, ", "), obj, u, v, lod)
+	}
+	return out
+}
+
 // Intrinsics.
 
 func (p *ptx) intrinsic(e *Intrinsic) []string {
+	if _, ok := texUse(e); ok {
+		return p.texture(e)
+	}
 	if e.Name == "Barrier" {
 		p.ins("bar.sync 0")
 		return nil
@@ -973,6 +1182,8 @@ func (p *ptx) intrinsic(e *Intrinsic) []string {
 			out = append(out, p.arith(syntax.Sub, tFloat, x, y))
 		}
 		return out
+	case "Splat":
+		return repeatReg(args[0][0], e.T.N)
 	case "Vec.Add", "Vec.Sub", "Vec.Mul", "Vec.Div":
 		op := map[string]syntax.Operator{"Vec.Add": syntax.Add, "Vec.Sub": syntax.Sub, "Vec.Mul": syntax.Mul, "Vec.Div": syntax.Div}[e.Name]
 		var out []string
@@ -988,12 +1199,39 @@ func (p *ptx) intrinsic(e *Intrinsic) []string {
 		return out
 	case "Vec.Dot":
 		return []string{p.dot(st, args[0], args[1])}
-	case "Mat4.MulVec":
+	case "Mat.MulVec":
 		return p.mulVec(args[0], args[1])
-	case "Mat4.Mul":
+	case "Mat.Mul":
+		n := e.T.N
 		var out []string
-		for c := range 4 {
-			out = append(out, p.mulVec(args[0], args[1][4*c:4*c+4])...)
+		for c := range n {
+			out = append(out, p.mulVec(args[0], args[1][n*c:n*c+n])...)
+		}
+		return out
+	case "Transpose":
+		n := e.T.N
+		var out []string
+		for c := range n {
+			for r := range n {
+				out = append(out, args[0][n*r+c])
+			}
+		}
+		return out
+	case "Determinant", "Inverse":
+		n := e.Args[0].Type().N
+		m := make([][]string, n)
+		for c := range m {
+			m[c] = args[0][n*c : n*c+n]
+		}
+		x := newMatExpander(m, func(op syntax.Operator, a, b string) string { return p.arith(op, tFloat, a, b) })
+		if e.Name == "Determinant" {
+			return []string{x.determinant()}
+		}
+		one := p.scalarConst(tFloat, constant.MakeInt64(1))
+		minusOne := p.scalarConst(tFloat, constant.MakeInt64(-1))
+		var out []string
+		for _, col := range x.inverse(one, minusOne) {
+			out = append(out, col...)
 		}
 		return out
 	}
@@ -1118,6 +1356,14 @@ func (p *ptx) atan2(y, x string) string {
 	return out
 }
 
+func repeatReg(r string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = r
+	}
+	return out
+}
+
 func (p *ptx) unaryFloat(name, x string) string {
 	r := p.reg(ptxF32)
 	switch name {
@@ -1170,11 +1416,12 @@ func (p *ptx) dot(t *Type, a, b []string) string {
 // mulVec multiplies the matrix m, whose components are its columns in
 // order, by the vector v.
 func (p *ptx) mulVec(m, v []string) []string {
+	n := len(v)
 	var out []string
-	for row := range 4 {
+	for row := range n {
 		var col []string
-		for c := range 4 {
-			col = append(col, m[4*c+row])
+		for c := range n {
+			col = append(col, m[n*c+row])
 		}
 		out = append(out, p.dot(tFloat, col, v))
 	}
