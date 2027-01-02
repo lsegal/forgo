@@ -2686,6 +2686,10 @@ func (l *fn) texRead(x *syntax.CallExpr, name, goName string, args []Expr, goRes
 			tex.Compare = true
 		default:
 			tex.Read = true
+			if name == "Tex.Sample" || name == "Tex.SampleLevel" {
+				// WebGPU reads depths only through a non-filtering sampler.
+				args[1].(*Ref).V.Res.Read = true
+			}
 		}
 	}
 	return &Intrinsic{Name: name, Args: args, T: rt}
@@ -3140,8 +3144,9 @@ func usesTextures(f *Func) bool {
 //	c<slot>,<size>,<segment>...      a uniform block; segments are
 //	                                  host offset/block offset/size
 //	b<slot>,<stride>                  a buffer
-//	t<slot>                           a texture
-//	m<slot>                           a sampler
+//	t<slot>,<dim>                     a texture of TexDim dim
+//	m<slot>,<kind>                    a sampler: kind 1 is a ComparisonSampler, 2 a
+//	                                  Sampler that reads a DepthTexture2D, else 0
 //	v                                 the fragment shader's varyings
 func shaderArgs(f *Func, c *compiler) string {
 	slots := mslSlots(f)
@@ -3156,9 +3161,13 @@ func shaderArgs(f *Func, c *compiler) string {
 			case RBuffer:
 				args = append(args, fmt.Sprintf("b%d,%d", slots[r], stride(r.Type)))
 			case RTexture:
-				args = append(args, fmt.Sprintf("t%d", slots[r]))
+				args = append(args, fmt.Sprintf("t%d,%d", slots[r], v.Type.Dim()))
 			case RSampler:
-				args = append(args, fmt.Sprintf("m%d", slots[r]))
+				kind := v.Type.N
+				if r.Read {
+					kind = 2
+				}
+				args = append(args, fmt.Sprintf("m%d,%d", slots[r], kind))
 			}
 			continue
 		}

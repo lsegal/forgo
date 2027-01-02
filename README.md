@@ -1766,9 +1766,10 @@ func main() {
   it. These become WGSL `texture_2d_array`, `texture_cube`, `texture_3d`
   and `texture_depth_2d`, GLSL `sampler2DArray`, `samplerCube`,
   `sampler3D` and `sampler2DShadow`, MSL `texture2d_array`, `texturecube`,
-  `texture3d` and `depth2d`, and the matching SPIR-V images. Drawing with
-  them, or with a `ComparisonSampler`, runs only on Metal so far; the
-  Vulkan and WebGPU devices return an error.
+  `texture3d` and `depth2d`, and the matching SPIR-V images. Metal,
+  Vulkan and WebGPU all draw with them and with a `ComparisonSampler`.
+  WebGPU cannot filter depths read through a `Sampler`, so it reads the
+  nearest depth there, and it keeps a depth texture's depths in [0, 1].
 - **Drawing.** `p.Draw(dev, target, n, gpu.VertexArgs(vert, ...),
   gpu.FragmentArgs(frag, ...))` draws `n` vertices as triangles into a
   `gpu.Target`, an offscreen RGBA8 image in Go memory (`gpu.NewTarget(w,

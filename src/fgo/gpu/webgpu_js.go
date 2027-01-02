@@ -291,7 +291,7 @@ func (w *webgpuDevice) pipeline(p *program) (*wgpuPipeline, error) {
 				e := obj()
 				e.Set("binding", l.binding)
 				e.Set("visibility", wgpuShaderCompute)
-				textureLayoutEntry(e, l.kind)
+				textureLayoutEntry(e, l)
 				entries.Call("push", e)
 			}
 		}
@@ -406,12 +406,12 @@ func (w *webgpuDevice) run(p *program, groups Size, args []arg, call func()) err
 				if tex == nil {
 					return errors.New("parameter " + strconv.Itoa(i) + " of " + p.name + " needs a texture made by NewTexture2D")
 				}
-				t := w.newTexture(tex.w, tex.h, wgpuTextureBinding, tex.pix)
+				t := w.newTexture(tex.w, tex.h, 1, "2d", wgpuTextureBinding, tex.pix)
 				textures = append(textures, t)
 				entry(l.binding, t.Call("createView"))
 				continue
 			case 'm':
-				entry(l.binding, w.newSampler(*(*Sampler)(a.p)))
+				entry(l.binding, w.newSampler(*(*Sampler)(a.p), false))
 				continue
 			}
 			if l.buffer {

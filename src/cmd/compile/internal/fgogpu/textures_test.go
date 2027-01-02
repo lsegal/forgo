@@ -17,13 +17,16 @@ import (
 // textureProgram uses every texture type other than Texture2D: it
 // writes the generated code of its shaders, among them the example of
 // issue #252, to the current directory as NAME.spv, NAME.metal,
-// NAME.EXT.glsl, NAME_es.EXT.glsl and NAME.wgsl, then draws with each
-// texture type on the Metal device and checks the colors drawn.
+// NAME.EXT.glsl, NAME_es.EXT.glsl and NAME.wgsl (except on js/wasm),
+// then draws with each texture type on every device that draws (Metal,
+// Vulkan and WebGPU), checks the colors drawn and prints
+// "<device>: textures ok" for each.
 const textureProgram = `package main
 
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 
 	"fgo/gpu"
@@ -144,6 +147,14 @@ func dump(name, ext string, source func(gpu.Backend) (string, error)) {
 }
 
 func main() {
+	if runtime.GOOS != "js" {
+		dumpAll()
+	}
+	textures()
+}
+
+// dumpAll writes the generated code of every shader.
+func dumpAll() {
 	dump("exampleVert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(exampleVert, b) })
 	dump("frag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(frag, b) })
 	dump("cover", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(cover, b) })
@@ -154,6 +165,11 @@ func main() {
 	dump("depthFrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(depthFrag, b) })
 	dump("probeVert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(probeVert, b) })
 	dump("probeFrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(probeFrag, b) })
+}
+
+// textures makes a texture of each type, then draws with each on every
+// device that draws, checking the colors.
+func textures() {
 
 	var pix []byte
 	for l := range 3 {
@@ -206,52 +222,56 @@ func main() {
 	square := gpu.Buffer[gpu.Vec2[float32]]{{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}}
 	nearest := gpu.Sampler{Filter: gpu.Nearest}
 	cs := gpu.ComparisonSampler{Compare: gpu.LessEqual}
-	// Vulkan does not draw with these texture types yet; it says so.
-	if vk, err := gpu.Vulkan(); err == nil {
-		p, err := gpu.NewPipeline(cover, cubeFrag)
-		check(err == nil, "NewPipeline: %v", err)
-		err = p.Draw(vk, gpu.NewTarget(2, 2), len(square), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, sky, nearest))
-		check(err != nil && err.Error() == "gpu: drawing with a TextureCube is only supported on Metal so far, not on Vulkan", "vulkan: drawing with a cube map: %v", err)
-		p, err = gpu.NewPipeline(cover, shadowFrag)
-		check(err == nil, "NewPipeline: %v", err)
-		err = p.Draw(vk, gpu.NewTarget(2, 2), len(square), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, cs))
-		check(err != nil && strings.Contains(err.Error(), "only supported on Metal so far"), "vulkan: drawing with a depth texture: %v", err)
-		fmt.Println("vulkan: refuses textures ok")
-	}
-
-	dev, err := gpu.Metal()
-	if err != nil {
-		fmt.Println("metal:", err)
-		return
-	}
-	draw := func(name string, p *gpu.Pipeline, v, f gpu.Args, want [4]byte) {
-		target := gpu.NewTarget(2, 2)
-		err := p.Draw(dev, target, len(square), v, f)
-		check(err == nil, "metal: %s: %v", name, err)
-		for i := 0; i < len(target.Pix); i += 4 {
-			for c := range 4 {
-				diff := int(target.Pix[i+c]) - int(want[c])
-				check(diff >= -2 && diff <= 2, "metal: %s: pixel %d = %v, want %v", name, i/4, target.Pix[i:i+4], want)
-			}
-		}
-	}
 	pipe := func(p *gpu.Pipeline, err error) *gpu.Pipeline {
 		check(err == nil, "NewPipeline: %v", err)
 		return p
 	}
-	// The example of issue #252 compiles with Metal's own compiler.
-	check(pipe(gpu.NewPipeline(exampleVert, frag)).Compile(dev) == nil, "metal: compiling exampleVert and frag")
-	draw("arrayFrag", pipe(gpu.NewPipeline(cover, arrayFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(arrayFrag, layers, nearest), [4]byte{50, 60, 25, 255})
-	draw("cubeFrag", pipe(gpu.NewPipeline(cover, cubeFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, sky, nearest), [4]byte{160, 40, 8, 255})
-	draw("volFrag", pipe(gpu.NewPipeline(cover, volFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(volFrag, fog, nearest), [4]byte{120, 60, 66, 255})
-	draw("shadowFrag", pipe(gpu.NewPipeline(cover, shadowFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, cs), [4]byte{255, 0, 128, 255})
-	draw("depthFrag", pipe(gpu.NewPipeline(cover, depthFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(depthFrag, shadow, nearest), [4]byte{255, 128, 191, 128})
-	draw("probe", pipe(gpu.NewPipeline(probeVert, probeFrag)), gpu.VertexArgs(probeVert, square, layers, sky, fog, shadow, cs, nearest), gpu.FragmentArgs(probeFrag), [4]byte{90, 175, 120, 255})
-	// Greater fails where LessEqual passed.
-	draw("shadowFrag Greater", pipe(gpu.NewPipeline(cover, shadowFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, gpu.ComparisonSampler{Compare: gpu.Greater}), [4]byte{0, 255, 0, 255})
+	drew := false
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}} {
+		dev, err := d.open()
+		if err != nil {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		// The example of issue #252 compiles with the device's own
+		// compiler.
+		err = pipe(gpu.NewPipeline(exampleVert, frag)).Compile(dev)
+		if err != nil && strings.HasSuffix(err.Error(), "cannot run shaders") {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		check(err == nil, "%s: compiling exampleVert and frag: %v", d.name, err)
+		draw := func(name string, p *gpu.Pipeline, v, f gpu.Args, want [4]byte) {
+			target := gpu.NewTarget(2, 2)
+			err := p.Draw(dev, target, len(square), v, f)
+			check(err == nil, "%s: %s: %v", d.name, name, err)
+			for i := 0; i < len(target.Pix); i += 4 {
+				for c := range 4 {
+					diff := int(target.Pix[i+c]) - int(want[c])
+					check(diff >= -2 && diff <= 2, "%s: %s: pixel %d = %v, want %v", d.name, name, i/4, target.Pix[i:i+4], want)
+				}
+			}
+		}
+		draw("arrayFrag", pipe(gpu.NewPipeline(cover, arrayFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(arrayFrag, layers, nearest), [4]byte{50, 60, 25, 255})
+		draw("cubeFrag", pipe(gpu.NewPipeline(cover, cubeFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, sky, nearest), [4]byte{160, 40, 8, 255})
+		draw("volFrag", pipe(gpu.NewPipeline(cover, volFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(volFrag, fog, nearest), [4]byte{120, 60, 66, 255})
+		draw("shadowFrag", pipe(gpu.NewPipeline(cover, shadowFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, cs), [4]byte{255, 0, 128, 255})
+		draw("depthFrag", pipe(gpu.NewPipeline(cover, depthFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(depthFrag, shadow, nearest), [4]byte{255, 128, 191, 128})
+		draw("probe", pipe(gpu.NewPipeline(probeVert, probeFrag)), gpu.VertexArgs(probeVert, square, layers, sky, fog, shadow, cs, nearest), gpu.FragmentArgs(probeFrag), [4]byte{90, 175, 120, 255})
+		// Greater fails where LessEqual passed.
+		draw("shadowFrag Greater", pipe(gpu.NewPipeline(cover, shadowFrag)), gpu.VertexArgs(cover, square), gpu.FragmentArgs(shadowFrag, shadow, gpu.ComparisonSampler{Compare: gpu.Greater}), [4]byte{0, 255, 0, 255})
 
-	err = pipe(gpu.NewPipeline(cover, cubeFrag)).Draw(dev, gpu.NewTarget(2, 2), len(square), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, gpu.TextureCube{}, nearest))
-	check(err != nil && err.Error() == "gpu: parameter 0 of cubeFrag needs a texture made by NewTextureCube", "draw without a cube map: %v", err)
+		err = pipe(gpu.NewPipeline(cover, cubeFrag)).Draw(dev, gpu.NewTarget(2, 2), len(square), gpu.VertexArgs(cover, square), gpu.FragmentArgs(cubeFrag, gpu.TextureCube{}, nearest))
+		check(err != nil && err.Error() == "gpu: parameter 0 of cubeFrag needs a texture made by NewTextureCube", "%s: draw without a cube map: %v", d.name, err)
+		fmt.Printf("%s: textures ok\n", d.name)
+		drew = true
+	}
+	if !drew {
+		return
+	}
 	fmt.Println("textures: ok")
 }
 `
@@ -275,11 +295,11 @@ func TestGPUTextures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" && !bytes.Contains(out, []byte("textures: ok")) {
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" && !bytes.Contains(out, []byte("metal: textures ok")) {
 		t.Errorf("Metal did not draw")
 	}
-	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && !bytes.Contains(out, []byte("vulkan: refuses textures ok")) {
-		t.Errorf("Vulkan did not run")
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && !bytes.Contains(out, []byte("vulkan: textures ok")) {
+		t.Errorf("Vulkan did not draw")
 	}
 	for _, n := range []struct{ name, stage string }{
 		{"exampleVert", "vert"}, {"frag", "frag"}, {"cover", "vert"}, {"arrayFrag", "frag"}, {"cubeFrag", "frag"},

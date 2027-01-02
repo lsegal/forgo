@@ -249,6 +249,13 @@ func TestGPUDepthWebGPU(t *testing.T) {
 	runWebGPU(t, depthProgram, "webgpu: depth ok")
 }
 
+// TestGPUTexturesWebGPU runs textureProgram (see TestGPUTextures) on
+// WebGPU in the same way, so it draws with every texture type on the
+// WebGPU device.
+func TestGPUTexturesWebGPU(t *testing.T) {
+	runWebGPU(t, textureProgram, "webgpu: textures ok")
+}
+
 // TestGPUMathWebGPU runs mathProgram (see TestGPUMath) on WebGPU in the
 // same way.
 func TestGPUMathWebGPU(t *testing.T) {

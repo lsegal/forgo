@@ -43,6 +43,10 @@ var wgpuAddressModes = [...]string{ClampToEdge: "clamp-to-edge", Repeat: "repeat
 // wgpuCompares maps Compare to GPUCompareFunction.
 var wgpuCompares = [...]string{Never: "never", Less: "less", Equal: "equal", LessEqual: "less-equal", Greater: "greater", NotEqual: "not-equal", GreaterEqual: "greater-equal", Always: "always"}
 
+// wgpuViewDimensions maps texKind to the GPUTextureViewDimension of the
+// textures of the kind.
+var wgpuViewDimensions = [...]string{tex2D: "2d", tex2DArray: "2d-array", texCube: "cube", tex3D: "3d", texDepth2D: "2d"}
+
 // wgpuDepthLoad is the shader that loads a depth buffer: its vertex
 // shader covers the target with one triangle, and its fragment shader
 // writes each pixel's depth from a storage buffer holding the target's
@@ -81,24 +85,38 @@ type wgpuRender struct {
 
 func jsObject() js.Value { return js.Global().Get("Object").New() }
 
-// textureLayoutEntry makes the bind group layout entry e that of a
-// Texture2D (kind 't') or a Sampler (kind 'm').
-func textureLayoutEntry(e js.Value, kind byte) {
+// textureLayoutEntry makes the bind group layout entry e that of the
+// texture (kind 't') or sampler (kind 'm') argument l.
+func textureLayoutEntry(e js.Value, l argLayout) {
 	res := jsObject()
-	if kind == 't' {
+	if l.kind == 't' {
 		res.Set("sampleType", "float")
+		if l.dim == texDepth2D {
+			res.Set("sampleType", "depth")
+		}
+		res.Set("viewDimension", wgpuViewDimensions[l.dim])
 		e.Set("texture", res)
 		return
 	}
-	res.Set("type", "filtering")
+	switch {
+	case l.compare:
+		res.Set("type", "comparison")
+	case l.readsDepth:
+		res.Set("type", "non-filtering")
+	default:
+		res.Set("type", "filtering")
+	}
 	e.Set("sampler", res)
 }
 
-// newTexture returns a new tw×th RGBA8 texture for usage holding the
-// texels pix. The caller destroys it.
-func (w *webgpuDevice) newTexture(tw, th, usage int, pix []byte) js.Value {
+// newTexture returns a new RGBA8 texture of tw×th×td texels for usage
+// holding pix: td is the number of layers, or the depth of a 3D texture
+// (dim "3d"). The caller destroys it.
+func (w *webgpuDevice) newTexture(tw, th, td int, dim string, usage int, pix []byte) js.Value {
+	size := js.Global().Get("Array").New(tw, th, td)
 	d := jsObject()
-	d.Set("size", js.Global().Get("Array").New(tw, th))
+	d.Set("size", size)
+	d.Set("dimension", dim)
 	d.Set("format", "rgba8unorm")
 	d.Set("usage", usage|wgpuTextureCopyDst)
 	tex := w.dev.Call("createTexture", d)
@@ -109,25 +127,48 @@ func (w *webgpuDevice) newTexture(tw, th, usage int, pix []byte) js.Value {
 	layout.Set("rowsPerImage", th)
 	u8 := js.Global().Get("Uint8Array").New(len(pix))
 	js.CopyBytesToJS(u8, pix)
-	w.queue.Call("writeTexture", dst, u8, layout, js.Global().Get("Array").New(tw, th))
+	w.queue.Call("writeTexture", dst, u8, layout, size)
 	return tex
 }
 
-// newSampler returns a GPUSampler filtering and addressing as smp says.
-func (w *webgpuDevice) newSampler(smp Sampler) js.Value {
-	filter := "nearest"
-	if smp.Filter == Linear {
-		filter = "linear"
+// newSampler returns a GPUSampler filtering, addressing and, for a
+// ComparisonSampler, comparing as smp, a Sampler or a ComparisonSampler,
+// says. WebGPU does not filter the depths of a depth32float texture read
+// through a Sampler, so a sampler that readsDepth reads the nearest
+// texel.
+func (w *webgpuDevice) newSampler(smp any, readsDepth bool) js.Value {
+	var (
+		filter  Filter
+		address AddressMode
+		compare = -1
+	)
+	switch smp := smp.(type) {
+	case Sampler:
+		filter, address = smp.Filter, smp.Address
+	case ComparisonSampler:
+		filter, address = smp.Filter, smp.Address
+		compare = int(Less)
+		if smp.Compare >= 0 && int(smp.Compare) < len(wgpuCompares) {
+			compare = int(smp.Compare)
+		}
+	}
+	mode := "nearest"
+	if filter == Linear && !readsDepth {
+		mode = "linear"
 	}
 	addr := wgpuAddressModes[ClampToEdge]
-	if smp.Address >= 0 && int(smp.Address) < len(wgpuAddressModes) {
-		addr = wgpuAddressModes[smp.Address]
+	if address >= 0 && int(address) < len(wgpuAddressModes) {
+		addr = wgpuAddressModes[address]
 	}
 	d := jsObject()
-	d.Set("magFilter", filter)
-	d.Set("minFilter", filter)
+	d.Set("magFilter", mode)
+	d.Set("minFilter", mode)
 	d.Set("addressModeU", addr)
 	d.Set("addressModeV", addr)
+	d.Set("addressModeW", addr)
+	if compare >= 0 {
+		d.Set("compare", wgpuCompares[compare])
+	}
 	return w.dev.Call("createSampler", d)
 }
 
@@ -251,7 +292,7 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 						}
 						e.Set("buffer", res)
 					case 't', 'm':
-						textureLayoutEntry(e, l.kind)
+						textureLayoutEntry(e, l)
 					default:
 						continue
 					}
@@ -327,9 +368,6 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 }
 
 func (w *webgpuDevice) draw(dc *drawCall) error {
-	if err := onlyTexture2D(dc, "WebGPU"); err != nil {
-		return err
-	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	depthOn := dc.depth.on()
@@ -338,7 +376,7 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 		return err
 	}
 	var loader *wgpuRender
-	if depthOn {
+	if depthOn || readsDepthTexture(dc) {
 		if loader, err = w.depthLoader(); err != nil {
 			return err
 		}
@@ -370,14 +408,86 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 			}
 			return b
 		}
-		newTexture := func(tw, th, usage int, pix []byte) js.Value {
-			tex := w.newTexture(tw, th, usage, pix)
+		newTexture := func(tw, th, td int, dim string, usage int, pix []byte) js.Value {
+			tex := w.newTexture(tw, th, td, dim, usage, pix)
 			made = append(made, tex)
 			return tex
 		}
+		// depthData returns the contents of the depth-loading shader's
+		// buffer for the w-wide depths: the width, then the depths.
+		depthData := func(w int, depths []float32) []byte {
+			data := make([]byte, 4+4*len(depths))
+			*(*uint32)(unsafe.Pointer(&data[0])) = uint32(w)
+			copy(data[4:], unsafe.Slice((*byte)(unsafe.Pointer(&depths[0])), 4*len(depths)))
+			return data
+		}
+		// loadDepth records into pass a draw of the depth-loading
+		// pipeline that writes depths, made by depthData.
+		loadDepth := func(pass js.Value, depths []byte) {
+			e := jsObject()
+			e.Set("binding", 0)
+			res := jsObject()
+			res.Set("buffer", upload(depths, wgpuBufferStorage))
+			e.Set("resource", res)
+			bgd := jsObject()
+			bgd.Set("layout", loader.layouts[0])
+			bgd.Set("entries", js.Global().Get("Array").New(e))
+			pass.Call("setPipeline", loader.pipeline)
+			pass.Call("setBindGroup", 0, w.dev.Call("createBindGroup", bgd))
+			pass.Call("draw", 3)
+		}
+		// readTexture returns a view of a new texture holding the texels
+		// of tex, for shaders to read.
+		readTexture := func(tex *texture) js.Value {
+			if tex.kind != texDepth2D {
+				dim := "2d"
+				if tex.kind == tex3D {
+					dim = "3d"
+				}
+				vd := jsObject()
+				vd.Set("dimension", wgpuViewDimensions[tex.kind])
+				return newTexture(tex.w, tex.h, tex.d, dim, wgpuTextureBinding, tex.pix).Call("createView", vd)
+			}
+			// A depth32float texture cannot be the destination of a
+			// copy, so its depths are drawn with the pipeline that loads
+			// a Target's depth buffer, in a pass of its own submitted
+			// before the draw. Drawn depths are clamped to [0, 1].
+			size := js.Global().Get("Array").New(tex.w, tex.h)
+			d := jsObject()
+			d.Set("size", size)
+			d.Set("format", "depth32float")
+			d.Set("usage", wgpuTextureBinding|wgpuTextureRenderAttachment)
+			dt := w.dev.Call("createTexture", d)
+			made = append(made, dt)
+			// The pipeline also has a color target, which it doesn't write.
+			d = jsObject()
+			d.Set("size", size)
+			d.Set("format", "rgba8unorm")
+			d.Set("usage", wgpuTextureRenderAttachment)
+			scratch := w.dev.Call("createTexture", d)
+			made = append(made, scratch)
+			ca := jsObject()
+			ca.Set("view", scratch.Call("createView"))
+			ca.Set("loadOp", "clear")
+			ca.Set("storeOp", "discard")
+			da := jsObject()
+			da.Set("view", dt.Call("createView"))
+			da.Set("depthClearValue", 1)
+			da.Set("depthLoadOp", "clear")
+			da.Set("depthStoreOp", "store")
+			rpd := jsObject()
+			rpd.Set("colorAttachments", js.Global().Get("Array").New(ca))
+			rpd.Set("depthStencilAttachment", da)
+			enc := w.dev.Call("createCommandEncoder")
+			pass := enc.Call("beginRenderPass", rpd)
+			loadDepth(pass, depthData(tex.w, tex.depth))
+			pass.Call("end")
+			w.queue.Call("submit", js.Global().Get("Array").New(enc.Call("finish")))
+			return dt.Call("createView")
+		}
 
 		t := dc.target
-		target := newTexture(t.W, t.H, wgpuTextureRenderAttachment|wgpuTextureCopySrc, t.Pix)
+		target := newTexture(t.W, t.H, 1, "2d", wgpuTextureRenderAttachment|wgpuTextureCopySrc, t.Pix)
 		enc := w.dev.Call("createCommandEncoder")
 		ca := jsObject()
 		ca.Set("view", target.Call("createView"))
@@ -418,21 +528,7 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 		}
 		pass := enc.Call("beginRenderPass", rpd)
 		if depthOn {
-			// Load the depth buffer: the width, then the depth values.
-			data := make([]byte, 4+4*len(t.Depth))
-			*(*uint32)(unsafe.Pointer(&data[0])) = uint32(t.W)
-			copy(data[4:], unsafe.Slice((*byte)(unsafe.Pointer(&t.Depth[0])), 4*len(t.Depth)))
-			e := jsObject()
-			e.Set("binding", 0)
-			res := jsObject()
-			res.Set("buffer", upload(data, wgpuBufferStorage))
-			e.Set("resource", res)
-			bgd := jsObject()
-			bgd.Set("layout", loader.layouts[0])
-			bgd.Set("entries", js.Global().Get("Array").New(e))
-			pass.Call("setPipeline", loader.pipeline)
-			pass.Call("setBindGroup", 0, w.dev.Call("createBindGroup", bgd))
-			pass.Call("draw", 3)
+			loadDepth(pass, depthData(t.W, t.Depth))
 		}
 		pass.Call("setPipeline", r.pipeline)
 		slot := 0
@@ -470,10 +566,9 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 					res = jsObject()
 					res.Set("buffer", upload(block, usage))
 				case 't':
-					tex := val.(Texture2D).tex
-					res = newTexture(tex.w, tex.h, wgpuTextureBinding, tex.pix).Call("createView")
+					res = readTexture(textureOf(val))
 				case 'm':
-					res = w.newSampler(val.(Sampler))
+					res = w.newSampler(val, l.readsDepth)
 				default:
 					continue
 				}
@@ -540,4 +635,17 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 		readback.Call("unmap")
 		return nil
 	})
+}
+
+// readsDepthTexture reports whether the draw call dc binds a
+// DepthTexture2D, which WebGPU fills with the depth-loading pipeline.
+func readsDepthTexture(dc *drawCall) bool {
+	for _, vals := range [][]any{dc.vertex, dc.fragment} {
+		for _, v := range vals {
+			if _, ok := v.(DepthTexture2D); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
