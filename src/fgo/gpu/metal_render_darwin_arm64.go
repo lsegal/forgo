@@ -41,12 +41,19 @@ var mtlTextureTypes = [...]uintptr{tex2D: 2, tex2DArray: 3, texCube: 5, tex3D: 7
 // match metalAttributeBuffer in cmd/compile/internal/fgogpu.
 const metalAttributeBuffer = 30
 
+// mtlBlendOperationAdd is MTLBlendOperationAdd.
+const mtlBlendOperationAdd = 0
+
+// mtlBlendFactors maps blendFactor to MTLBlendFactor.
+var mtlBlendFactors = [...]uintptr{blendZero: 0, blendOne: 1, blendSrcAlpha: 4, blendOneMinusSrcAlpha: 5}
+
 // renderPipeline returns the Metal render pipeline state for p, drawing
-// with a Depth32Float depth attachment if depth is set.
-func (m *metalDevice) renderPipeline(p *Pipeline, depth bool) (uintptr, error) {
+// with a Depth32Float depth attachment if depth is set and blending
+// with the blend mode blend.
+func (m *metalDevice) renderPipeline(p *Pipeline, depth bool, blend BlendMode) (uintptr, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := renderKey{p, depth}
+	key := renderKey{p, depth, blend}
 	if ps, ok := m.renders[key]; ok {
 		return ps, nil
 	}
@@ -68,6 +75,15 @@ func (m *metalDevice) renderPipeline(p *Pipeline, depth bool) (uintptr, error) {
 	msg(desc, "setFragmentFunction:", ffn)
 	ca := msg(msg(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
 	msg(ca, "setPixelFormat:", mtlPixelFormatRGBA8Unorm)
+	if bs := blend.state(); bs.enabled {
+		msg(ca, "setBlendingEnabled:", 1)
+		msg(ca, "setRgbBlendOperation:", mtlBlendOperationAdd)
+		msg(ca, "setAlphaBlendOperation:", mtlBlendOperationAdd)
+		msg(ca, "setSourceRGBBlendFactor:", mtlBlendFactors[bs.srcColor])
+		msg(ca, "setDestinationRGBBlendFactor:", mtlBlendFactors[bs.dstColor])
+		msg(ca, "setSourceAlphaBlendFactor:", mtlBlendFactors[bs.srcAlpha])
+		msg(ca, "setDestinationAlphaBlendFactor:", mtlBlendFactors[bs.dstAlpha])
+	}
 	if depth || p.fragment.depth {
 		// Metal only lets a fragment shader write the depth into a
 		// depth attachment; without a depth buffer, draw sets a
@@ -249,7 +265,7 @@ func (m *metalDevice) samplerState(smp any) (uintptr, error) {
 
 func (m *metalDevice) draw(dc *drawCall) error {
 	depthOn := dc.depth.on()
-	ps, err := m.renderPipeline(dc.pipe, depthOn)
+	ps, err := m.renderPipeline(dc.pipe, depthOn, dc.blend)
 	if err != nil {
 		return err
 	}

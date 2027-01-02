@@ -96,11 +96,15 @@ var vkAddressModes = [...]uint32{ClampToEdge: 2, Repeat: 0, MirrorRepeat: 1}
 
 // vkGraphicsKey identifies a graphics pipeline: a Pipeline and the
 // depth settings it draws with, the zero Depth for a draw without a
-// depth attachment (see Depth.key).
+// depth attachment (see Depth.key), and the blend mode.
 type vkGraphicsKey struct {
 	p     *Pipeline
 	depth Depth
+	blend BlendMode
 }
+
+// vkBlendFactors maps blendFactor to VkBlendFactor.
+var vkBlendFactors = [...]uint32{blendZero: 0, blendOne: 1, blendSrcAlpha: 6, blendOneMinusSrcAlpha: 7}
 
 // vkGraphics is a Pipeline's graphics pipeline. Descriptor set i holds
 // the resources of both shaders in bind group i, by default the vertex
@@ -489,10 +493,10 @@ func vkAttributeFormat(l argLayout) uint32 {
 }
 
 // graphics returns the graphics pipeline of p drawing with the depth
-// settings depth (the zero Depth for no depth attachment), creating it
-// the first time. v.mu is held.
-func (v *vulkanDevice) graphics(p *Pipeline, depth Depth) (*vkGraphics, error) {
-	key := vkGraphicsKey{p, depth.key()}
+// settings depth (the zero Depth for no depth attachment) and the blend
+// mode blend, creating it the first time. v.mu is held.
+func (v *vulkanDevice) graphics(p *Pipeline, depth Depth, blend BlendMode) (*vkGraphics, error) {
+	key := vkGraphicsKey{p, depth.key(), blend}
 	if g := v.gfx[key]; g != nil {
 		return g, nil
 	}
@@ -609,7 +613,15 @@ func (v *vulkanDevice) graphics(p *Pipeline, depth Depth) (*vkGraphics, error) {
 	ms := m.alloc(48)
 	put32(ms, 0, stMultisampleState)
 	put32(ms, 20, 1) // one sample
+	// VkPipelineColorBlendAttachmentState; VK_BLEND_OP_ADD is 0.
 	cba := m.alloc(32)
+	if bs := blend.state(); bs.enabled {
+		put32(cba, 0, 1)
+		put32(cba, 4, vkBlendFactors[bs.srcColor])
+		put32(cba, 8, vkBlendFactors[bs.dstColor])
+		put32(cba, 16, vkBlendFactors[bs.srcAlpha])
+		put32(cba, 20, vkBlendFactors[bs.dstAlpha])
+	}
 	put32(cba, 28, 0xf) // write R, G, B and A
 	cbs := m.alloc(56)
 	put32(cbs, 0, stColorBlendState)
@@ -662,7 +674,7 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	depthOn := dc.depth.on()
-	g, err := v.graphics(dc.pipe, dc.depth)
+	g, err := v.graphics(dc.pipe, dc.depth, dc.blend)
 	if err != nil {
 		return err
 	}

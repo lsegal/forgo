@@ -2426,7 +2426,8 @@ func reference(x, y int) [4]byte {
 // instances draws four instances of a square, one in each quadrant of
 // the target, each placed by an offset read at InstanceIndex and
 // colored by it, and checks that every pixel holds the right instance.
-// It then draws two instances of the triangle of issue #275.
+// It then draws two instances of the triangle of issue #275, without
+// blending and then with additive blending.
 func instances(dev *gpu.Device) error {
 	p, err := gpu.NewPipeline(instVert, instFrag)
 	if err != nil {
@@ -2470,6 +2471,18 @@ func instances(dev *gpu.Device) error {
 	for i := 0; i < len(t.Pix); i += 4 {
 		if got := [4]byte(t.Pix[i:][:4]); got != [4]byte{64, 0, 0, 255} {
 			return fmt.Errorf("two instances of the full triangle: pixel %d = %v, want [64 0 0 255]", i/4, got)
+		}
+	}
+	// With additive blending the two instances of .25 add up to .5, the
+	// 128 of issue #275; alpha 1 + 1 clamps to 1.
+	full.Blend = gpu.BlendAdd
+	t = gpu.NewTarget(4, 4)
+	if err := full.DrawInstances(dev, t, 3, 2, gpu.VertexArgs(fullVert), gpu.FragmentArgs(fullFrag)); err != nil {
+		return err
+	}
+	for i := 0; i < len(t.Pix); i += 4 {
+		if got := [4]byte(t.Pix[i:][:4]); got != [4]byte{128, 0, 0, 255} {
+			return fmt.Errorf("two additive instances of the full triangle: pixel %d = %v, want [128 0 0 255]", i/4, got)
 		}
 	}
 	return nil
@@ -2919,5 +2932,140 @@ func TestGPUDepth(t *testing.T) {
 	}
 	if !bytes.Contains(out, []byte("depth ok")) {
 		t.Skipf("no device draws: %s", out)
+	}
+}
+
+// blendProgram draws a full-target quad of a uniform color with each
+// blend mode, on every device that can draw, and checks the pixels
+// against values computed from the modes' formulas. Each mode is set on
+// the same pipeline in turn, so a device must not reuse the state it
+// built for another mode. It prints "<device>: blend ok" for each device
+// that passes and "<device>: <error>" for each one it cannot open or
+// draw with.
+const blendProgram = `package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"fgo/gpu"
+)
+
+type Fill struct{ Color gpu.Vec4[float32] }
+
+type Pos struct{ P gpu.Vec2[float32] }
+
+//fgo:vertex
+func quadVert(pos gpu.Vec2[float32]) (gpu.Vec4[float32], Pos) {
+	return gpu.Vec4[float32]{pos.X, pos.Y, 0, 1}, Pos{pos}
+}
+
+//fgo:fragment
+func fillFrag(v Pos, f Fill) gpu.Vec4[float32] {
+	return f.Color
+}
+
+func check(cond bool, format string, args ...any) {
+	if !cond {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		os.Exit(1)
+	}
+}
+
+func main() {
+	p, err := gpu.NewPipeline(quadVert, fillFrag)
+	check(err == nil, "NewPipeline: %v", err)
+	quad := gpu.Buffer[gpu.Vec2[float32]]{{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}}
+	blue := gpu.Vec4[float32]{0, 0, 1, 1}
+	for _, d := range []struct {
+		name string
+		open func() (*gpu.Device, error)
+	}{{"metal", gpu.Metal}, {"vulkan", gpu.Vulkan}, {"webgpu", gpu.WebGPU}} {
+		dev, err := d.open()
+		if err != nil {
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		// draw fills a 4×4 target with under, then draws each color in
+		// colors over it with the blend mode, and returns the pixel at
+		// (1, 2).
+		draw := func(mode gpu.BlendMode, under gpu.Vec4[float32], colors ...gpu.Vec4[float32]) ([4]byte, error) {
+			target := gpu.NewTarget(4, 4)
+			target.Fill(under)
+			p.Blend = mode
+			for _, c := range colors {
+				if err := p.Draw(dev, target, len(quad), gpu.VertexArgs(quadVert, quad), gpu.FragmentArgs(fillFrag, Fill{c})); err != nil {
+					return [4]byte{}, err
+				}
+			}
+			for i := 0; i < len(target.Pix); i += 4 {
+				check(string(target.Pix[i:i+4]) == string(target.Pix[:4]), "%s: blend mode %d: pixel %d is %v, pixel 0 %v", d.name, mode, i/4, target.Pix[i:i+4], target.Pix[:4])
+			}
+			return [4]byte(target.Pix[4*(2*4+1):]), nil
+		}
+		if _, err := draw(gpu.BlendNone, blue, blue); err != nil {
+			if !strings.Contains(err.Error(), "cannot run shaders") {
+				check(false, "%s: %v", d.name, err)
+			}
+			fmt.Printf("%s: %v\n", d.name, err)
+			continue
+		}
+		for _, tt := range []struct {
+			mode   gpu.BlendMode
+			under  gpu.Vec4[float32]
+			colors []gpu.Vec4[float32]
+			want   [4]byte
+		}{
+			// Two additive draws of .25 over transparent black give .5.
+			{gpu.BlendAdd, gpu.Vec4[float32]{}, []gpu.Vec4[float32]{{0.25, 0.25, 0.25, 0.25}, {0.25, 0.25, 0.25, 0.25}}, [4]byte{128, 128, 128, 128}},
+			// Additive results clamp at 1.
+			{gpu.BlendAdd, gpu.Vec4[float32]{0.5, 0, 1, 1}, []gpu.Vec4[float32]{{0.75, 0.25, 0.25, 0.25}}, [4]byte{255, 64, 255, 255}},
+			// Red at alpha .25 over opaque blue: .25 red, .75 blue.
+			{gpu.BlendAlpha, blue, []gpu.Vec4[float32]{{1, 0, 0, 0.25}}, [4]byte{64, 0, 191, 255}},
+			// The same over transparent black keeps alpha .25.
+			{gpu.BlendAlpha, gpu.Vec4[float32]{}, []gpu.Vec4[float32]{{1, 0, 0, 0.25}}, [4]byte{64, 0, 0, 64}},
+			// Premultiplied red .4 at alpha .25 over opaque blue: the
+			// color is not scaled by alpha again.
+			{gpu.BlendPremultiplied, blue, []gpu.Vec4[float32]{{0.4, 0, 0, 0.25}}, [4]byte{102, 0, 191, 255}},
+			// No blending replaces the pixel, alpha included.
+			{gpu.BlendNone, blue, []gpu.Vec4[float32]{{0.4, 0, 0, 0.25}}, [4]byte{102, 0, 0, 64}},
+		} {
+			got, err := draw(tt.mode, tt.under, tt.colors...)
+			check(err == nil, "%s: blend mode %d: %v", d.name, tt.mode, err)
+			for c := range 4 {
+				diff := int(got[c]) - int(tt.want[c])
+				check(diff >= -1 && diff <= 1, "%s: blend mode %d of %v over %v gives %v, want %v", d.name, tt.mode, tt.colors, tt.under, got, tt.want)
+			}
+		}
+		fmt.Printf("%s: blend ok\n", d.name)
+	}
+}
+`
+
+// TestGPUBlend builds and runs blendProgram on the devices this machine
+// can draw with.
+func TestGPUBlend(t *testing.T) {
+	testenv.MustHaveGoRun(t)
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gpublend\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.fgo"), []byte(blendProgram), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "run", ".")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && os.Getenv("FORGO_GPU_REQUIRE_METAL") != "" && !bytes.Contains(out, []byte("metal: blend ok")) {
+		t.Errorf("Metal did not blend")
+	}
+	if os.Getenv("FORGO_GPU_REQUIRE_VULKAN") != "" && !bytes.Contains(out, []byte("vulkan: blend ok")) {
+		t.Errorf("Vulkan did not blend")
 	}
 }

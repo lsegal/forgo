@@ -262,6 +262,12 @@ func TestGPUMathWebGPU(t *testing.T) {
 	runWebGPU(t, mathProgram(), "webgpu: math ok")
 }
 
+// TestGPUBlendWebGPU runs blendProgram (see TestGPUBlend) on WebGPU in
+// the same way, so each blend mode draws on the WebGPU device.
+func TestGPUBlendWebGPU(t *testing.T) {
+	runWebGPU(t, blendProgram, "webgpu: blend ok")
+}
+
 // runWebGPU builds program for js/wasm and runs it in a headless Chrome
 // with WebGPU enabled. It checks that the program's output has each of
 // the lines in want, which report that WebGPU ran.

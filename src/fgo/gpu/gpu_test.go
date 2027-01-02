@@ -181,3 +181,65 @@ func TestDepth(t *testing.T) {
 		}
 	}
 }
+
+// TestBlendModes checks each blend mode's equations against the formulas
+// its documentation gives, and that Draw rejects an unknown mode.
+func TestBlendModes(t *testing.T) {
+	factor := func(f blendFactor, srcA float64) float64 {
+		switch f {
+		case blendOne:
+			return 1
+		case blendSrcAlpha:
+			return srcA
+		case blendOneMinusSrcAlpha:
+			return 1 - srcA
+		}
+		return 0
+	}
+	src, dst := [4]float64{0.4, 0.2, 0.1, 0.25}, [4]float64{0.1, 0.3, 0.6, 0.5}
+	for _, tt := range []struct {
+		mode BlendMode
+		want [4]float64
+	}{
+		{BlendNone, src},
+		{BlendAlpha, [4]float64{0.4*0.25 + 0.1*0.75, 0.2*0.25 + 0.3*0.75, 0.1*0.25 + 0.6*0.75, 0.25 + 0.5*0.75}},
+		{BlendPremultiplied, [4]float64{0.4 + 0.1*0.75, 0.2 + 0.3*0.75, 0.1 + 0.6*0.75, 0.25 + 0.5*0.75}},
+		{BlendAdd, [4]float64{0.5, 0.5, 0.7, 0.75}},
+	} {
+		if !tt.mode.valid() {
+			t.Errorf("mode %d is not valid", tt.mode)
+		}
+		bs := tt.mode.state()
+		if bs.enabled != (tt.mode != BlendNone) {
+			t.Errorf("mode %d: enabled = %v", tt.mode, bs.enabled)
+		}
+		got := src
+		if bs.enabled {
+			for c := range 4 {
+				sf, df := factor(bs.srcColor, src[3]), factor(bs.dstColor, src[3])
+				if c == 3 {
+					sf, df = factor(bs.srcAlpha, src[3]), factor(bs.dstAlpha, src[3])
+				}
+				got[c] = src[c]*sf + dst[c]*df
+			}
+		}
+		for c := range 4 {
+			if d := got[c] - tt.want[c]; d < -1e-9 || d > 1e-9 {
+				t.Errorf("mode %d: blended %v, want %v", tt.mode, got, tt.want)
+				break
+			}
+		}
+	}
+	drew := false
+	dev := &Device{name: "fake", draw: func(*drawCall) error { drew = true; return nil }}
+	for _, b := range []BlendMode{-1, BlendAdd + 1} {
+		p := &Pipeline{Blend: b}
+		err := p.Draw(dev, NewTarget(1, 1), 3, Args{}, Args{})
+		if want := "gpu: unknown blend mode " + strconv.Itoa(int(b)); err == nil || err.Error() != want {
+			t.Errorf("Draw with blend mode %d: %v, want %s", b, err, want)
+		}
+	}
+	if drew {
+		t.Errorf("Draw with an unknown blend mode drew")
+	}
+}

@@ -69,10 +69,23 @@ struct DepthOut { @builtin(frag_depth) depth: f32 }
 
 // wgpuRenderKey identifies a render pipeline: a Pipeline and the depth
 // settings it draws with, the zero Depth for a draw without a depth
-// attachment (see Depth.key).
+// attachment (see Depth.key), and the blend mode.
 type wgpuRenderKey struct {
 	p     *Pipeline
 	depth Depth
+	blend BlendMode
+}
+
+// wgpuBlendFactors maps blendFactor to GPUBlendFactor.
+var wgpuBlendFactors = [...]string{blendZero: "zero", blendOne: "one", blendSrcAlpha: "src-alpha", blendOneMinusSrcAlpha: "one-minus-src-alpha"}
+
+// wgpuBlend returns the GPUBlendComponent src*srcFactor + dst*dstFactor.
+func wgpuBlend(src, dst blendFactor) js.Value {
+	c := jsObject()
+	c.Set("operation", "add")
+	c.Set("srcFactor", wgpuBlendFactors[src])
+	c.Set("dstFactor", wgpuBlendFactors[dst])
+	return c
 }
 
 // wgpuRender is a Pipeline's render pipeline. Bind group i holds the
@@ -240,11 +253,11 @@ func (w *webgpuDevice) depthLoader() (*wgpuRender, error) {
 }
 
 // renderPipeline returns the render pipeline of p drawing with the depth
-// settings depth (the zero Depth for no depth attachment), creating it
-// the first time. Its bind group layouts are explicit, like a kernel's.
-// w.mu is held.
-func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, error) {
-	key := wgpuRenderKey{p, depth.key()}
+// settings depth (the zero Depth for no depth attachment) and the blend
+// mode blend, creating it the first time. Its bind group layouts are
+// explicit, like a kernel's. w.mu is held.
+func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth, blend BlendMode) (*wgpuRender, error) {
+	key := wgpuRenderKey{p, depth.key(), blend}
 	if r := w.renders[key]; r != nil {
 		return r, nil
 	}
@@ -333,6 +346,12 @@ func (w *webgpuDevice) renderPipeline(p *Pipeline, depth Depth) (*wgpuRender, er
 		vertex.Set("buffers", buffers)
 		target := jsObject()
 		target.Set("format", "rgba8unorm")
+		if bs := blend.state(); bs.enabled {
+			b := jsObject()
+			b.Set("color", wgpuBlend(bs.srcColor, bs.dstColor))
+			b.Set("alpha", wgpuBlend(bs.srcAlpha, bs.dstAlpha))
+			target.Set("blend", b)
+		}
 		fragment := jsObject()
 		fragment.Set("module", fmod)
 		fragment.Set("entryPoint", p.fragment.entry)
@@ -371,7 +390,7 @@ func (w *webgpuDevice) draw(dc *drawCall) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	depthOn := dc.depth.on()
-	r, err := w.renderPipeline(dc.pipe, dc.depth)
+	r, err := w.renderPipeline(dc.pipe, dc.depth, dc.blend)
 	if err != nil {
 		return err
 	}

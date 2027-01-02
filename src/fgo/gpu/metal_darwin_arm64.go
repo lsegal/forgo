@@ -144,10 +144,11 @@ type metalDevice struct {
 }
 
 // renderKey identifies a Metal render pipeline state: a Pipeline drawing
-// with or without a depth attachment.
+// with or without a depth attachment, and with a blend mode.
 type renderKey struct {
 	p     *Pipeline
 	depth bool
+	blend BlendMode
 }
 
 var (

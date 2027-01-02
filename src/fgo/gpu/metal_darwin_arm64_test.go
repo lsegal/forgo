@@ -66,7 +66,7 @@ func TestMetalErrorPaths(t *testing.T) {
 			}
 		}
 		// The vertex function compiles, then the fragment shader fails.
-		if _, err := m.renderPipeline(&Pipeline{vertex: vert, fragment: bad}, i%2 == 0); err == nil {
+		if _, err := m.renderPipeline(&Pipeline{vertex: vert, fragment: bad}, i%2 == 0, BlendNone); err == nil {
 			t.Fatalf("renderPipeline with a bad fragment shader succeeded")
 		}
 	}

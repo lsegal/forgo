@@ -179,12 +179,22 @@ func Launch8[A, B, C, E, F, G, H, I any](d *Device, threads Size, k func(A, B, C
 //
 //	p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}
 //	target.ClearDepth(1)
+//
+// Set Blend to blend what the fragment shader writes with the target's
+// pixels instead of replacing them:
+//
+//	p.Blend = gpu.BlendAlpha
 type Pipeline struct {
 	vertex, fragment *program
 
 	// Depth is the depth test and write settings for drawing into a
 	// Target with a depth buffer. The zero value turns them off.
 	Depth Depth
+
+	// Blend is how a draw combines the fragment shader's color with the
+	// target pixel underneath. The zero value, BlendNone, replaces the
+	// pixel.
+	Blend BlendMode
 }
 
 // NewPipeline pairs the vertex shader vertex with the fragment shader
