@@ -64,7 +64,7 @@ func TestParseShaderArgs(t *testing.T) {
 	for _, kv := range [][2]string{
 		{"name", "frag"}, {"stage", "fragment"}, {"entry", "fgo_frag"},
 		{"args", "v;a2,u,3;c1,32,0/0/8,8/16/4;b0,16;t0;m1"},
-		{"bind", ";;1;0;2;3"},
+		{"bind", ";;1.1.s;1.0;0.2;3.3"},
 	} {
 		desc += kv[0] + " " + strconv.Itoa(len(kv[1])) + " " + kv[1] + "\n"
 	}
@@ -75,10 +75,10 @@ func TestParseShaderArgs(t *testing.T) {
 	want := []argLayout{
 		{kind: 'v'},
 		{kind: 'a', location: 2, scalar: 'u', comps: 3},
-		{kind: 'c', binding: 1, size: 32, segs: [][3]int{{0, 0, 8}, {8, 16, 4}}, bind: 1},
-		{kind: 'b', buffer: true, binding: 0, elemSize: 16},
+		{kind: 'c', binding: 1, size: 32, segs: [][3]int{{0, 0, 8}, {8, 16, 4}}, bind: 1, group: 1, storage: true},
+		{kind: 'b', buffer: true, binding: 0, elemSize: 16, group: 1},
 		{kind: 't', binding: 0, bind: 2},
-		{kind: 'm', binding: 1, bind: 3},
+		{kind: 'm', binding: 1, bind: 3, group: 3},
 	}
 	if !reflect.DeepEqual(p.args, want) {
 		t.Errorf("args = %+v, want %+v", p.args, want)

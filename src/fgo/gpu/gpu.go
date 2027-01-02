@@ -75,8 +75,8 @@
 // (scalars, vectors, matrices and structs), which are passed in one
 // read-only block together with the buffers' lengths. It returns
 // nothing. It can also take Texture2D and Sampler parameters; such
-// kernels run on the Metal, Vulkan, WebGPU and CPU devices, and have no
-// OpenCL C or PTX yet, so the CUDA device cannot run them. workgroup(x[, y[, z]]) sets its workgroup size (default 64),
+// kernels run on the Metal, Vulkan, WebGPU, CUDA and CPU devices (see
+// Source for their OpenCL C and PTX). workgroup(x[, y[, z]]) sets its workgroup size (default 64),
 // which the compiler checks against the limits every backend supports:
 // each dimension at least 1, x and y at most 1024, z at most 64, and at
 // most 1024 invocations in total. A kernel can declare workgroup-shared
@@ -113,6 +113,35 @@
 // fragment's depth, which the pipeline's Depth test and write then use.
 // A Target has one color, so Draw keeps the first color output and drops
 // the others.
+//
+// A uniform struct is passed in a uniform buffer: var<uniform> in WGSL,
+// a std140 uniform block in GLSL, the Uniform storage class in SPIR-V
+// and a constant reference in MSL. Its layout there is std140's, the
+// layout of WGSL's uniform address space: array elements and nested
+// structs start at multiples of 16 bytes, so a [8]float32 takes 128
+// bytes. Go types need no padding for it; host code packs the values
+// field by field. A uniform struct larger than MaxUniformBufferSize
+// (16 KiB, what Vulkan guarantees) is passed in a read-only storage
+// buffer instead, with the std430 layout.
+//
+// By default a vertex shader's resources (uniform structs, Buffers,
+// textures and samplers) are in bind group (descriptor set) 0 and a
+// fragment shader's in bind group 1, at bindings 0, 1, ... in parameter
+// order; in GLSL a fragment shader's bindings start at 8. The directive
+// can place them: group(N) puts them all in group N, binding(N)
+// numbers them from N, and group(p=N) and binding(p=N) place the
+// parameter p, the parameters after it continuing from its binding:
+//
+//	//fgo:fragment group(0) binding(4) binding(shadow=9)
+//
+// Two resources in the same place are a compile error, and NewPipeline
+// returns an error when its two shaders put resources in the same
+// place. Drawing on Vulkan and WebGPU binds every group the shaders use. GLSL has no
+// groups and uses only the binding. Bindings reports where every
+// parameter ended up in a backend's code, with each uniform struct's
+// size and field offsets, and Binding.Append packs a value into the
+// buffer a uniform struct is read from, for programs that load the code
+// from Source themselves.
 //
 // NewPipeline pairs a vertex shader with a fragment shader. The compiler
 // checks the pair: the fragment shader's varyings must be exactly the
@@ -186,6 +215,7 @@ package gpu
 
 import (
 	"errors"
+	"internal/abi"
 	"strconv"
 	"strings"
 	"sync"
@@ -236,12 +266,14 @@ type program struct {
 	entry     string
 	workgroup [3]uint32
 	barrier   bool
-	shared    bool // uses workgroup-shared memory
-	depth     bool // a fragment shader that writes the depth
-	textures  bool // a kernel that takes textures or samplers
+	shared    bool     // uses workgroup-shared memory
+	depth     bool     // a fragment shader that writes the depth
+	textures  bool     // a kernel that takes textures or samplers
+	ptxTex    [][2]int // the PTX's texture objects: texture and sampler bindings (-1: point-filtered)
 	args      []argLayout
-	params    int // size of the parameter block, 0 if there is none
-	paramsAt  int // its binding index
+	params_   []*abi.Type // the function's parameter types
+	params    int         // size of the parameter block, 0 if there is none
+	paramsAt  int         // its binding index
 }
 
 // argLayout says how a kernel or shader argument reaches the device.
@@ -259,7 +291,9 @@ type argLayout struct {
 	scalar     byte    // 'a': 'f', 'i' or 'u'
 	comps      int     // 'a': the number of components
 	size       int     // 'c': the size of the block
-	bind       int     // 'b', 'c', 't', 'm': the SPIR-V and WGSL binding in the stage's set
+	bind       int     // 'b', 'c', 't', 'm': the SPIR-V and WGSL binding in its group
+	group      int     // 'b', 'c', 't', 'm': the SPIR-V descriptor set, WGSL bind group
+	storage    bool    // 'c': a read-only storage buffer rather than a uniform buffer
 	dim        texKind // 't': the kind of texture
 	compare    bool    // 'm': a ComparisonSampler
 	readsDepth bool    // 'm': a Sampler through which the shader reads a DepthTexture2D
@@ -278,6 +312,7 @@ func Register(fn any, desc string) bool {
 	if err != nil {
 		panic("gpu: bad program for " + p.name + ": " + err.Error())
 	}
+	p.params_ = paramTypes(fn)
 	progMu.Lock()
 	progs[funcPC(fn)] = p
 	progMu.Unlock()
@@ -311,21 +346,34 @@ func lookup(fn any) (*program, error) {
 //
 // OpenCL runs only kernels. Its source is OpenCL C 1.2 whose kernel takes
 // the kernel's bindings in order as arguments: a __global pointer to each
-// buffer, then a __global const pointer to the parameter block. Source
-// returns an error for a shader's OpenCL code.
+// buffer, a read_only image2d_t for each Texture2D (CL_RGBA, CL_UNORM_INT8)
+// and a sampler_t for each Sampler (with normalized coordinates, and the
+// Sampler's filter and addressing), then a __global const pointer to the
+// parameter block. OpenCL C 1.2 images have no mip levels, so SampleLevel
+// and SampleGrad read level 0, the only level NewTexture2D makes; an
+// OpenCL 3.0 device needs its optional image support to run such a
+// kernel. Source returns an error for a shader's OpenCL code.
 //
 // PTX, too, is generated for kernels only; for a shader, Source returns
-// an error. Neither is generated for a kernel that takes a Texture2D or
-// a Sampler.
+// an error. Its entry point takes a .u64 global pointer to each buffer in
+// binding order, then CUDA texture objects (.u64 cudaTextureObject_t),
+// then the parameter block by value. A texture object holds a texture
+// together with a sampler's state: there is one for each Texture2D and
+// Sampler pair that SampleLevel or SampleGrad reads with, ordered by the
+// texture's binding and then the sampler's, and, first among a texture's
+// objects, one for the texture alone when Load or TextureSize reads it,
+// with point filtering, unnormalized coordinates and a zero border.
 //
 // GLSLES is GLSL ES 3.00, for WebGL 2 and OpenGL ES 3.0. That language
 // has no compute shaders and no storage buffers, so Source returns an
 // error for a kernel's GLSL ES code and for a shader with a Buffer
-// parameter. It has no binding qualifiers either, so the host looks each
-// resource up by name. With S the stage prefix, fgo_vs for a vertex
-// shader and fgo_fs for a fragment shader, and N the resource's binding,
-// its index among the shader's uniform struct, Texture2D and Sampler
-// parameters as in the other backends:
+// parameter or a uniform struct larger than MaxUniformBufferSize. It has
+// no binding qualifiers either, so the host looks each resource up by
+// name. With S the stage prefix, fgo_vs for a vertex shader and fgo_fs
+// for a fragment shader, and N the resource's index among the shader's
+// uniform struct, Texture2D and Sampler parameters (the default binding,
+// which a directive's binding(...) does not change; Bindings reports
+// it):
 //
 //   - a uniform struct is the std140 uniform block S_uniformN, whose one
 //     member, data, holds the struct;
@@ -410,6 +458,15 @@ func parseProgram(desc string) (p *program, err error) {
 	p.shared = p.fields["shared"] != ""
 	p.depth = p.fields["depth"] == "1"
 	p.textures = p.fields["textures"] == "1"
+	if s := p.fields["ptxtex"]; s != "" {
+		for _, o := range strings.Split(s, ";") {
+			t, m, _ := strings.Cut(o, ",")
+			var b [2]int
+			b[0], _ = strconv.Atoi(t)
+			b[1], _ = strconv.Atoi(m)
+			p.ptxTex = append(p.ptxTex, b)
+		}
+	}
 	if wg := p.fields["workgroup"]; wg != "" {
 		for i, s := range strings.Split(wg, ",") {
 			if i < 3 {
@@ -431,7 +488,12 @@ func parseProgram(desc string) (p *program, err error) {
 		}
 		for i, b := range strings.Split(p.fields["bind"], ";") {
 			if i < len(p.args) && b != "" {
-				p.args[i].bind, _ = strconv.Atoi(b)
+				f := strings.Split(b, ".")
+				p.args[i].group, _ = strconv.Atoi(f[0])
+				if len(f) > 1 {
+					p.args[i].bind, _ = strconv.Atoi(f[1])
+				}
+				p.args[i].storage = len(f) > 2 && f[2] == "s"
 			}
 		}
 	} else if s != "" {

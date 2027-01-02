@@ -570,7 +570,8 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   slices explicitly: `gpu.Buffer[float32](s)`. Never call a GPU function
   directly or store it in a variable. The only other places it may appear
   are `gpu.NewPipeline`, `gpu.VertexArgs`, `gpu.FragmentArgs`,
-  `gpu.Source`, `gpu.EntryPoint` and `gpu.WorkgroupSize`.
+  `gpu.Source`, `gpu.EntryPoint`, `gpu.WorkgroupSize` and
+  `gpu.Bindings`.
 - GPU code is a restricted subset: `bool`/`int32`/`uint32`/`float32`
   (plus `int`/`uint` as 32-bit), `gpu.Vec2/3/4`, `gpu.Mat2/3/4`, arrays and
   structs of those, `if`, `for`, and helper functions with at most one
@@ -666,6 +667,15 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   them up is a compile error. One shader cannot both compare and read the
   same `DepthTexture2D` parameter (OpenGL binds one sampler type); use
   `SampleCompareLevel` under non-uniform conditions.
+- Uniform structs are real uniform buffers (WGSL `var<uniform>`, GLSL
+  `std140`, SPIR-V `Uniform`, MSL `constant`) with the std140 layout:
+  array elements and nested structs start at 16-byte multiples. Go
+  types need no padding. Structs over 16 KiB stay read-only storage
+  buffers (std430). Place resources with `//fgo:fragment group(0)
+  binding(4)` or per parameter `binding(tex=9)`; clashes are compile
+  errors. `gpu.Bindings(fn, backend)` reports each parameter's kind,
+  group, binding, size and field offsets, and `Binding.Append` packs a
+  uniform struct's buffer.
 - Only reach for this for real data-parallel work. Plain Go stays the
   default for everything else.
 
@@ -985,11 +995,17 @@ GPU functions (`//fgo:kernel`, `//fgo:vertex`, `//fgo:fragment`) live in:
   the IR has no resource parameters. SPIR-V, GLSL and WGSL then use the
   global resource; MSL, OpenCL C and PTX pass each buffer (and the
   params block, or in PTX the buffer's length, for `len`), and MSL each
-  texture and sampler, that a helper uses as an extra parameter. Kernels
-  that take textures get no OpenCL C or PTX (`textures` in the
-  descriptor), and the CUDA device does not run them
-  (`Device.textures`); Metal, Vulkan, WebGPU and the CPU do, Vulkan and
-  WebGPU sharing the texture upload and sampler code of their drawing. `uniform.go` checks
+  texture and sampler (OpenCL C as `image2d_t` and `sampler_t`), that a
+  helper uses as an extra parameter. PTX takes CUDA texture objects
+  instead, which bind a sampler's state to the texture: one per texture
+  and sampler pair that `SampleLevel`/`SampleGrad` reads, plus a
+  point-filtered one per texture for `Load`/`TextureSize`
+  (`ptxTextures`; the `ptxtex` descriptor field tells the CUDA device
+  which to create), passed to helpers like buffers. Every device runs
+  kernels that take textures (`textures` in the descriptor,
+  `Device.textures`): Metal, Vulkan, WebGPU, CUDA and the CPU, Vulkan
+  and WebGPU sharing the texture upload and sampler code of their
+  drawing. `uniform.go` checks
   that every `gpu.Barrier` a kernel reaches, and every `gpu.Sample` or
   derivative a fragment shader reaches, directly or through helpers, is in uniform
   control flow, following WGSL's uniformity rules over the IR (positions come from `compiler.pos`). Tests are in

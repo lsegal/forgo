@@ -51,6 +51,8 @@ const (
 	vkAspectDepth             = 2
 	vkDescSampler             = 0
 	vkDescSampledImage        = 2
+	vkDescUniformBuffer       = 6
+	vkBufferUniform           = 0x10
 	vkStageVertex             = 0x1
 	vkStageFragment           = 0x10
 	vkBindPointGraphics       = 0
@@ -100,10 +102,11 @@ type vkGraphicsKey struct {
 	depth Depth
 }
 
-// vkGraphics is a Pipeline's graphics pipeline: descriptor set 0 holds
-// the vertex shader's resources and set 1 the fragment shader's.
+// vkGraphics is a Pipeline's graphics pipeline. Descriptor set i holds
+// the resources of both shaders in bind group i, by default the vertex
+// shader's in set 0 and the fragment shader's in set 1.
 type vkGraphics struct {
-	setLayouts [2]uintptr
+	setLayouts []uintptr
 	layout     uintptr
 	pipeline   uintptr
 }
@@ -454,10 +457,16 @@ func samplerInfo(s uintptr, m *cmem) unsafe.Pointer {
 
 // vkDescType returns the descriptor type of a shader argument, or -1
 // for one that is not a resource.
-func vkDescType(kind byte) int {
-	switch kind {
-	case 'b', 'c':
-		// Uniform blocks are read-only storage buffers in the SPIR-V.
+func vkDescType(l argLayout) int {
+	switch l.kind {
+	case 'c':
+		if l.storage {
+			// Too big for a uniform buffer: a read-only storage
+			// buffer in the SPIR-V.
+			return vkDescStorageBuffer
+		}
+		return vkDescUniformBuffer
+	case 'b':
 		return vkDescStorageBuffer
 	case 't':
 		return vkDescSampledImage
@@ -496,24 +505,27 @@ func (v *vulkanDevice) graphics(p *Pipeline, depth Depth) (*vkGraphics, error) {
 	f := &v.f
 	g := &vkGraphics{}
 	h := (*uintptr)(m.alloc(8))
-	for i, s := range []*program{p.vertex, p.fragment} {
-		stage := uint32(vkStageVertex)
-		if i == 1 {
-			stage = vkStageFragment
-		}
-		lb := m.alloc(24 * max(len(s.args), 1))
+	g.setLayouts = make([]uintptr, p.groups())
+	for set := range g.setLayouts {
+		lb := m.alloc(24 * max(len(p.vertex.args)+len(p.fragment.args), 1))
 		n := 0
-		for _, l := range s.args {
-			t := vkDescType(l.kind)
-			if t < 0 {
-				continue
+		for i, s := range []*program{p.vertex, p.fragment} {
+			stage := uint32(vkStageVertex)
+			if i == 1 {
+				stage = vkStageFragment
 			}
-			e := unsafe.Add(lb, 24*n)
-			put32(e, 0, uint32(l.bind))
-			put32(e, 4, uint32(t))
-			put32(e, 8, 1)
-			put32(e, 12, stage)
-			n++
+			for _, l := range s.args {
+				t := vkDescType(l)
+				if t < 0 || l.group != set {
+					continue
+				}
+				e := unsafe.Add(lb, 24*n)
+				put32(e, 0, uint32(l.bind))
+				put32(e, 4, uint32(t))
+				put32(e, 8, 1)
+				put32(e, 12, stage)
+				n++
+			}
 		}
 		dli := m.alloc(32)
 		put32(dli, 0, stDescSetLayoutInfo)
@@ -522,14 +534,15 @@ func (v *vulkanDevice) graphics(p *Pipeline, depth Depth) (*vkGraphics, error) {
 		if r := vkCall(f.createDescriptorSetLayout, v.dev, uintptr(dli), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
 			return nil, vkError("vkCreateDescriptorSetLayout", r)
 		}
-		g.setLayouts[i] = *h
+		g.setLayouts[set] = *h
 	}
-	sl := m.alloc(16)
-	put64(sl, 0, uint64(g.setLayouts[0]))
-	put64(sl, 8, uint64(g.setLayouts[1]))
+	sl := m.alloc(8 * len(g.setLayouts))
+	for i, l := range g.setLayouts {
+		put64(sl, uintptr(8*i), uint64(l))
+	}
 	pli := m.alloc(48)
 	put32(pli, 0, stPipelineLayoutInfo)
-	put32(pli, 20, 2)
+	put32(pli, 20, uint32(len(g.setLayouts)))
 	putp(pli, 24, sl)
 	if r := vkCall(f.createPipelineLayout, v.dev, uintptr(pli), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
 		return nil, vkError("vkCreatePipelineLayout", r)
@@ -746,16 +759,16 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 		textures []vkTexture
 		vertex   []uintptr // vertex buffers, in binding order
 		counts   = map[int]int{}
-		writes   [2][]func(set uintptr) unsafe.Pointer
+		writes   = make([][]func(set uintptr) unsafe.Pointer, len(g.setLayouts))
 	)
-	for i, st := range []struct {
+	for _, st := range []struct {
 		s    *program
 		vals []any
 	}{{dc.pipe.vertex, dc.vertex}, {dc.pipe.fragment, dc.fragment}} {
 		for j, l := range st.s.args {
 			val := st.vals[j]
 			var (
-				typ     = vkDescType(l.kind)
+				typ     = vkDescType(l)
 				bufInfo unsafe.Pointer
 				imgInfo unsafe.Pointer
 			)
@@ -783,7 +796,11 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 				for _, sg := range l.segs {
 					copy(block[sg[1]:sg[1]+sg[2]], unsafe.Slice((*byte)(unsafe.Add(src, sg[0])), sg[2]))
 				}
-				b, err := upload(block, vkBufferStorage)
+				usage := uint32(vkBufferUniform)
+				if l.storage {
+					usage = vkBufferStorage
+				}
+				b, err := upload(block, usage)
 				if err != nil {
 					return err
 				}
@@ -815,7 +832,7 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 			}
 			counts[typ]++
 			binding := l.bind
-			writes[i] = append(writes[i], func(set uintptr) unsafe.Pointer {
+			writes[l.group] = append(writes[l.group], func(set uintptr) unsafe.Pointer {
 				w := m.alloc(64)
 				put32(w, 0, stWriteDescriptorSet)
 				put64(w, 16, uint64(set))
@@ -829,8 +846,8 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 		}
 	}
 
-	// A descriptor set for each stage that has resources.
-	var sets [2]uintptr
+	// A descriptor set for each bind group that has resources.
+	sets := make([]uintptr, len(g.setLayouts))
 	if len(counts) > 0 {
 		ps := m.alloc(8 * len(counts))
 		n := 0
@@ -841,14 +858,14 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 		}
 		dpi := m.alloc(40)
 		put32(dpi, 0, stDescPoolInfo)
-		put32(dpi, 20, 2)
+		put32(dpi, 20, uint32(len(sets)))
 		put32(dpi, 24, uint32(n))
 		putp(dpi, 32, ps)
 		if r := vkCall(f.createDescriptorPool, v.dev, uintptr(dpi), 0, uintptr(unsafe.Pointer(h))); vkResult(r) != vkSuccess {
 			return vkError("vkCreateDescriptorPool", r)
 		}
 		pool = *h
-		for i := range 2 {
+		for i := range sets {
 			if len(writes[i]) == 0 {
 				continue
 			}

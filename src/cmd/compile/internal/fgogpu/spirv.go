@@ -172,6 +172,7 @@ const (
 
 	scUniformConstant = 0
 	scInput           = 1
+	scUniform         = 2
 	scOutput          = 3
 	scWorkgroup       = 4
 	scFunction        = 7
@@ -298,12 +299,43 @@ func (s *spv) void() uint32 {
 }
 
 // typ returns the plain type of t, for values and Function variables.
-func (s *spv) typ(t *Type) uint32 { return s.typeOf(t, false) }
+func (s *spv) typ(t *Type) uint32 { return s.typeIn(t, layPlain) }
 
 // ltyp returns t's explicitly laid out type, for storage buffers.
-func (s *spv) ltyp(t *Type) uint32 { return s.typeOf(t, true) }
+func (s *spv) ltyp(t *Type) uint32 { return s.typeIn(t, lay430) }
 
+// utyp returns t's type laid out by the std140 rules, for uniform
+// buffers.
+func (s *spv) utyp(t *Type) uint32 { return s.typeIn(t, lay140) }
+
+// typeOf returns t's laid-out type (std430) if laid, else its plain type.
 func (s *spv) typeOf(t *Type, laid bool) uint32 {
+	if laid {
+		return s.ltyp(t)
+	}
+	return s.typ(t)
+}
+
+// layMode is whether a SPIR-V type carries explicit layout decorations,
+// and by which rules.
+type layMode int
+
+const (
+	layPlain layMode = iota
+	lay430
+	lay140
+)
+
+func (m layMode) key() string { return [...]string{"", "laid ", "std140 "}[m] }
+
+func (m layMode) rules() Rules {
+	if m == lay140 {
+		return Std140
+	}
+	return Std430
+}
+
+func (s *spv) typeIn(t *Type, m layMode) uint32 {
 	switch t.Kind {
 	case KBool:
 		return s.typeOnce("bool", func(id uint32) { emit(&s.types, opTypeBool, id) })
@@ -320,32 +352,26 @@ func (s *spv) typeOf(t *Type, laid bool) uint32 {
 		col := s.typ(t.Elem)
 		return s.typeOnce(typeKey(t), func(id uint32) { emit(&s.types, opTypeMatrix, id, col, uint32(t.N)) })
 	case KArray:
-		elem := s.typeOf(t.Elem, laid)
+		elem := s.typeIn(t.Elem, m)
 		n := s.constUint(uint32(t.N))
-		key := typeKey(t)
-		if laid && isAggregate(t) {
-			key = "laid " + key
-		}
+		key := m.key() + typeKey(t)
 		return s.typeOnce(key, func(id uint32) {
 			emit(&s.types, opTypeArray, id, elem, n)
-			if laid {
-				emit(&s.annot, opDecorate, id, decArrayStride, uint32(stride(t.Elem)))
+			if m != layPlain {
+				emit(&s.annot, opDecorate, id, decArrayStride, uint32(strideOf(t.Elem, m.rules())))
 			}
 		})
 	case KStruct:
-		key := typeKey(t)
-		if laid {
-			key = "laid " + key
-		}
+		key := m.key() + typeKey(t)
 		var members []uint32
 		for _, f := range t.Fields {
-			members = append(members, s.typeOf(f.Type, laid))
+			members = append(members, s.typeIn(f.Type, m))
 		}
 		return s.typeOnce(key, func(id uint32) {
 			emit(&s.types, opTypeStruct, append([]uint32{id}, members...)...)
-			if laid {
-				for i, off := range fieldOffsets(t) {
-					s.memberLayout(id, uint32(i), off, t.Fields[i].Type)
+			if m != layPlain {
+				for i, off := range fieldOffsetsOf(t, m.rules()) {
+					s.memberLayout(id, uint32(i), off, t.Fields[i].Type, m.rules())
 				}
 			}
 		})
@@ -373,7 +399,7 @@ func (s *spv) typeOf(t *Type, laid bool) uint32 {
 	panic(fmt.Sprintf("fgogpu: no SPIR-V type for %v", t.Kind))
 }
 
-func (s *spv) memberLayout(st, i uint32, off int, t *Type) {
+func (s *spv) memberLayout(st, i uint32, off int, t *Type, r Rules) {
 	emit(&s.annot, opMemberDecorate, st, i, decOffset, uint32(off))
 	inner := t
 	for inner.Kind == KArray {
@@ -381,7 +407,7 @@ func (s *spv) memberLayout(st, i uint32, off int, t *Type) {
 	}
 	if inner.Kind == KMat {
 		emit(&s.annot, opMemberDecorate, st, i, decColMajor)
-		emit(&s.annot, opMemberDecorate, st, i, decMatrixStride, uint32(stride(inner.Elem)))
+		emit(&s.annot, opMemberDecorate, st, i, decMatrixStride, uint32(matStride(inner, r)))
 	}
 }
 
@@ -468,13 +494,9 @@ func (s *spv) global(sc, t uint32) uint32 {
 func (s *spv) module() []uint32 {
 	f := s.f
 	s.glsl = s.id()
-	set := uint32(0)
-	if f.Stage == Fragment {
-		set = 1
-	}
-	bind := func(v uint32, binding int) {
-		emit(&s.annot, opDecorate, v, decDescriptorSet, set)
-		emit(&s.annot, opDecorate, v, decBinding, uint32(binding))
+	bind := func(v uint32, r *Resource) {
+		emit(&s.annot, opDecorate, v, decDescriptorSet, uint32(r.Group))
+		emit(&s.annot, opDecorate, v, decBinding, uint32(r.Binding))
 	}
 	for _, r := range f.Resources {
 		switch r.Kind {
@@ -486,7 +508,7 @@ func (s *spv) module() []uint32 {
 			blk := s.id()
 			emit(&s.types, opTypeStruct, blk, rt)
 			emit(&s.annot, opDecorate, blk, decBlock)
-			s.memberLayout(blk, 0, 0, r.Type)
+			s.memberLayout(blk, 0, 0, r.Type, Std430)
 			v := s.global(scStorageBuffer, blk)
 			if f.Stage == Vertex {
 				// Vertex shaders only read buffers (see checkVertexStores),
@@ -494,20 +516,29 @@ func (s *spv) module() []uint32 {
 				// is enabled.
 				emit(&s.annot, opDecorate, v, decNonWritable)
 			}
-			bind(v, r.Binding)
+			bind(v, r)
 			s.resVars[r] = v
 		case RUniform:
 			blk := s.id()
-			emit(&s.types, opTypeStruct, blk, s.ltyp(r.Type))
+			if r.Large {
+				emit(&s.types, opTypeStruct, blk, s.ltyp(r.Type))
+			} else {
+				emit(&s.types, opTypeStruct, blk, s.utyp(r.Type))
+			}
 			emit(&s.annot, opDecorate, blk, decBlock)
-			s.memberLayout(blk, 0, 0, r.Type)
-			v := s.global(scStorageBuffer, blk)
-			emit(&s.annot, opDecorate, v, decNonWritable)
-			bind(v, r.Binding)
+			s.memberLayout(blk, 0, 0, r.Type, r.Rules())
+			var v uint32
+			if r.Large {
+				v = s.global(scStorageBuffer, blk)
+				emit(&s.annot, opDecorate, v, decNonWritable)
+			} else {
+				v = s.global(scUniform, blk)
+			}
+			bind(v, r)
 			s.resVars[r] = v
 		case RTexture, RSampler:
 			v := s.global(scUniformConstant, s.typ(r.Var.Type))
-			bind(v, r.Binding)
+			bind(v, r)
 			s.resVars[r] = v
 		}
 	}
@@ -520,11 +551,11 @@ func (s *spv) module() []uint32 {
 		emit(&s.types, opTypeStruct, append([]uint32{blk}, members...)...)
 		emit(&s.annot, opDecorate, blk, decBlock)
 		for i, off := range fieldOffsets(p.Type) {
-			s.memberLayout(blk, uint32(i), off, p.Type.Fields[i].Type)
+			s.memberLayout(blk, uint32(i), off, p.Type.Fields[i].Type, Std430)
 		}
 		s.params = s.global(scStorageBuffer, blk)
 		emit(&s.annot, opDecorate, s.params, decNonWritable)
-		bind(s.params, p.Binding)
+		bind(s.params, p)
 	}
 	for _, in := range f.Inputs {
 		switch in.Kind {
@@ -687,8 +718,13 @@ func (s *spv) prologue(f *Func) {
 			p := s.chain(scStorageBuffer, s.ltyp(fl.Type), s.params, s.constUint(uint32(in.Field)))
 			val = s.fromLayout(s.load(s.ltyp(fl.Type), p), fl.Type)
 		case InUniform:
-			p := s.chain(scStorageBuffer, s.ltyp(in.Var.Type), s.resVars[in.Res], s.constUint(0))
-			val = s.fromLayout(s.load(s.ltyp(in.Var.Type), p), in.Var.Type)
+			if in.Res.Large {
+				p := s.chain(scStorageBuffer, s.ltyp(in.Var.Type), s.resVars[in.Res], s.constUint(0))
+				val = s.fromLayout(s.load(s.ltyp(in.Var.Type), p), in.Var.Type)
+				break
+			}
+			p := s.chain(scUniform, s.utyp(in.Var.Type), s.resVars[in.Res], s.constUint(0))
+			val = s.relayout(s.load(s.utyp(in.Var.Type), p), in.Var.Type, lay140, layPlain)
 		case InAttribute:
 			val = s.load(s.typ(in.Var.Type), s.attrVars[in.Location])
 		case InVarying:
@@ -716,12 +752,14 @@ func (s *spv) chain(sc, elem, base uint32, idx ...uint32) uint32 {
 }
 
 // fromLayout converts v, a value of t's laid-out type, to t's plain type.
-func (s *spv) fromLayout(v uint32, t *Type) uint32 { return s.relayout(v, t, true) }
+func (s *spv) fromLayout(v uint32, t *Type) uint32 { return s.relayout(v, t, lay430, layPlain) }
 
 // toLayout converts v, a value of t's plain type, to t's laid-out type.
-func (s *spv) toLayout(v uint32, t *Type) uint32 { return s.relayout(v, t, false) }
+func (s *spv) toLayout(v uint32, t *Type) uint32 { return s.relayout(v, t, layPlain, lay430) }
 
-func (s *spv) relayout(v uint32, t *Type, fromLaid bool) uint32 {
+// relayout converts v, a value of t's type in mode from, to t's type in
+// mode to.
+func (s *spv) relayout(v uint32, t *Type, from, to layMode) uint32 {
 	if !isAggregate(t) {
 		return v
 	}
@@ -729,16 +767,16 @@ func (s *spv) relayout(v uint32, t *Type, fromLaid bool) uint32 {
 	switch t.Kind {
 	case KArray:
 		for i := range t.N {
-			e := s.op(opCompositeExtract, s.typeOf(t.Elem, fromLaid), v, uint32(i))
-			parts = append(parts, s.relayout(e, t.Elem, fromLaid))
+			e := s.op(opCompositeExtract, s.typeIn(t.Elem, from), v, uint32(i))
+			parts = append(parts, s.relayout(e, t.Elem, from, to))
 		}
 	case KStruct:
 		for i, f := range t.Fields {
-			e := s.op(opCompositeExtract, s.typeOf(f.Type, fromLaid), v, uint32(i))
-			parts = append(parts, s.relayout(e, f.Type, fromLaid))
+			e := s.op(opCompositeExtract, s.typeIn(f.Type, from), v, uint32(i))
+			parts = append(parts, s.relayout(e, f.Type, from, to))
 		}
 	}
-	return s.op(opCompositeConstruct, s.typeOf(t, !fromLaid), parts...)
+	return s.op(opCompositeConstruct, s.typeIn(t, to), parts...)
 }
 
 // Statements.

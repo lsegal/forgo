@@ -6,6 +6,7 @@ package gpu
 
 import (
 	"errors"
+	"strconv"
 	"sync"
 	"unsafe"
 )
@@ -109,7 +110,7 @@ func launch(d *Device, threads Size, k any, args []arg, call func()) error {
 		return errors.New("gpu: wrong argument count for " + p.name)
 	}
 	if p.textures && !d.textures {
-		return errors.New("gpu: cannot run " + p.name + " on " + d.name + ": kernels that take textures or samplers run only on the Metal, Vulkan, WebGPU and CPU devices")
+		return errors.New("gpu: cannot run " + p.name + " on " + d.name + ": kernels that take textures or samplers run only on the Metal, Vulkan, WebGPU, CUDA and CPU devices")
 	}
 	ceil := func(n, d uint32) uint32 { return (n + d - 1) / d }
 	groups := Size{ceil(max(threads.X, 1), p.workgroup[0]), ceil(max(threads.Y, 1), p.workgroup[1]), ceil(max(threads.Z, 1), p.workgroup[2])}
@@ -202,7 +203,39 @@ func NewPipeline(vertex, fragment any) (*Pipeline, error) {
 	if v.stage != "vertex" || f.stage != "fragment" {
 		return nil, errors.New("gpu: NewPipeline needs a vertex and a fragment shader")
 	}
-	return &Pipeline{vertex: v, fragment: f}, nil
+	p := &Pipeline{vertex: v, fragment: f}
+	used := map[[2]int]bool{}
+	for _, l := range v.args {
+		if l.isResource() {
+			used[[2]int{l.group, l.bind}] = true
+		}
+	}
+	for _, l := range f.args {
+		if l.isResource() && used[[2]int{l.group, l.bind}] {
+			return nil, errors.New("gpu: vertex shader " + v.name + " and fragment shader " + f.name + " both bind group " + strconv.Itoa(l.group) + ", binding " + strconv.Itoa(l.bind))
+		}
+	}
+	return p, nil
+}
+
+// isResource reports whether l is a shader argument with a binding: a
+// uniform struct, Buffer, texture or sampler.
+func (l argLayout) isResource() bool {
+	return l.kind == 'b' || l.kind == 'c' || l.kind == 't' || l.kind == 'm'
+}
+
+// groups returns how many bind groups (descriptor sets) the pipeline's
+// layout has: every group its shaders use, and at least 0 and 1.
+func (p *Pipeline) groups() int {
+	n := 2
+	for _, s := range []*program{p.vertex, p.fragment} {
+		for _, l := range s.args {
+			if l.isResource() {
+				n = max(n, l.group+1)
+			}
+		}
+	}
+	return n
 }
 
 // Compile compiles the pipeline's shaders for d, reporting whatever the

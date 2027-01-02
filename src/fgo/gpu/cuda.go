@@ -30,13 +30,30 @@ const (
 	cuAttrMaxGridDimX  = 5 // then Y and Z
 	cuAttrMaxThreads   = 1 // CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK
 	cuDriverPTX70      = 11000
+
+	cuADFormatUint8       = 0x01 // CU_AD_FORMAT_UNSIGNED_INT8
+	cuMemoryTypeHost      = 1
+	cuMemoryTypeArray     = 3
+	cuResourceTypeArray   = 0
+	cuAddressWrap         = 0
+	cuAddressClamp        = 1
+	cuAddressMirror       = 2
+	cuAddressBorder       = 3
+	cuFilterPoint         = 0
+	cuFilterLinear        = 1
+	cuTexNormalizedCoords = 0x02 // CU_TRSF_NORMALIZED_COORDINATES
+	cuArrayDescriptorSize = 24   // CUDA_ARRAY_DESCRIPTOR
+	cuMemcpy2DSize        = 128  // CUDA_MEMCPY2D
+	cuResourceDescSize    = 144  // CUDA_RESOURCE_DESC
+	cuTextureDescSize     = 104  // CUDA_TEXTURE_DESC
 )
 
 type cuFuncs struct {
 	init, driverGetVersion, deviceGetCount, deviceGet, deviceGetName,
 	deviceGetAttribute, primaryCtxRetain, ctxPushCurrent, ctxPopCurrent,
 	ctxSynchronize, moduleLoadDataEx, moduleGetFunction, memAlloc, memFree,
-	memcpyHtoD, memcpyDtoH, launchKernel, getErrorName uintptr
+	memcpyHtoD, memcpyDtoH, launchKernel, getErrorName,
+	arrayCreate, arrayDestroy, memcpy2D, texObjectCreate, texObjectDestroy uintptr
 }
 
 type cudaDevice struct {
@@ -129,6 +146,11 @@ func openCUDA() (*Device, error) {
 		{&f.memcpyDtoH, "cuMemcpyDtoH_v2"},
 		{&f.launchKernel, "cuLaunchKernel"},
 		{&f.getErrorName, "cuGetErrorName"},
+		{&f.arrayCreate, "cuArrayCreate_v2"},
+		{&f.arrayDestroy, "cuArrayDestroy"},
+		{&f.memcpy2D, "cuMemcpy2D_v2"},
+		{&f.texObjectCreate, "cuTexObjectCreate"},
+		{&f.texObjectDestroy, "cuTexObjectDestroy"},
 	} {
 		if *e.p = cSymbol(lib, e.name); *e.p == 0 {
 			return nil, errors.New("gpu: no " + e.name + " in the CUDA driver")
@@ -186,7 +208,7 @@ func openCUDA() (*Device, error) {
 		return nil, c.fail("cuDevicePrimaryCtxRetain", r)
 	}
 	c.ctx = *ctx
-	return &Device{name: "cuda: " + cString(uintptr(name), 256), run: c.run}, nil
+	return &Device{name: "cuda: " + cString(uintptr(name), 256), run: c.run, textures: true}, nil
 }
 
 // function returns p's kernel function, loading its module the first
@@ -298,21 +320,70 @@ func (c *cudaDevice) run(p *program, groups Size, args []arg, call func()) error
 	}
 	slices.SortFunc(binds, func(a, b binding) int { return a.at - b.at })
 
+	// Then the texture objects the PTX takes.
+	var arrays, objs []uintptr
+	defer func() {
+		for _, o := range objs {
+			cCall(f.texObjectDestroy, o)
+		}
+		for _, a := range arrays {
+			cCall(f.arrayDestroy, a)
+		}
+	}()
+	if len(p.ptxTex) > 0 {
+		texArg := map[int]*Texture2D{} // by binding
+		sampArg := map[int]Sampler{}
+		for i, l := range p.args {
+			switch l.kind {
+			case 't':
+				texArg[l.binding] = (*Texture2D)(args[i].p)
+			case 'm':
+				sampArg[l.binding] = *(*Sampler)(args[i].p)
+			}
+		}
+		made := map[int]uintptr{} // each texture's array, by binding
+		for _, o := range p.ptxTex {
+			arr, ok := made[o[0]]
+			if !ok {
+				t := texArg[o[0]]
+				if t == nil || t.tex == nil {
+					return errors.New("gpu: " + p.name + " needs a texture made by NewTexture2D for each Texture2D parameter")
+				}
+				var err error
+				if arr, err = c.array(&m, t.tex); err != nil {
+					return err
+				}
+				arrays = append(arrays, arr)
+				made[o[0]] = arr
+			}
+			obj, err := c.texObject(&m, arr, sampArg[o[1]], o[1] < 0)
+			if err != nil {
+				return err
+			}
+			objs = append(objs, obj)
+		}
+	}
+
 	// kernelParams points at each entry point parameter's value.
-	nparams := len(binds)
+	nparams := len(binds) + len(objs)
 	if p.params > 0 {
 		nparams++
 	}
 	kp := m.alloc(8 * max(nparams, 1))
-	vals := m.alloc(8 * max(len(binds), 1))
+	vals := m.alloc(8 * max(len(binds)+len(objs), 1))
 	for i, b := range binds {
 		put64(vals, uintptr(8*i), uint64(b.dptr))
+		putp(kp, uintptr(8*i), unsafe.Add(vals, 8*i))
+	}
+	for j, o := range objs {
+		i := len(binds) + j
+		put64(vals, uintptr(8*i), uint64(o))
 		putp(kp, uintptr(8*i), unsafe.Add(vals, 8*i))
 	}
 	if p.params > 0 {
 		pb := m.alloc(p.params)
 		copy(unsafe.Slice((*byte)(pb), p.params), block[:p.params])
-		putp(kp, uintptr(8*len(binds)), pb)
+		putp(kp, uintptr(8*(len(binds)+len(objs))), pb)
 	}
 	if r := cCall(f.launchKernel, fn, uintptr(groups.X), uintptr(groups.Y), uintptr(groups.Z), uintptr(wg[0]), uintptr(wg[1]), uintptr(wg[2]), 0, 0, uintptr(kp), 0); cuResult(r) != cuSuccess {
 		return c.fail("launching "+p.name+" (cuLaunchKernel)", r)
@@ -331,4 +402,63 @@ func (c *cudaDevice) run(p *program, groups Size, args []arg, call func()) error
 		copy(unsafe.Slice((*byte)(b.host), b.n), unsafe.Slice((*byte)(tmp), b.n))
 	}
 	return nil
+}
+
+// array creates a CUDA array holding the texels of t, four 8-bit
+// channels each. c.mu is held and c's context is current.
+func (c *cudaDevice) array(m *cmem, t *texture) (uintptr, error) {
+	desc := m.alloc(cuArrayDescriptorSize)
+	put64(desc, 0, uint64(t.w))      // Width
+	put64(desc, 8, uint64(t.h))      // Height
+	put32(desc, 16, cuADFormatUint8) // Format
+	put32(desc, 20, 4)               // NumChannels
+	arr := (*uintptr)(m.alloc(8))
+	if r := cCall(c.f.arrayCreate, uintptr(unsafe.Pointer(arr)), uintptr(desc)); cuResult(r) != cuSuccess {
+		return 0, c.fail("creating a texture (cuArrayCreate)", r)
+	}
+	row := 4 * t.w
+	pix := m.alloc(row * t.h)
+	copy(unsafe.Slice((*byte)(pix), row*t.h), t.pix)
+	cp := m.alloc(cuMemcpy2DSize)
+	put32(cp, 16, cuMemoryTypeHost)  // srcMemoryType
+	putp(cp, 24, pix)                // srcHost
+	put64(cp, 48, uint64(row))       // srcPitch
+	put32(cp, 72, cuMemoryTypeArray) // dstMemoryType
+	put64(cp, 96, uint64(*arr))      // dstArray
+	put64(cp, 112, uint64(row))      // WidthInBytes
+	put64(cp, 120, uint64(t.h))      // Height
+	if r := cCall(c.f.memcpy2D, uintptr(cp)); cuResult(r) != cuSuccess {
+		cCall(c.f.arrayDestroy, *arr)
+		return 0, c.fail("uploading a texture (cuMemcpy2D)", r)
+	}
+	return *arr, nil
+}
+
+// texObject creates a texture object reading the CUDA array arr with
+// the state of s, or, when texel is set, with point filtering at
+// unnormalized coordinates and a zero border, for Load and TextureSize.
+// c.mu is held and c's context is current.
+func (c *cudaDevice) texObject(m *cmem, arr uintptr, s Sampler, texel bool) (uintptr, error) {
+	res := m.alloc(cuResourceDescSize)
+	put32(res, 0, cuResourceTypeArray) // resType
+	put64(res, 8, uint64(arr))         // res.array.hArray
+	tex := m.alloc(cuTextureDescSize)
+	addr, filter, flags := uint32(cuAddressBorder), uint32(cuFilterPoint), uint32(0)
+	if !texel {
+		addr = map[AddressMode]uint32{ClampToEdge: cuAddressClamp, Repeat: cuAddressWrap, MirrorRepeat: cuAddressMirror}[s.Address]
+		if s.Filter == Linear {
+			filter = cuFilterLinear
+		}
+		flags = cuTexNormalizedCoords
+	}
+	for d := range 3 {
+		put32(tex, uintptr(4*d), addr) // addressMode
+	}
+	put32(tex, 12, filter) // filterMode
+	put32(tex, 16, flags)  // flags; 8-bit texels read as floats in [0, 1]
+	obj := (*uint64)(m.alloc(8))
+	if r := cCall(c.f.texObjectCreate, uintptr(unsafe.Pointer(obj)), uintptr(res), uintptr(tex), 0); cuResult(r) != cuSuccess {
+		return 0, c.fail("creating a texture object (cuTexObjectCreate)", r)
+	}
+	return uintptr(*obj), nil
 }
