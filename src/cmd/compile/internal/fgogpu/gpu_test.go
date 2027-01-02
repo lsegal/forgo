@@ -136,7 +136,7 @@ func body(out gpu.Buffer[float32], n int32) {
 	defer fact(1) // ERROR "defer is not supported in GPU code"
 	m := map[int]int{} // ERROR "maps are not supported in GPU code"
 	_ = m
-	switch n { // ERROR "switch is not supported in GPU code (use if)"
+	switch (gpu.Vec4[float32]{}) { // ERROR "a switch in GPU code can only compare bool, integer and float values, not vector values"
 	}
 	gpu.GlobalInvocationID.X = 1 // ERROR "gpu.GlobalInvocationID is read-only"
 	out[i] = gpu.FragCoord.X // ERROR "gpu.FragCoord is only available in a fragment"

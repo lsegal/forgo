@@ -1730,7 +1730,7 @@ func main() {
   attributes. Its struct parameters are uniform buffers (std140: array
   elements and nested structs start at 16-byte multiples; over 16 KiB
   they stay read-only storage buffers), and its `Buffer`,
-  `Texture2D` and `Sampler` parameters are resources. It returns the clip
+  texture and sampler parameters are resources. It returns the clip
   position and, optionally, a struct of varyings. A fragment shader reads
   those varyings in its first parameter and returns its color.
   `gpu.NewPipeline(vert, frag)` pairs them, and the compiler checks the
@@ -1738,6 +1738,28 @@ func main() {
   shader's, that's a compile error, not a pipeline creation failure.
   `Pipeline.Compile(dev)` compiles both shaders with the device's own
   compiler.
+- **Textures.** Besides `gpu.Texture2D`, shaders take `Texture2DArray`,
+  `TextureCube`, `Texture3D` and `DepthTexture2D` parameters, made on the
+  host by `gpu.NewTexture2DArray`, `NewTextureCube`, `NewTexture3D` and
+  `NewDepthTexture2D`. Fragment shaders sample them with
+  `gpu.SampleArray`, `gpu.SampleCube` and `gpu.Sample3D` (or the types'
+  `Sample` methods); every shader can read an explicit mipmap level
+  (`SampleLevel`), a single texel (`Load`, except on cube maps) and the
+  size (`Dimensions`, and `Layers` for arrays). `gpu.SampleCompare`
+  compares a reference value with a depth texture's depths, as shadow
+  maps do, giving 0 to 1, and `gpu.SampleCompareLevel` does the same at
+  level 0, also under non-uniform conditions and outside fragment
+  shaders. Comparisons take a `gpu.ComparisonSampler` (with its
+  `Compare` function) and every other read a `gpu.Sampler`; they are
+  different types, as WGSL requires, so a wrong one is a compile error.
+  A shader cannot both compare and read the depths of one
+  `DepthTexture2D` parameter, because OpenGL binds one kind of sampler to
+  it. These become WGSL `texture_2d_array`, `texture_cube`, `texture_3d`
+  and `texture_depth_2d`, GLSL `sampler2DArray`, `samplerCube`,
+  `sampler3D` and `sampler2DShadow`, MSL `texture2d_array`, `texturecube`,
+  `texture3d` and `depth2d`, and the matching SPIR-V images. Drawing with
+  them, or with a `ComparisonSampler`, runs only on Metal so far; the
+  Vulkan and WebGPU devices return an error.
 - **Drawing.** `p.Draw(dev, target, n, gpu.VertexArgs(vert, ...),
   gpu.FragmentArgs(frag, ...))` draws `n` vertices as triangles into a
   `gpu.Target`, an offscreen RGBA8 image in Go memory (`gpu.NewTarget(w,

@@ -146,7 +146,11 @@ func (u *uniformity) stmt(s Stmt, cf *reason) (*reason, behaviors) {
 	case *If:
 		v := cf
 		if r := u.expr(s.Cond, cf); r != nil && cf == nil {
-			v = &reason{kind: "if", pos: u.c.pos[s], cond: r}
+			kind := s.kind
+			if kind == "" {
+				kind = "if"
+			}
+			v = &reason{kind: kind, pos: u.c.pos[s], cond: r}
 		}
 		cf1, b1 := u.stmts(s.Then, v)
 		cf2, b2 := u.stmts(s.Else, v)
@@ -281,6 +285,13 @@ func (u *uniformity) expr(e Expr, cf *reason) *reason {
 				u.report(e, cf)
 			}
 			return &reason{what: "a texel read with gpu.Sample"}
+		case "Tex.Sample", "Tex.SampleCompare":
+			// SampleArray, SampleCube, Sample3D, SampleCompare and the
+			// texture types' Sample and SampleCompare methods.
+			if cf != nil {
+				u.report(e, cf)
+			}
+			return &reason{what: "a texel read with an implicit mip level"}
 		case "Dpdx", "Dpdy", "Fwidth":
 			if cf != nil {
 				u.report(e, cf)
@@ -336,6 +347,9 @@ func (u *uniformity) report(in *Intrinsic, cf *reason) {
 	case in.Name == "Sample":
 		msg = "gpu.Sample must be called in uniform control flow, where neighboring fragments run it too to pick the texture's mip level, but it is in non-uniform control flow"
 		hint = "; call gpu.Sample before the condition and use its result there"
+	case in.Name == "Tex.Sample" || in.Name == "Tex.SampleCompare":
+		msg = "this texture read picks its mip level from neighboring fragments, so it must be called in uniform control flow, but it is in non-uniform control flow"
+		hint = "; read before the condition and use the result there, or read an explicit level with SampleLevel or SampleCompareLevel"
 	case in.Name != "Barrier":
 		msg = "gpu." + in.Name + " takes a derivative from neighboring invocations, so it must be in uniform control flow, but it is not"
 		hint = "; take the derivative before the condition and use its result there"
