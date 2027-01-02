@@ -1414,6 +1414,28 @@ func ufrag(v Varying, r Rich, tex gpu.Texture2D, samp gpu.Sampler) gpu.Vec4[floa
 	return gpu.Sample(tex, samp, v.UV).Scale(r.A + r.L[0].Pos.Y + r.P.Cols[1].Y + r.Q.Cols[2].Z)
 }
 
+// Grid has nested arrays, which GLSL ES flattens.
+type Grid struct {
+	G [2][3]uint32
+	H [2][2]gpu.Vec4[float32]
+	S float32
+}
+
+func flip(m [2][3]float32) [2][3]float32 { return [2][3]float32{m[1], m[0]} }
+
+//fgo:vertex
+func nestVert(pos gpu.Vec2[float32], g Grid) gpu.Vec4[float32] {
+	var a [2][3]float32
+	b := [2][3]float32{{1, 2, 3}, {4, 5, 6}}
+	i := gpu.VertexIndex % 2
+	a[i] = b[1-i]
+	a[1][2] += float32(g.G[i][2])
+	row := a[0]
+	h := g.H[1]
+	c := flip(b)
+	return gpu.Vec4[float32]{row[i] + a[i][gpu.VertexIndex%3] + h[0].X + c[1][0] + g.S, pos.X, pos.Y, 1}
+}
+
 //fgo:fragment binding(4)
 func bigFrag(v Varying, big Big) gpu.Vec4[float32] {
 	return big.W[3]
@@ -1978,6 +2000,9 @@ func main() {
 	dump("uvert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(uvert, b) })
 	dump("ufrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(ufrag, b) })
 	checkBindings()
+	dump("nestVert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(nestVert, b) })
+	es, _ := gpu.Source(nestVert, gpu.GLSLES)
+	check(strings.Contains(es, "uint[6] f0_G;") && strings.Contains(es, "vec4[4] f1_H;") && strings.Contains(es, "v_a[int(v_i) * 3 + 2] = v_b[int((1u - v_i)) * 3 + 2];") && !strings.Contains(es, "]["), "GLSL ES does not flatten nested arrays:\n%s", es)
 	dump("ivert", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(ivert, b) })
 	dump("ivertES", "vert", func(b gpu.Backend) (string, error) { return gpu.Source(ivertES, b) })
 	dump("ifrag", "frag", func(b gpu.Backend) (string, error) { return gpu.Source(ifrag, b) })
@@ -2003,7 +2028,7 @@ func main() {
 		src, err := gpu.Source(bufFrag, b)
 		check(err == nil && src != "", "bufFrag: no %s source: %v", b, err)
 	}
-	es, _ := gpu.Source(vert, gpu.GLSLES)
+	es, _ = gpu.Source(vert, gpu.GLSLES)
 	for _, want := range []string{"#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n", "layout(std140) uniform fgo_vs_uniform0 {", "layout(location = 2) in vec2 fgo_attr2;", "\nout vec4 fgo_vary0;", "gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;"} {
 		check(strings.Contains(es, want), "GLSL ES vertex shader lacks %q:\n%s", want, es)
 	}
@@ -2056,7 +2081,7 @@ func TestGPURun(t *testing.T) {
 		t.Errorf("CUDA did not run")
 	}
 
-	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"intops", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"uvert", "vert"}, {"ufrag", "frag"}, {"fragCond", "frag"}, {"cutout", "frag"}, {"marked", "frag"}, {"texk", "tcomp"}, {"blurFrag", "frag"}, {"heightVert", "vert"}, {"ivert", "vert"}, {"ivertES", "vert"}, {"ifrag", "frag"}}
+	names := []struct{ name, stage string }{{"saxpy", "comp"}, {"mix", "comp"}, {"misc", "comp"}, {"regs", "comp"}, {"intops", "comp"}, {"bufhelp", "comp"}, {"reduce", "comp"}, {"scratch", "comp"}, {"vert", "vert"}, {"frag", "frag"}, {"uvert", "vert"}, {"ufrag", "frag"}, {"nestVert", "vert"}, {"fragCond", "frag"}, {"cutout", "frag"}, {"marked", "frag"}, {"texk", "tcomp"}, {"blurFrag", "frag"}, {"heightVert", "vert"}, {"ivert", "vert"}, {"ivertES", "vert"}, {"ifrag", "frag"}}
 	// Metal may let writes after discard_fragment through, so marked
 	// skips them itself.
 	if msl, err := os.ReadFile(filepath.Join(dir, "marked.metal")); err != nil || bytes.Count(msl, []byte("if (!fgo_discarded) {")) != 2 || !bytes.Contains(msl, []byte("(fgo_discarded ? void() : void(")) {
