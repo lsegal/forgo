@@ -42,8 +42,9 @@
 // Min, Smoothstep, Transpose, Inverse, Convert3, Splat4, Barrier,
 // AtomicAdd, Sample, Discard, Dpdx, Fwidth, ...), whose math functions
 // also work component by component on vectors; and the built-in inputs
-// GlobalInvocationID, LocalInvocationID, WorkgroupID, VertexIndex and
-// FragCoord. Package constants are folded in.
+// GlobalInvocationID, LocalInvocationID, WorkgroupID, VertexIndex,
+// InstanceIndex, FragCoord and FrontFacing. Package constants are folded
+// in.
 //
 // Texture2D parameters are read with Sample, SampleLevel, SampleGrad,
 // Load and TextureSize. Sample picks the mip level from the derivatives
@@ -89,9 +90,12 @@
 // uniform blocks; Buffer, texture and sampler parameters are resources.
 // It returns the clip-space position, a Vec4[float32], with z in [0, w]
 // as in Metal, Vulkan and WebGPU (the GLSL and GLSL ES code converts it
-// to OpenGL's [-w, w]), and optionally a
-// struct of float32 and float32 vector fields, the varyings handed to the
-// fragment shader (locations 0, 1, ... in field order).
+// to OpenGL's [-w, w]), and optionally a struct of float32, int32 and
+// uint32 fields and vectors of them, the varyings handed to the fragment
+// shader (locations 0, 1, ... in field order). Integer varyings are flat:
+// they are not interpolated, and every fragment of a triangle gets the
+// value of the triangle's first vertex. A float varying whose field is
+// tagged gpu:"flat" is flat as well.
 //
 // Clip space is the same on every device: x runs from -1 on the left to
 // 1 on the right, y from -1 at the bottom to 1 at the top, and z from 0
@@ -103,12 +107,17 @@
 //
 // A fragment shader whose first parameter is a struct receives the
 // varyings in it; its other struct parameters are uniform blocks. It
-// returns the color, a Vec4[float32].
+// returns the color, a Vec4[float32], or a struct of outputs: each
+// Vec4[float32] field is a color output (locations 0, 1, ... in field
+// order), and one float32 field tagged gpu:"depth" replaces the
+// fragment's depth, which the pipeline's Depth test and write then use.
+// A Target has one color, so Draw keeps the first color output and drops
+// the others.
 //
 // NewPipeline pairs a vertex shader with a fragment shader. The compiler
 // checks the pair: the fragment shader's varyings must be exactly the
-// vertex shader's, so a mismatch is a compile error rather than a
-// pipeline creation failure at run time.
+// vertex shader's, flat in both or in neither, so a mismatch is a compile
+// error rather than a pipeline creation failure at run time.
 //
 // Pipeline.Draw draws triangles into a Target, an offscreen RGBA image
 // in Go memory:
@@ -123,7 +132,9 @@
 // a Buffer[T] holding one T per vertex, and a uniform struct, Buffer,
 // Texture2D (made by NewTexture2D) or Sampler parameter takes a value of
 // exactly its type. A fragment shader's varyings take no argument.
-// Drawing runs on the Metal, Vulkan and WebGPU devices.
+// DrawInstances draws the vertices several times, and the vertex shader
+// reads which instance it is drawing in InstanceIndex. Drawing runs on
+// the Metal, Vulkan and WebGPU devices.
 //
 // Target.ClearDepth gives a target a depth buffer, and a Pipeline's
 // Depth settings test and write it, so nearer triangles hide farther
@@ -224,6 +235,7 @@ type program struct {
 	workgroup [3]uint32
 	barrier   bool
 	shared    bool // uses workgroup-shared memory
+	depth     bool // a fragment shader that writes the depth
 	textures  bool // a kernel that takes textures or samplers
 	args      []argLayout
 	params    int // size of the parameter block, 0 if there is none
@@ -391,6 +403,7 @@ func parseProgram(desc string) (p *program, err error) {
 	p.entry = p.fields["entry"]
 	p.barrier = p.fields["barrier"] == "1"
 	p.shared = p.fields["shared"] != ""
+	p.depth = p.fields["depth"] == "1"
 	p.textures = p.fields["textures"] == "1"
 	if wg := p.fields["workgroup"]; wg != "" {
 		for i, s := range strings.Split(wg, ",") {

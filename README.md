@@ -1721,7 +1721,7 @@ func main() {
   avoid hangs and wrong results. `gpu.Sample` follows the same rule in a
   fragment shader, because it picks the texture's mip level from
   neighboring fragments: sampling under a condition on the varyings,
-  `FragCoord`, or data read from a buffer or texture is a compile error
+  `FragCoord`, `FrontFacing`, or data read from a buffer or texture is a compile error
   (conditions on uniform structs are fine), so sample before the `if`.
   The derivatives `gpu.Dpdx`, `gpu.Dpdy` and `gpu.Fwidth` follow it too,
   and `gpu.Discard` drops a fragment; take derivatives before a
@@ -1736,6 +1736,15 @@ func main() {
   shader's, that's a compile error, not a pipeline creation failure.
   `Pipeline.Compile(dev)` compiles both shaders with the device's own
   compiler.
+- **Shader inputs and outputs.** Varyings can be `float32`, `int32`,
+  `uint32` and vectors of them. Integer varyings are flat: every fragment
+  of a triangle gets its first vertex's value. A float varying tagged
+  `gpu:"flat"` is flat too, and it must be flat in both shaders of a
+  pipeline. Vertex shaders read `gpu.VertexIndex` and `gpu.InstanceIndex`,
+  fragment shaders `gpu.FragCoord` and `gpu.FrontFacing`. A fragment
+  shader returns its color, or a struct whose `gpu.Vec4[float32]` fields
+  are color outputs (locations 0, 1, ...) and whose one `float32` field
+  tagged `gpu:"depth"` replaces the fragment's depth.
 - **Textures.** Besides `gpu.Texture2D`, shaders take `Texture2DArray`,
   `TextureCube`, `Texture3D` and `DepthTexture2D` parameters, made on the
   host by `gpu.NewTexture2DArray`, `NewTextureCube`, `NewTexture3D` and
@@ -1767,8 +1776,10 @@ func main() {
   vertex, and uniform structs, buffers, textures (`gpu.NewTexture2D`)
   and samplers (`gpu.Sampler{Filter: gpu.Linear, Address: gpu.Repeat}`)
   take a value of exactly their parameter's type. Successive draws into
-  one target accumulate. Drawing runs on the Metal, Vulkan and WebGPU
-  devices; the CPU device can't run shaders.
+  one target accumulate. `p.DrawInstances(dev, target, n, instances,
+  ...)` draws the vertices `instances` times. Drawing runs on the Metal,
+  Vulkan and WebGPU devices; the CPU device can't run shaders. A target
+  has one color, so only color output 0 reaches it.
 - **Clip space.** It is the same on every device: y points up and z
   runs from 0 to w, as in Metal and WebGPU. Vulkan's y points down, so
   the SPIR-V negates the y of the position a vertex shader returns;
