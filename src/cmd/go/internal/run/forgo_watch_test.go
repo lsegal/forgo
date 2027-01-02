@@ -437,3 +437,66 @@ func testWatchReload(t *testing.T, src0, src1 string, want []string) {
 		t.Errorf("stderr reports a reload that was not applied in place:\n%s", stderr.String())
 	}
 }
+
+// TestSnapshotTreeSkipsDotDirs checks that the watcher leaves out folders
+// below the watched root whose names start with a dot, such as git worktrees
+// kept in .worktrees, but still watches a root that is itself inside a dot
+// folder (lsegal/forgo#304).
+func TestSnapshotTreeSkipsDotDirs(t *testing.T) {
+	root := filepath.Join(t.TempDir(), ".worktrees", "main")
+	files := map[string]bool{
+		"main.go":                   true,
+		"pkg/lib.fgo":               true,
+		"pkg/_internal/x.go":        true,
+		".worktrees/other/main.go":  false,
+		".hidden/deep/lib.fgo":      false,
+		"pkg/.cache/gen.go":         false,
+		".git/hooks/hook.go":        false,
+		"vendor/example.com/m/m.go": false,
+		"testdata/prog.go":          false,
+		"node_modules/pkg/index.go": false,
+		"README.md":                 false,
+	}
+	for name := range files {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("package p\n"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, r := range []string{root, root + string(filepath.Separator)} {
+		snap := snapshotTree([]string{r}, "")
+		for name, want := range files {
+			path := filepath.Join(r, filepath.FromSlash(name))
+			if _, got := snap[path]; got != want {
+				t.Errorf("root %q: watched %s = %v, want %v", r, name, got, want)
+			}
+		}
+	}
+
+	// The root itself starts with a dot.
+	dotRoot := filepath.Join(root, ".worktrees", "other")
+	if _, ok := snapshotTree([]string{dotRoot}, "")[filepath.Join(dotRoot, "main.go")]; !ok {
+		t.Errorf("root %s inside a dot folder: main.go not watched", dotRoot)
+	}
+
+	// Editing a file in a dot folder leaves the snapshot unchanged, so no
+	// reload happens.
+	before := snapshotTree([]string{root}, "")
+	edited := filepath.Join(root, ".worktrees", "other", "main.go")
+	if err := os.WriteFile(edited, []byte("package p\n\nvar x int\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if !sameTree(before, snapshotTree([]string{root}, "")) {
+		t.Errorf("editing %s changed the watched snapshot", edited)
+	}
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package p\n\nvar x int\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if sameTree(before, snapshotTree([]string{root}, "")) {
+		t.Errorf("editing main.go did not change the watched snapshot")
+	}
+}

@@ -696,8 +696,7 @@ func snapshotTree(roots []string, cgoDir string) map[string]string {
 				return nil
 			}
 			if d.IsDir() {
-				switch d.Name() {
-				case ".git", "vendor", "testdata", "node_modules":
+				if path != root && skipWatchDir(d.Name()) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -718,6 +717,23 @@ func snapshotTree(roots []string, cgoDir string) map[string]string {
 		walk(cgoDir, isCgoSourceFile)
 	}
 	return out
+}
+
+// skipWatchDir reports whether a directory below a watched root is left out
+// of the snapshot. Like the go command's ./... patterns, it skips folders
+// whose names start with a dot, such as .git or git worktrees kept in
+// .worktrees: their files are not part of the program being run. The watched
+// root itself is never skipped, so a program run from inside such a folder
+// still reloads.
+func skipWatchDir(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	switch name {
+	case "vendor", "testdata", "node_modules":
+		return true
+	}
+	return false
 }
 
 func sameTree(a, b map[string]string) bool {
