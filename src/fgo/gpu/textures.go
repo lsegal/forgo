@@ -176,40 +176,6 @@ func textureOf(v any) *texture {
 	return nil
 }
 
-// onlyTexture2D returns an error when the draw call dc binds a texture
-// other than a Texture2D, or a ComparisonSampler, which the device
-// (named for people) cannot draw with yet.
-func onlyTexture2D(dc *drawCall, device string) error {
-	for _, vals := range [][]any{dc.vertex, dc.fragment} {
-		for _, v := range vals {
-			what := ""
-			switch v := v.(type) {
-			case Texture2DArray, TextureCube, Texture3D, DepthTexture2D:
-				what = "a " + textureTypeName(v)
-			case ComparisonSampler:
-				what = "a ComparisonSampler"
-			}
-			if what != "" {
-				return errors.New("gpu: drawing with " + what + " is only supported on Metal so far, not on " + device)
-			}
-		}
-	}
-	return nil
-}
-
-// textureTypeName returns the name of the texture type of v.
-func textureTypeName(v any) string {
-	switch v.(type) {
-	case Texture2DArray:
-		return "Texture2DArray"
-	case TextureCube:
-		return "TextureCube"
-	case Texture3D:
-		return "Texture3D"
-	}
-	return "DepthTexture2D"
-}
-
 // textureMaker returns the name of the function that makes textures of
 // the type of v.
 func textureMaker(v any) string {

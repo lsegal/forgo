@@ -162,6 +162,9 @@ type Resource struct {
 	// RTexture of a gpu.DepthTexture2D: whether the entry point compares
 	// its depths (SampleCompare) or reads them. GLSL declares it as a
 	// sampler2DShadow or a sampler2D accordingly, and it cannot be both.
+	// Read of an RSampler: whether the entry point reads the depths of a
+	// gpu.DepthTexture2D through it, which WebGPU allows only through a
+	// non-filtering sampler.
 	Compare, Read bool
 }
 

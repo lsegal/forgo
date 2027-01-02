@@ -147,9 +147,11 @@
 // with the depths of a DepthTexture2D through a ComparisonSampler, which
 // is a different type from Sampler, so passing the wrong kind of sampler
 // is a compile error. A shader can either compare a DepthTexture2D
-// parameter's depths or read them, not both. Pipeline.Draw binds these
-// texture types and ComparisonSampler only on Metal so far; the Vulkan
-// and WebGPU devices return an error for them.
+// parameter's depths or read them, not both. Pipeline.Draw binds every
+// texture type and ComparisonSampler on the Metal, Vulkan and WebGPU
+// devices. WebGPU cannot filter the depths a shader reads through a
+// Sampler, so it reads the nearest depth there whatever the sampler's
+// Filter, and it clamps a DepthTexture2D's depths to [0, 1].
 //
 // # Devices
 //
@@ -241,11 +243,14 @@ type argLayout struct {
 	slot int  // kernels, 't' and 'm': the Metal texture or sampler index
 
 	// Shaders only.
-	location int  // 'a': the attribute's location
-	scalar   byte // 'a': 'f', 'i' or 'u'
-	comps    int  // 'a': the number of components
-	size     int  // 'c': the size of the block
-	bind     int  // 'b', 'c', 't', 'm': the SPIR-V and WGSL binding in the stage's set
+	location   int     // 'a': the attribute's location
+	scalar     byte    // 'a': 'f', 'i' or 'u'
+	comps      int     // 'a': the number of components
+	size       int     // 'c': the size of the block
+	bind       int     // 'b', 'c', 't', 'm': the SPIR-V and WGSL binding in the stage's set
+	dim        texKind // 't': the kind of texture
+	compare    bool    // 'm': a ComparisonSampler
+	readsDepth bool    // 'm': a Sampler through which the shader reads a DepthTexture2D
 }
 
 var (
@@ -492,8 +497,11 @@ func parseShaderArg(a string) argLayout {
 	case 'b':
 		l.buffer = true
 		l.binding, l.elemSize = num(0), num(1)
-	case 't', 'm':
+	case 't':
+		l.binding, l.dim = num(0), texKind(num(1))
+	case 'm':
 		l.binding = num(0)
+		l.compare, l.readsDepth = num(1) == 1, num(1) == 2
 	}
 	return l
 }
