@@ -203,12 +203,13 @@ func shaderArgs(fn any, stage string, args []any) Args {
 
 // drawCall is one Pipeline.Draw for a device to run.
 type drawCall struct {
-	pipe     *Pipeline
-	target   *Target
-	vertices int
-	depth    Depth // the pipeline's depth settings; zero without a depth buffer
-	vertex   []any // one per p.vertex.args entry; nil for varyings
-	fragment []any // likewise for p.fragment.args
+	pipe      *Pipeline
+	target    *Target
+	vertices  int
+	instances int
+	depth     Depth // the pipeline's depth settings; zero without a depth buffer
+	vertex    []any // one per p.vertex.args entry; nil for varyings
+	fragment  []any // likewise for p.fragment.args
 }
 
 // Draw draws vertices vertices, as a list of triangles, with the pipeline
@@ -218,6 +219,15 @@ type drawCall struct {
 // has a depth buffer, p.Depth says how the draw tests and writes it. The
 // CPU device cannot draw.
 func (p *Pipeline) Draw(d *Device, t *Target, vertices int, v, f Args) error {
+	return p.DrawInstances(d, t, vertices, 1, v, f)
+}
+
+// DrawInstances is like Draw, but draws the vertices instances times.
+// The vertex shader reads the number of the instance it is drawing, from
+// 0, in InstanceIndex. Vertex attributes advance per vertex, not per
+// instance, so per-instance values come from a Buffer indexed by
+// InstanceIndex.
+func (p *Pipeline) DrawInstances(d *Device, t *Target, vertices, instances int, v, f Args) error {
 	if d.draw == nil {
 		return errors.New("gpu: " + d.name + " cannot run shaders")
 	}
@@ -230,7 +240,10 @@ func (p *Pipeline) Draw(d *Device, t *Target, vertices int, v, f Args) error {
 	if vertices < 0 {
 		return errors.New("gpu: negative vertex count")
 	}
-	dc := &drawCall{pipe: p, target: t, vertices: vertices, depth: p.Depth}
+	if instances < 0 {
+		return errors.New("gpu: negative instance count")
+	}
+	dc := &drawCall{pipe: p, target: t, vertices: vertices, instances: instances, depth: p.Depth}
 	if t.Depth == nil {
 		dc.depth = Depth{}
 	}
@@ -241,7 +254,7 @@ func (p *Pipeline) Draw(d *Device, t *Target, vertices int, v, f Args) error {
 	if dc.fragment, err = bindArgs(p.fragment, f, vertices); err != nil {
 		return err
 	}
-	if vertices == 0 {
+	if vertices == 0 || instances == 0 {
 		return nil
 	}
 	return d.draw(dc)

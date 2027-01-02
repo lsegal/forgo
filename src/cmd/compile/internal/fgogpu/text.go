@@ -60,8 +60,10 @@ func GLSL(f *Func) string { return newText(langGLSL, f).emit() }
 //     sampler state is bound to its unit;
 //   - vertex attribute N is fgo_attrN, at layout(location = N);
 //   - varying field N is fgo_varyN in both stages, which match by name;
-//     integer varyings are flat;
-//   - the fragment color is fgo_color, at layout(location = 0).
+//     integer varyings and gpu:"flat" ones are flat;
+//   - the fragment color is fgo_color, at layout(location = 0), or, for a
+//     fragment shader that returns a struct, color N is fgo_colorN at
+//     layout(location = N) and the depth is gl_FragDepth.
 //
 // The stage prefix keeps the vertex and fragment shaders' uniforms apart,
 // since a program's stages share one namespace for them. The vertex
@@ -475,12 +477,10 @@ func (t *text) globals() {
 				dir = "in"
 			}
 			for i, fl := range f.Varying.Fields {
-				t.line("layout(location = %d) %s %s fgo_vary%d;", i, dir, t.typ(fl.Type), i)
+				t.line("layout(location = %d) %s%s %s fgo_vary%d;", i, t.flat(f, i), dir, t.typ(fl.Type), i)
 			}
 		}
-		if f.Stage == Fragment {
-			t.line("layout(location = 0) out vec4 fgo_color;")
-		}
+		t.colorOutputs()
 		for _, v := range f.Shared {
 			t.line("shared %s %s;", t.typ(v.Type), v.Name)
 		}
@@ -504,16 +504,10 @@ func (t *text) globals() {
 				dir = "in"
 			}
 			for i, fl := range f.Varying.Fields {
-				flat := ""
-				if k := fl.Type.Scalar().Kind; k == KInt || k == KUint {
-					flat = "flat "
-				}
-				t.line("%s%s %s fgo_vary%d;", flat, dir, t.typ(fl.Type), i)
+				t.line("%s%s %s fgo_vary%d;", t.flat(f, i), dir, t.typ(fl.Type), i)
 			}
 		}
-		if f.Stage == Fragment {
-			t.line("layout(location = 0) out vec4 fgo_color;")
-		}
+		t.colorOutputs()
 	case langWGSL:
 		g := t.group()
 		for _, r := range f.Resources {
@@ -523,7 +517,11 @@ func (t *text) globals() {
 				if t.atomic[r.Var] {
 					elem = "atomic<" + elem + ">"
 				}
-				t.line("@group(%d) @binding(%d) var<storage, read_write> %s: array<%s>;", g, r.Binding, resName(r.Var), elem)
+				access := "read_write"
+				if f.Stage == Vertex {
+					access = "read" // WebGPU's only access mode for vertex shaders; see checkVertexStores
+				}
+				t.line("@group(%d) @binding(%d) var<storage, %s> %s: array<%s>;", g, r.Binding, access, resName(r.Var), elem)
 			case RUniform:
 				t.line("@group(%d) @binding(%d) var<storage, read> %s: %s;", g, r.Binding, resName(r.Var), t.typ(r.Type))
 			case RTexture:
@@ -551,10 +549,11 @@ func (t *text) globals() {
 			t.line("    @builtin(position) position: vec4<f32>,")
 			if f.Varying != nil {
 				for i, fl := range f.Varying.Fields {
-					t.line("    @location(%d) vary%d: %s,", i, i, t.typ(fl.Type))
+					t.line("    @location(%d) %svary%d: %s,", i, t.flat(f, i), i, t.typ(fl.Type))
 				}
 			}
 			t.line("};")
+			t.outputStruct(f)
 		}
 	case langMSL:
 		if f.Stage == Vertex || f.Stage == Fragment {
@@ -581,10 +580,11 @@ func (t *text) globals() {
 			t.line("    float4 position [[position]];")
 			if f.Varying != nil {
 				for i, fl := range f.Varying.Fields {
-					t.line("    %s vary%d [[user(locn%d)]];", t.typ(fl.Type), i, i)
+					t.line("    %s vary%d [[user(locn%d)%s]];", t.typ(fl.Type), i, i, t.flat(f, i))
 				}
 			}
 			t.line("};")
+			t.outputStruct(f)
 		}
 	}
 	t.line("")
@@ -766,10 +766,20 @@ func (t *text) entryHeader(f *Func) {
 			if f.Builtins["VertexIndex"] {
 				params = append(params, "uint fgo_vid [[vertex_id]]")
 			}
+			if f.Builtins["InstanceIndex"] {
+				params = append(params, "uint fgo_iid [[instance_id]]")
+			}
 			t.line("vertex fgo_vout %s(%s) {", f.Name, strings.Join(params, ", "))
 		case Fragment:
 			params = append([]string{"fgo_fin fgo_in [[stage_in]]"}, params...)
-			t.line("fragment float4 %s(%s) {", f.Name, strings.Join(params, ", "))
+			if f.Builtins["FrontFacing"] {
+				params = append(params, "bool fgo_ff [[front_facing]]")
+			}
+			res := "float4"
+			if f.Output != nil {
+				res = "fgo_fout"
+			}
+			t.line("fragment %s %s(%s) {", res, f.Name, strings.Join(params, ", "))
 		}
 	case langWGSL:
 		var params []string
@@ -795,11 +805,22 @@ func (t *text) entryHeader(f *Func) {
 			if f.Builtins["VertexIndex"] {
 				params = append(params, "@builtin(vertex_index) fgo_vid: u32")
 			}
+			if f.Builtins["InstanceIndex"] {
+				params = append(params, "@builtin(instance_index) fgo_iid: u32")
+			}
 			t.line("@vertex")
 			t.line("fn %s(%s) -> fgo_vout {", f.Name, strings.Join(params, ", "))
 		case Fragment:
+			params = append(params, "fgo_in: fgo_fin")
+			if f.Builtins["FrontFacing"] {
+				params = append(params, "@builtin(front_facing) fgo_ff: bool")
+			}
+			res := "@location(0) vec4<f32>"
+			if f.Output != nil {
+				res = "fgo_fout"
+			}
 			t.line("@fragment")
-			t.line("fn %s(fgo_in: fgo_fin) -> @location(0) vec4<f32> {", f.Name)
+			t.line("fn %s(%s) -> %s {", f.Name, strings.Join(params, ", "), res)
 		}
 	}
 }
@@ -1016,6 +1037,10 @@ func (t *text) ret(s *Return) {
 	case Kernel:
 		t.line("return;")
 	case Fragment:
+		if g.Output != nil {
+			t.fragmentReturn(g, s.Results[0])
+			return
+		}
 		if t.isGLSL() {
 			t.line("{ fgo_color = %s; return; }", t.expr(s.Results[0]))
 			return
@@ -1158,7 +1183,9 @@ func (t *text) builtin(name string) string {
 			"LocalInvocationID":  "gl_LocalInvocationID",
 			"WorkgroupID":        "gl_WorkGroupID",
 			"VertexIndex":        "uint(gl_VertexID)",
+			"InstanceIndex":      "uint(gl_InstanceID)",
 			"FragCoord":          "gl_FragCoord",
+			"FrontFacing":        "gl_FrontFacing",
 		}[name]
 	}
 	return map[string]string{
@@ -1166,7 +1193,9 @@ func (t *text) builtin(name string) string {
 		"LocalInvocationID":  "fgo_lid",
 		"WorkgroupID":        "fgo_wid",
 		"VertexIndex":        "fgo_vid",
+		"InstanceIndex":      "fgo_iid",
 		"FragCoord":          "fgo_in.position",
+		"FrontFacing":        "fgo_ff",
 	}[name]
 }
 
@@ -1586,6 +1615,100 @@ func (t *text) texRead(e *Intrinsic, a []string) string {
 		}
 	}
 	return "?"
+}
+
+// flat returns the qualifier that keeps varying i of f from being
+// interpolated, or "" when it is interpolated. MSL qualifies only the
+// fragment shader's input.
+func (t *text) flat(f *Func, i int) string {
+	if !f.Flat[i] {
+		return ""
+	}
+	switch t.lang {
+	case langGLSL, langGLSLES:
+		return "flat "
+	case langWGSL:
+		return "@interpolate(flat) "
+	case langMSL:
+		if f.Stage == Fragment {
+			return ", flat"
+		}
+	}
+	return ""
+}
+
+// colorOutputs declares a GLSL or GLSL ES fragment shader's color
+// outputs: fgo_color, or fgo_colorN for each color of its Output struct.
+func (t *text) colorOutputs() {
+	f := t.f
+	if f.Stage != Fragment {
+		return
+	}
+	if f.Output == nil {
+		t.line("layout(location = 0) out vec4 fgo_color;")
+		return
+	}
+	for i := range f.Output.Fields {
+		if n := f.colorLocation(i); n >= 0 {
+			t.line("layout(location = %d) out vec4 fgo_color%d;", n, n)
+		}
+	}
+}
+
+// outputStruct declares fgo_fout, the outputs of a fragment shader that
+// returns a struct, in WGSL or MSL.
+func (t *text) outputStruct(f *Func) {
+	if f.Stage != Fragment || f.Output == nil {
+		return
+	}
+	t.line("struct fgo_fout {")
+	for i := range f.Output.Fields {
+		n := f.colorLocation(i)
+		switch {
+		case t.lang == langWGSL && n < 0:
+			t.line("    @builtin(frag_depth) out%d: f32,", i)
+		case t.lang == langWGSL:
+			t.line("    @location(%d) out%d: vec4<f32>,", n, i)
+		case n < 0:
+			t.line("    float out%d [[depth(any)]];", i)
+		default:
+			t.line("    float4 out%d [[color(%d)]];", i, n)
+		}
+	}
+	t.line("};")
+}
+
+// fragmentReturn returns res, of g's Output type, from the fragment
+// shader g.
+func (t *text) fragmentReturn(g *Func, res Expr) {
+	t.line("{")
+	t.indent++
+	t.tmp++
+	out := fmt.Sprintf("fgo_ret%d", t.tmp)
+	t.decl(&Var{Name: out, Type: g.Output}, t.expr(res))
+	switch t.lang {
+	case langGLSL, langGLSLES:
+		for i, fl := range g.Output.Fields {
+			if n := g.colorLocation(i); n >= 0 {
+				t.line("fgo_color%d = %s.%s;", n, out, fl.Name)
+			} else {
+				t.line("gl_FragDepth = %s.%s;", out, fl.Name)
+			}
+		}
+		t.line("return;")
+	default:
+		if t.lang == langWGSL {
+			t.line("var fgo_out: fgo_fout;")
+		} else {
+			t.line("fgo_fout fgo_out;")
+		}
+		for i, fl := range g.Output.Fields {
+			t.line("fgo_out.out%d = %s.%s;", i, out, fl.Name)
+		}
+		t.line("return fgo_out;")
+	}
+	t.indent--
+	t.line("}")
 }
 
 // mathHelper returns the name of the function this backend defines for

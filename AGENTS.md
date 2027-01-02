@@ -627,7 +627,7 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
 - `gpu.Sample` in a fragment shader must be in uniform control flow too
   (its mip level comes from neighboring fragments): not under a
   condition, or after a `return`, that depends on the varyings,
-  `FragCoord`, or data read from a `Buffer` or with `Sample`. Uniform
+  `FragCoord`, `FrontFacing`, or data read from a `Buffer` or with `Sample`. Uniform
   struct parameters are uniform. Sample before the `if` and use the
   result inside it. The same goes for the derivatives `gpu.Dpdx`,
   `gpu.Dpdy` and `gpu.Fwidth`, also in helpers, and for both after a
@@ -648,6 +648,14 @@ err := gpu.Launch4(gpu.Default(), gpu.Threads(len(out)), saxpy, out, 2, x, y)
   For depth, give the target a buffer with `target.ClearDepth(1)` and set
   `p.Depth = gpu.Depth{Test: true, Compare: gpu.Less, Write: true}`;
   clip-space z/w runs from 0 (near) to 1 (far).
+- Varyings can be `float32`, `int32`, `uint32` and vectors of them.
+  Integer varyings are never interpolated (flat); tag a float field
+  `gpu:"flat"` to make it flat too, in both shaders. Vertex shaders read
+  `gpu.InstanceIndex` (draw instances with `p.DrawInstances(dev, target,
+  n, instances, ...)`), fragment shaders `gpu.FrontFacing`. A fragment
+  shader may return a struct: each `gpu.Vec4[float32]` field is a color
+  output (locations 0, 1, ... in field order) and one `float32` field
+  tagged `gpu:"depth"` is the depth, which the depth test and write use.
 - Besides `gpu.Texture2D` there are `Texture2DArray`, `TextureCube`,
   `Texture3D` and `DepthTexture2D` (made by `gpu.NewTexture2DArray`,
   `NewTextureCube`, `NewTexture3D`, `NewDepthTexture2D`). Read them with
