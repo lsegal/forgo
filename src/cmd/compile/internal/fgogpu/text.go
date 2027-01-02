@@ -65,6 +65,9 @@ func GLSL(f *Func) string { return newText(langGLSL, f).emit() }
 //     fragment shader that returns a struct, color N is fgo_colorN at
 //     layout(location = N) and the depth is gl_FragDepth.
 //
+// Nested arrays are flattened, since GLSL ES 3.00 has no arrays of
+// arrays; see flatArray.
+//
 // The stage prefix keeps the vertex and fragment shaders' uniforms apart,
 // since a program's stages share one namespace for them. The vertex
 // shader converts the position's z from the [0, w] range GPU functions
