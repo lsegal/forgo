@@ -130,9 +130,20 @@ var (
 	// VertexIndex is the index of the vertex a vertex shader is
 	// processing.
 	VertexIndex uint32
+	// InstanceIndex is the index of the instance a vertex shader is
+	// processing (see Pipeline.DrawInstances). In SPIR-V, MSL and WGSL
+	// it counts from the draw's first instance; in GLSL and GLSL ES it
+	// is gl_InstanceID, which counts from 0 whatever the first instance.
+	// Pipeline.Draw and DrawInstances always start at instance 0, so
+	// the two agree.
+	InstanceIndex uint32
 	// FragCoord is the window-space position of the fragment a fragment
 	// shader is shading.
 	FragCoord Vec4[float32]
+	// FrontFacing reports whether the triangle a fragment shader is
+	// shading faces the viewer: whether its vertices run
+	// counterclockwise on screen.
+	FrontFacing bool
 )
 
 // Add returns the component-wise sum v+w.

@@ -14,12 +14,16 @@ import (
 const (
 	mtlPixelFormatRGBA8Unorm    = 70
 	mtlPixelFormatDepth32Float  = 252
+	mtlStorageModePrivate       = 2
+	mtlLoadActionClear          = 2
+	mtlStoreActionDontCare      = 0
 	mtlTextureUsageShaderRead   = 1
 	mtlTextureUsageRenderTarget = 4
 	mtlStorageModeShared        = 0
 	mtlLoadActionLoad           = 1
 	mtlStoreActionStore         = 1
 	mtlPrimitiveTypeTriangle    = 3
+	mtlWindingCounterClockwise  = 1
 	mtlVertexStepFunctionVertex = 1
 	mtlVertexFormatFloat        = 28 // Float2, Float3, Float4 follow
 	mtlVertexFormatInt          = 32 // likewise
@@ -64,7 +68,10 @@ func (m *metalDevice) renderPipeline(p *Pipeline, depth bool) (uintptr, error) {
 	msg(desc, "setFragmentFunction:", ffn)
 	ca := msg(msg(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
 	msg(ca, "setPixelFormat:", mtlPixelFormatRGBA8Unorm)
-	if depth {
+	if depth || p.fragment.depth {
+		// Metal only lets a fragment shader write the depth into a
+		// depth attachment; without a depth buffer, draw sets a
+		// scratch one up.
 		msg(desc, "setDepthAttachmentPixelFormat:", mtlPixelFormatDepth32Float)
 	}
 	var vd uintptr
@@ -282,11 +289,30 @@ func (m *metalDevice) draw(dc *drawCall) error {
 		msg(da, "setTexture:", depthTex)
 		msg(da, "setLoadAction:", mtlLoadActionLoad)
 		msg(da, "setStoreAction:", mtlStoreActionStore)
+	} else if dc.pipe.fragment.depth {
+		// The target has no depth buffer, so the depth the fragment
+		// shader writes goes to a scratch attachment that is thrown
+		// away.
+		td := msg(class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", mtlPixelFormatDepth32Float, uintptr(t.W), uintptr(t.H), 0)
+		msg(td, "setUsage:", mtlTextureUsageRenderTarget)
+		msg(td, "setStorageMode:", mtlStorageModePrivate)
+		depth := msg(m.dev, "newTextureWithDescriptor:", td)
+		if depth == 0 {
+			return errors.New("gpu: cannot allocate a " + strconv.Itoa(t.W) + "×" + strconv.Itoa(t.H) + " Metal depth texture")
+		}
+		release = append(release, depth)
+		da := msg(rpd, "depthAttachment")
+		msg(da, "setTexture:", depth)
+		msg(da, "setLoadAction:", mtlLoadActionClear)
+		msg(da, "setStoreAction:", mtlStoreActionDontCare)
 	}
 
 	cb := msg(m.queue, "commandBuffer")
 	enc := msg(cb, "renderCommandEncoderWithDescriptor:", rpd)
 	msg(enc, "setRenderPipelineState:", ps)
+	// Counterclockwise triangles face the viewer, as in Vulkan, OpenGL
+	// and WebGPU; Metal's default is clockwise.
+	msg(enc, "setFrontFacingWinding:", mtlWindingCounterClockwise)
 	if depthOn {
 		msg(enc, "setDepthStencilState:", ds)
 	}
@@ -295,7 +321,7 @@ func (m *metalDevice) draw(dc *drawCall) error {
 		bindErr = m.bindStage(enc, "Fragment", dc.pipe.fragment, dc.fragment, &release)
 	}
 	if bindErr == nil {
-		msg(enc, "drawPrimitives:vertexStart:vertexCount:", mtlPrimitiveTypeTriangle, 0, uintptr(dc.vertices))
+		msg(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", mtlPrimitiveTypeTriangle, 0, uintptr(dc.vertices), uintptr(dc.instances))
 	}
 	msg(enc, "endEncoding")
 	if bindErr != nil {

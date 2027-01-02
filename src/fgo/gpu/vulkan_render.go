@@ -861,7 +861,7 @@ func (v *vulkanDevice) draw(dc *drawCall) error {
 		}
 		vkCall(f.cmdBindVertexBuffers, cb, 0, uintptr(len(vertex)), uintptr(vbs), uintptr(offs))
 	}
-	vkCall(f.cmdDraw, cb, uintptr(dc.vertices), 1, 0, 0)
+	vkCall(f.cmdDraw, cb, uintptr(dc.vertices), uintptr(dc.instances), 0, 0)
 	vkCall(f.cmdEndRenderPass, cb)
 
 	v.imageBarrier(cb, target.img, &m, vkPipeStageColorOutput, vkPipeStageTransfer, vkAccessColorWrite, vkAccessTransferRead, vkLayoutColorAttachment, vkLayoutTransferSrc)

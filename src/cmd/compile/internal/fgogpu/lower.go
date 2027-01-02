@@ -7,6 +7,7 @@ package fgogpu
 import (
 	"fmt"
 	"go/constant"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -281,7 +282,7 @@ func newCompiler(pkg *types2.Package, info *types2.Info, sizes types2.Sizes, fil
 		decls:      map[*types2.Func]*syntax.FuncDecl{},
 		helpers:    map[helperKey]*Func{},
 		types:      map[string]*Type{},
-		names:      map[string]int{},
+		names:      map[string]int{"fgo_vin": 1, "fgo_vout": 1, "fgo_fin": 1, "fgo_fout": 1}, // the backends' own stage structs
 		seenErr:    map[syntax.Pos]bool{},
 		goTypes:    map[*Var]types2.Type{},
 		params:     map[*Func][]*Var{},
@@ -634,6 +635,7 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 		Stage:     dir.Stage,
 		Workgroup: dir.Workgroup,
 		Builtins:  map[string]bool{},
+		Depth:     -1,
 	}
 	l := &fn{c: c, f: f, entry: f, vars: map[*types2.Var]*Var{}, shared: map[*types2.Var]*Var{}, names: map[string]int{}}
 	params := fd.Type.ParamList
@@ -654,11 +656,15 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 		if res.Len() == 2 {
 			vt := res.At(1).Type()
 			e.VaryingGo = vt
-			f.Varying = c.varyingType(fd.Type.ResultList[len(fd.Type.ResultList)-1].Pos(), vt)
+			f.Varying, f.Flat = c.varyingType(fd.Type.ResultList[len(fd.Type.ResultList)-1].Pos(), vt)
 		}
 	case Fragment:
-		if res.Len() != 1 || !isVec4f(res.At(0).Type()) {
-			c.errorf(fd.Pos(), "a fragment shader returns its color, a gpu.Vec4[float32]")
+		if res.Len() != 1 {
+			c.errorf(fd.Pos(), "a fragment shader returns its color, a gpu.Vec4[float32], or a struct of colors and a depth")
+			break
+		}
+		if !isVec4f(res.At(0).Type()) {
+			c.fragmentOutput(fd.Type.ResultList[0].Pos(), res.At(0).Type(), f)
 		}
 	}
 	if res.Len() > 0 && res.At(0).Name() != "" && res.At(0).Name() != "_" {
@@ -754,7 +760,7 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 			location++
 		case Fragment:
 			if t.Kind == KStruct && i == 0 {
-				f.Varying = c.varyingType(paramPos(i), p.Type())
+				f.Varying, f.Flat = c.varyingType(paramPos(i), p.Type())
 				e.VaryingGo = p.Type()
 				e.VaryingParam = true
 				f.Inputs = append(f.Inputs, &Input{Kind: InVarying, Var: v})
@@ -810,6 +816,12 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 	}
 	f.Helpers = c.reach(f)
 	f.Structs = structsOf(f)
+	if f.Stage == Vertex {
+		c.checkVertexStores(f)
+		if len(c.errs) > before {
+			return e
+		}
+	}
 	// A helper lowered for an earlier entry point is reused without
 	// lowering it again, so check the stage of the fragment shader
 	// functions every helper calls here.
@@ -978,25 +990,102 @@ func isVec4f(t types2.Type) bool {
 	return ok && b.Kind() == types2.Float32
 }
 
-// varyingType checks the varyings struct t.
-func (c *compiler) varyingType(pos syntax.Pos, t types2.Type) *Type {
+// varyingType checks the varyings struct t and reports which of its
+// fields are flat: not interpolated. Integer varyings are always flat,
+// and a float varying is flat when its field is tagged gpu:"flat".
+func (c *compiler) varyingType(pos syntax.Pos, t types2.Type) (*Type, []bool) {
 	gt := c.posType(pos, t)
 	if gt == nil {
-		return nil
+		return nil, nil
 	}
 	if gt.Kind != KStruct {
 		c.errorf(pos, "varyings must be a struct, not %s", types2.TypeString(t, nil))
-		return nil
+		return nil, nil
 	}
+	st := t.Underlying().(*types2.Struct)
+	flat := make([]bool, len(gt.Fields))
+	ok := true
 	for i, f := range gt.Fields {
-		if f.Type.Scalar().Kind != KFloat || !(f.Type.Kind == KFloat || f.Type.Kind == KVec) {
-			name := t.Underlying().(*types2.Struct).Field(i).Name()
-			c.errorf(pos, "varying %s must be a float32 or float32 vector", name)
-			return nil
+		name := st.Field(i).Name()
+		if !f.Type.Scalar().IsNumeric() || !(f.Type.IsScalar() || f.Type.Kind == KVec) {
+			c.errorf(pos, "varying %s must be a float32, int32 or uint32, or a vector of them", name)
+			ok = false
+			continue
+		}
+		flat[i] = f.Type.Scalar().Kind != KFloat
+		tag, _ := reflect.StructTag(st.Tag(i)).Lookup("gpu")
+		switch tag {
+		case "":
+		case "flat":
+			flat[i] = true
+		default:
+			c.errorf(pos, "varying %s has tag gpu:%q; the only tag a varying takes is gpu:\"flat\"", name, tag)
+			ok = false
 		}
 	}
-	return gt
+	if !ok {
+		return nil, nil
+	}
+	return gt, flat
 }
+
+// fragmentOutput checks the struct t a fragment shader returns and
+// records it as f's Output: each gpu.Vec4[float32] field is a color
+// output, and at most one float32 field, tagged gpu:"depth", is the
+// depth.
+func (c *compiler) fragmentOutput(pos syntax.Pos, t types2.Type, f *Func) {
+	const want = "a fragment shader returns its color, a gpu.Vec4[float32], or a struct of colors and a depth"
+	st, ok := types2.Unalias(t).Underlying().(*types2.Struct)
+	if !ok {
+		c.errorf(pos, "%s, not %s", want, types2.TypeString(t, nil))
+		return
+	}
+	gt := c.posType(pos, t)
+	if gt == nil {
+		return
+	}
+	ok = true
+	colors := 0
+	for i := 0; i < st.NumFields(); i++ {
+		fl := st.Field(i)
+		tag, _ := reflect.StructTag(st.Tag(i)).Lookup("gpu")
+		switch tag {
+		case "depth":
+			if gt.Fields[i].Type != tFloat {
+				c.errorf(pos, "fragment output %s is the depth, so it must be a float32, not %s", fl.Name(), types2.TypeString(fl.Type(), func(p *types2.Package) string { return p.Name() }))
+				ok = false
+			} else if f.Depth >= 0 {
+				c.errorf(pos, "fragment outputs %s and %s are both the depth; a fragment has one depth", st.Field(f.Depth).Name(), fl.Name())
+				ok = false
+			} else {
+				f.Depth = i
+			}
+		case "":
+			if !isVec4f(fl.Type()) {
+				c.errorf(pos, "fragment output %s must be a color, a gpu.Vec4[float32], or the depth, a float32 tagged gpu:\"depth\"", fl.Name())
+				ok = false
+				break
+			}
+			colors++
+		default:
+			c.errorf(pos, "fragment output %s has tag gpu:%q; the only tag a fragment output takes is gpu:\"depth\"", fl.Name(), tag)
+			ok = false
+		}
+	}
+	if ok && colors > maxColors {
+		c.errorf(pos, "a fragment shader has at most %d color outputs, not %d", maxColors, colors)
+		ok = false
+	}
+	if !ok {
+		f.Depth = -1
+		return
+	}
+	f.Output = gt
+}
+
+// maxColors is the most color outputs a fragment shader can have (the
+// minimum Metal, Vulkan and WebGPU guarantee).
+const maxColors = 8
 
 // checkStorable reports whether values of t can be stored in GPU memory.
 func (c *compiler) checkStorable(pos syntax.Pos, t *Type, what string) bool {
@@ -1378,6 +1467,7 @@ func structsOf(f *Func) []*Type {
 		}
 	}
 	add(f.Varying)
+	add(f.Output)
 	for _, r := range f.Resources {
 		add(r.Type)
 	}
@@ -1940,7 +2030,9 @@ var builtinVars = map[string]bool{
 	"LocalInvocationID":  true,
 	"WorkgroupID":        true,
 	"VertexIndex":        true,
+	"InstanceIndex":      true,
 	"FragCoord":          true,
+	"FrontFacing":        true,
 }
 
 var builtinStage = map[string]Stage{
@@ -1948,7 +2040,9 @@ var builtinStage = map[string]Stage{
 	"LocalInvocationID":  Kernel,
 	"WorkgroupID":        Kernel,
 	"VertexIndex":        Vertex,
+	"InstanceIndex":      Vertex,
 	"FragCoord":          Fragment,
+	"FrontFacing":        Fragment,
 }
 
 func (l *fn) selector(x *syntax.SelectorExpr) Expr {
@@ -2900,6 +2994,7 @@ func (l *fn) lvalue(x syntax.Expr) Expr {
 			c.errorf(x.Pos(), "cannot assign to this in GPU code")
 			return nil
 		}
+		c.pos[e] = x.Pos() // for checkVertexStores
 		return e
 	case *syntax.Operation:
 		if y.Op == syntax.Mul && y.Y == nil {
@@ -2956,6 +3051,9 @@ func describe(f *Func, c *compiler) string {
 	}
 	if len(f.Shared) > 0 {
 		put("shared", "1")
+	}
+	if f.Depth >= 0 {
+		put("depth", "1")
 	}
 	if f.Stage == Kernel {
 		var args []string
@@ -3234,4 +3332,34 @@ func bindings(f *Func) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// checkVertexStores reports a store into a gpu.Buffer by the vertex
+// shader f or a helper it calls. WebGPU only lets a vertex shader read
+// storage buffers, so the WGSL binds them read-only.
+func (c *compiler) checkVertexStores(f *Func) {
+	for _, g := range append(append([]*Func(nil), f.Helpers...), f) {
+		walkStmts(g.Body, func(s Stmt) {
+			a, ok := s.(*Assign)
+			if !ok {
+				return
+			}
+			x := a.LHS
+			for {
+				switch y := x.(type) {
+				case *FieldOf:
+					x = y.X
+					continue
+				case *Index:
+					if y.X.Type().Kind == KBuffer {
+						c.errorf(c.pos[y], "vertex shader %s cannot write to a gpu.Buffer (WebGPU only lets vertex shaders read buffers)", f.GoName)
+						return
+					}
+					x = y.X
+					continue
+				}
+				return
+			}
+		})
+	}
 }
