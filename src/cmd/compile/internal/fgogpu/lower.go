@@ -312,8 +312,18 @@ func (c *compiler) typeOf(t types2.Type) (*Type, string) {
 			return c.intern(&Type{Kind: KBuffer, Elem: elem}), ""
 		case "Texture2D":
 			return tTex, ""
+		case "Texture2DArray":
+			return texTypes[Tex2DArray], ""
+		case "TextureCube":
+			return texTypes[TexCube], ""
+		case "Texture3D":
+			return texTypes[Tex3D], ""
+		case "DepthTexture2D":
+			return texTypes[TexDepth2D], ""
 		case "Sampler":
 			return tSamp, ""
+		case "ComparisonSampler":
+			return tCSamp, ""
 		case "Size":
 			return nil, "gpu.Size is a host type"
 		case "Shared":
@@ -402,6 +412,8 @@ func typeKey(t *Type) string {
 		return fmt.Sprintf("[%d]%s", t.N, typeKey(t.Elem))
 	case KBuffer:
 		return "buffer<" + typeKey(t.Elem) + ">"
+	case KTexture, KSampler:
+		return fmt.Sprintf("%s%d", t.Kind, t.N)
 	case KStruct:
 		return "struct " + t.Name
 	}
@@ -583,6 +595,10 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 			f.Resources = append(f.Resources, r)
 			continue
 		case KTexture, KSampler:
+			if dir.Stage == Kernel && (t.Kind == KTexture && t.Dim() != Tex2D || t == tCSamp) {
+				c.errorf(paramPos(i), "parameter %s: a kernel can take a gpu.Texture2D and a gpu.Sampler, but not a %s yet; only shaders read the other texture types", p.Name(), resourceTypeName(t))
+				continue
+			}
 			k := RTexture
 			if t.Kind == KSampler {
 				k = RSampler
@@ -725,7 +741,7 @@ func (c *compiler) entry(fd *syntax.FuncDecl, obj *types2.Func, dir Directive) *
 		// to them.
 		for _, g := range append([]*Func{f}, f.Helpers...) {
 			walkFunc(g, func(x Expr) {
-				if in, ok := x.(*Intrinsic); ok && (in.Name == "Sample" || fragmentOnly[in.Name] && in.Name != "Discard") {
+				if in, ok := x.(*Intrinsic); ok && (in.Name == "Sample" || in.Name == "Tex.Sample" || in.Name == "Tex.SampleCompare" || fragmentOnly[in.Name] && in.Name != "Discard") {
 					derivs = true
 				}
 			})
@@ -2114,6 +2130,9 @@ var intrinsics = map[string]int{
 	"AtomicAdd": 3, "Barrier": 0, "Sample": 3,
 	"SampleLevel": 4, "SampleGrad": 5, "Load": 3, "TextureSize": 2,
 	"Discard": 0, "Dpdx": 1, "Dpdy": 1, "Fwidth": 1,
+	// reads of the other texture types; see texReads
+	"Tex.Sample": -1, "Tex.SampleLevel": -1, "Tex.Load": -1, "Tex.Dimensions": 2, "Tex.Layers": 1,
+	"Tex.SampleCompare": 4, "Tex.SampleCompareLevel": 4,
 	// methods
 	"Vec.Add": 2, "Vec.Sub": 2, "Vec.Mul": 2, "Vec.Div": 2, "Vec.Scale": 2, "Vec.Dot": 2,
 	"Mat.MulVec": 2, "Mat.Mul": 2,
@@ -2204,9 +2223,20 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 				return &Swizzle{X: args[0], Parts: parts, T: t}
 			}
 		}
+		goName := name
+		if canon, ok := texReads[name]; ok {
+			name = canon
+		}
 		if _, ok := intrinsics[name]; !ok {
 			c.errorf(x.Pos(), "gpu.%s cannot be called from GPU code", fobj.Name())
 			return nil
+		}
+		if strings.HasPrefix(name, "Tex.") {
+			e := l.texRead(x, name, goName, args, rt)
+			if e != nil {
+				c.pos[e] = x.Pos()
+			}
+			return e
 		}
 		e := l.intrinsic(x, name, args, rt)
 		if e != nil {
@@ -2261,6 +2291,77 @@ func (l *fn) call(x *syntax.CallExpr) Expr {
 	return call
 }
 
+// texReads maps the gpu package's reads of the texture types other than
+// Texture2D, functions and methods, to their intrinsics. Each intrinsic
+// takes the texture first, and the backends tell the texture types apart
+// by its type.
+var texReads = map[string]string{
+	"SampleArray":        "Tex.Sample",
+	"SampleCube":         "Tex.Sample",
+	"Sample3D":           "Tex.Sample",
+	"SampleCompare":      "Tex.SampleCompare",
+	"SampleCompareLevel": "Tex.SampleCompareLevel",
+}
+
+func init() {
+	for _, typ := range []string{"Texture2DArray", "TextureCube", "Texture3D", "DepthTexture2D"} {
+		for _, m := range []string{"Sample", "SampleLevel", "Load", "Dimensions", "Layers", "SampleCompare", "SampleCompareLevel"} {
+			texReads[typ+"."+m] = "Tex." + m
+		}
+	}
+}
+
+// texRead lowers a read of a texture other than a Texture2D: a call of
+// the gpu function or Texture method goName, whose intrinsic is name.
+func (l *fn) texRead(x *syntax.CallExpr, name, goName string, args []Expr, goResult types2.Type) Expr {
+	c := l.c
+	rt := c.posType(x.Pos(), goResult)
+	if rt == nil {
+		return nil
+	}
+	call := "gpu." + goName
+	if i := strings.IndexByte(goName, '.'); i >= 0 {
+		call = "the " + goName[:i] + " method " + goName[i+1:]
+	}
+	// The texture and sampler are the entry point's parameters, passed
+	// down through helpers unchanged, which is all a texture or sampler
+	// value can be in GPU code.
+	for _, a := range args {
+		if k := a.Type().Kind; (k == KTexture || k == KSampler) && !l.isResourceRef(a) {
+			return nil
+		}
+	}
+	tex := args[0].(*Ref).V.Res
+	// texExpr returns the texture argument's syntax.
+	texExpr := func() syntax.Expr {
+		if sel, ok := syntax.Unparen(x.Fun).(*syntax.SelectorExpr); ok && strings.Contains(goName, ".") {
+			return sel.X
+		}
+		return x.ArgList[0]
+	}
+	switch name {
+	case "Tex.Sample", "Tex.SampleCompare":
+		if l.entry.Stage != Fragment {
+			c.errorf(x.Pos(), "%s is only available in a fragment shader; read an explicit level with SampleLevel or SampleCompareLevel instead", call)
+			return nil
+		}
+	}
+	if args[0].Type().Dim() == TexDepth2D {
+		compare := name == "Tex.SampleCompare" || name == "Tex.SampleCompareLevel"
+		switch {
+		case name == "Tex.Dimensions":
+		case compare && tex.Read, !compare && tex.Compare:
+			c.errorf(x.Pos(), "%s: shader %s both compares and reads the depths of %s; OpenGL binds one kind of sampler to a texture, so pass the depth texture twice, as two parameters", call, l.entry.GoName, syntax.String(texExpr()))
+			return nil
+		case compare:
+			tex.Compare = true
+		default:
+			tex.Read = true
+		}
+	}
+	return &Intrinsic{Name: name, Args: args, T: rt}
+}
+
 // isResourceRef reports whether e names one of the entry point's
 // resource parameters (passed down through helpers unchanged).
 func (l *fn) isResourceRef(e Expr) bool {
@@ -2282,8 +2383,11 @@ func (l *fn) isResourceRef(e Expr) bool {
 func resourceTypeName(t *Type) string {
 	switch t.Kind {
 	case KTexture:
-		return "gpu.Texture2D"
+		return "gpu." + [...]string{Tex2D: "Texture2D", Tex2DArray: "Texture2DArray", TexCube: "TextureCube", Tex3D: "Texture3D", TexDepth2D: "DepthTexture2D"}[t.Dim()]
 	case KSampler:
+		if t.N == 1 {
+			return "gpu.ComparisonSampler"
+		}
 		return "gpu.Sampler"
 	}
 	return "gpu.Buffer"

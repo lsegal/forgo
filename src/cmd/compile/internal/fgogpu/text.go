@@ -47,12 +47,15 @@ func GLSL(f *Func) string { return newText(langGLSL, f).emit() }
 // GLSL ES 3.00 has no binding qualifiers, so the host finds each resource
 // by name. With S the stage prefix, fgo_vs for a vertex shader and fgo_fs
 // for a fragment shader, and N the resource's binding (the index of the
-// parameter among the shader's uniform struct, Texture2D and Sampler
+// parameter among the shader's uniform struct, texture and sampler
 // parameters, as in the other backends):
 //
 //   - a uniform struct is the std140 uniform block S_uniformN, whose one
 //     member, data, holds the struct;
-//   - a Texture2D is the sampler2D uniform S_texN; Sampler parameters are
+//   - a texture is the uniform S_texN: a sampler2D for a Texture2D, and
+//     a sampler2DArray, samplerCube, sampler3D, or, for a DepthTexture2D,
+//     a sampler2D or a sampler2DShadow when the shader compares its
+//     depths, as in GLSL; Sampler and ComparisonSampler parameters are
 //     not declared, as in GLSL, and the texture is read with whatever
 //     sampler state is bound to its unit;
 //   - vertex attribute N is fgo_attrN, at layout(location = N);
@@ -215,7 +218,7 @@ func (t *text) resArgs(g *Func, decl bool) []string {
 		if decl {
 			switch v.Res.Kind {
 			case RTexture:
-				out = append(out, "texture2d<float> "+resName(v))
+				out = append(out, mslTextureTypes[v.Type.Dim()]+" "+resName(v))
 			case RSampler:
 				out = append(out, "sampler "+resName(v))
 			default:
@@ -408,6 +411,29 @@ func (t *text) structs() {
 	}
 }
 
+// The texture types of each TexDim in WGSL and MSL.
+var (
+	wgslTextureTypes = [...]string{Tex2D: "texture_2d<f32>", Tex2DArray: "texture_2d_array<f32>", TexCube: "texture_cube<f32>", Tex3D: "texture_3d<f32>", TexDepth2D: "texture_depth_2d"}
+	mslTextureTypes  = [...]string{Tex2D: "texture2d<float>", Tex2DArray: "texture2d_array<float>", TexCube: "texturecube<float>", Tex3D: "texture3d<float>", TexDepth2D: "depth2d<float>"}
+)
+
+// glslSamplerTypes returns the GLSL type of the texture r.
+func glslSamplerTypes(r *Resource) string {
+	switch r.Var.Type.Dim() {
+	case Tex2DArray:
+		return "sampler2DArray"
+	case TexCube:
+		return "samplerCube"
+	case Tex3D:
+		return "sampler3D"
+	case TexDepth2D:
+		if r.Compare {
+			return "sampler2DShadow"
+		}
+	}
+	return "sampler2D"
+}
+
 func resName(v *Var) string { return "r" + strings.TrimPrefix(v.Name, "v") }
 
 func (t *text) globals() {
@@ -421,7 +447,7 @@ func (t *text) globals() {
 			case RUniform:
 				t.line("layout(std430, binding = %d) readonly buffer fgo_uniform%d { %s data; } %s;", t.glslBinding(r), r.Binding, t.typ(r.Type), resName(r.Var))
 			case RTexture:
-				t.line("layout(binding = %d) uniform sampler2D %s;", t.glslBinding(r), resName(r.Var))
+				t.line("layout(binding = %d) uniform %s %s;", t.glslBinding(r), glslSamplerTypes(r), resName(r.Var))
 			}
 		}
 		if p := f.Params_; p != nil {
@@ -457,7 +483,7 @@ func (t *text) globals() {
 			case RUniform:
 				t.line("layout(std140) uniform %s_uniform%d { %s data; } %s;", t.stagePrefix(), r.Binding, t.typ(r.Type), resName(r.Var))
 			case RTexture:
-				t.line("uniform sampler2D %s;", t.texName(r.Var))
+				t.line("uniform %s %s;", glslSamplerTypes(r), t.texName(r.Var))
 			}
 		}
 		for _, in := range f.Inputs {
@@ -494,9 +520,13 @@ func (t *text) globals() {
 			case RUniform:
 				t.line("@group(%d) @binding(%d) var<storage, read> %s: %s;", g, r.Binding, resName(r.Var), t.typ(r.Type))
 			case RTexture:
-				t.line("@group(%d) @binding(%d) var %s: texture_2d<f32>;", g, r.Binding, resName(r.Var))
+				t.line("@group(%d) @binding(%d) var %s: %s;", g, r.Binding, resName(r.Var), wgslTextureTypes[r.Var.Type.Dim()])
 			case RSampler:
-				t.line("@group(%d) @binding(%d) var %s: sampler;", g, r.Binding, resName(r.Var))
+				samp := "sampler"
+				if r.Var.Type.N == 1 {
+					samp = "sampler_comparison"
+				}
+				t.line("@group(%d) @binding(%d) var %s: %s;", g, r.Binding, resName(r.Var), samp)
 			}
 		}
 		if p := f.Params_; p != nil {
@@ -570,7 +600,11 @@ func (t *text) emit() string {
 		t.line("#version 300 es")
 		t.line("precision highp float;")
 		t.line("precision highp int;")
-		t.line("precision highp sampler2D;")
+		// Only sampler2D and samplerCube have default precisions; the
+		// other sampler types need one to be declared at all.
+		for _, st := range []string{"sampler2D", "sampler2DArray", "samplerCube", "sampler3D", "sampler2DShadow"} {
+			t.line("precision highp %s;", st)
+		}
 		t.line("")
 	case langCL:
 		t.line("// OpenCL C 1.2")
@@ -695,7 +729,7 @@ func (t *text) entryHeader(f *Func) {
 			case RUniform:
 				params = append(params, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", t.typ(r.Type), resName(r.Var), slots[r]))
 			case RTexture:
-				params = append(params, fmt.Sprintf("texture2d<float> %s [[texture(%d)]]", resName(r.Var), slots[r]))
+				params = append(params, fmt.Sprintf("%s %s [[texture(%d)]]", mslTextureTypes[r.Var.Type.Dim()], resName(r.Var), slots[r]))
 			case RSampler:
 				params = append(params, fmt.Sprintf("sampler %s [[sampler(%d)]]", resName(r.Var), slots[r]))
 			}
@@ -1417,6 +1451,122 @@ func (t *text) intrinsic(e *Intrinsic) string {
 			return fmt.Sprintf("textureSize(%s, %s)", tex, a[1])
 		}
 		return fmt.Sprintf("vec2<i32>(textureDimensions(%s, %s))", tex, a[1])
+	}
+	if strings.HasPrefix(e.Name, "Tex.") {
+		return t.texRead(e, a)
+	}
+	return "?"
+}
+
+// texRead returns a read of a texture other than a Texture2D: the
+// intrinsic e, whose arguments are a.
+func (t *text) texRead(e *Intrinsic, a []string) string {
+	for i, arg := range e.Args {
+		switch arg.Type().Kind {
+		case KTexture:
+			a[i] = t.texName(arg.(*Ref).V)
+		case KSampler:
+			a[i] = resName(arg.(*Ref).V)
+		}
+	}
+	dim := e.Args[0].Type().Dim()
+	tex := a[0]
+	op := strings.TrimPrefix(e.Name, "Tex.")
+	switch t.lang {
+	case langWGSL:
+		switch op {
+		case "Sample", "SampleCompare", "SampleCompareLevel":
+			// textureSample(t, s, coords[, layer][, ref]), the same
+			// order as the Go arguments.
+			return fmt.Sprintf("texture%s(%s)", op, strings.Join(a, ", "))
+		case "SampleLevel":
+			return fmt.Sprintf("textureSampleLevel(%s)", strings.Join(a, ", "))
+		case "Load":
+			return fmt.Sprintf("textureLoad(%s)", strings.Join(a, ", "))
+		case "Dimensions":
+			return fmt.Sprintf("%s(textureDimensions(%s, %s))", t.typ(e.T), tex, a[1])
+		case "Layers":
+			return fmt.Sprintf("i32(textureNumLayers(%s))", tex)
+		}
+	case langMSL:
+		switch op {
+		case "Sample":
+			if dim == Tex2DArray {
+				return fmt.Sprintf("%s.sample(%s, %s, uint(%s))", tex, a[1], a[2], a[3])
+			}
+			return fmt.Sprintf("%s.sample(%s, %s)", tex, a[1], a[2])
+		case "SampleLevel":
+			switch dim {
+			case Tex2DArray:
+				return fmt.Sprintf("%s.sample(%s, %s, uint(%s), level(%s))", tex, a[1], a[2], a[3], a[4])
+			case TexDepth2D:
+				return fmt.Sprintf("%s.sample(%s, %s, level(float(%s)))", tex, a[1], a[2], a[3])
+			}
+			return fmt.Sprintf("%s.sample(%s, %s, level(%s))", tex, a[1], a[2], a[3])
+		case "SampleCompare":
+			return fmt.Sprintf("%s.sample_compare(%s, %s, %s)", tex, a[1], a[2], a[3])
+		case "SampleCompareLevel":
+			return fmt.Sprintf("%s.sample_compare(%s, %s, %s, level(0))", tex, a[1], a[2], a[3])
+		case "Load":
+			switch dim {
+			case Tex2DArray:
+				return fmt.Sprintf("%s.read(uint2(%s), uint(%s), uint(%s))", tex, a[1], a[2], a[3])
+			case Tex3D:
+				return fmt.Sprintf("%s.read(uint3(%s), uint(%s))", tex, a[1], a[2])
+			}
+			return fmt.Sprintf("%s.read(uint2(%s), uint(%s))", tex, a[1], a[2])
+		case "Dimensions":
+			lod := fmt.Sprintf("uint(%s)", a[1])
+			if dim == Tex3D {
+				return fmt.Sprintf("int3(int(%[1]s.get_width(%[2]s)), int(%[1]s.get_height(%[2]s)), int(%[1]s.get_depth(%[2]s)))", tex, lod)
+			}
+			return fmt.Sprintf("int2(int(%[1]s.get_width(%[2]s)), int(%[1]s.get_height(%[2]s)))", tex, lod)
+		case "Layers":
+			return fmt.Sprintf("int(%s.get_array_size())", tex)
+		}
+	case langGLSL, langGLSLES:
+		// OpenGL binds samplers to texture units, so the sampler
+		// arguments are not passed. A texture array's layer is a float
+		// coordinate, and so is a shadow sampler's reference value.
+		coord := func() string {
+			switch {
+			case dim == Tex2DArray:
+				return fmt.Sprintf("vec3(%s, float(%s))", a[2], a[3])
+			case op == "SampleCompare" || op == "SampleCompareLevel":
+				return fmt.Sprintf("vec3(%s, %s)", a[2], a[3])
+			}
+			return a[2]
+		}
+		depth := ""
+		if dim == TexDepth2D {
+			depth = ".x"
+		}
+		switch op {
+		case "Sample":
+			return fmt.Sprintf("texture(%s, %s)%s", tex, coord(), depth)
+		case "SampleCompare":
+			return fmt.Sprintf("texture(%s, %s)", tex, coord())
+		case "SampleCompareLevel":
+			return fmt.Sprintf("textureLod(%s, %s, 0.0)", tex, coord())
+		case "SampleLevel":
+			level := a[len(a)-1]
+			if dim == TexDepth2D {
+				level = "float(" + level + ")"
+			}
+			return fmt.Sprintf("textureLod(%s, %s, %s)%s", tex, coord(), level, depth)
+		case "Load":
+			if dim == Tex2DArray {
+				return fmt.Sprintf("texelFetch(%s, ivec3(%s, %s), %s)", tex, a[1], a[2], a[3])
+			}
+			return fmt.Sprintf("texelFetch(%s, %s, %s)%s", tex, a[1], a[2], depth)
+		case "Dimensions":
+			if dim == Tex2DArray {
+				return fmt.Sprintf("textureSize(%s, %s).xy", tex, a[1])
+			}
+			return fmt.Sprintf("textureSize(%s, %s)", tex, a[1])
+		case "Layers":
+			return fmt.Sprintf("textureSize(%s, 0).z", tex)
+		}
 	}
 	return "?"
 }

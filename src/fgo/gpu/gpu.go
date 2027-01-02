@@ -86,7 +86,7 @@
 //
 // A vertex shader's scalar and vector parameters are its vertex
 // attributes (locations 0, 1, ... in order); its struct parameters are
-// uniform blocks; Buffer, Texture2D and Sampler parameters are resources.
+// uniform blocks; Buffer, texture and sampler parameters are resources.
 // It returns the clip-space position, a Vec4[float32], with z in [0, w]
 // as in Metal, Vulkan and WebGPU (the GLSL and GLSL ES code converts it
 // to OpenGL's [-w, w]), and optionally a
@@ -134,6 +134,22 @@
 //
 // Depth is the clip-space z divided by w, from 0 (near) to 1 (far) on
 // every device.
+//
+// # Textures
+//
+// Shaders read five texture types: Texture2D, Texture2DArray,
+// TextureCube, Texture3D and DepthTexture2D, made by NewTexture2D,
+// NewTexture2DArray, NewTextureCube, NewTexture3D and NewDepthTexture2D.
+// Sample, SampleArray, SampleCube and Sample3D pick the mipmap level from
+// the derivatives of the coordinates, so only fragment shaders can call
+// them; the SampleLevel, Load and Dimensions methods work in every
+// shader. SampleCompare and SampleCompareLevel compare a reference value
+// with the depths of a DepthTexture2D through a ComparisonSampler, which
+// is a different type from Sampler, so passing the wrong kind of sampler
+// is a compile error. A shader can either compare a DepthTexture2D
+// parameter's depths or read them, not both. Pipeline.Draw binds these
+// texture types and ComparisonSampler only on Metal so far; the Vulkan
+// and WebGPU devices return an error for them.
 //
 // # Devices
 //
